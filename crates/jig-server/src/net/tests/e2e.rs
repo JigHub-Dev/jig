@@ -44,6 +44,8 @@ pub(super) struct Client {
     pub act_as: Option<&'static str>,
     /// The `responsible` claim, and its kind.
     pub responsible: Option<(&'static str, &'static str)>,
+    /// The `group` claim.
+    pub group: Option<&'static str>,
     /// Instead of the `client_id` of [`claims`].
     pub client_id: Option<&'static str>,
 }
@@ -57,6 +59,7 @@ impl Client {
             human: None,
             act_as: None,
             responsible: None,
+            group: None,
             client_id: None,
         }
     }
@@ -72,6 +75,9 @@ impl Client {
         if let Some((id, kind)) = self.responsible {
             c["responsible"] = json!(id);
             c["responsible_kind"] = json!(kind);
+        }
+        if let Some(g) = self.group {
+            c["group"] = json!(g);
         }
         if let Some(a) = self.act_as {
             c["act_as"] = json!(a);
@@ -139,6 +145,7 @@ public_url = "{PUBLIC}"
 {auth_extra}
 
 [auth.issuers.main]
+group_claim = "group"
 iss = "{iss}"
 audience = "{PUBLIC}"
 jwks = "file://{dir}/jwks.json"
@@ -149,7 +156,10 @@ jwks = "file://{dir}/jwks.json"
         );
         std::fs::write(home.path().join("jigd.toml"), text).unwrap();
         let cfg = net::load_net_config(home.path(), None).unwrap().unwrap();
-        let host_only = net::load_host_only(home.path(), None).unwrap();
+        // The `public_url` of this fixture would turn `host_only` on by itself: only what is written
+        // counts here.
+        let host_only =
+            net::load_host_only(home.path(), None).unwrap().why() == "on: set in jigd.toml";
         let mut policy = crate::ServerPolicy {
             host_only,
             intake: crate::usage::load_intake(home.path(), None).unwrap(),
@@ -364,6 +374,24 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+#[test]
+fn the_git_mirror_says_where_it_is_only_on_the_local_socket() {
+    let fx = Fixture::start("", "");
+    let me = Client::new("all:read");
+    let args = json!({"project": "demo", "sync": true});
+    let local = fx.local("git_mirror", args.clone());
+    assert!(local["path"].is_string(), "{local}");
+
+    runtime().block_on(async {
+        let said = fx.call(&me, true, "git_mirror", args).await.json();
+        assert_eq!(
+            said["result"]["head_commit"], local["head_commit"],
+            "{said}"
+        );
+        assert!(said["result"].get("path").is_none(), "{said}");
+    });
 }
 
 #[test]

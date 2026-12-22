@@ -134,6 +134,62 @@ fn baseline(d: &Daemon) {
     wait_status(d, "the import is green", |s| s["green"]["tx"] == 1);
 }
 
+/// A battery that is plain `pytest`, with neither `failure_format` nor `rerun`: a `python` of the
+/// project's stands for it. It fails `t.py::test_c` while `src/c.txt` holds BREAK.
+#[test]
+fn without_any_setting_a_pytest_battery_reruns_only_what_failed_and_says_what_each_run_was_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(
+        r#"echo "run $*" >> "{runs}"
+shift 2
+if [ -f src/c.txt ] && grep -q BREAK src/c.txt; then
+  echo "=========================== short test summary info ============================"
+  echo "FAILED t.py::test_c - assert 0"
+  exit 1
+fi
+exit 0
+"#,
+        runs = dir.path().join("runs").display(),
+    );
+    let toml = "[commands]\ntest = \"PATH=bin:/usr/bin:/bin python -m pytest -q tests\"\ncheck = \"true\"\n[verify]\nenabled = true\nmode = \"manual\"\npoll_ms = 50\n";
+    let fake = format!("#!/bin/sh\n{script}");
+    let source = synthetic_project(&[
+        ("jig.toml", toml),
+        ("bin/python", &fake),
+        ("src/seed.txt", "ok\n"),
+    ]);
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(source.path().join("bin/python"), mode).unwrap();
+    let d = Daemon::launch();
+    d.ok(
+        "import",
+        json!({"project": "demo", "dir": source.path().to_str().unwrap()}),
+    );
+    baseline(&d);
+    for i in 0..2 {
+        land_one(&d, &format!("a{i}"), &format!("src/n{i}.txt"), "ok\n");
+    }
+    let bad = land_one(&d, "bad", "src/c.txt", "BREAK\n");
+    for i in 2..4 {
+        land_one(&d, &format!("a{i}"), &format!("src/n{i}.txt"), "ok\n");
+    }
+    verify_now(&d);
+    let s = wait_status(&d, "the culprit reverted", |s| {
+        s["reverts"].as_array().is_some_and(|r| !r.is_empty()) && s["breakdown"].is_object()
+    });
+    assert_eq!(s["reverts"][0]["tx"], bad);
+    let runs = s["breakdown"]["runs"].as_array().unwrap();
+    assert_eq!(runs[0]["why"], "batería");
+    assert_eq!(runs[1]["why"], "repetición");
+    assert_eq!(runs[1]["scope"], "narrow");
+    assert!(runs.iter().any(|r| r["why"] == "sin el culpable"));
+    assert!(
+        run_lines(dir.path())
+            .iter()
+            .any(|l| l.ends_with("t.py::test_c"))
+    );
+}
+
 #[test]
 fn a_culprit_among_thirty_changes_is_found_with_one_full_run_and_a_few_narrow_ones() {
     let scratch = tempfile::tempdir().unwrap();

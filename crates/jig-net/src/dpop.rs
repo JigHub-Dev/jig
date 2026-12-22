@@ -3,14 +3,13 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 
-use super::jwt::{Alg, Check, Denied, Jwk, b64, sha256, split, verify};
-use crate::util::lock;
+use crate::jwt::{Alg, Check, Denied, Jwk, b64, sha256, split, verify};
 
 /// The longest proof the server reads.
 const MAX_PROOF_BYTES: usize = 4096;
@@ -18,7 +17,7 @@ const MAX_PROOF_BYTES: usize = 4096;
 const MAX_PER_PERSON: usize = 25_000;
 /// Live proofs in all that are ever remembered, `[net] max_dpop_proofs` (memory: see `PROTOCOLO.md`).
 /// A third of it is where the share of each person starts to count.
-pub(crate) const MAX_REMEMBERED: usize = 1_500_000;
+pub const MAX_REMEMBERED: usize = 1_500_000;
 /// What a person may always have, however full the memory is.
 const MIN_PER_PERSON: usize = 500;
 /// Most live proofs from one address (an IPv4 address or an IPv6 /64), whoever sends them.
@@ -31,7 +30,7 @@ const CLOCK_NOTE_S: u64 = 600;
 const FORGET_PER_CALL: usize = 1_000;
 
 /// What a proof must say about the request that carries it.
-pub(crate) struct Expected<'a> {
+pub struct Expected<'a> {
     /// HTTP method of the request.
     pub method: &'a str,
     /// Public URL of the request without query or fragment.
@@ -45,7 +44,7 @@ pub(crate) struct Expected<'a> {
 
 /// A proof that passed every check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Proof {
+pub struct Proof {
     /// Thumbprint of the key that signed it (compared with the token's `cnf.jkt`).
     pub jkt: String,
     pub jti: String,
@@ -62,7 +61,7 @@ fn text<'a>(claims: &'a Value, name: &str) -> Check<&'a str> {
 
 /// Checks a proof's shape, signature and claims against the request. It does not remember the `jti`:
 /// the caller does that with [`Replay::register`] once the whole request is accepted.
-pub(crate) fn verify_proof(proof: &str, want: &Expected<'_>) -> Check<Proof> {
+pub fn verify_proof(proof: &str, want: &Expected<'_>) -> Check<Proof> {
     let parts = split(proof, MAX_PROOF_BYTES)?;
     if parts.header.get("typ").and_then(Value::as_str) != Some("dpop+jwt") {
         return Err(Denied::new("la prueba DPoP no tiene typ dpop+jwt"));
@@ -119,7 +118,7 @@ pub(crate) fn verify_proof(proof: &str, want: &Expected<'_>) -> Check<Proof> {
 /// carry the proofs of many, so neither shares nor addresses apply to them, and the last `reserve`
 /// places below `ceiling` are theirs. At `ceiling` nobody is taken. Persons and addresses are kept as
 /// keyed hashes of a fixed size, whatever their length.
-pub(crate) struct Replay {
+pub struct Replay {
     per_person: usize,
     most: usize,
     floor: usize,
@@ -131,16 +130,16 @@ pub(crate) struct Replay {
 }
 
 /// The last time the clock went back far enough to refuse proofs, for `health`.
-pub(crate) type ClockNotice = Arc<Mutex<Option<SetBack>>>;
+pub type ClockNotice = Arc<Mutex<Option<SetBack>>>;
 
-pub(crate) struct SetBack {
+pub struct SetBack {
     back_s: u64,
     refusing_until: Instant,
     said_until: Instant,
 }
 
 /// What `health` has to say at `now` about the clock having gone back.
-pub(crate) fn clock_warning(notice: &ClockNotice, now: Instant) -> Option<String> {
+pub fn clock_warning(notice: &ClockNotice, now: Instant) -> Option<String> {
     let notice = lock(notice);
     let set = notice.as_ref().filter(|set| now < set.said_until)?;
     let left = set.refusing_until.saturating_duration_since(now).as_secs();
@@ -157,7 +156,7 @@ pub(crate) fn clock_warning(notice: &ClockNotice, now: Instant) -> Option<String
 }
 
 /// Who a proof is charged to.
-pub(crate) struct Holder<'a> {
+pub struct Holder<'a> {
     pub person: &'a str,
     /// `None`: not counted by address.
     pub address: Option<&'a str>,
@@ -194,6 +193,10 @@ struct Seen {
     /// When a refusal below the ceiling, and one at it, were last put on record.
     noted_share_s: Option<u64>,
     noted_full_s: Option<u64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How often the refusals for room are put on record.
@@ -298,8 +301,8 @@ impl Default for Replay {
 
 impl Replay {
     /// The cache of a server that remembers at most `ceiling` proofs.
-    pub(crate) fn new(ceiling: usize) -> Replay {
-        #[cfg(test)]
+    pub fn new(ceiling: usize) -> Replay {
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some((per_person, most, floor, per_address)) = TEST_CAPS.get() {
             return Replay::with_caps(per_person, most, floor, ceiling).per_address(per_address);
         }
@@ -311,12 +314,7 @@ impl Replay {
     }
 
     /// Caps as given, with no cap by address and nothing reserved.
-    pub(crate) fn with_caps(
-        per_person: usize,
-        most: usize,
-        floor: usize,
-        ceiling: usize,
-    ) -> Replay {
+    pub fn with_caps(per_person: usize, most: usize, floor: usize, ceiling: usize) -> Replay {
         let mut salt = [0; 16];
         // Without randomness the hashes are only unkeyed; nothing else changes.
         let _ = SystemRandom::new().fill(&mut salt);
@@ -333,12 +331,12 @@ impl Replay {
     }
 
     /// Shared with `health`.
-    pub(crate) fn clock_notice(&self) -> ClockNotice {
+    pub fn clock_notice(&self) -> ClockNotice {
         Arc::clone(&lock(&self.seen).notice)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_back_for_test(&self, notice: &ClockNotice, back_s: u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_back_for_test(&self, notice: &ClockNotice, back_s: u64) {
         let until = Instant::now() + Duration::from_secs(60);
         *lock(notice) = Some(SetBack {
             back_s,
@@ -347,7 +345,7 @@ impl Replay {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn per_address(mut self, most: usize) -> Replay {
         self.per_address = most;
         self
@@ -375,7 +373,7 @@ impl Replay {
     /// was already remembered (a replay), if it is too old by now or older than a jump of the clock,
     /// or if there is no room for `holder` (with when to come back). `clock` gives the wall time in
     /// seconds and the monotonic one; it is read under the lock, so no reading is older than the last.
-    pub(crate) fn register_for(
+    pub fn register_for(
         &self,
         holder: &Holder<'_>,
         proof: &Proof,
@@ -465,10 +463,10 @@ fn at(wall_s: u64, mono_s: u64) -> (u64, Instant) {
     (wall_s, start + std::time::Duration::from_secs(mono_s))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Caps for the caches made on this thread, so that a test can fill a running server's.
-    pub(crate) static TEST_CAPS: std::cell::Cell<Option<(usize, usize, usize, usize)>> =
+    pub static TEST_CAPS: std::cell::Cell<Option<(usize, usize, usize, usize)>> =
         const { std::cell::Cell::new(None) };
 }
 

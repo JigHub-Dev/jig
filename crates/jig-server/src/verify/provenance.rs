@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 pub(super) fn local() -> Value {
     json!({
         "id": "local", "name": "embedded", "labels": own_labels(),
-        "issuer": null, "organization": null, "registered_by": null,
+        "issuer": null, "group": null, "registered_by": null,
     })
 }
 

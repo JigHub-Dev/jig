@@ -1,15 +1,17 @@
 //! `expect_project_id`: a request meant for one project is not served by another one born later
 //! under the same name (a client that remembers a deleted project, such as a web client).
 
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, RwLock, RwLockReadGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-use jig_types::{ErrorCode, JigError};
+use jig_types::{ErrorCode, JigError, trunk::PRINCIPAL};
 use serde_json::{Value, json};
 
+use crate::project::Project;
 use crate::server::Server;
-use crate::util::Result;
+use crate::util::{Args, Result};
 
 /// The argument every operation accepts.
 const EXPECT: &str = "expect_project_id";
@@ -54,6 +56,106 @@ fn named(args: &Value) -> Vec<String> {
         .collect();
     names.dedup();
     names
+}
+
+/// `project_delete`'s `expect_head`: the tips the caller saw before deciding to delete.
+pub(crate) enum ExpectHead {
+    /// The tip of `principal`, only for a project with that one trunk.
+    Principal(u64),
+    /// The tip of every trunk, by name.
+    Trunks(BTreeMap<String, u64>),
+}
+
+impl ExpectHead {
+    pub(crate) fn parse(args: &Args<'_>) -> Result<Option<ExpectHead>> {
+        let invalid = || {
+            JigError::invalid(
+                "'expect_head' debe ser el @N de la punta (un número) o {\"<tronco>\": N, …}",
+            )
+        };
+        match args.0.get("expect_head") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(trunk, tip)| -> Result<(String, u64)> {
+                    Ok((trunk.clone(), tip.as_u64().ok_or_else(invalid)?))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()
+                .map(|tips| Some(ExpectHead::Trunks(tips))),
+            Some(tip) => Ok(Some(ExpectHead::Principal(
+                tip.as_u64().ok_or_else(invalid)?,
+            ))),
+        }
+    }
+}
+
+/// Refuses when a trunk is not where `expected` says, or (unless `force_pending`) when a change
+/// still waits to enter. The caller holds every trunk's `commit` and approval locks.
+pub(crate) fn check_head(
+    name: &str,
+    expected: &ExpectHead,
+    instances: &[(String, Arc<Project>)],
+    force_pending: bool,
+) -> Result<()> {
+    let actual: BTreeMap<String, u64> = instances
+        .iter()
+        .map(|(_, p)| (p.trunk().to_string(), p.store.tip().0))
+        .collect();
+    let single;
+    let expected = match expected {
+        ExpectHead::Trunks(tips) => tips,
+        ExpectHead::Principal(tip) => {
+            if actual.len() > 1 {
+                let trunks: Vec<&String> = actual.keys().collect();
+                return Err(JigError::invalid(format!(
+                    "{name} tiene varios troncos: 'expect_head' debe ser {{\"<tronco>\": N, …}} con todos"
+                ))
+                .with_details(json!({"reason": "expect_head_needs_every_trunk", "trunks": trunks})));
+            }
+            single = BTreeMap::from([(PRINCIPAL.to_string(), *tip)]);
+            &single
+        }
+    };
+    if *expected != actual {
+        return Err(JigError::new(
+            ErrorCode::Conflict,
+            format!("{name} no está donde se esperaba (cambió una punta o los troncos). No se hizo nada."),
+        )
+        .with_details(json!({"reason": "head_moved", "expected": expected, "actual": actual})));
+    }
+    if force_pending {
+        return Ok(());
+    }
+    let mut lands = BTreeMap::new();
+    let mut approvals = Vec::new();
+    for (_, p) in instances {
+        let (waiting, running, _) = p.batcher.depth();
+        if waiting > 0 || running {
+            lands.insert(p.trunk().to_string(), waiting + usize::from(running));
+        }
+        approvals.extend(
+            p.list_approvals()
+                .iter()
+                .filter_map(|a| a.waiting_id())
+                .map(|id| format!("{}:{id}", p.trunk())),
+        );
+    }
+    if lands.is_empty() && approvals.is_empty() {
+        return Ok(());
+    }
+    Err(JigError::new(
+        ErrorCode::Conflict,
+        format!(
+            "{name} tiene cambios por entrar o por aprobar: decídelos, o pasa force_pending: true para descartarlos. No se hizo nada."
+        ),
+    )
+    .with_details(json!({
+        "reason": "pending",
+        "expected": expected,
+        "actual": actual,
+        "lands": lands,
+        "approvals": approvals,
+    })))
 }
 
 impl Server {

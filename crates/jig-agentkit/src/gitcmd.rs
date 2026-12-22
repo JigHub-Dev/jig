@@ -91,7 +91,10 @@ pub fn verdict(g: &GitUse) -> Verdict {
     match g.sub.as_str() {
         "" | "version" | "help" | "--version" => Verdict::Allow,
         "diff" if has(a, &["--no-index"]) => Verdict::Allow,
-        "commit" | "add" | "rm" | "mv" | "restore" | "am" | "apply" | "update-index" => deny(
+        "restore" => deny(
+            "En jig: jig discard <ruta> (o --all) devuelve archivos a tu base y guarda antes una foto; jig cat --base <ruta> enseña cómo estaban.",
+        ),
+        "commit" | "add" | "rm" | "mv" | "am" | "apply" | "update-index" => deny(
             "Aquí no hay Git ni hace falta guardar: edita y entra con jig land \"por qué\" (jig status dice qué llevas).",
         ),
         "push" | "pull" | "fetch" | "remote" | "clone" | "submodule" => deny(
@@ -102,7 +105,7 @@ pub fn verdict(g: &GitUse) -> Verdict {
         ),
         "checkout" | "switch" | "branch" | "worktree" | "stash" | "reset" | "clean" | "tag" => {
             deny(
-                "Aquí no hay ramas ni stash: jig start \"tarea\" te da una carpeta propia; jig photos y jig undo <foto> vuelven a un estado anterior de tu carpeta.",
+                "Aquí no hay ramas ni stash: jig start \"tarea\" te da una carpeta propia; jig discard --all (o <ruta>) devuelve archivos a tu base; jig photos y jig undo <foto> vuelven a un estado anterior de tu carpeta.",
             )
         }
         "init" => deny(

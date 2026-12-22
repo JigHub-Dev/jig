@@ -33,7 +33,7 @@ fn writer_of(dir: &Path) -> Arc<Mutex<()>> {
     Arc::clone(lock(&WRITING).entry(dir.to_path_buf()).or_default())
 }
 
-fn directory(home: &Path, project: &Project) -> PathBuf {
+pub(crate) fn directory(home: &Path, project: &Project) -> PathBuf {
     home.join("uploads").join(project.base_name())
 }
 
@@ -143,6 +143,31 @@ impl Server {
     pub(crate) fn blob_put(&self, args: &Args<'_>) -> Result<Value> {
         let project = self.project(args.str("project")?)?;
         project.ensure_open()?;
+        let part = Part::of(args)?;
+        let max = project.land_max.load(Ordering::Relaxed);
+        part.check_max(max)?;
+        if project.store.blobs().contains(&part.hash) {
+            return Ok(json!({"stored": true}));
+        }
+        let dir = directory(&self.home, &project);
+        let name = part.hash.to_hex();
+        let backstop = max.saturating_mul(2);
+        part.write(&self.home, &dir, &name, backstop, &|| Ok(()), &|more| {
+            project.check_quota_with(more)
+        })
+    }
+}
+
+/// One part of an upload, as a request carries it.
+pub(crate) struct Part {
+    pub(crate) hash: Hash,
+    offset: u64,
+    data: Vec<u8>,
+    last: bool,
+}
+
+impl Part {
+    pub(crate) fn of(args: &Args<'_>) -> Result<Part> {
         let hash = Hash::from_hex(args.str("hash")?)?;
         let offset = args.u64("offset")?;
         let data = STANDARD
@@ -154,25 +179,47 @@ impl Server {
                     .with_details(json!({"reason": "too_large", "max_part": PART_MAX})),
             );
         }
-        let max = project.land_max.load(Ordering::Relaxed);
-        if offset.saturating_add(data.len() as u64) > max {
-            return Err(
-                JigError::invalid(format!("un contenido no pasa de {max} bytes"))
-                    .with_details(json!({"reason": "land_too_large", "max": max})),
-            );
+        Ok(Part {
+            hash,
+            offset,
+            data,
+            last: args.flag("last"),
+        })
+    }
+
+    /// Refuses a content that would pass `max` bytes.
+    pub(crate) fn check_max(&self, max: u64) -> Result<()> {
+        if self.offset.saturating_add(self.data.len() as u64) <= max {
+            return Ok(());
         }
-        if project.store.blobs().contains(&hash) {
-            return Ok(json!({"stored": true}));
-        }
-        let dir = directory(&self.home, &project);
-        let done = dir.join(hash.to_hex());
-        let part = done.with_extension("part");
-        let writer = writer_of(&dir);
+        Err(
+            JigError::invalid(format!("un contenido no pasa de {max} bytes"))
+                .with_details(json!({"reason": "land_too_large", "max": max})),
+        )
+    }
+
+    /// Writes the part into `<dir>/<name>`, unless `dir` already holds more than `backstop` bytes.
+    /// `admit` may refuse the upload once the expired ones are gone, and `room` says whether so many
+    /// more bytes still fit; both run while nobody else writes in `dir`.
+    pub(crate) fn write(
+        &self,
+        home: &Path,
+        dir: &Path,
+        name: &str,
+        backstop: u64,
+        admit: &dyn Fn() -> Result<()>,
+        room: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<Value> {
+        let done = dir.join(name);
+        let part = dir.join(format!("{name}.part"));
+        let writer = writer_of(dir);
         let _one = lock(&writer);
-        std::fs::create_dir_all(&dir)?;
-        sweep_all(&self.home);
-        let (bytes, files) = sweep(&dir);
-        if bytes > max.saturating_mul(2) || (files >= MAX_WAITING && !part.exists()) {
+        std::fs::create_dir_all(dir)?;
+        sweep_all(home);
+        sweep(dir);
+        admit()?;
+        let (bytes, files) = sweep(dir);
+        if bytes > backstop || (files >= MAX_WAITING && !part.exists()) {
             return Err(crate::util::busy(
                 "hay demasiadas subidas sin entrar en este proyecto; entra lo que subiste o espera una hora",
             ));
@@ -187,20 +234,20 @@ impl Server {
             .write(true)
             .open(&part)?;
         let have = file.metadata()?.len();
-        if offset > have {
+        if self.offset > have {
             return Err(JigError::invalid(format!(
                 "esa subida va por {have}: la parte siguiente empieza ahí"
             ))
             .with_details(json!({"reason": "offset", "next": have})));
         }
-        let end = offset + data.len() as u64;
-        project.check_quota_with(end.saturating_sub(have))?;
-        file.write_all_at(&data, offset)?;
-        if !args.flag("last") {
+        let end = self.offset + self.data.len() as u64;
+        room(end.saturating_sub(have))?;
+        file.write_all_at(&self.data, self.offset)?;
+        if !self.last {
             return Ok(json!({"stored": false, "next": have.max(end)}));
         }
         file.set_len(end)?;
-        if Hash::of(&std::fs::read(&part)?) != hash {
+        if Hash::of(&std::fs::read(&part)?) != self.hash {
             std::fs::remove_file(&part)?;
             return Err(JigError::invalid(
                 "lo subido no coincide con su hash: súbelo de nuevo desde 0",

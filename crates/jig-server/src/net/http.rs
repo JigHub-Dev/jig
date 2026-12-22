@@ -3,48 +3,48 @@
 //! when the issuer asks, a DPoP proof), so a connection may serve many clients.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::channel::Channel;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
-use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio_rustls::TlsAcceptor;
 
 use super::audit::Access;
 use super::auth::{Authenticator, Credentials, Principal};
-use super::config::{Cidr, NetConfig, PublicLimits};
+use super::config::{NetConfig, PublicLimits};
 use super::jwt::Denied;
 use super::limit::{Gate, PerIdentity, Refused, ip_key};
 use super::policy::{self, Refusal};
 use super::scope::{self, Class, Where};
 use crate::events::Leave;
 use crate::server::Server;
+pub(super) use jig_net::auth::person_of;
+use jig_net::serve::{ClientGone, Conn, Mount, Observed, Permit};
 
 /// The largest request body, the same as a line of the socket.
 pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
 /// The largest body of a request without a token: the reads it may ask are a few arguments.
 const ANON_MAX_BODY: usize = 64 * 1024;
-const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 const HEADER_READ: Duration = Duration::from_secs(10);
 
-pub(super) type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, Infallible>;
+pub(super) use jig_net::serve::{Body, body_of, json_reply, too_busy, unauthenticated};
+#[cfg(test)]
+pub(super) use jig_net::serve::{client_ip, origin};
 
 /// State every connection shares.
 pub(crate) struct Shared {
     pub server: Arc<Server>,
     pub cfg: NetConfig,
-    pub auth: Authenticator,
+    /// Shared with the runner routes: one memory of proofs.
+    pub auth: Arc<Authenticator>,
     pub access: Access,
     /// The places of requests without a token: their own, so that a stranger who sends bodies slowly
     /// takes none from who is logged in.
@@ -79,127 +79,8 @@ pub(crate) fn wall_clock_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Activity of one connection, so an idle one can be closed.
-pub(super) struct ConnState {
-    /// The address of the socket.
-    peer: Option<std::net::IpAddr>,
-    started: Instant,
-    active: AtomicUsize,
-    last_ms: AtomicU64,
-}
-
-impl ConnState {
-    /// Whether the request carries no credentials at all: that is an anonymous read, which gets only
-    /// what a public project offers. A request with a bad token is not anonymous: it is refused.
-    pub(super) fn is_anonymous(&self, headers: &HeaderMap) -> bool {
-        !headers.contains_key(header::AUTHORIZATION) && !headers.contains_key("dpop")
-    }
-
-    /// The address the limits charge: that of the socket, unless it is a trusted proxy's.
-    pub(super) fn client_ip(&self, headers: &HeaderMap, trusted: &[Cidr]) -> std::net::IpAddr {
-        client_ip(self.peer, headers, trusted)
-    }
-
-    /// The address a request with a token is counted under: none when it comes from a trusted
-    /// address speaking for itself (a service next to `jigd`, which carries the tokens of many).
-    pub(super) fn origin(&self, headers: &HeaderMap, trusted: &[Cidr]) -> Option<std::net::IpAddr> {
-        origin(self.peer, headers, trusted)
-    }
-
-    fn touch(&self) {
-        self.last_ms
-            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
-    }
-
-    fn idle_for(&self) -> Duration {
-        let now = self.started.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
-    }
-
-    pub(super) fn guard(self: &Arc<Self>) -> ActiveGuard {
-        self.active.fetch_add(1, Ordering::SeqCst);
-        self.touch();
-        ActiveGuard(Arc::clone(self))
-    }
-}
-
-/// A trusted proxy appends to `X-Forwarded-For` the address it saw: only that last one is read, from
-/// the last header of that name. What a client wrote itself sits before it.
-pub(super) fn client_ip(
-    peer: Option<std::net::IpAddr>,
-    headers: &HeaderMap,
-    trusted: &[Cidr],
-) -> std::net::IpAddr {
-    let peer = peer.unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-    if !trusted.iter().any(|c| c.contains(peer)) {
-        return peer;
-    }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(peer)
-}
-
-pub(super) fn origin(
-    peer: Option<std::net::IpAddr>,
-    headers: &HeaderMap,
-    trusted: &[Cidr],
-) -> Option<std::net::IpAddr> {
-    let itself = peer.is_some_and(|p| trusted.iter().any(|c| c.contains(p)))
-        && !headers.contains_key("x-forwarded-for");
-    (!itself).then(|| client_ip(peer, headers, trusted))
-}
-
-pub(super) struct ActiveGuard(Arc<ConnState>);
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::SeqCst);
-        self.0.touch();
-    }
-}
-
-pub(super) fn body_of(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).boxed_unsync()
-}
-
-fn builder(status: u16) -> hyper::http::response::Builder {
-    Response::builder()
-        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-}
-
-pub(super) fn json_reply(status: u16, value: &Value) -> Response<Body> {
-    let mut response = builder(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body_of(value.to_string()))
-        .expect("a valid response");
-    if status == 429 {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    }
-    response
-}
-
 pub(super) fn refuse(refusal: &Refusal, id: Value) -> Response<Body> {
     json_reply(refusal.status, &refusal.to_response(id))
-}
-
-pub(super) fn unauthenticated(algs: &str) -> Response<Body> {
-    let refusal = Refusal::new(401, "Unauthenticated", "no autenticado");
-    let mut response = refuse(&refusal, Value::Null);
-    let headers = response.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"")) {
-        headers.append(header::WWW_AUTHENTICATE, v);
-    }
-    headers.append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
 }
 
 /// Everything about one request that the audit needs.
@@ -279,18 +160,6 @@ impl Shared {
         }
     }
 
-    pub(super) fn algs_hint(&self) -> String {
-        let mut names: Vec<&str> = Vec::new();
-        for issuer in &self.cfg.issuers {
-            for alg in &issuer.dpop_algs {
-                if !names.contains(&alg.name()) {
-                    names.push(alg.name());
-                }
-            }
-        }
-        names.join(" ")
-    }
-
     /// The answer to bad credentials; the reason goes to the log.
     fn denied(
         &self,
@@ -312,7 +181,7 @@ impl Shared {
             anonymous: false,
         };
         self.audit_from(record, address);
-        unauthenticated(&self.algs_hint())
+        unauthenticated(&self.auth.algs_hint())
     }
 
     /// For `jig health`: how this identity compares with the `[[net.limits.identity]]` entries.
@@ -329,7 +198,7 @@ impl Shared {
     /// it. `Err` is the answer to send.
     fn authenticate(
         &self,
-        conn: &ConnState,
+        conn: &Conn,
         headers: &HeaderMap,
         method: &str,
         path: &str,
@@ -436,13 +305,10 @@ fn query_params(query: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn handle(sh: Arc<Shared>, conn: Arc<ConnState>, req: Request<Incoming>) -> Response<Body> {
+async fn handle(sh: Arc<Shared>, conn: Conn, req: Request<Incoming>) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     match (&parts.method, path.as_str()) {
-        (&Method::GET, "/v1/health") => {
-            json_reply(200, &json!({"ok": true, "result": {"status": "ok"}}))
-        }
         // Public on purpose (P16 §6.1): where to log in, before there is any token.
         (&Method::GET, "/v1/auth-info") => match &sh.cfg.login_issuer {
             Some(issuer) => json_reply(200, &json!({"issuer": issuer})),
@@ -617,17 +483,6 @@ const RECHECK_MS: u64 = 500;
 pub(super) const RETRY_REQUEST_S: u64 = 1;
 const RETRY_STREAM_S: u64 = 10;
 
-/// 429 for a cap on what is held at once: `TooBusy`, with `Retry-After`.
-pub(super) fn too_busy(reason: &str, why: &str, after_s: u64, id: Value) -> Response<Body> {
-    let refusal = Refusal::new(429, "TooBusy", why)
-        .with_details(json!({"reason": reason, "retry_after_s": after_s}));
-    let mut response = refuse(&refusal, id);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(after_s));
-    response
-}
-
 /// The organization a token acts for, if it says so.
 pub(super) fn org_of(who: &Principal) -> Option<String> {
     let id = who.responsible.as_deref()?;
@@ -666,15 +521,6 @@ fn org_place(
     match places.take(org, most) {
         Some(held) => Ok(Some(held)),
         None => Err(busy_reply(sh, who, op, (reason, why, after_s), Value::Null)),
-    }
-}
-
-/// Whom the shared places are counted for: the person behind the token, so that all their agents
-/// hold one share, or the identity itself when the token names nobody.
-pub(super) fn person_of(who: &Principal) -> String {
-    match who.human.as_deref().or(who.responsible.as_deref()) {
-        Some(person) => format!("{}\np\n{person}", who.iss),
-        None => format!("{}\ns\n{}", who.iss, who.sub),
     }
 }
 
@@ -791,7 +637,7 @@ pub(super) fn take_place(
 /// `POST /v1/<op>`: authenticate, read the body, check the scope, ask the server, answer.
 async fn api(
     sh: Arc<Shared>,
-    conn: Arc<ConnState>,
+    conn: Conn,
     parts: hyper::http::request::Parts,
     body: Incoming,
     path: String,
@@ -969,7 +815,16 @@ async fn api(
             .map(|e| e.copies);
         request["caller"]["copy"] = serde_json::json!({"key": person_of(&who), "cap": own_cap});
     }
-    let leave = parts.extensions.get::<Leave>().cloned().unwrap_or_default();
+    // A pending upload of a new project is counted like a copy: per person.
+    if matches!(prepared.op.as_str(), "git_bundle_put" | "git_bundle_apply") {
+        request["caller"]["upload"] = serde_json::json!(person_of(&who));
+    }
+    let gone = parts
+        .extensions
+        .get::<ClientGone>()
+        .cloned()
+        .unwrap_or_default();
+    let leave = Leave::from_flag(gone.0);
     let mut response = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         crate::net::hold::wait(&server);
@@ -1009,6 +864,7 @@ async fn api(
         let read = match prepared.op.as_str() {
             "cat" if scope::read_cost("cat", &request_args) > 0 => worked("size") >> 16,
             "diff" => worked("matching") / 20,
+            "show" => response["result"]["diff"]["matching"].as_u64().unwrap_or(0) / 20,
             _ => 0,
         };
         let weight = (reply.body().size_hint().exact().unwrap_or(0) >> 16).max(read);
@@ -1082,7 +938,7 @@ fn sse_event(name: &str, data: &Value) -> Bytes {
 /// The stream ends with a `reauth` event when the token expires or is revoked.
 async fn sse(
     sh: Arc<Shared>,
-    conn: Arc<ConnState>,
+    conn: Conn,
     parts: hyper::http::request::Parts,
     path: String,
 ) -> Response<Body> {
@@ -1236,12 +1092,10 @@ async fn sse(
     // One frame waiting at most, so that little is already on its way when the token is revoked.
     let (mut tx, channel) = Channel::<Bytes>::new(1);
     let keepalive = sh.cfg.sse_keepalive.as_millis() as u64;
-    let guard = conn.guard();
     // The stream is gone when its body is dropped: the wait of the task ends then and frees its place.
     let leave = Leave::default();
     let gone = leave.on_drop();
     tokio::spawn(async move {
-        let _guard = guard;
         let _mine = mine;
         let _shared = shared;
         let _org = org;
@@ -1386,118 +1240,54 @@ fn types_of(param: Option<&str>) -> Option<HashSet<String>> {
     })
 }
 
-/// Serves one accepted connection (already past TLS if there is any) until it ends or idles out.
-async fn serve_connection<IO>(sh: Arc<Shared>, io: IO, peer: Option<std::net::IpAddr>)
-where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let state = Arc::new(ConnState {
-        peer,
-        started: Instant::now(),
-        active: AtomicUsize::new(0),
-        last_ms: AtomicU64::new(0),
-    });
-    let service = {
-        let sh = Arc::clone(&sh);
-        let state = Arc::clone(&state);
-        service_fn(move |req| {
-            let (sh, state) = (Arc::clone(&sh), Arc::clone(&state));
-            async move {
-                let _active = state.guard();
-                // In a task of its own: a client that goes away drops this future and not the
-                // handler, so whatever place the handler holds stays held until the work it left on a
-                // blocking thread ends. Every place (per person, address, exception) thus counts work.
-                // The one exception is a wait for events, which ends as soon as this is dropped.
-                let leave = Leave::default();
-                let _gone = leave.on_drop();
-                let mut req = req;
-                req.extensions_mut().insert(leave);
-                let served = tokio::spawn(handle(sh, Arc::clone(&state), req)).await;
-                Ok::<_, Infallible>(served.unwrap_or_else(|_| {
-                    let refusal =
-                        Refusal::new(500, "Internal", "error interno al atender la petición");
-                    refuse(&refusal, Value::Null)
-                }))
-            }
-        })
-    };
-    let mut server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    server
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ)
-        .max_buf_size(sh.cfg.max_header_bytes as usize + 8192);
-    server
-        .http2()
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(sh.cfg.max_concurrent_streams)
-        .max_header_list_size(sh.cfg.max_header_bytes)
-        .keep_alive_interval(Some(Duration::from_secs(30)))
-        .keep_alive_timeout(Duration::from_secs(20));
-    let connection = server.serve_connection(io, service);
-    tokio::pin!(connection);
-    let idle = sh.cfg.idle_timeout;
-    let tick = (idle / 2).max(Duration::from_millis(50));
-    loop {
-        tokio::select! {
-            _ = &mut connection => return,
-            () = tokio::time::sleep(tick) => {
-                if state.active.load(Ordering::SeqCst) == 0 && state.idle_for() >= idle {
-                    return;
-                }
-            }
-        }
-    }
-}
+/// What this program serves on the listeners of `jig_net`: everything but the runner routes and `health`.
+pub(super) struct Routes(pub Arc<Shared>);
 
-/// Accepts connections on `listener` forever; a connection beyond the cap is closed at once.
-pub(crate) async fn accept_loop(
-    sh: Arc<Shared>,
-    listener: TcpListener,
-    tls: Option<TlsAcceptor>,
-    connections: Arc<Semaphore>,
-) {
-    loop {
-        let (tcp, peer) = match listener.accept().await {
-            Ok((tcp, addr)) => (tcp, Some(addr.ip())),
-            Err(_) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
+impl Mount for Routes {
+    fn admit(&self, peer: std::net::IpAddr) -> Option<Permit> {
+        let sh = &self.0;
         // A trusted proxy carries everybody's connections.
-        let from = peer.filter(|ip| !sh.cfg.trusted_proxies.iter().any(|c| c.contains(*ip)));
-        let held = match from {
-            None => None,
-            Some(ip) => {
-                let most = sh.cfg.limits.per_ip_connections;
-                let Some(held) = sh.connections.take(ip_key(ip), most) else {
-                    drop(tcp);
-                    continue;
-                };
-                Some(held)
-            }
+        if sh.cfg.trusted_proxies.iter().any(|c| c.contains(peer)) {
+            return Some(Permit::none());
+        }
+        let most = sh.cfg.limits.per_ip_connections;
+        sh.connections.take(ip_key(peer), most).map(Permit::holding)
+    }
+
+    fn paths(&self) -> &[&str] {
+        &["*"]
+    }
+
+    fn route<'a>(
+        &'a self,
+        conn: &'a Conn,
+        req: Request<Incoming>,
+    ) -> Pin<Box<dyn Future<Output = Response<Body>> + Send + 'a>> {
+        Box::pin(handle(Arc::clone(&self.0), *conn, req))
+    }
+
+    fn observed(&self, what: Observed<'_>) {
+        if let Some(who) = what.who {
+            self.0.seen(who);
+        }
+        let record = Audit {
+            who: what.who,
+            op: what.op,
+            project: None,
+            folder: None,
+            result: what.result,
+            status: what.status,
+            reason: what.reason,
+            stream: false,
+            anonymous: false,
         };
-        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
-            drop(tcp);
-            continue;
-        };
-        let _ = tcp.set_nodelay(true);
-        let (sh, tls) = (Arc::clone(&sh), tls.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _held = held;
-            match tls {
-                Some(acceptor) => {
-                    let Ok(Ok(stream)) =
-                        tokio::time::timeout(TLS_HANDSHAKE, acceptor.accept(tcp)).await
-                    else {
-                        return;
-                    };
-                    serve_connection(sh, TokioIo::new(stream), peer).await;
-                }
-                None => serve_connection(sh, TokioIo::new(tcp), peer).await,
-            }
-        });
+        self.0.audit_from(record, what.address);
+    }
+
+    fn listed(&self, who: &Principal) -> bool {
+        self.0
+            .cfg
+            .limits
+            .lists_client(&who.issuer, who.client_id.as_deref())
     }
 }

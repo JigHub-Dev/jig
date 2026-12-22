@@ -10,6 +10,7 @@ mod cuts_local;
 mod derive_cmd;
 mod discover;
 mod dossier_cmd;
+mod git_cmd;
 mod help;
 mod hook_cmd;
 mod hook_install;
@@ -17,6 +18,7 @@ mod hook_probe;
 mod login_cmd;
 mod mark_cmd;
 mod metrics_cmd;
+mod newcomer;
 mod notice;
 mod ops_cmd;
 mod permit;
@@ -31,6 +33,7 @@ mod service;
 mod term;
 mod trunk_cmd;
 mod trust_cmd;
+mod update_cmd;
 mod watch;
 
 use base64::Engine;
@@ -121,7 +124,9 @@ fn path_inside(root: &std::path::Path, file: &str) -> Option<String> {
 
 fn run(args: &[String]) -> u8 {
     // The hooks of Claude Code: nothing may delay or break them (contract F6 §1.3).
-    if args.first().map(String::as_str) == Some("hook") {
+    if args.first().map(String::as_str) == Some("hook")
+        && !matches!(args.get(1).map(String::as_str), Some("--help" | "-h"))
+    {
         if args.get(1).map(String::as_str) == Some("probe") {
             return hook_probe::run(&args[2..]);
         }
@@ -145,6 +150,16 @@ fn run(args: &[String]) -> u8 {
         return 0;
     }
     let here = std::env::current_dir().ok().and_then(|d| find_folder(&d));
+    if cli.command == Command::Version {
+        let home = explicit_home(cli.home.as_deref())
+            .or_else(|| here.as_ref().map(|f| f.home.clone()))
+            .or_else(|| default_home(None));
+        let Some(home) = home else {
+            err("No se pudo determinar JIG_HOME (define JIG_HOME).\n");
+            return EXIT_USAGE;
+        };
+        return newcomer::version(&home, cli.json);
+    }
     // `JIG_FOLDER_PATH=<path>` names the folder (`JIG_FOLDER` is the folder's id, set for the project's own commands) when the command runs somewhere else (P14: a sub-agent's commands
     // start in its parent's directory).
     let folder = std::env::var_os("JIG_FOLDER_PATH")
@@ -217,7 +232,7 @@ fn run(args: &[String]) -> u8 {
         cli.command,
         Command::RunnerRevoke { .. }
             | Command::RunnerAllow { .. }
-            | Command::Derive(derive_cmd::DeriveCmd::Org { .. })
+            | Command::Derive(derive_cmd::DeriveCmd::Group { .. })
     );
     let (mut home, mut socket, mut remote) = (home, socket, None);
     if let Some(url) = server {
@@ -270,9 +285,11 @@ fn is_working(command: &Command) -> bool {
             | Command::Status
             | Command::Log { .. }
             | Command::Show { .. }
+            | Command::ShowDiff { .. }
             | Command::Diff { .. }
             | Command::Cat { .. }
             | Command::CatInline { .. }
+            | Command::CatBase { .. }
             | Command::Why { .. }
             | Command::Land { .. }
             | Command::Release
@@ -287,6 +304,7 @@ fn is_scoped(command: &Command) -> bool {
             Command::Test { .. }
                 | Command::Resolve { .. }
                 | Command::Undo { .. }
+                | Command::Discard { .. }
                 | Command::Split { .. }
                 | Command::Adopt { .. }
         )
@@ -335,9 +353,11 @@ fn is_read(command: &Command) -> bool {
         Command::Status
             | Command::Log { .. }
             | Command::Show { .. }
+            | Command::ShowDiff { .. }
             | Command::Diff { .. }
             | Command::Cat { .. }
             | Command::CatInline { .. }
+            | Command::CatBase { .. }
             | Command::Why { .. }
     )
 }
@@ -525,6 +545,8 @@ impl App {
                 | Command::Adopt { .. }
                 | Command::Resolve { .. }
                 | Command::Undo { .. }
+                | Command::Discard { .. }
+                | Command::CatBase { .. }
                 | Command::Photos
                 | Command::Release
         );
@@ -550,7 +572,10 @@ impl App {
         let fid = || id.clone().unwrap_or(Value::Null);
         let agent = self.agent_id();
         match &self.cli.command {
-            Command::Help { .. } | Command::Hook { .. } => 0,
+            Command::Help { .. } | Command::Hook { .. } | Command::Version => 0,
+            Command::Update { check } => self.update(*check),
+            Command::Init { dir, template } => self.init(dir.as_deref(), *template),
+            Command::Open { target, editor } => self.open(target.as_deref(), *editor),
             Command::Watch => self.with_project(|p| self.run_watch(p)),
             Command::Approval(cmd) => self.approval(cmd),
             Command::Derive(cmd) => self.derive(cmd),
@@ -568,6 +593,9 @@ impl App {
                     "import",
                     json!({"project": project, "dir": abs, "template": template}),
                 );
+                if r.is_ok() && self.client.remote.is_none() {
+                    newcomer::remember_source(&self.client.home, &abs, &project);
+                }
                 self.finish(r, |v| render::import(v, &abs.to_string_lossy()))
             }
             Command::Start { task } => {
@@ -576,7 +604,7 @@ impl App {
                     Err(code) => return code,
                 };
                 // Without an agent id the server never hands back a busy folder for the same task.
-                let agent = self.agent_id();
+                let agent = self.start_agent();
                 let (model, human) = (self.declared_model(), self.declared_human());
                 let (responsible, responsible_kind) =
                     (self.declared_responsible(), self.declared_responsible_kind());
@@ -587,7 +615,10 @@ impl App {
                 self.finish(r, render_verify::start)
             }
             Command::Status => {
-                let r = self.request("status", json!({"folder": fid(), "agent": agent}));
+                let r = self.request(
+                    "status",
+                    json!({"folder": fid(), "agent": agent, "no_photo": self.cli.no_photo}),
+                );
                 let shown = self.finish(r, render_verify::status);
                 self.pending_note();
                 shown
@@ -633,7 +664,7 @@ impl App {
                     (self.declared_responsible(), self.declared_responsible_kind());
                 let r = self.request(
                     "land",
-                    json!({"folder": fid(), "agent": agent, "responsible": responsible, "responsible_kind": responsible_kind, "motive": motive, "allow_mass_delete": allow_mass_delete, "retry_resolver": retry_resolver, "notes": notes, "notes_file": inside, "links": links, "model": model, "human": human, "author": self.cli.author, "paths": self.cli.paths, "task": self.cli.task, "dry_run": self.cli.dry_run, "mine": self.cli.mine, "as": self.cli.as_agent, "with_shared": self.cli.with_shared}),
+                    json!({"folder": fid(), "agent": agent, "responsible": responsible, "responsible_kind": responsible_kind, "motive": motive, "allow_mass_delete": allow_mass_delete, "retry_resolver": retry_resolver, "notes": notes, "notes_file": inside, "links": links, "model": model, "human": human, "author": self.cli.author, "paths": self.cli.paths, "task": self.cli.task, "dry_run": self.cli.dry_run, "mine": self.cli.mine, "as": self.cli.as_agent, "with_shared": self.cli.with_shared, "review": self.cli.review, "review_reason": self.cli.review_reason}),
                 );
                 let pending = approval_cmd::is_pending(&r);
                 let nothing = matches!(&r, Ok(v) if v["result"]["nothing_to_land"] == true);
@@ -677,6 +708,18 @@ impl App {
                     json!({"folder": fid(), "agent": agent, "photo": photo}),
                 );
                 self.finish(r, render::undo)
+            }
+            Command::Discard { paths, all } => {
+                let r = self.request(
+                    "discard",
+                    json!({"folder": fid(), "agent": agent, "paths": paths, "all": all}),
+                );
+                self.finish(r, render::discard)
+            }
+            Command::CatBase { path } => {
+                let args = json!({"folder": fid(), "agent": agent, "path": path});
+                let r = self.request("cat", args.clone());
+                self.cat(r, args)
             }
             Command::Photos => {
                 let r = self.request("photos", json!({"folder": fid(), "agent": agent}));
@@ -773,6 +816,7 @@ impl App {
                 all,
             } => match folder {
                 Some(f) => self.run_diff(
+                    "diff",
                     json!({"folder": f.folder, "agent": agent, "path": path}),
                     *all,
                     *stat,
@@ -785,7 +829,26 @@ impl App {
             Command::Diff {
                 tx, path, stat, all,
             } => self.with_project(|p| {
-                self.run_diff(json!({"project": p, "tx": tx, "path": path}), *all, *stat)
+                let args = match tx {
+                    Some(id) if cli::approval_token(id) => {
+                        json!({"project": p, "id": id, "diff": true, "path": path})
+                    }
+                    _ => json!({"project": p, "tx": tx, "path": path}),
+                };
+                self.run_diff("diff", args, *all, *stat)
+            }),
+            Command::Projects => {
+                let r = self.request("projects", json!({}));
+                self.finish(r, render::projects)
+            }
+            Command::ShowDiff {
+                tx,
+                path,
+                stat,
+                all,
+            } => self.with_project(|p| {
+                let args = json!({"project": p, "tx": tx, "path": path, "diff": true});
+                self.run_diff("show", args, *all, *stat)
             }),
             Command::Show { tx, full } => self.with_project(|p| {
                 let r = self.request("show", json!({"project": p, "tx": tx}));
@@ -822,16 +885,31 @@ impl App {
                     self.finish(r, dossier_cmd::note)
                 })
             }
-            Command::Why { target } => self.with_project(|p| {
+            Command::Why { target } => {
                 let (path, line) = match target.rsplit_once(':') {
                     Some((path, line)) if line.chars().all(|c| c.is_ascii_digit()) && !line.is_empty() => {
                         (path, line.parse::<u64>().ok())
                     }
                     _ => (target.as_str(), None),
                 };
-                let r = self.request("why", json!({"project": p, "path": path, "line": line}));
-                self.finish(r, dossier_cmd::why)
-            }),
+                let ask = |args: Value| {
+                    let r = self.request("why", args);
+                    self.finish(r, dossier_cmd::why)
+                };
+                // In a folder the question is about its draft, unless it names another project or trunk.
+                let draft = self.cli.folder.is_some()
+                    || folder.is_some_and(|f| {
+                        self.cli.project.as_ref().is_none_or(|p| *p == f.project)
+                            && self.cli.trunk.as_deref().is_none_or(|t| {
+                                t == f.trunk.as_deref().unwrap_or(jig_types::trunk::PRINCIPAL)
+                            })
+                    });
+                if draft {
+                    ask(json!({"folder": fid(), "agent": agent, "path": path, "line": line}))
+                } else {
+                    self.with_project(|p| ask(json!({"project": p, "path": path, "line": line})))
+                }
+            }
             Command::Search {
                 query,
                 mode,
@@ -844,7 +922,22 @@ impl App {
                 );
                 self.finish(r, search_cmd::render)
             }),
-            Command::AgentKit { action, global } => self.agent_kit(action, *global, folder, &agent),
+            Command::AgentKit {
+                print_permissions: true,
+                ..
+            } => {
+                out(&permit::print(
+                    folder.map(|f| (f.project.as_str(), f.root.as_path())),
+                    self.cli.project.as_deref(),
+                ));
+                0
+            }
+            Command::AgentKit {
+                action,
+                global,
+                cursor,
+                ..
+            } => self.agent_kit(action, *global, *cursor, folder, &agent),
             Command::Trust {
                 hash,
                 always,
@@ -907,6 +1000,22 @@ impl App {
                 );
                 self.finish(r, render_verify::export)
             }),
+            Command::GitPull { remote, branch } => {
+                self.run_git_pull(remote, branch.as_deref())
+            }
+            Command::GitUpload {
+                repo,
+                branch,
+                allow_mass_delete,
+            } => self.run_git_upload(repo, branch.as_deref(), *allow_mass_delete),
+            Command::GitMirrorSet {
+                remote,
+                when,
+                branch,
+            } => self.run_mirror_set(remote, when.as_deref(), branch.as_deref()),
+            Command::GitMirrorOff => self.run_mirror_off(),
+            Command::GitMirrorStatus => self.run_mirror_status(),
+            Command::GitMirrorRun => self.run_mirror_run(),
             Command::GitImport {
                 repo,
                 branch,
@@ -1183,6 +1292,14 @@ impl App {
                 Err(EXIT_USAGE)
             }
             many => {
+                // Run from a directory that was imported (or below it): its project.
+                if self.client.remote.is_none()
+                    && let Some(p) = std::env::current_dir()
+                        .ok()
+                        .and_then(|d| newcomer::source_project(&self.client.home, &d, many))
+                {
+                    return Ok(p);
+                }
                 err(&format!(
                     "Hay varios proyectos ({}); indica uno con --project.\n",
                     many.iter()
@@ -1204,6 +1321,21 @@ impl App {
             {
                 self.untrusted(op, args, response)
             }
+            // The folder a person started carries their user name: they need not declare it again.
+            Err(Fail::Server { error, response })
+                if error["details"]["reason"] == "identity_required" =>
+            {
+                match newcomer::default_person()
+                    .filter(|me| error["details"]["owner"].as_str() == Some(me.as_str()))
+                {
+                    Some(me) => {
+                        let mut args = args;
+                        args["agent"] = json!(me);
+                        self.request_with_id(&new_request_id(), op, args)
+                    }
+                    None => Err(Fail::Server { error, response }),
+                }
+            }
             other => other,
         }
     }
@@ -1221,7 +1353,9 @@ impl App {
     fn request_with_id(&self, id: &str, op: &str, mut args: Value) -> Result<Value, Fail> {
         // Reads and settings that name a project are about the trunk of the context; what is about the
         // project as a whole, or about the trunks themselves, is not.
-        const WHOLE_PROJECT: [&str; 16] = [
+        const WHOLE_PROJECT: [&str; 18] = [
+            "git_bundle_put",
+            "git_bundle_apply",
             "ping",
             "projects",
             "health",
@@ -1234,7 +1368,7 @@ impl App {
             "project_info",
             "project_access",
             "project_server_exec",
-            "project_org",
+            "project_group",
             "trunks",
             "trunk_create",
             "trunk_close",
@@ -1404,22 +1538,34 @@ impl App {
     /// `jig diff`: one answer, or with `--all` the pages of it printed as they arrive (a page is about
     /// 1 MiB of diff text; `next` says where the following one starts, `snapshot` keeps the draft's
     /// pages consistent). With `--json --all` the pages come back merged into one answer.
-    fn run_diff(&self, mut args: Value, all: bool, stat: bool) -> u8 {
+    fn run_diff(&self, op: &str, mut args: Value, all: bool, stat: bool) -> u8 {
+        // Where the diff sits in the answer: `show` brings it under `diff`.
+        let at = if op == "show" {
+            "/result/diff"
+        } else {
+            "/result"
+        };
         args["stat"] = json!(stat);
         args["all"] = json!(all);
+        // `jig diff A3`: the held change is read through `approval`.
+        let op = if op == "diff" && args["diff"] == true {
+            "approval"
+        } else {
+            op
+        };
         if !all {
-            let r = self.request("diff", args);
+            let r = self.request(op, args);
             return self.finish(r, render::diff);
         }
         let (mut from, mut first) = (0u64, true);
         let mut merged: Option<Value> = None;
         loop {
             args["from"] = json!(from);
-            let response = match self.request("diff", args.clone()) {
+            let response = match self.request(op, args.clone()) {
                 Ok(r) => r,
                 Err(fail) => return self.report(fail),
             };
-            let result = response["result"].clone();
+            let result = response.pointer(at).cloned().unwrap_or_default();
             if let Some(snapshot) = result["snapshot"].as_str() {
                 args["snapshot"] = json!(snapshot);
             }
@@ -1428,7 +1574,9 @@ impl App {
                     None => merged = Some(response.clone()),
                     Some(m) => {
                         let more = result["files"].as_array().cloned().unwrap_or_default();
-                        if let Some(files) = m["result"]["files"].as_array_mut() {
+                        if let Some(files) =
+                            m.pointer_mut(at).and_then(|d| d["files"].as_array_mut())
+                        {
                             files.extend(more);
                         }
                     }
@@ -1443,9 +1591,11 @@ impl App {
             }
         }
         if let Some(mut m) = merged {
-            let total = m["result"]["files"].as_array().map_or(0, Vec::len);
-            m["result"]["shown"] = json!(total);
-            m["result"]["next"] = Value::Null;
+            if let Some(diff) = m.pointer_mut(at) {
+                let total = diff["files"].as_array().map_or(0, Vec::len);
+                diff["shown"] = json!(total);
+                diff["next"] = Value::Null;
+            }
             out(&format!("{m}\n"));
         }
         0
@@ -1456,7 +1606,7 @@ impl App {
     fn wait_verify(&self, project: &str, asked: &Value, full: bool) -> u8 {
         let start_rounds = asked["rounds"].as_u64().unwrap_or(0);
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(90 * 60);
-        let mut quiet = 0;
+        let mut quiet: Option<std::time::Instant> = None;
         let queue_timeout = self.cli.queue_timeout.unwrap_or(600);
         let mut unclaimed_since: Option<std::time::Instant> = None;
         loop {
@@ -1486,9 +1636,11 @@ impl App {
                         );
                         return EXIT_RETRY;
                     }
-                    // Twice in a row: a chained round is queued a moment before the next one shows as running.
-                    quiet = if idle { quiet + 1 } else { 0 };
-                    if quiet >= 2 {
+                    // Without a green or an incident it has to stay idle for a while: a chained round is
+                    // queued a moment before the next one shows as running.
+                    quiet = idle.then(|| quiet.unwrap_or_else(std::time::Instant::now));
+                    let green = render_verify::verify_reached_tip(panel, full);
+                    if quiet.is_some_and(|since| green || since.elapsed().as_secs() >= 2) {
                         out(&render_verify::verify_done(panel, full));
                         return u8::from(!render_verify::verify_reached_tip(panel, full));
                     }
@@ -1501,7 +1653,7 @@ impl App {
                 );
                 return 5;
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
 
@@ -1604,11 +1756,12 @@ impl App {
         }
     }
 
-    /// `jig agent-kit install|show`.
+    /// `jig agent-kit install|uninstall|show`.
     fn agent_kit(
         &self,
         action: &str,
         global: bool,
+        cursor: bool,
         folder: Option<&FolderInfo>,
         agent: &Option<String>,
     ) -> u8 {
@@ -1653,22 +1806,48 @@ impl App {
             ));
             return 0;
         }
-        let r = self.request("kit", json!({"folder": f.folder, "agent": agent}));
+        let uninstall = action == "uninstall";
+        let r = self.request(
+            "kit",
+            json!({"folder": f.folder, "agent": agent, "cursor": cursor, "uninstall": uninstall}),
+        );
         self.finish(r, |v| {
-            let files: Vec<&str> = v["generated"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if files.is_empty() {
+            let list = |key: &str| -> Vec<&str> {
+                v[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect()
+            };
+            if uninstall {
+                let mut text = match list("removed") {
+                    removed if removed.is_empty() => "No había nada de jig que quitar.\n".to_string(),
+                    removed => format!("Quitado de esta carpeta: {}.\n", removed.join(", ")),
+                };
+                let kept = list("kept");
+                if !kept.is_empty() {
+                    text.push_str(&format!(
+                        "Se quedan, porque no llevan la marca de jig o los cambiaste: {}.\n",
+                        kept.join(", ")
+                    ));
+                }
+                text.push_str("jig start vuelve a instalar el kit: para apagarlo, [agent_kit] enabled = false en jig.toml.\n");
+                return text;
+            }
+            let files = list("generated");
+            let mut text = if files.is_empty() {
                 "El kit está apagado en este proyecto ([agent_kit] en jig.toml): no se instaló nada.\n".to_string()
             } else {
                 format!(
                     "Kit instalado en esta carpeta (fuera del tronco): {}. Siguiente paso posible: jig help kit.\n",
                     files.join(", ")
                 )
+            };
+            for message in list("refused") {
+                text.push_str(&format!("Aviso: {message}\n"));
             }
+            text
         })
     }
 

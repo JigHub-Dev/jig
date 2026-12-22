@@ -272,6 +272,29 @@ impl Store {
         Ok(())
     }
 
+    /// Before the first extra trunk: saves `project.json` as it is into `dir`, durably. It is the only
+    /// file of the project that creating a trunk rewrites (logs and contents are only added to), so
+    /// nothing else needs a copy. `false`, and nothing written, when the project is already format 3.
+    pub fn save_info_before_trunks(&self, dir: &Path) -> Result<bool> {
+        // One read for both the check and the copy: a trunk created meanwhile cannot slip between.
+        let raw = std::fs::read(self.root.join("project.json"))?;
+        let info: ProjectInfo = serde_json::from_slice(&raw)
+            .map_err(|e| JigError::corrupt(format!("project.json: {e}")))?;
+        if info.format_version >= FORMAT_VERSION_TRUNKS {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(dir)?;
+        jig_fs::write_atomic(
+            &dir.join("project.json"),
+            &raw,
+            jig_fs::WriteOptions {
+                mode: 0o644,
+                durable: true,
+            },
+        )?;
+        Ok(true)
+    }
+
     /// The `format_version` `project.json` holds now.
     pub fn format_version_on_disk(&self) -> Result<u32> {
         let raw = std::fs::read(self.root.join("project.json"))?;

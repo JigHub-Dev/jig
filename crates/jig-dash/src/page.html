@@ -186,6 +186,7 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     if (r.kind === "zone") return "toca la zona «" + r.zone + "»";
     if (r.kind === "command") return "cambia el comando " + r.what + (r.to ? ": «" + r.to + "»" : "");
     if (r.kind === "policy") return "cambia las reglas de aprobación";
+    if (r.kind === "review") return "su autor pidió revisión: «" + r.reason + "»";
     return r.kind;
   }
   function renderApprovals(s, force) {

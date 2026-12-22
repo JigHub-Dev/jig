@@ -694,6 +694,7 @@ impl FolderCtx<'_> {
                     .or_else(|| self.card.task.clone())
                     .unwrap_or_default(),
                 allow_mass_delete,
+                review: extras.review.clone(),
                 expect: &expect,
                 dossier: &dossier,
             };

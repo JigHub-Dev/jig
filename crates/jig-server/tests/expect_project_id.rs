@@ -184,7 +184,7 @@ fn administration_is_refused() {
             "project_delete",
             json!({"project": "demo", "confirm": "demo"}),
         ),
-        ("project_org", json!({"project": "demo", "clear": true})),
+        ("project_group", json!({"project": "demo", "clear": true})),
         (
             "project_server_exec",
             json!({"project": "demo", "enabled": false}),

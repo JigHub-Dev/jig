@@ -8,6 +8,7 @@
 //! `JIG_CA_FILE` trusts a private certificate authority.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jig_types::{ErrorCode, JigError, Result};
@@ -69,6 +70,27 @@ pub struct Remote {
     client: Client,
     url: String,
     dir: PathBuf,
+    /// The token was already renewed because it lacked a scope.
+    renewed: AtomicBool,
+}
+
+/// Sends the request `id`; when the server refuses it because the token lacks a scope (a project made
+/// after the token was issued), renews the token and repeats it with the same `id`. `renewed` lets
+/// this happen once only, and a `renew` that answers `false` leaves the refusal as it is.
+fn renewing_once(
+    renewed: &AtomicBool,
+    id: &str,
+    send: &mut dyn FnMut(&str) -> Result<Value>,
+    renew: &mut dyn FnMut() -> bool,
+) -> Result<Value> {
+    let reply = send(id)?;
+    let lacks_scope = reply["ok"] != true
+        && reply["error"]["code"] == "Forbidden"
+        && reply["error"]["details"]["reason"] == "scope";
+    if !lacks_scope || renewed.swap(true, Ordering::SeqCst) || !renew() {
+        return Ok(reply);
+    }
+    send(id)
 }
 
 fn set(name: &str) -> Option<PathBuf> {
@@ -111,6 +133,7 @@ impl Remote {
             client,
             url,
             dir: dir.to_path_buf(),
+            renewed: AtomicBool::new(false),
         })
     }
 
@@ -149,6 +172,20 @@ impl Remote {
         self.client.get(path)
     }
 
+    /// [`Remote::request`], renewing the token once in the life of this `Remote` if it lacks a scope.
+    pub fn request_renewing(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
+        let sent = self.client.token().ok();
+        renewing_once(
+            &self.renewed,
+            id,
+            &mut |id| self.request(id, op, args),
+            &mut || {
+                sent.as_deref()
+                    .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false))
+            },
+        )
+    }
+
     /// The whole answer to one request, repeated with the same `id` while there is none or the server is
     /// busy: whatever entered the first time is answered again, not done again.
     pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
@@ -171,7 +208,71 @@ impl Remote {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// A token source whose tokens have the scope from the number `good` on; records the ids sent.
+    fn run(renewed: &AtomicBool, good: u32) -> (Value, Vec<String>, u32) {
+        let token = std::cell::Cell::new(1u32);
+        let mut ids = Vec::new();
+        let reply = renewing_once(
+            renewed,
+            "req-1",
+            &mut |id| {
+                ids.push(id.to_string());
+                Ok(if token.get() >= good {
+                    json!({"ok": true})
+                } else {
+                    json!({"ok": false, "error": {"code": "Forbidden", "details": {"reason": "scope"}}})
+                })
+            },
+            &mut || {
+                token.set(token.get() + 1);
+                true
+            },
+        )
+        .unwrap();
+        (reply, ids, token.get() - 1)
+    }
+
+    #[test]
+    fn a_missing_scope_renews_once_and_repeats_the_same_id() {
+        let renewed = AtomicBool::new(false);
+        let (reply, ids, renewals) = run(&renewed, 2);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(ids, ["req-1", "req-1"]);
+        assert_eq!(renewals, 1);
+        // The same command does not renew again.
+        let (reply, ids, renewals) = run(&renewed, 2);
+        assert_eq!(reply["error"]["details"]["reason"], "scope");
+        assert_eq!((ids.len(), renewals), (1, 0));
+    }
+
+    #[test]
+    fn a_second_refusal_is_answered_without_a_loop() {
+        let (reply, ids, renewals) = run(&AtomicBool::new(false), 9);
+        assert_eq!(reply["error"]["details"]["reason"], "scope");
+        assert_eq!((ids.len(), renewals), (2, 1));
+    }
+
+    #[test]
+    fn other_refusals_do_not_renew() {
+        for reason in ["trunk_scope", "frozen", "no_folders"] {
+            let mut sent = 0;
+            renewing_once(
+                &AtomicBool::new(false),
+                "req-1",
+                &mut |_| {
+                    sent += 1;
+                    Ok(json!({"ok": false, "error": {"code": "Forbidden", "details": {"reason": reason}}}))
+                },
+                &mut || panic!("{reason}"),
+            )
+            .unwrap();
+            assert_eq!(sent, 1, "{reason}");
+        }
+    }
 
     #[test]
     fn a_server_url_is_https_and_has_no_path() {

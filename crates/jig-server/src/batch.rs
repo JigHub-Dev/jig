@@ -7,7 +7,6 @@
 //! soon as its batch is done and nothing but this queue is shared between agents.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -22,12 +21,10 @@ use jig_types::{
 };
 use serde_json::{Value, json};
 
-use crate::batchdir;
-use crate::card::{FolderCard, FolderState};
 use crate::config::{ProjectConfig, Zone};
 use crate::land::validate_config_change;
 use crate::ledger::{self, LedgerEntry};
-use crate::project::{FolderCtx, Project};
+use crate::project::Project;
 use crate::rulemerge::{MergeKit, draft_config, joined_list, renumbered_list};
 use crate::run::CommandOutcome;
 use crate::util::{Result, busy, change_summary, lock, now_ms};
@@ -40,7 +37,7 @@ const NEXT_STEP: &str = "¿Terminaste la tarea? Ejecuta jig release (jig land no
 
 pub(crate) const BATCH_DIR: &str = ".batch";
 /// How many paths or entries a report lists.
-const LIST_CAP: usize = 30;
+pub(crate) const LIST_CAP: usize = 30;
 /// How many other changes of the batch a response names.
 const WITH_CAP: usize = 32;
 /// How many paths one overlap entry lists.
@@ -219,7 +216,7 @@ impl Batch<'_> {
 }
 
 /// What the regeneration commands left in the paths they declared (`None`: the path is gone).
-type Regenerated = Vec<(RelPath, Option<Entry>)>;
+pub(crate) type Regenerated = Vec<(RelPath, Option<Entry>)>;
 
 /// A change that joined the batch.
 struct Member {
@@ -227,7 +224,7 @@ struct Member {
     planned: PlannedMember,
 }
 
-fn check_failure(command: &str, out: &CommandOutcome, limit: Duration) -> JigError {
+pub(crate) fn check_failure(command: &str, out: &CommandOutcome, limit: Duration) -> JigError {
     let message = if out.timed_out {
         format!(
             "el comando check superó el límite de {} s y se detuvo",
@@ -245,7 +242,7 @@ fn check_failure(command: &str, out: &CommandOutcome, limit: Duration) -> JigErr
     }))
 }
 
-fn zone_failure(zone: &Zone, command: &str, out: &CommandOutcome) -> JigError {
+pub(crate) fn zone_failure(zone: &Zone, command: &str, out: &CommandOutcome) -> JigError {
     let message = if out.timed_out {
         format!(
             "el comando de la zona «{}» superó el límite de {} s y se detuvo",
@@ -297,6 +294,20 @@ fn zone_touched(zone: &Zone, changes: &[Change]) -> bool {
     changes
         .iter()
         .any(|c| zone.globs.iter().any(|g| g.matches(c.path.as_str())))
+}
+
+/// One run of the gate: the tree a prefix of the batch leaves, and what has to pass on it.
+pub(crate) struct GateRun<'a> {
+    pub(crate) cfg: &'a ProjectConfig,
+    pub(crate) target: &'a Manifest,
+    pub(crate) requests: &'a [RegenRequest],
+    pub(crate) check: Option<&'a str>,
+    /// The zones with a command that the prefix touches.
+    pub(crate) touched: Vec<&'a Zone>,
+    /// Out: whether `check` was executed, pass or fail.
+    pub(crate) ran_check: &'a mut bool,
+    /// Out: what a passing run observed.
+    pub(crate) seen: &'a mut crate::dossier::GateEvidence,
 }
 
 /// The culprit search over the members of a batch: the real gate, run in the batch folder.
@@ -352,65 +363,20 @@ impl Gate<'_, '_, '_> {
         if requests.is_empty() && check.is_none() && touched.is_empty() {
             return Ok(Ok(Vec::new()));
         }
-        let keep_paths = cfg.batch_keep()?;
         let mut ran_check = false;
         let mut seen = crate::dossier::GateEvidence::default();
-        self.p.ensure_batch_dir()?;
-        let verdict = self.p.with_folder(BATCH_ID, |ctx| {
-            // The gate must run on exactly the tree that enters (review RA2, RA8).
-            let keep = batchdir::Keep::open(&ctx.path(), target, &keep_paths)?;
-            let mut from = ctx.scan()?.manifest;
-            from.entries
-                .retain(|p, _| target.get(p).is_some() || !keep.covers(p.as_str()));
-            ctx.apply(&from, target)?;
-            ctx.make_exact(target, &keep)?;
-            ctx.drop_stale_outputs(cfg, &requests, target)?;
-            let regenerated = if requests.is_empty() {
-                Vec::new()
-            } else {
-                match ctx.regenerate(cfg, &requests) {
-                    Ok(done) => done,
-                    // Its author gets the error; the rest of the batch goes on.
-                    Err(e) if matches!(e.code, ErrorCode::CheckFailed | ErrorCode::Unsupported) => {
-                        return Ok(Err(e));
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            // When nothing of the project runs here, the change enters untested.
-            if check.is_some() || !touched.is_empty() {
-                seen.exec_off = ctx.p.exec_off();
-            }
-            if let Some(command) = &check
-                && ctx.p.runs_commands()
-            {
-                ran_check = true;
-                let limit = cfg.check_timeout();
-                let out = ctx.run(command, cfg, Some(limit))?;
-                if !out.success() {
-                    return Ok(Err(check_failure(command, &out, limit)));
-                }
-                seen.check = Some(jig_types::RanCommand {
-                    command: command.clone(),
-                    duration_ms: out.duration_ms,
-                });
-            }
-            for zone in touched {
-                if let Some(command) = &zone.command
-                    && ctx.p.runs_commands()
-                {
-                    let out = ctx.run(command, cfg, Some(zone.timeout))?;
-                    if !out.success() {
-                        return Ok(Err(zone_failure(zone, command, &out)));
-                    }
-                    seen.zones.push(jig_types::RanCommand {
-                        command: zone.name.clone(),
-                        duration_ms: out.duration_ms,
-                    });
-                }
-            }
-            Ok(Ok(regenerated))
-        });
+        let verdict = self.p.ext.hooks.gate.run(
+            self.p,
+            GateRun {
+                cfg,
+                target,
+                requests: &requests,
+                check: check.as_deref(),
+                touched,
+                ran_check: &mut ran_check,
+                seen: &mut seen,
+            },
+        );
         if ran_check {
             self.checks += 1;
         }
@@ -521,54 +487,10 @@ impl BatchOps for Gate<'_, '_, '_> {
     }
 }
 
-impl FolderCtx<'_> {
-    /// Leaves the batch folder holding exactly `target`: removes what the tree does not hold
-    /// (outside the environment kept between runs) and checks, with a new scan, that the folder
-    /// now reads as `target`. A path `apply` skipped (the folder's ignore rules hide it, something
-    /// is in its way) or any other difference means the gate would run on another tree than the one
-    /// that enters, so nothing enters (review RA2).
-    fn make_exact(&mut self, target: &Manifest, keep: &batchdir::Keep) -> Result<()> {
-        let root = self.path();
-        batchdir::purge(&root, target, keep)?;
-        let mut now = self.scan()?.manifest;
-        now.entries
-            .retain(|p, _| target.get(p).is_some() || !keep.covers(p.as_str()));
-        if now == *target {
-            return Ok(());
-        }
-        let mut paths: BTreeSet<&RelPath> = BTreeSet::new();
-        for (p, e) in &now.entries {
-            if target.get(p) != Some(e) {
-                paths.insert(p);
-            }
-        }
-        for (p, e) in &target.entries {
-            if now.get(p) != Some(e) {
-                paths.insert(p);
-            }
-        }
-        let total = paths.len();
-        let shown: Vec<&str> = paths
-            .into_iter()
-            .take(LIST_CAP)
-            .map(RelPath::as_str)
-            .collect();
-        Err(JigError::internal(format!(
-            "la carpeta del lote no quedó igual al árbol que entra ({total} ruta(s) distintas, por ejemplo {}); no entra nada. Si las reglas de ignorado de la carpeta ocultan archivos que el tronco sí tiene, corrige esas reglas",
-            shown.iter().take(3).copied().collect::<Vec<_>>().join(", ")
-        ))
-        .with_details(json!({
-            "reason": "batch_tree_mismatch",
-            "paths": shown,
-            "paths_more": total.saturating_sub(shown.len()),
-        })))
-    }
-}
-
 impl Project {
     /// Queues a `land` and waits for its verdict, leading the batch when it is its turn.
     pub(crate) fn submit(&self, job: Job, rx: &Receiver<Msg>) -> Result<Outcome> {
-        if self.replica().is_some() {
+        if self.ext.hooks.upstream.written_elsewhere(self) {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
                 "este proyecto es una copia: su tronco solo lo escribe el servidor",
@@ -1308,6 +1230,12 @@ impl Project {
         }
         {
             let _critical = lock(&self.commit);
+            if self.is_retired() {
+                for member in &c.members {
+                    ledger::forget(&self.home, &jobs[member.job].request_id);
+                }
+                return Err(busy("el proyecto se está borrando: no entra nada"));
+            }
             if self.store.tip() != c.tip {
                 // The entries written for this attempt describe a `@N` that will not exist.
                 for member in &c.members {
@@ -1375,54 +1303,6 @@ impl Project {
             batch.answer(member.job, verdict);
         }
         Ok(Pass::Done)
-    }
-
-    /// Makes sure the batch folder exists and is a working copy of the project (cloned from the
-    /// template like any folder, kept between batches so its build caches stay warm).
-    pub(crate) fn ensure_batch_dir(&self) -> Result<()> {
-        let ready = match FolderCard::load(&self.cards_dir(), BATCH_ID) {
-            Ok(card) => card.state == FolderState::Busy && Path::new(&card.path).is_dir(),
-            Err(e) if e.code == ErrorCode::NotFound => false,
-            Err(e) => return Err(e),
-        };
-        if ready {
-            return Ok(());
-        }
-        let path = self.work_default.join(&self.name).join(BATCH_DIR);
-        // Whatever an interrupted creation left is ours to remove.
-        let _ = std::fs::remove_dir_all(&path);
-        let card = FolderCard {
-            id: BATCH_ID.into(),
-            project: self.base_name().to_string(),
-            path: path.to_string_lossy().into_owned(),
-            state: FolderState::Creating,
-            task: Some("lotes".into()),
-            agent: Some("lotes".into()),
-            model: None,
-            human: None,
-            responsible: None,
-            graft: None,
-            agent_explicit: true,
-            base: self.store.put_manifest(&Manifest::new())?,
-            base_tx: 0,
-            slot: 0,
-            photos: Vec::new(),
-            next_photo: 1,
-            created_unix_ms: now_ms(),
-            pending: None,
-            task_started_ms: None,
-            clone_mode: None,
-            marked: Vec::new(),
-            lineage: Default::default(),
-        };
-        self.store.sync_blobs()?;
-        card.save(&self.cards_dir(), true)?;
-        let made = self.with_folder(BATCH_ID, |ctx| ctx.populate());
-        if made.is_err() {
-            let _ = std::fs::remove_dir_all(&path);
-            let _ = std::fs::remove_file(self.cards_dir().join(format!("{BATCH_ID}.json")));
-        }
-        made
     }
 
     /// The path of the batch folder.

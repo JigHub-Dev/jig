@@ -9,15 +9,84 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::config::{DpopMode, IssuerConfig, KeySource};
-use super::dpop::{self, Holder, Replay};
-use super::jwks;
-use super::jwt::{self, Alg, Check, Denied, Jwk};
-use crate::util::lock;
+use std::path::PathBuf;
+use std::sync::MutexGuard;
+
+use jig_types::{Responsible, ResponsibleKind};
+
+use crate::dpop::{self, Holder, Replay};
+use crate::jwks::{self, JwksUrl};
+use crate::jwt::{self, Alg, Check, Denied, Jwk};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether DPoP proofs are demanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpopMode {
+    /// Every token must be bound to a key and every request carry its proof.
+    Required,
+    /// A token with `cnf.jkt` needs its proof; one without is accepted as a bearer token.
+    Optional,
+    /// Proofs are not looked at (a token that carries `cnf.jkt` is still refused as a bearer token).
+    Off,
+}
+
+/// Where an issuer's keys come from.
+#[derive(Debug, Clone)]
+pub enum KeySource {
+    JwksFile(PathBuf),
+    /// Downloaded over HTTPS, cached, renewed.
+    JwksUrl(JwksUrl),
+}
+
+#[derive(Debug, Clone)]
+/// One `[auth.issuers.<name>]`, already validated.
+pub struct IssuerConfig {
+    pub name: String,
+    pub iss: String,
+    pub audience: String,
+    pub source: KeySource,
+    pub algs: Vec<Alg>,
+    pub dpop: DpopMode,
+    pub dpop_algs: Vec<Alg>,
+    pub dpop_window_s: u64,
+    pub typ: Vec<String>,
+    pub max_lifetime_s: u64,
+    pub leeway_s: u64,
+    pub scope_claim: String,
+    pub require_client_id: bool,
+    pub jwks_cache_s: u64,
+    pub jwks_min_refresh_s: u64,
+    pub revoked_file: Option<PathBuf>,
+    pub max_token_bytes: usize,
+    /// The claim that carries the group of an identity (`group_claim`); `None`: the issuer gives none. Its
+    /// value counts only when it starts with this issuer's `iss` and a space, so that no issuer can give
+    /// another's group.
+    pub group_claim: Option<String>,
+}
+
+/// `typ` values compare without the optional `application/` prefix and without case (RFC 9068 §2.1).
+pub fn normalize_typ(typ: &str) -> String {
+    let lower = typ.to_ascii_lowercase();
+    lower
+        .strip_prefix("application/")
+        .map_or(lower.clone(), str::to_string)
+}
+
+/// Whom the places and the DPoP memory are counted for: the person behind the token, so that all their
+/// agents hold one share, or the identity itself when the token names nobody.
+pub fn person_of(who: &Principal) -> String {
+    match who.human.as_deref().or(who.responsible.as_deref()) {
+        Some(person) => format!("{}\np\n{person}", who.iss),
+        None => format!("{}\ns\n{}", who.iss, who.sub),
+    }
+}
 
 /// Who a valid token says is calling.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Principal {
+pub struct Principal {
     /// The label of its `[auth.issuers.<name>]`, for limits and logs. Nothing kept names it by this: a
     /// label can be renamed or pointed at another issuer.
     pub issuer: String,
@@ -34,6 +103,8 @@ pub(crate) struct Principal {
     pub responsible_kind: Option<String>,
     /// `responsible_display`: informational name of the responsible.
     pub responsible_display: Option<String>,
+    /// `group`: the opaque group of the identity, compared with the group of a project and never read.
+    pub group: Option<String>,
     /// `human_id`: the person's id at the issuer, which a change of `human` keeps.
     pub human_id: Option<String>,
     /// `runner_name`: what the issuer calls a runner.
@@ -46,14 +117,15 @@ pub(crate) struct Principal {
     pub client_id: Option<String>,
     /// `cnf.jkt`: the thumbprint of the key the token is bound to.
     pub jkt: Option<String>,
-    /// The scopes of the token in the current grammar (see `scope`), sorted and without repeats.
+    /// The scopes of the token as it brought them, sorted and without repeats. One that is not in the
+    /// grammar of [`crate::scope`] grants nothing.
     pub scopes: Vec<String>,
     /// Expiry, seconds since the epoch.
     pub exp: u64,
 }
 
 /// The pieces of a request the token check needs.
-pub(crate) struct Credentials<'a> {
+pub struct Credentials<'a> {
     pub authorization: Option<&'a str>,
     /// Every `DPoP` header the request carried (exactly one is valid).
     pub dpop: &'a [&'a str],
@@ -74,7 +146,7 @@ struct KeyState {
 
 /// An issuer's keys, cached and renewed: when the cache is old, and when a token names a `kid` that
 /// is not there (rate-limited). Two keys may be live at once during a rotation.
-pub(crate) struct KeyStore {
+pub struct KeyStore {
     source: KeySource,
     ttl_ms: u64,
     min_refresh_ms: u64,
@@ -82,7 +154,7 @@ pub(crate) struct KeyStore {
 }
 
 impl KeyStore {
-    pub(crate) fn new(source: KeySource, ttl_s: u64, min_refresh_s: u64) -> KeyStore {
+    pub fn new(source: KeySource, ttl_s: u64, min_refresh_s: u64) -> KeyStore {
         KeyStore {
             source,
             ttl_ms: ttl_s * 1000,
@@ -166,7 +238,7 @@ impl KeyStore {
     }
 
     /// The key a token names by `kid`.
-    pub(crate) fn lookup(&self, kid: Option<&str>, now_ms: u64) -> Check<Jwk> {
+    pub fn lookup(&self, kid: Option<&str>, now_ms: u64) -> Check<Jwk> {
         let mut state = lock(&self.state);
         let may_renew = state
             .attempt_ms
@@ -194,7 +266,7 @@ impl KeyStore {
 }
 
 /// Token identifiers that were revoked: a file with one `jti` per line, read again when it changes.
-pub(crate) struct Revoked {
+pub struct Revoked {
     path: Option<std::path::PathBuf>,
     state: Mutex<RevokedState>,
 }
@@ -209,14 +281,14 @@ struct RevokedState {
 }
 
 impl Revoked {
-    pub(crate) fn new(path: Option<std::path::PathBuf>) -> Revoked {
+    pub fn new(path: Option<std::path::PathBuf>) -> Revoked {
         Revoked {
             path,
             state: Mutex::new(RevokedState::default()),
         }
     }
 
-    pub(crate) fn contains(&self, jti: &str, now_ms: u64) -> bool {
+    pub fn contains(&self, jti: &str, now_ms: u64) -> bool {
         let Some(path) = &self.path else {
             return false;
         };
@@ -263,14 +335,14 @@ struct Issuer {
 
 /// A verified DPoP proof still to be remembered.
 #[must_use]
-pub(crate) struct Unspent {
+pub struct Unspent {
     person: String,
     proof: dpop::Proof,
     window_s: u64,
 }
 
 /// Validates the credentials of a request against every configured issuer.
-pub(crate) struct Authenticator {
+pub struct Authenticator {
     issuers: Vec<Issuer>,
     replay: Replay,
 }
@@ -306,7 +378,7 @@ fn scopes_of(claims: &Value, name: &str) -> Vec<String> {
 }
 
 impl Authenticator {
-    pub(crate) fn new(configs: &[IssuerConfig]) -> Authenticator {
+    pub fn new(configs: &[IssuerConfig]) -> Authenticator {
         Authenticator {
             issuers: configs
                 .iter()
@@ -326,7 +398,7 @@ impl Authenticator {
 
     /// Whether the token of `who` has been revoked since it was let in. An issuer that is not there
     /// counts as revoked.
-    pub(crate) fn is_revoked(&self, who: &Principal) -> bool {
+    pub fn is_revoked(&self, who: &Principal) -> bool {
         self.issuers
             .iter()
             .find(|i| i.cfg.name == who.issuer)
@@ -334,13 +406,13 @@ impl Authenticator {
     }
 
     /// The most DPoP proofs remembered at once (`[net] max_dpop_proofs`).
-    pub(crate) fn remember_at_most(&mut self, proofs: usize) {
+    pub fn remember_at_most(&mut self, proofs: usize) {
         self.replay = Replay::new(proofs);
     }
 
     /// Fails at start when an issuer's keys cannot be read at all (a typo in a path should not wait for
     /// the first request), and leaves what it read in the cache, so a download is not made twice.
-    pub(crate) fn check_keys(&self, now_ms: u64) -> std::result::Result<(), String> {
+    pub fn check_keys(&self, now_ms: u64) -> std::result::Result<(), String> {
         for issuer in &self.issuers {
             issuer
                 .keys
@@ -350,13 +422,26 @@ impl Authenticator {
         Ok(())
     }
 
-    pub(crate) fn clock_notice(&self) -> dpop::ClockNotice {
+    /// The algorithms some issuer takes proofs in, for the `WWW-Authenticate` of a 401.
+    pub fn algs_hint(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for issuer in &self.issuers {
+            for alg in &issuer.cfg.dpop_algs {
+                if !names.contains(&alg.name()) {
+                    names.push(alg.name());
+                }
+            }
+        }
+        names.join(" ")
+    }
+
+    pub fn clock_notice(&self) -> dpop::ClockNotice {
         self.replay.clock_notice()
     }
 
     /// Both steps at once, for the tests of the credentials.
-    #[cfg(test)]
-    pub(crate) fn authenticate(&self, creds: &Credentials<'_>, now_ms: u64) -> Check<Principal> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn authenticate(&self, creds: &Credentials<'_>, now_ms: u64) -> Check<Principal> {
         let (who, unspent) = self.verify(creds, now_ms)?;
         if let Some(unspent) = unspent {
             self.spend(&unspent, None, false, || now_ms)?;
@@ -366,7 +451,7 @@ impl Authenticator {
 
     /// Remembers a proof that passed every check, so it cannot be used again, whatever becomes of
     /// its request. `now_ms` is read when it is remembered.
-    pub(crate) fn spend(
+    pub fn spend(
         &self,
         unspent: &Unspent,
         address: Option<&str>,
@@ -387,7 +472,7 @@ impl Authenticator {
     /// Validates the token and, if the issuer asks for it, the DPoP proof. `Err` carries the real
     /// reason, for the server's log; the client only learns that it is not authenticated.
     /// The proof is not yet remembered: the caller does it at once with [`Authenticator::spend`].
-    pub(crate) fn verify(
+    pub fn verify(
         &self,
         creds: &Credentials<'_>,
         now_ms: u64,
@@ -455,7 +540,7 @@ impl Authenticator {
             .header
             .get("typ")
             .and_then(Value::as_str)
-            .map(super::config::normalize_typ)
+            .map(normalize_typ)
             .ok_or_else(|| Denied::new("el token no trae typ"))?;
         if !cfg.typ.contains(&typ) {
             return Err(Denied::new(format!("typ {typ} no admitido")));
@@ -519,12 +604,11 @@ impl Authenticator {
         let mut scopes = scopes_of(claims, &cfg.scope_claim);
         scopes.sort();
         scopes.dedup();
-        scopes.retain(|s| super::scope::is_valid(s));
         // The responsible is an opaque identifier jig never interprets; a malformed one is a bad token,
         // not something to guess around.
         let responsible = claim_text(claims, "responsible");
         if let Some(id) = &responsible
-            && !jig_types::Responsible::valid_id(id)
+            && !Responsible::valid_id(id)
         {
             return Err(Denied::new(
                 "la reclamación responsible no es un identificador válido",
@@ -532,12 +616,24 @@ impl Authenticator {
         }
         let responsible_kind = claim_text(claims, "responsible_kind");
         if let Some(kind) = &responsible_kind
-            && jig_types::ResponsibleKind::parse(kind).is_none()
+            && ResponsibleKind::parse(kind).is_none()
         {
             return Err(Denied::new(
                 "la reclamación responsible_kind debe ser person u org",
             ));
         }
+        // A group that is not this issuer's own, or is not a group id, is no group.
+        let group = cfg
+            .group_claim
+            .as_deref()
+            .and_then(|name| claims.get(name))
+            .and_then(Value::as_str)
+            .filter(|g| crate::valid_group(g))
+            .filter(|g| {
+                g.strip_prefix(cfg.iss.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+            })
+            .map(str::to_string);
         let principal = Principal {
             issuer: cfg.name.clone(),
             iss: cfg.iss.clone(),
@@ -547,6 +643,7 @@ impl Authenticator {
             responsible,
             responsible_kind,
             responsible_display: claim_text(claims, "responsible_display"),
+            group,
             runner_name: claim_text(claims, "runner_name"),
             human_id: claim_text(claims, "human_id"),
             act_as: claim_text(claims, "act_as"),
@@ -564,7 +661,7 @@ impl Authenticator {
         // Charged to the person: the key of the proof is the client's to choose, so it says nothing
         // about whose part it takes.
         let unspent = proof.map(|proof| Unspent {
-            person: super::http::person_of(&principal),
+            person: person_of(&principal),
             proof,
             window_s: cfg.dpop_window_s,
         });

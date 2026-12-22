@@ -16,7 +16,7 @@ use jig_types::{Hash, Manifest};
 use serde_json::{Value, json};
 
 use crate::batch::BATCH_ID;
-use crate::card::{FolderCard, FolderState};
+use crate::card::FolderCard;
 use crate::project::Project;
 use crate::trunks::Family;
 use crate::util::{Result, busy, lock, now_ms};
@@ -426,30 +426,6 @@ impl Project {
             .collect()
     }
 
-    /// On a project with a quota, a free folder keeps no photo of what a refused `land` left in it
-    /// (reason `land` or `rebase`; its files are still there), nor a stat cache that names contents.
-    fn forget_refused_photos(&self) -> Result<()> {
-        if self.quota_bytes()?.is_none() {
-            return Ok(());
-        }
-        for card in self.list_cards()? {
-            if card.state != FolderState::Free || card.id == BATCH_ID || card.id == VERIFY_ID {
-                continue;
-            }
-            self.with_folder(&card.id, |ctx| {
-                if ctx.card.state != FolderState::Free {
-                    return Ok(());
-                }
-                ctx.card
-                    .photos
-                    .retain(|p| p.reason != "land" && p.reason != "rebase");
-                ctx.forget_scan();
-                ctx.save()
-            })?;
-        }
-        Ok(())
-    }
-
     /// `gc(options)`: removes what nothing references.
     pub fn gc(&self, o: &GcOptions) -> Result<Value> {
         let started = Instant::now();
@@ -466,9 +442,9 @@ impl Project {
         // The other trunks of the project make references to the same contents (P1): their gates close too.
         let siblings = self.other_trunks();
         if !o.dry_run {
-            self.forget_refused_photos()?;
+            self.ext.hooks.folders.forget_refused_photos(self)?;
             for sibling in &siblings {
-                sibling.forget_refused_photos()?;
+                sibling.ext.hooks.folders.forget_refused_photos(sibling)?;
             }
         }
         let day = Duration::from_secs(24 * 3600);

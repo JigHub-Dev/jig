@@ -1,0 +1,96 @@
+{
+  "name": "jig",
+  "displayName": "jig",
+  "description": "jig en VS Code y Cursor: cambios de tu carpeta, quién trabaja en qué, conflictos y por qué cada línea es como es.",
+  "version": "0.1.0",
+  "publisher": "commonriskpro",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/commonriskpro/jig.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "workspaceContains:.jig/folder.json"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      { "command": "jig.start", "title": "jig: Start task…" },
+      { "command": "jig.land", "title": "jig: Land…", "icon": "$(check)" },
+      { "command": "jig.sync", "title": "jig: Sync", "icon": "$(sync)" },
+      { "command": "jig.release", "title": "jig: Release" },
+      { "command": "jig.refresh", "title": "jig: Refresh", "icon": "$(refresh)" },
+      { "command": "jig.why", "title": "jig: Why is this line like this?" },
+      { "command": "jig.showChange", "title": "jig: Show change…" },
+      { "command": "jig.openDiff", "title": "jig: Open diff" },
+      { "command": "jig.openConflict", "title": "jig: Open conflict" }
+    ],
+    "views": {
+      "scm": [
+        { "id": "jig.changes", "name": "jig: cambios" },
+        { "id": "jig.conflicts", "name": "jig: conflictos" },
+        { "id": "jig.people", "name": "jig: quién trabaja" }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        { "command": "jig.land", "when": "view == jig.changes", "group": "navigation@1" },
+        { "command": "jig.sync", "when": "view == jig.changes", "group": "navigation@2" },
+        { "command": "jig.refresh", "when": "view =~ /^jig\\./", "group": "navigation@3" }
+      ],
+      "commandPalette": [
+        { "command": "jig.openDiff", "when": "false" },
+        { "command": "jig.openConflict", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "jig",
+      "properties": {
+        "jig.path": {
+          "type": "string",
+          "default": "~/.jig/bin/jig",
+          "scope": "machine",
+          "description": "Ruta del ejecutable jig."
+        },
+        "jig.agent": {
+          "type": "string",
+          "default": "vscode",
+          "scope": "machine",
+          "description": "Identidad de agente con la que «jig: Start task…» pide la carpeta."
+        },
+        "jig.project": {
+          "type": "string",
+          "default": "",
+          "description": "Proyecto de jig cuando el área de trabajo no es una carpeta de jig."
+        },
+        "jig.why.hover": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mostrar al pasar el ratón qué cambio escribió la línea y por qué."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -p . --watch"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "@types/vscode": "~1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

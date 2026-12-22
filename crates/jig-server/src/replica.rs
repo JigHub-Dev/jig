@@ -457,6 +457,8 @@ pub(crate) struct Outgoing<'a> {
     pub motive: &'a str,
     pub task: String,
     pub allow_mass_delete: bool,
+    /// `land --review`, as `LandExtras::review`: the server holds the change.
+    pub review: Option<String>,
     pub expect: &'a [(jig_types::RelPath, u64)],
     pub dossier: &'a Dossier,
 }
@@ -514,6 +516,8 @@ impl FolderCtx<'_> {
                 "responsible": responsible.map(|r| r.id.clone()),
                 "responsible_kind": responsible.map(|r| r.kind.name()),
                 "allow_mass_delete": out.allow_mass_delete,
+                "review": out.review.is_some(),
+                "review_reason": out.review,
                 "notes": notes,
                 "links": links,
             }),
@@ -640,7 +644,8 @@ impl FolderCtx<'_> {
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 14] = [
+const SERVER_ONLY: [&str; 15] = [
+    "git_bundle_apply",
     "graft",
     "trunk_create",
     "trunk_close",
@@ -653,7 +658,7 @@ const SERVER_ONLY: [&str; 14] = [
     "repair",
     "reapply",
     "git_push",
-    "project_org",
+    "project_group",
     "runner_allow",
 ];
 
@@ -693,8 +698,8 @@ impl Server {
                 "runner_allow" => format!(
                     ": jig --server {url} --project {name} runner allow|deny <iss-url> <id del runner>"
                 ),
-                "project_org" => {
-                    format!(": jig --server {url} project org {name} [<iss-url> <org-id>]")
+                "project_group" => {
+                    format!(": jig --server {url} project group {name} [<grupo>]")
                 }
                 _ => String::new(),
             };

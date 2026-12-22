@@ -13,11 +13,12 @@ use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
+use jig_net::serve::Conn;
 use serde_json::{Value, json};
 
 use super::http::{
-    Audit, Body, ConnState, RETRY_REQUEST_S, Shared, body_of, json_reply, read_request, refuse,
-    too_busy, unauthenticated,
+    Audit, Body, RETRY_REQUEST_S, Shared, body_of, json_reply, read_request, refuse, too_busy,
+    unauthenticated,
 };
 use super::limit::ip_key;
 use super::policy::{self, Refusal};
@@ -25,7 +26,7 @@ use super::policy::{self, Refusal};
 /// `POST /v1/<op>` with no credentials.
 pub(super) async fn serve(
     sh: Arc<Shared>,
-    conn: Arc<ConnState>,
+    conn: Conn,
     parts: hyper::http::request::Parts,
     body: Incoming,
     route_op: String,
@@ -45,7 +46,7 @@ pub(super) async fn serve(
             stream: false,
         };
         sh.audit_from(record, Some(&from));
-        unauthenticated(&sh.algs_hint())
+        unauthenticated(&sh.auth.algs_hint())
     };
     // An operation that is not on the list never reads the body.
     if super::scope::anonymous_cost(&route_op, &json!({})).is_none() {

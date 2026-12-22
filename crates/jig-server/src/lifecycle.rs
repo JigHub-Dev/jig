@@ -19,8 +19,10 @@ use jig_types::{Author, ErrorCode, JigError, RelPath, TxKind};
 use serde_json::{Value, json};
 
 use crate::card::FolderState;
+use crate::expect::{ExpectHead, check_head};
 use crate::project::Project;
 use crate::server::{Server, import_tree};
+use crate::trunks::CREATING_TRUNK;
 use crate::util::{Args, Result, busy, lock, now_ms};
 
 /// Where the backups `project_delete` takes are kept, inside the jig home.
@@ -470,7 +472,7 @@ impl Server {
         Ok(view)
     }
 
-    /// `project_delete(project, confirm)`: backs the project up and removes it, freeing its name.
+    /// `project_delete(project, confirm, expect_head?, force_pending?)`: backs the project up and removes it, freeing its name.
     pub(crate) fn project_delete(&self, args: &Args<'_>) -> Result<Value> {
         let name = args.str("project")?;
         if args.opt_str("confirm")? != Some(name) {
@@ -479,7 +481,11 @@ impl Server {
             ))
             .with_details(json!({"reason": "confirm_required", "project": name})));
         }
+        let expect_head = ExpectHead::parse(args)?;
+        let force_pending = args.flag("force_pending");
         let root = self.project(name)?;
+        // No trunk is born between the list of instances below and the removal.
+        let _creating = lock(&CREATING_TRUNK);
         let prefix = format!("{name}~");
         let instances: Vec<(String, Arc<Project>)> = self
             .projects
@@ -513,6 +519,14 @@ impl Server {
                 deadline,
                 "el índice de búsqueda está trabajando",
             )?);
+        }
+        // From here until the project is gone no trunk moves and no change is held: what the
+        // check below reads is what gets deleted. The verifier is already out (`tick`).
+        let turns: Vec<_> = instances.iter().map(|(_, p)| p.approval_turn()).collect();
+        let mut held: Vec<_> = turns.iter().map(|t| lock(t)).collect();
+        held.extend(instances.iter().map(|(_, p)| lock(&p.commit)));
+        if let Some(expected) = &expect_head {
+            check_head(name, expected, &instances, force_pending)?;
         }
         let mut folders = Vec::new();
         for (_, p) in &instances {
@@ -579,6 +593,8 @@ impl Server {
         }
         self.imports.forget(name);
         self.delete_backups.prune(&self.home);
+        // Whoever waited on these finds the project retired and writes nothing.
+        drop(held);
         drop(quiet);
         for (_, p) in &instances {
             // Wakes the background threads so that they see the project is gone and end.

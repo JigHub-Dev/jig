@@ -1265,7 +1265,7 @@ json.dump(out, open(here + '/sweep.json', 'w'))
         d.home.path(),
         "jigd.toml",
         &format!(
-            "[net]\nlisten_http = \"127.0.0.1:{api}\"\npublic_url = \"https://jig.example.test\"\n\
+            "[server]\nhost_only = false\n[net]\nlisten_http = \"127.0.0.1:{api}\"\npublic_url = \"https://jig.example.test\"\n\
              [auth.issuers.main]\niss = \"https://issuer.example.test\"\n\
              audience = \"https://jig.example.test\"\njwks = \"file://{}/jwks.json\"\n",
             d.home.path().display()
@@ -1509,7 +1509,7 @@ fn a_server_inside_the_isolation_does_not_start() {
     let base = std::fs::canonicalize(dir.path()).unwrap();
     let command = format!(
         "{} --home {}/h --work {}/w",
-        env!("CARGO_BIN_EXE_jigd"),
+        common::jigd().display(),
         base.display(),
         base.display()
     );

@@ -17,7 +17,7 @@ use jig_types::{ErrorCode, JigError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::client::{Key, exchange, now_s, tls_connector};
+use crate::client::{Key, exchange, now_s};
 
 /// The `client_id` of `jig runner login`: a machine that verifies.
 pub const RUNNER_CLIENT_ID: &str = "jig-runner";
@@ -75,7 +75,7 @@ impl Http for Https {
             form.map_or_else(String::new, |(body, _)| body.to_string()),
         )))
         .map_err(|e| fail(format!("petición inválida: {e}")))?;
-        let tls = tls_connector(self.ca_file.as_deref()).map_err(JigError::invalid)?;
+        let tls = jig_net::tls_connector(self.ca_file.as_deref()).map_err(JigError::invalid)?;
         exchange(
             &tls,
             host.trim_matches(['[', ']']),
@@ -278,6 +278,18 @@ impl Session {
         if self.fresh() {
             return Ok(());
         }
+        self.refresh_unless(key, &|| self.fresh())
+    }
+
+    /// Replaces the token `refused` even though it has not expired, unless another process already did.
+    pub(crate) fn renew_rejected(&self, key: &Key, refused: &str) -> Result<()> {
+        self.refresh_unless(key, &|| {
+            std::fs::read_to_string(Session::token_file(&self.dir))
+                .is_ok_and(|t| t.trim() != refused)
+        })
+    }
+
+    fn refresh_unless(&self, key: &Key, done: &dyn Fn() -> bool) -> Result<()> {
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -288,7 +300,7 @@ impl Session {
             return Err(fail("otro proceso está renovando el token"));
         }
         // Whoever held the lock may have renewed it.
-        if self.fresh() {
+        if done() {
             return Ok(());
         }
         let refresh = std::fs::read_to_string(self.dir.join("refresh"))

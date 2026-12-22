@@ -19,10 +19,11 @@ use http_body_util::channel::Channel;
 use hyper::Response;
 use hyper::body::Frame;
 use hyper::header;
+use jig_net::serve::Conn;
 use serde_json::{Value, json};
 
 use super::auth::Principal;
-use super::http::{Audit, Body, ConnState, Shared, refuse};
+use super::http::{Audit, Body, Shared, refuse};
 use super::policy::{self, Refusal};
 use super::scope::{self, Class, Where};
 use crate::events::{DELETED_KEPT, Leave, stamp};
@@ -263,7 +264,7 @@ pub(super) fn reauth(reason: &str) -> Bytes {
 
 pub(super) async fn serve(
     sh: Arc<Shared>,
-    conn: Arc<ConnState>,
+    _conn: Conn,
     who: Principal,
     address: Option<String>,
     last: Option<String>,
@@ -326,13 +327,11 @@ pub(super) async fn serve(
     // One frame waiting at most, so that little is already on its way when access is lost.
     let (mut tx, channel) = Channel::<Bytes>::new(1);
     let keepalive = sh.cfg.sse_keepalive;
-    let guard = conn.guard();
     // The stream is gone when its body is dropped: the task ends then and frees its place.
     let leave = Leave::default();
     let gone = leave.on_drop();
     let sh = Arc::clone(&sh);
     tokio::spawn(async move {
-        let _guard = guard;
         let _permit = permit;
         macro_rules! send {
             ($bytes:expr) => {

@@ -12,8 +12,8 @@
 //! `project:demo:cat`, `project:all:read` (the project named `all`).
 //!
 //! A project name has no `:` (see `valid_project_name`), so the number of segments and the keyword
-//! decide the meaning; nothing is guessed. Anything else is an unknown scope: it grants nothing and
-//! `Authenticator` drops it.
+//! decide the meaning; nothing is guessed. Anything else is an unknown scope: it grants nothing and is no
+//! error. The grammar is `jig_net::scope`; the classes are this program's.
 
 /// A group of operations that a scope grants together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +78,16 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
             Class::Run
         }
         "runner_revoke" => Class::Runners,
-        "runner_allow" | "project_org" => Class::Admin,
+        "runner_allow" | "project_group" => Class::Admin,
         "project_create" | "import" | "git_import" => Class::Create,
+        // To a project that exists; with `new` they make it (`class_of_request`).
+        "git_bundle_put" | "git_bundle_apply" => Class::Land,
         "mark_create" | "mark_move" | "mark_delete" | "trunk_create" | "trunk_close" | "graft" => {
             Class::Trunk
         }
         "note" => Class::Note,
         "approve" | "reject" => Class::Approve,
-        "start" | "photo" | "sync" | "resolve" | "land" | "revert" | "undo" | "release"
+        "start" | "photo" | "sync" | "resolve" | "land" | "revert" | "undo" | "discard" | "release"
         | "test_result" | "kit" | "reclaim" | "child" | "adopt" | "split" | "authorship"
         | "cuts_resolve" | "presence" | "notice_claim" | "notice_close" => Class::Land,
         "git_push"
@@ -119,6 +121,11 @@ pub(crate) fn class_of_request(op: &str, args: &serde_json::Value) -> Option<Cla
     let action = args.get("action").and_then(serde_json::Value::as_str);
     match (op, action) {
         ("child", Some("list" | "find")) => Some(Class::Read),
+        ("git_bundle_put" | "git_bundle_apply", _)
+            if args.get("new").and_then(serde_json::Value::as_bool) == Some(true) =>
+        {
+            Some(Class::Create)
+        }
         // Rebuilding an index is work of the server, not a look at it.
         ("search", _) if args.get("reindex").and_then(serde_json::Value::as_bool) == Some(true) => {
             Some(Class::Admin)
@@ -156,6 +163,8 @@ pub(crate) fn also_needs(op: &str) -> Option<Class> {
 pub(crate) fn anonymous_cost(op: &str, args: &serde_json::Value) -> Option<u32> {
     let flag = |key: &str| args.get(key).and_then(serde_json::Value::as_bool) == Some(true);
     Some(match op {
+        "show" if flag("diff") && flag("all") => 60,
+        "show" if flag("diff") => 3,
         "projects" | "show" | "tree" | "derivatives" | "markers" => 1,
         "log" => 2,
         "cat" if flag("inline") => 4,
@@ -175,11 +184,14 @@ pub(crate) fn read_cost(op: &str, args: &serde_json::Value) -> u32 {
     let range = args.get("tx").and_then(serde_json::Value::as_str);
     match op {
         "diff" if given("all") || range.is_some_and(|t| t.contains("..")) => 60,
+        "approval" if given("diff") && given("all") => 60,
+        "approval" if given("diff") => 3,
         "log" if given("text") => 20,
         "log" if crate::dossier::logq::wants_query(&crate::util::Args(args)) => 10,
         "search" | "stats" => 10,
         "trunk_records" | "trunk_tree" | "trunk_blobs" => 4,
         "diff" | "why" | "blame" => anonymous_cost(op, args).unwrap_or(0),
+        "show" if given("diff") => anonymous_cost(op, args).unwrap_or(0),
         "cat" if given("inline") || given("offset") => 4,
         _ => 0,
     }
@@ -209,79 +221,13 @@ pub(crate) fn local_only(op: &str) -> bool {
     )
 }
 
-/// What an operation is about, for matching the place of a scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Where<'a> {
-    /// One project: `all:…` and `project:<name>:…` grant it.
-    Project(&'a str),
-    /// The whole server: only `all:…` grants it.
-    Global,
-    /// An operation that names no project and is answered per project (`ping`, `projects`): any scope
-    /// allows it, and the response is filtered to what the scope reads.
-    Any,
-}
-
-/// The place a scope grants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place<'a> {
-    All,
-    Project(&'a str),
-}
-
-/// The same rule the store applies to a project name: 1-128 letters, digits, `-`, `_` or `.`, not
-/// starting with `.`. In particular it has no `:` and cannot be `*`.
-fn valid_project_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('.')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// `<what>`: `*` or the name of a class or an operation (lowercase letters and `_`).
-fn valid_what(what: &str) -> bool {
-    what == "*" || (!what.is_empty() && what.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-}
-
-/// Reads a scope of the current grammar. `None` for anything else.
-fn parse(scope: &str) -> Option<(Place<'_>, &str)> {
-    let mut parts = scope.split(':');
-    let (place, what) = match (parts.next()?, parts.next()?, parts.next(), parts.next()) {
-        ("all", what, None, None) => (Place::All, what),
-        ("project", name, Some(what), None) if valid_project_name(name) => {
-            (Place::Project(name), what)
-        }
-        _ => return None,
-    };
-    valid_what(what).then_some((place, what))
-}
-
-/// Whether `scope` is written in the current grammar.
-pub(crate) fn is_valid(scope: &str) -> bool {
-    parse(scope).is_some()
-}
-
-fn grants(scope: &str, class: Class, op: &str, at: Where<'_>) -> bool {
-    let Some((place, what)) = parse(scope) else {
-        return false;
-    };
-    let place_ok = match (at, place) {
-        (Where::Any, _) => true,
-        (_, Place::All) => true,
-        (Where::Project(project), Place::Project(name)) => name == project,
-        (Where::Global, Place::Project(_)) => false,
-    };
-    if !place_ok {
-        return false;
-    }
-    what == "*" || what == "admin" || what == class.name() || what == op
-}
-
 /// Whether `scopes` allow `op` (of class `class`) on `project`.
 pub(crate) fn permits(scopes: &[String], class: Class, op: &str, at: Where<'_>) -> bool {
-    scopes.iter().any(|s| grants(s, class, op, at))
+    jig_net::scope::permits(scopes, &[class.name(), op], at)
 }
+
+/// Where a request acts, for matching the place of a scope.
+pub(crate) use jig_net::scope::At as Where;
 
 /// Whether `scopes` allow reading `project`.
 pub(crate) fn can_read(scopes: &[String], project: &str) -> bool {
@@ -299,6 +245,7 @@ pub(crate) fn needed(class: Class, at: Where<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jig_net::scope::is_valid;
 
     fn s(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -375,6 +322,16 @@ mod tests {
             "ping",
             Where::Any
         ));
+    }
+
+    #[test]
+    fn a_bundle_needs_land_on_its_project_and_create_to_make_one() {
+        for op in ["git_bundle_put", "git_bundle_apply"] {
+            let there = serde_json::json!({"project": "demo"});
+            assert_eq!(class_of_request(op, &there), Some(Class::Land));
+            let new = serde_json::json!({"project": "demo", "new": true});
+            assert_eq!(class_of_request(op, &new), Some(Class::Create));
+        }
     }
 
     #[test]

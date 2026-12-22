@@ -6,7 +6,6 @@
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -20,8 +19,7 @@ use hyper_util::rt::TokioIo;
 use jig_types::{ErrorCode, JigError, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 
 use crate::login::Session;
@@ -29,13 +27,6 @@ use crate::tips::{self, SseEvent, SseParser};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-/// Where the system keeps its root certificates, in the order they are tried.
-const SYSTEM_BUNDLES: [&str; 4] = [
-    "/etc/ssl/cert.pem",
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-];
 /// Time a request may take beyond what the server is asked to wait.
 const SLACK: Duration = Duration::from_secs(60);
 
@@ -135,41 +126,6 @@ impl Key {
         let signature = b64(self.pair.sign(input.as_bytes()).as_ref());
         format!("{input}.{signature}")
     }
-}
-
-/// A TLS client that trusts `ca_file` when given (a private CA) and the system's roots otherwise. There is no
-/// way to switch the check off.
-pub fn tls_connector(ca_file: Option<&Path>) -> std::result::Result<TlsConnector, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let path = match ca_file {
-        Some(path) => path,
-        None => SYSTEM_BUNDLES
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .ok_or("no hay almacén de certificados del sistema: indica un archivo de CA")?,
-    };
-    let mut added = 0;
-    for cert in CertificateDer::pem_file_iter(path)
-        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?
-    {
-        let cert = cert.map_err(|e| format!("{}: certificado ilegible: {e}", path.display()))?;
-        // A bundle may carry a certificate rustls does not like; the rest still count.
-        if roots.add(cert).is_ok() {
-            added += 1;
-        }
-    }
-    if added == 0 {
-        return Err(format!("{} no trae ningún certificado", path.display()));
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("versiones de TLS: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 /// Why there is no connection, for a person: a name that does not exist is not a server that is down.
@@ -326,7 +282,7 @@ impl Client {
             None if has_port => authority.clone(),
             None => format!("{authority}:443"),
         };
-        let tls = tls_connector(endpoint.ca_file.as_deref()).map_err(JigError::invalid)?;
+        let tls = jig_net::tls_connector(endpoint.ca_file.as_deref()).map_err(JigError::invalid)?;
         let endpoint = Endpoint {
             url: url.to_string(),
             ..endpoint
@@ -452,7 +408,16 @@ impl Client {
         })
     }
 
-    fn token(&self) -> Result<String> {
+    /// Replaces the token `refused` with a new one. `false`: this machine has no session to ask with.
+    pub(crate) fn renew_rejected(&self, refused: &str) -> Result<bool> {
+        let Some(session) = &self.session else {
+            return Ok(false);
+        };
+        session.renew_rejected(&self.key, refused)?;
+        Ok(true)
+    }
+
+    pub(crate) fn token(&self) -> Result<String> {
         if let Some(session) = &self.session {
             session.renew(&self.key)?;
         }

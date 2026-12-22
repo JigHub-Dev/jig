@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/commonriskpro/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-93aef0" alt="release 243"></a>
+  <a href="https://github.com/commonriskpro/jig/releases/tag/300"><img src="https://img.shields.io/badge/release-300-93aef0" alt="release 300"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="platforms macOS and Linux">
 </p>
@@ -188,7 +188,7 @@ trunk, so please open an issue before writing a patch. The project's test and ve
 <summary>Repository layout</summary>
 
 ```
-crates/     the Rust workspace: jig (client), jig-server (jigd), jig-core, jig-store, jig-scan, jig-fs,
+crates/     the Rust workspace: jig (client), jig-server (the server library), jigd (the program), jig-core, jig-store, jig-scan, jig-fs,
             jig-types, jig-git, jig-runner, jig-agentkit, jig-heal, jig-affected, jig-resolver, jig-dash,
             jig-search, jig-sim
 agent-kit/  files the agent kit installs in each working folder

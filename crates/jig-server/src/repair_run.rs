@@ -22,15 +22,13 @@ use serde_json::{Value, json};
 use crate::affected::{Ask, Picked, pick, zone_exports};
 use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::project::Project;
-use crate::repair::{
-    AttemptLog, CheckLog, DETAIL_KEEP, Job, JobRecord, REPAIR_AGENT, Trigger, failure_from_json,
-    failure_json,
-};
+use crate::repair::{AttemptLog, CheckLog, DETAIL_KEEP, Job, JobRecord, REPAIR_AGENT, Trigger};
 use crate::resolve::{PackageDir, command_detail, package_env, rule_files};
 use crate::rulemerge::MergeKit;
 use crate::run::{ExecPermit, PID_DIR, RunSpec};
 use crate::util::{Result, now_ms};
 use crate::verify::state::clip;
+use crate::verify::{failure_from_json, failure_json};
 use crate::verify_copy::{COPY_TIMEOUT_FACTOR, INFRASTRUCTURE, copy_failure, in_copy_detail};
 
 /// The most of the change's diff the package carries, per file and in all.

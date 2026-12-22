@@ -207,9 +207,6 @@ fn an_export_refuses_private_paths_unless_asked() {
             json!({"project": "p", "dest": dest, "include_private": true}),
         );
     }
-    // jig itself declares what is of the cloud.
-    let own = include_str!("../../../jig.toml");
-    assert!(own.contains("\"crates/jig-cloud*/**\", \"cloud/**\""));
 }
 
 #[test]

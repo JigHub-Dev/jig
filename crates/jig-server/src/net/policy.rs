@@ -72,6 +72,7 @@ fn acts_as_caller(op: &str) -> bool {
             | "resolve"
             | "land"
             | "undo"
+            | "discard"
             | "release"
             | "test_result"
             | "kit"
@@ -86,6 +87,7 @@ fn acts_as_caller(op: &str) -> bool {
             | "project_create"
             | "import"
             | "git_import"
+            | "git_bundle_apply"
             | "project_delete"
             | "trunk_create"
             | "trunk_close"
@@ -130,7 +132,7 @@ pub(crate) fn where_of<'a>(op: &str, project: Option<&'a str>) -> Where<'a> {
         ("runner_revoke", _) => Where::Any,
         // Letting another organization's runner in is for whoever administers the server.
         // Nor may a project's own administrator say whose it is.
-        ("runner_allow" | "project_org", _) => Where::Global,
+        ("runner_allow" | "project_group", _) => Where::Global,
         // It answers for every project whatever `project` says.
         ("health", _) => Where::Global,
         (_, Some(project)) => Where::Project(project),
@@ -231,40 +233,48 @@ pub(crate) fn prepare(
     }
     let server_admin = scope::permits(&who.scopes, Class::Admin, "gc", Where::Global);
     // Whose a project is, and so whose runners work for it: only the server's administrator says it.
-    let makes = matches!(
-        op.as_str(),
-        "import" | "git_import" | "project_create" | "project_copy"
-    );
-    if makes || op == "project_org" {
-        let named = args.get("org").is_some() || args.get("issuer").is_some();
-        if named && !scope::permits(&who.scopes, Class::Admin, "project_org", Where::Global) {
+    let bundle_makes =
+        op == "git_bundle_apply" && args.get("new").and_then(Value::as_bool) == Some(true);
+    let makes = bundle_makes
+        || matches!(
+            op.as_str(),
+            "import" | "git_import" | "project_create" | "project_copy"
+        );
+    if makes || op == "project_group" {
+        let named = args.get("group").is_some();
+        if named && !scope::permits(&who.scopes, Class::Admin, "project_group", Where::Global) {
             let needed = scope::needed(Class::Admin, Where::Global);
             return Err(Refusal::new(
                 403,
                 "Forbidden",
-                format!("decir la organización de un proyecto pide el alcance {needed}"),
+                format!("decir el grupo de un proyecto pide el alcance {needed}"),
             )
             .with_details(json!({"reason": "scope", "needed": needed})));
         }
-        if args.get("org").is_some() && args.get("issuer").is_none() {
-            args["issuer"] = json!(who.iss);
-        }
     }
-    let sees_org = scope::permits(&who.scopes, Class::Admin, "project_org", at);
+    let sees_group = scope::permits(&who.scopes, Class::Admin, "project_group", at);
     let map = args.as_object_mut().expect("args is an object");
-    map.remove("hide_org");
+    map.remove("hide_group");
+    map.remove("creator_group");
     // Only the transport says who owns what is made, and what caps it.
     map.remove("quota_capped");
     map.remove("owner_caps");
     map.remove("owner_issuer");
     map.remove("owner_client");
     map.remove("source_writer");
+    map.remove("server_admin");
     if makes {
         map.insert("owner_issuer".into(), json!(who.iss));
         let client = who.client_id.as_deref().unwrap_or_default();
         map.insert("owner_client".into(), json!(client));
         // Only `all:admin` lifts the quota a project starts with and what one identity may own.
         map.insert("quota_capped".into(), json!(!server_admin));
+        // The project is born in the group of whoever makes it, unless one is named.
+        if op != "project_copy"
+            && let Some(group) = &who.group
+        {
+            map.insert("creator_group".into(), json!(group));
+        }
     }
     // A copy is written in the source's diary only for who may write on the source.
     if op == "project_copy" {
@@ -277,7 +287,8 @@ pub(crate) fn prepare(
     map.remove("folder_root");
     // Who did it, for the records.
     map.remove("by_issuer");
-    if matches!(op.as_str(), "runner_allow" | "project_org") || makes && map.contains_key("org") {
+    if matches!(op.as_str(), "runner_allow" | "project_group") || makes && map.contains_key("group")
+    {
         map.insert("by_issuer".into(), json!(who.iss));
     }
     // A runner is named by issuer and `sub`; unsaid (absent, `null`, empty, not a string), the issuer
@@ -290,8 +301,8 @@ pub(crate) fn prepare(
     {
         map.insert("issuer".into(), json!(who.iss));
     }
-    // Who does not administer the server sees the runners of its organization and projects.
-    map.remove("only_org");
+    // Who does not administer the server sees the runners of its group and projects.
+    map.remove("only_group");
     map.remove("reader_scopes");
     if op == "runner_list"
         && !scope::permits(&who.scopes, Class::Read, "runner_list", Where::Global)
@@ -299,12 +310,11 @@ pub(crate) fn prepare(
         map.insert("reader_scopes".into(), json!(who.scopes));
     }
     if op == "runner_list" && !server_admin {
-        let responsible = caller_of(who).to_value()["responsible"].clone();
-        let mine = crate::runner_access::organization(&who.iss, &responsible);
-        map.insert("only_org".into(), json!(mine.unwrap_or_default()));
+        let mine = who.group.clone().unwrap_or_default();
+        map.insert("only_group".into(), json!(mine));
     }
-    if matches!(op.as_str(), "show" | "project_info") && !sees_org {
-        map.insert("hide_org".into(), json!(true));
+    if matches!(op.as_str(), "show" | "project_info") && !sees_group {
+        map.insert("hide_group".into(), json!(true));
     }
     // `git` rewrites the author and the committer of the Git mirror: only `git push` (local) says it.
     map.remove("git");
@@ -378,7 +388,7 @@ pub(crate) fn prepare(
             json!(scope::permits(&who.scopes, Class::Admin, "repair", at)),
         );
     }
-    if matches!(op.as_str(), "import" | "git_import" | "project_create") {
+    if bundle_makes || matches!(op.as_str(), "import" | "git_import" | "project_create") {
         // Without `admin` on the project, only the import roots and https may be read from.
         map.insert(
             "restricted".into(),
@@ -387,11 +397,20 @@ pub(crate) fn prepare(
     }
     if matches!(
         op.as_str(),
-        "import" | "git_import" | "git_push" | "project_create" | "project_copy"
+        "import"
+            | "git_import"
+            | "git_push"
+            | "git_bundle_apply"
+            | "project_create"
+            | "project_copy"
     ) {
         // Whatever the scope, a request from the network reads only from `[intake] import_roots`,
         // and a project it makes is born with `server_exec` off.
         map.insert("over_network".into(), json!(true));
+        // `all:admin` or `all:*`, never a scope of one operation: who may name a folder of the
+        // disk of a server that only hosts.
+        let whole = jig_net::scope::permits(&who.scopes, &[], Where::Global);
+        map.insert("server_admin".into(), json!(whole));
     }
     if matches!(op.as_str(), "mark_move" | "mark_delete") {
         // Whether the token may touch a protected marker comes from its scopes, never from the body.
@@ -416,7 +435,10 @@ pub(crate) fn prepare(
             json!(who.human.clone().unwrap_or_else(|| who.sub.clone())),
         );
     }
-    if matches!(op.as_str(), "start" | "land" | "graft" | "revert") {
+    if matches!(
+        op.as_str(),
+        "start" | "land" | "graft" | "revert" | "git_bundle_apply"
+    ) {
         // What the token says replaces what the caller declares: the `human` of a network identity is
         // authenticated, not declared.
         match &who.human {
@@ -459,7 +481,7 @@ pub(crate) fn prepare(
             json!({
                 "sub": who.sub, "jkt": who.jkt, "scopes": who.scopes, "issuer": who.iss,
                 "responsible": caller_of(who).to_value()["responsible"],
-                "name": who.runner_name, "human": who.human,
+                "name": who.runner_name, "human": who.human, "group": who.group,
                 "human_id": who.human_id,
             }),
         );
@@ -473,7 +495,8 @@ pub(crate) fn prepare(
 }
 
 /// Whether a request would read or make a working folder, or write files of the server's disk
-/// outside its store: a server that only hosts refuses it over the network, whatever the scopes.
+/// outside its store: a server that only hosts refuses it over the network, whatever the scopes, but
+/// for the `import` and `git_push` of its administrator (`server_admin`, which only [`prepare`] writes).
 pub(crate) fn needs_server_files(op: &str, args: &Value) -> bool {
     let has = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
     if has("folder") || has("snapshot") {
@@ -481,13 +504,15 @@ pub(crate) fn needs_server_files(op: &str, args: &Value) -> bool {
     }
     match op {
         // A working folder.
-        "start" | "photo" | "sync" | "resolve" | "release" | "undo" | "photos" | "status"
-        | "split" | "adopt" | "child" | "kit" | "test_result" | "reclaim" | "authorship"
-        | "reapply" | "repair" => true,
+        "start" | "photo" | "sync" | "resolve" | "release" | "undo" | "discard" | "photos"
+        | "status" | "split" | "adopt" | "child" | "kit" | "test_result" | "reclaim"
+        | "authorship" | "reapply" | "repair" => true,
         // Without the files in the request, `land` takes them from a folder.
         "land" => !has("files"),
         // A directory or a repository of the server's disk.
-        "export" | "git_export" | "git_push" | "import" => true,
+        "export" | "git_export" => true,
+        // Only read, and bound to `[intake] import_roots` by the server.
+        "import" | "git_push" => args.get("server_admin").and_then(Value::as_bool) != Some(true),
         _ => false,
     }
 }
@@ -682,8 +707,8 @@ pub(crate) fn finish(prepared: &Prepared, who: &Principal, response: &mut Value)
                 }
             }
         }
-        // Where the working folder is on the server's disk.
-        "reapply" => {
+        // Where the working folder, or the Git mirror, is on the server's disk.
+        "reapply" | "git_mirror" => {
             if let Some(map) = result.as_object_mut() {
                 map.remove("path");
             }
@@ -807,8 +832,9 @@ pub(crate) fn finish_anonymous(
     // Who verified a change names people.
     if let Some(shown) = result.as_object_mut() {
         shown.remove("verification");
-        shown.remove("organization");
-        shown.remove("organization_issuer");
+        if matches!(prepared.op.as_str(), "show" | "project_info") {
+            shown.remove("group");
+        }
     }
     match prepared.op.as_str() {
         "projects" => {
@@ -844,22 +870,7 @@ pub(crate) fn finish_anonymous(
     }
 }
 
-/// The HTTP status of a jig error code.
-pub(crate) fn status_of(code: &str) -> u16 {
-    match code {
-        "InvalidArgument" => 400,
-        "Unauthenticated" => 401,
-        "Forbidden" => 403,
-        "NotFound" => 404,
-        "Conflict" | "Closed" => 409,
-        "Gone" => 410,
-        "CheckFailed" | "BlockedPath" | "CaseCollision" | "Unsupported" | "TrunkLimit" => 422,
-        "Busy" => 429,
-        "QuotaExceeded" => 507,
-        "ProjectMismatch" => 409,
-        _ => 500,
-    }
-}
+pub(crate) use jig_net::serve::status_of;
 
 /// Whether `value` names a change that exists for good: a number, `@N`, or a range with both ends.
 fn explicit_tx(value: &Value) -> bool {
@@ -906,6 +917,7 @@ mod tests {
             responsible: None,
             responsible_kind: None,
             responsible_display: None,
+            group: None,
             runner_name: None,
             human_id: None,
             act_as: None,
@@ -1534,35 +1546,35 @@ mod tests {
     fn only_the_servers_administrator_says_whose_a_project_is() {
         let narrow = who(&["project:demo:admin", "all:create"], None);
         for (op, args) in [
-            ("project_org", json!({"project": "demo", "org": "org:x"})),
-            ("project_org", json!({"project": "demo"})),
-            ("project_create", json!({"project": "demo", "org": "org:x"})),
+            ("project_group", json!({"project": "demo", "group": "g"})),
+            ("project_group", json!({"project": "demo"})),
+            ("project_create", json!({"project": "demo", "group": "g"})),
             (
                 "import",
-                json!({"project": "demo", "dir": "/x", "issuer": "t"}),
+                json!({"project": "demo", "dir": "/x", "group": "g"}),
             ),
             (
                 "git_import",
-                json!({"project": "demo", "repo": "https://x", "org": "org:x"}),
+                json!({"project": "demo", "repo": "https://x", "group": "g"}),
             ),
             (
                 "project_copy",
-                json!({"project": "demo", "as": "d2", "org": "org:x"}),
+                json!({"project": "demo", "as": "d2", "group": "g"}),
             ),
         ] {
             let refused = prepare(Approvers::Human, &narrow, op, body(op, args));
             assert_eq!(refused.err().map(|r| r.status), Some(403), "{op}");
         }
         let admin = who(&["all:admin"], None);
-        let args = json!({"project": "demo", "org": "org:x"});
+        let args = json!({"project": "demo", "group": "g"});
         let ok = prepare(
             Approvers::Human,
             &admin,
-            "project_org",
-            body("project_org", args),
+            "project_create",
+            body("project_create", args),
         )
         .unwrap();
-        assert_eq!(ok.request["args"]["issuer"], "https://t.test");
+        assert_eq!(ok.request["args"]["by_issuer"], "https://t.test");
     }
 
     #[test]
@@ -1589,25 +1601,25 @@ mod tests {
     }
 
     #[test]
-    fn an_organization_follows_the_iss_and_not_the_label_of_the_issuer() {
-        let organizations = |label: &str, iss: &str| {
+    fn the_group_is_the_claim_of_the_token_and_nothing_composes_it() {
+        let groups = |group: Option<&str>| {
             let mut who = who(&["all:run", "all:create"], None);
-            (who.issuer, who.iss) = (label.into(), iss.into());
             who.responsible = Some("acme".into());
             who.responsible_kind = Some("org".into());
-            let made = body("project_create", json!({"project": "demo"}));
-            let claim = body("runner_claim", json!({}));
+            who.group = group.map(str::to_string);
+            // What a client says of its own group counts for nothing.
+            let made = json!({"project": "demo", "creator_group": "forged"});
+            let made = body("project_create", made);
             let made = prepare(Approvers::Human, &who, "project_create", made).unwrap();
+            let claim = body("runner_claim", json!({}));
             let claim = prepare(Approvers::Human, &who, "runner_claim", claim).unwrap();
-            [&made.request["caller"], &claim.request["runner"]].map(|by| {
-                let issuer = by["issuer"].as_str().unwrap();
-                crate::runner_access::organization(issuer, &by["responsible"])
-            })
+            [
+                made.request["args"]["creator_group"].clone(),
+                claim.request["runner"]["group"].clone(),
+            ]
         };
-        let [project, runner] = organizations("main", "https://one.test");
-        assert_eq!(project, runner);
-        assert_eq!(organizations("renamed", "https://one.test")[1], project);
-        assert_ne!(organizations("main", "https://two.test")[1], project);
+        assert_eq!(groups(Some("anything at all")), ["anything at all"; 2]);
+        assert_eq!(groups(None), [Value::Null, Value::Null]);
     }
 
     #[test]

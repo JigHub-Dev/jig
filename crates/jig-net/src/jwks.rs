@@ -16,11 +16,11 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 
-use super::jwt::{Check, Denied};
+use crate::jwt::{Check, Denied};
 
 /// Everything needed to fetch one key set.
 #[derive(Debug, Clone)]
-pub(crate) struct JwksUrl {
+pub struct JwksUrl {
     pub url: String,
     pub ca_file: Option<PathBuf>,
     pub timeout: Duration,
@@ -82,13 +82,13 @@ fn parse_url(url: &str) -> Result<Target, String> {
 }
 
 /// Checks the URL at configuration time.
-pub(crate) fn check_url(url: &str) -> Result<(), String> {
+pub fn check_url(url: &str) -> Result<(), String> {
     parse_url(url).map(|_| ())
 }
 
 async fn get(src: &JwksUrl) -> Check<String> {
     let target = parse_url(&src.url).map_err(Denied::new)?;
-    let tls = jig_runner::client::tls_connector(src.ca_file.as_deref()).map_err(Denied::new)?;
+    let tls = crate::tls_connector(src.ca_file.as_deref()).map_err(Denied::new)?;
     let name = ServerName::try_from(target.host.clone())
         .map_err(|_| Denied::new("nombre de servidor inválido"))?;
     let tcp = TcpStream::connect((target.host.as_str(), target.port))
@@ -145,7 +145,7 @@ async fn get(src: &JwksUrl) -> Check<String> {
 
 /// Downloads the key set, blocking the calling thread for at most `src.timeout`. The exchange runs on
 /// a thread and a small runtime of its own, so it is safe to call from inside the server's runtime.
-pub(crate) fn fetch(src: &JwksUrl) -> Check<String> {
+pub fn fetch(src: &JwksUrl) -> Check<String> {
     let run = || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

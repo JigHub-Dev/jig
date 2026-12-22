@@ -15,10 +15,10 @@ pub(crate) struct Area {
 
 impl Area {
     /// `server` is its public URL. A rename keeps the project's id and so the folder; a project created
-    /// again, or one that changes organization, starts an empty one.
-    pub(crate) fn of(runner: &Path, server: &str, project_id: &str, org_generation: u64) -> Area {
+    /// again, or one that changes group, starts an empty one.
+    pub(crate) fn of(runner: &Path, server: &str, project_id: &str, group_generation: u64) -> Area {
         let server = server.trim_end_matches('/');
-        let id = Hash::of(format!("{server}\n{project_id}\n{org_generation}").as_bytes());
+        let id = Hash::of(format!("{server}\n{project_id}\n{group_generation}").as_bytes());
         Area {
             root: runner.join("projects").join(&id.to_hex()[..16]),
         }
@@ -273,7 +273,7 @@ mod tests {
             Area::of(runner, "https://two.test", "a", 0),
             // Another project, or the same name created again.
             Area::of(runner, "https://one.test", "b", 0),
-            // Changed organization.
+            // Changed group.
             Area::of(runner, "https://one.test", "a", 1),
         ];
         for (i, a) in areas.iter().enumerate() {

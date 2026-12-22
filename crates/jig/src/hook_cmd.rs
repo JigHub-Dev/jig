@@ -516,8 +516,11 @@ pub fn run(event: &str) -> u8 {
 fn handle(event: &str, deadline: Instant) -> Option<String> {
     let input: Value =
         serde_json::from_str(&read_input(Duration::from_millis(800))).unwrap_or(Value::Null);
+    // Cursor names its events in lower camel case and may give the workspace instead of `cwd`.
+    let from_cursor = input["hook_event_name"] == "sessionStart";
     let cwd: PathBuf = input["cwd"]
         .as_str()
+        .or_else(|| input["workspace_roots"][0].as_str())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -692,7 +695,11 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                     ),
                 },
             };
-            Some(hooks::context_output(&text))
+            Some(if from_cursor {
+                jig_agentkit::cursor::context_output(&text)
+            } else {
+                hooks::context_output(&text)
+            })
         }
         "stop" => {
             let folder = trusted_folder(&cwd)?;

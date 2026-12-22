@@ -71,7 +71,10 @@ impl Default for AutoGc {
 
 /// `[gc]` of `<home>/jigd.toml` (or `explicit`); the defaults when there is no file or table.
 pub fn load_auto_gc(home: &Path, explicit: Option<&Path>) -> Result<AutoGc> {
-    let path = explicit.map_or_else(|| home.join(crate::net::NET_CONFIG_FILE), Path::to_path_buf);
+    let path = explicit.map_or_else(
+        || home.join(crate::util::NET_CONFIG_FILE),
+        Path::to_path_buf,
+    );
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
@@ -211,7 +214,7 @@ impl Server {
                 let mut rounds = Rounds::new();
                 loop {
                     std::thread::sleep(Duration::from_secs(cfg.check_every_s.max(1)));
-                    let Some(server) = weak.upgrade() else {
+                    let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
                         return;
                     };
                     server.auto_gc_tick(&cfg, &mut rounds);

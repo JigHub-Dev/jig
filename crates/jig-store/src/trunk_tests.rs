@@ -32,6 +32,25 @@ fn origin_of(store: &Store, from: u64) -> jig_types::TxRecord {
 }
 
 #[test]
+fn only_project_json_is_saved_before_the_first_trunk() {
+    let (home, store) = setup();
+    append_n(&store, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    assert!(store.save_info_before_trunks(&first).unwrap());
+    assert_eq!(
+        std::fs::read(first.join("project.json")).unwrap(),
+        std::fs::read(home.path().join("projects/demo/project.json")).unwrap()
+    );
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 1);
+
+    store.mark_trunks_allowed().unwrap();
+    let second = dir.path().join("second");
+    assert!(!store.save_info_before_trunks(&second).unwrap());
+    assert!(!second.exists());
+}
+
+#[test]
 fn a_trunk_starts_from_a_change_shares_the_blobs_and_has_a_log_of_its_own() {
     let (home, store) = setup();
     append_n(&store, 4);

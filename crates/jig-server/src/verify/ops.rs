@@ -201,7 +201,7 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
     match op {
         "start" | "status" | "sync" | "land" | "folders" => {
             // On a replica only its server knows: what a `land` brought from there is kept.
-            if project.replica().is_none() {
+            if !project.ext.hooks.upstream.written_elsewhere(&project) {
                 result["will_verify"] = json!(project.will_verify());
             }
             if let Some(trunk) = project.trunk_view(agent) {
@@ -602,7 +602,7 @@ impl FolderCtx<'_> {
                 .iter()
                 .filter(|(_, reverted)| reverted == of)
                 .find_map(|(revert, _)| self.p.verifier_report(*revert, *of).ok().flatten())
-                .and_then(|r| r.get("failure").map(crate::repair::failure_from_json))
+                .and_then(|r| r.get("failure").map(super::failure_from_json))
             {
                 super::runner::merge_failure(&mut failure, f);
             }
@@ -631,7 +631,7 @@ impl FolderCtx<'_> {
             };
             let zones = cfg.zone_list().unwrap_or_default();
             let env = crate::affected::zone_exports(&zones, &changed, false);
-            match super::runner::pick_affected(self, cfg, &select, affected, &env) {
+            match crate::local_exec::pick_affected(self, cfg, &select, affected, &env) {
                 Ok(crate::affected::Picked::Run(sel)) => {
                     if let Some(plan) = v.templates().plan(&env, &sel) {
                         steps.push(("affected", plan.command, plan.env));

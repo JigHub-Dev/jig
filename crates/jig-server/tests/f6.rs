@@ -208,6 +208,90 @@ fn the_kit_is_configurable_and_can_be_switched_off() {
     assert!(e["message"].as_str().unwrap().contains("language"));
 }
 
+// ---- Cursor ----
+
+const CURSOR_RULE: &str = ".cursor/rules/jig.mdc";
+
+fn kit(d: &Daemon, folder: &str, extra: Value) -> Value {
+    let mut args = json!({"folder": folder, "agent": "ana"});
+    if let (Some(a), Some(e)) = (args.as_object_mut(), extra.as_object()) {
+        a.extend(e.clone());
+    }
+    d.ok("kit", args)
+}
+
+#[test]
+fn the_cursor_rule_is_written_when_the_folder_has_a_cursor_directory() {
+    let (d, _p) = setup(&[]);
+    let (folder, path) = d.start("p", "t", "ana");
+    assert!(!path.join(".cursor").exists(), "nobody asked");
+    std::fs::create_dir(path.join(".cursor")).unwrap();
+    kit(&d, &folder, json!({}));
+    let rule = read(&path, CURSOR_RULE);
+    assert!(rule.contains("alwaysApply: true") && rule.contains("jig land"));
+    assert!(read(&path, ".cursor/hooks.json").contains("hook session-start"));
+    assert_eq!(draft_total(&d, &folder, "ana"), 0);
+}
+
+#[test]
+fn an_edited_cursor_rule_and_a_hooks_file_of_the_person_are_not_overwritten() {
+    let (d, _p) = setup(&[]);
+    let (folder, path) = d.start("p", "t", "ana");
+    kit(&d, &folder, json!({"cursor": true}));
+    let mine = format!("{}mi regla\n", read(&path, CURSOR_RULE));
+    write(&path, CURSOR_RULE, &mine);
+    let r = kit(&d, &folder, json!({}));
+    assert!(
+        r["refused"][0].as_str().unwrap().contains(CURSOR_RULE),
+        "{r}"
+    );
+    assert_eq!(read(&path, CURSOR_RULE), mine);
+    let (d, _p) = setup(&[]);
+    let (folder, path) = d.start("p", "otra", "ana");
+    write(&path, ".cursor/hooks.json", "{\"version\":1,\"hooks\":{}}");
+    let r = kit(&d, &folder, json!({}));
+    assert!(
+        r["refused"][0].as_str().unwrap().contains("hooks.json"),
+        "{r}"
+    );
+    assert_eq!(
+        read(&path, ".cursor/hooks.json"),
+        "{\"version\":1,\"hooks\":{}}"
+    );
+}
+
+#[test]
+fn the_cursor_rule_follows_the_project_language() {
+    let (d, _p) = setup(&[("jig.toml", "[agent_kit]\nlanguage = \"en\"\n")]);
+    let (folder, path) = d.start("p", "t", "ana");
+    kit(&d, &folder, json!({"cursor": true}));
+    let rule = read(&path, CURSOR_RULE);
+    assert!(rule.contains("Version control with jig") && !rule.contains("Control de versiones"));
+}
+
+#[test]
+fn uninstall_removes_only_what_carries_the_mark_and_was_not_changed() {
+    let (d, _p) = setup(&[]);
+    let (folder, path) = d.start("p", "t", "ana");
+    kit(&d, &folder, json!({"cursor": true}));
+    write(&path, ".cursor/rules/mine.mdc", "mía\n");
+    let agents = format!("{}\nmis notas\n", read(&path, "AGENTS.md"));
+    write(&path, "AGENTS.md", &agents);
+    let r = kit(&d, &folder, json!({"uninstall": true}));
+    for gone in [
+        CURSOR_RULE,
+        ".cursor/hooks.json",
+        ".claude/rules/jig-agent-kit.md",
+        ".claude/skills/jig-agent-kit/SKILL.md",
+        ".claude/settings.local.json",
+    ] {
+        assert!(!path.join(gone).exists(), "{gone}: {r}");
+    }
+    assert_eq!(read(&path, ".cursor/rules/mine.mdc"), "mía\n");
+    assert_eq!(read(&path, "AGENTS.md"), agents);
+    assert_eq!(r["kept"], json!(["AGENTS.md"]));
+}
+
 // ---- cards ----
 
 #[test]

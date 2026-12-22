@@ -1,5 +1,6 @@
 //! The daemon: project registry, request dispatch, idempotency, activity log and the Unix socket.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,12 @@ use crate::activity::ActivityLog;
 use crate::caller::Caller;
 use crate::card::FolderCard;
 use crate::config::ProjectConfig;
+use crate::hooks::Hooks;
 use crate::ledger::{self, LEDGER_TTL, LedgerEntry};
 use crate::owner_caps::OwnerSlot;
 use crate::policy::ServerPolicy;
 use crate::project::{Project, write_template};
+use crate::usage::Intake;
 use crate::util::{Args, Result, busy, lock, now_ms};
 
 mod approvals;
@@ -50,12 +53,13 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Operations whose result the server remembers by request id (the generic path of `execute`).
-const REMEMBERED_OPS: [&str; 7] = [
+const REMEMBERED_OPS: [&str; 8] = [
     "start",
     "photo",
     "sync",
     "test_result",
     "undo",
+    "discard",
     "release",
     "project_delete",
 ];
@@ -67,22 +71,25 @@ const REMEMBERED_OPS: [&str; 7] = [
 /// `{clean, tip, conflicts, zones}`.
 /// `blob_put`: `blob_missing`, `blob_put` and `files[].blob` exist.
 /// `revert`: the operation that undoes `@tx` without a folder.
-/// `project_org`: the operation, and `org`/`issuer` on `project_create`, `import`, `git_import` and
+/// `project_group`: the operation, and `org`/`issuer` on `project_create`, `import`, `git_import` and
 /// `project_copy`.
 /// `expect_project_id`: every operation takes it, and refuses with `ProjectMismatch` when the
 /// project behind the name is not that one.
+/// `delete_expect_head`: `project_delete` takes `expect_head` and `force_pending`.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 7] = [
+pub const CAPABILITIES: [&str; 8] = [
     "land_files_base",
     "blob_put",
     "revert",
-    "project_org",
+    "project_group",
     "tree_pages",
     "diff_stat_limit",
     "expect_project_id",
+    "delete_expect_head",
 ];
 
-const SELF_RECORDING_OPS: [&str; 7] = [
+const SELF_RECORDING_OPS: [&str; 8] = [
+    "git_bundle_apply",
     "import",
     "project_create",
     "git_import",
@@ -91,6 +98,82 @@ const SELF_RECORDING_OPS: [&str; 7] = [
     "graft",
     "revert",
 ];
+
+/// How a server is opened.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// The jig home.
+    pub home: PathBuf,
+    /// Default parent of the folders of the agents.
+    pub work: PathBuf,
+    pub policy: ServerPolicy,
+    pub auto_gc: crate::autogc::AutoGc,
+    pub delete_backups: crate::lifecycle::DeleteBackups,
+    /// How long a connection may stay silent.
+    pub read_timeout: Duration,
+    /// Connections served at once on the socket.
+    pub max_connections: usize,
+    pub replan_limit: Option<usize>,
+    pub activity_max_bytes: Option<u64>,
+}
+
+impl EngineConfig {
+    /// The defaults of `jigd` without a `jigd.toml`.
+    pub fn new(home: PathBuf, work: PathBuf) -> EngineConfig {
+        EngineConfig {
+            home,
+            work,
+            policy: ServerPolicy::default(),
+            auto_gc: Default::default(),
+            delete_backups: Default::default(),
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            replan_limit: None,
+            activity_max_bytes: None,
+        }
+    }
+}
+
+/// What only a person's program does: it needs a folder of its own disk, or runs something in one.
+const PERSON_OPERATIONS: &[&str] = &[
+    "adopt",
+    "authorship",
+    "child",
+    "dash",
+    "export",
+    "git_export",
+    "import",
+    "kit",
+    "photo",
+    "photos",
+    "reapply",
+    "reclaim",
+    "release",
+    "remote_clone",
+    "repair",
+    "resolve",
+    "resolver_status",
+    "split",
+    "start",
+    "status",
+    "sync",
+    "test_result",
+    "trust",
+    "undo",
+];
+
+/// Refuses, in a server with no working folders, what has to be asked of a person's `jigd`.
+fn refuse_person_operation(op: &str, args: &Args<'_>) -> Result<()> {
+    let of_a_folder = op == "land" && args.0.get("folder").is_some();
+    if !of_a_folder && !PERSON_OPERATIONS.contains(&op) {
+        return Ok(());
+    }
+    Err(JigError::new(
+        ErrorCode::Forbidden,
+        format!("`{op}` no se hace en este servidor: use the jig CLI with a local jigd"),
+    )
+    .with_details(json!({"reason": "no_folders", "op": op})))
+}
 
 /// Every operation `jigd` answers, in the order `docs/PROTOCOLO.md` documents them. A test keeps this
 /// list, the dispatch code and the document in step.
@@ -109,6 +192,8 @@ pub const OPERATIONS: &[&str] = &[
     "export",
     "blob_missing",
     "blob_put",
+    "git_bundle_put",
+    "git_bundle_apply",
     "remote_clone",
     "trunk_tree",
     "trunk_records",
@@ -121,6 +206,7 @@ pub const OPERATIONS: &[&str] = &[
     "resolve",
     "land",
     "undo",
+    "discard",
     "release",
     "test_result",
     "kit",
@@ -196,7 +282,7 @@ pub const OPERATIONS: &[&str] = &[
     "runner_list",
     "runner_revoke",
     "runner_allow",
-    "project_org",
+    "project_group",
 ];
 
 /// Separates the id a client sent from the scope the server adds to it.
@@ -265,8 +351,12 @@ pub struct Server {
     pub(crate) delete_backups: crate::lifecycle::DeleteBackups,
     /// `[server] host_only` (P16 §3).
     host_only: bool,
-    /// `[server] projects_widen_filter = false`.
-    strict_filter: bool,
+    /// Where `host_only` comes from, when `jigd` read it from its configuration.
+    pub(crate) host_only_why: Option<&'static str>,
+    /// What the engine of every project is told.
+    engine: crate::policy::EnginePolicy,
+    /// What differs between programs, for every project.
+    hooks: Hooks,
     /// `[projects.<name>.sandbox] unconfined`.
     unconfined: std::collections::BTreeSet<String>,
     /// `[server] trust_own_org_runners`.
@@ -277,6 +367,10 @@ pub struct Server {
     dash: Mutex<Option<(u16, String)>>,
     /// This server as an `Arc`, set once it serves (the board needs one).
     me: OnceLock<Weak<Server>>,
+    /// [`Server::start`] has run.
+    started: AtomicBool,
+    /// [`Server::shutdown`] was called.
+    stopping: AtomicBool,
     /// The places of `project_copy`; the network listener sets its caps.
     pub(crate) copies: crate::copy_slots::CopySlots,
     /// The places taken by projects being made (`[net.limits]` on what one identity owns).
@@ -292,13 +386,60 @@ impl Server {
     ///
     /// `Busy` if another `jigd` already serves this home. A project that fails to open
     /// (for example `Corrupt`) is reported by every request that names it; the others keep working.
+    #[cfg(feature = "person")]
     pub fn open(home: &Path, work_default: &Path) -> Result<Server> {
         Server::open_with(home, work_default, ServerPolicy::default())
     }
 
     /// Like [`Server::open`] under `policy`, which holds from the first project opened and cannot be
     /// changed afterwards.
+    #[cfg(feature = "person")]
     pub fn open_with(home: &Path, work_default: &Path, policy: ServerPolicy) -> Result<Server> {
+        let hooks = policy.hooks();
+        Server::open_under(home, work_default, policy, hooks)
+    }
+
+    /// Opens a server that only hosts: no working folder and no command of any project, whatever
+    /// `cfg.policy` says. Takes the home lock and runs recovery, like [`Server::start`] expects.
+    pub fn open_hosting(cfg: EngineConfig) -> Result<Arc<Server>> {
+        let policy = ServerPolicy {
+            host_only: true,
+            ..cfg.policy.clone()
+        };
+        let server = Server::open_under(&cfg.home, &cfg.work, policy, Hooks::hosting_only())?;
+        Ok(server.configured(cfg))
+    }
+
+    /// Opens a person's server, with its working folders; `cfg.policy.host_only` says whether
+    /// commands of projects run in them.
+    #[cfg(feature = "person")]
+    pub fn open_person(cfg: EngineConfig) -> Result<Arc<Server>> {
+        let server = Server::open_with(&cfg.home, &cfg.work, cfg.policy.clone())?;
+        Ok(server.configured(cfg))
+    }
+
+    fn configured(self, cfg: EngineConfig) -> Arc<Server> {
+        let server = self
+            .with_limits(cfg.read_timeout, cfg.max_connections)
+            .with_auto_gc(cfg.auto_gc)
+            .with_delete_backups(cfg.delete_backups);
+        let server = match cfg.activity_max_bytes {
+            Some(bytes) => server.with_activity_max_bytes(bytes),
+            None => server,
+        };
+        Arc::new(match cfg.replan_limit {
+            Some(limit) => server.with_replan_limit(limit),
+            None => server,
+        })
+    }
+
+    /// The opening both programs share.
+    fn open_under(
+        home: &Path,
+        work_default: &Path,
+        policy: ServerPolicy,
+        hooks: Hooks,
+    ) -> Result<Server> {
         if !home.exists() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -315,6 +456,7 @@ impl Server {
             return Err(busy(format!("ya hay un jigd usando {}", home.display())));
         }
         let activity = Arc::new(ActivityLog::open(home)?);
+        let engine = policy.engine();
         let server = Server {
             home: home.to_path_buf(),
             work_default: work_default.to_path_buf(),
@@ -342,20 +484,17 @@ impl Server {
             net_config: None,
             auto_gc: Default::default(),
             host_only: policy.host_only,
+            host_only_why: None,
             delete_backups: Default::default(),
-            strict_filter: !policy.projects_widen_filter,
+            engine,
+            hooks,
             trust_own_org_runners: policy.trust_own_org_runners,
             unconfined: policy.unconfined,
-            intake: {
-                let mut intake = policy.intake;
-                // A server that only hosts reads no folder of its own disk for a client.
-                if policy.host_only {
-                    intake.import_roots.clear();
-                }
-                intake
-            },
+            intake: policy.intake,
             dash: Mutex::new(None),
             me: OnceLock::new(),
+            started: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             copies: Default::default(),
             dpop_clock: OnceLock::new(),
             started_ms: now_ms(),
@@ -368,13 +507,14 @@ impl Server {
             json!({"event": "start", "staging_removed": staged, "ledger_pruned": pruned}),
         );
         server.migrate_server_exec()?;
+        server.migrate_groups()?;
         for name in list_projects(home)? {
             match Project::open(home, work_default, &name) {
                 Ok(mut project) => {
                     server.apply_policy(&mut project);
                     // Leftover commands first: their pid files live in the folders the recovery may remove.
-                    let killed = project.reap_leftover_commands()?;
-                    let (abandoned, released) = project.recover_reservations()?;
+                    let folders = Arc::clone(&project.ext.hooks.folders);
+                    let (killed, abandoned, released) = folders.recover(&project)?;
                     server.log_event(json!({
                         "event": "recovery",
                         "project": name,
@@ -438,7 +578,7 @@ impl Server {
 
     /// Takes out of an error that leaves by the network where things are on this disk and what
     /// its environment holds. A convenience only, as [`jig_runner::redact`] says.
-    pub(crate) fn scrub(&self, value: &mut Value) {
+    pub fn scrub(&self, value: &mut Value) {
         match value {
             Value::String(text) => {
                 let paths = [
@@ -455,6 +595,19 @@ impl Server {
 
     /// Once per home (D79): the projects that existed before `server_exec` get it written as `true`.
     /// From then on a project without it does not allow it.
+    fn migrate_groups(&self) -> Result<()> {
+        let done = crate::group_migration::migrate(&self.home)?;
+        if done != Default::default() {
+            self.log_event(json!({
+                "event": "group_migrated",
+                "projects": done.projects,
+                "exceptions": done.exceptions,
+                "unreadable": done.unreadable,
+            }));
+        }
+        Ok(())
+    }
+
     fn migrate_server_exec(&self) -> Result<()> {
         if let Some(done) = jig_store::migrate_server_exec(&self.home)? {
             self.log_event(json!({
@@ -498,6 +651,16 @@ impl Server {
         self
     }
 
+    /// Says where the policy's `host_only` came from, for `health`, and records that a server
+    /// reachable from outside was told to run commands.
+    pub fn with_host_only_origin(mut self, origin: &crate::HostOnly) -> Server {
+        self.host_only_why = Some(origin.why());
+        if let Some(listeners) = origin.exposed_and_off() {
+            self.log_event(json!({"event": "host_only_off_exposed", "because": listeners}));
+        }
+        self
+    }
+
     /// Sets what is kept of the backups `project_delete` makes.
     pub fn with_delete_backups(mut self, limits: crate::lifecycle::DeleteBackups) -> Server {
         self.delete_backups = limits;
@@ -510,15 +673,25 @@ impl Server {
         self
     }
 
+    /// The caps on `project_copy`: how many run at once, how many per identity, and how long one
+    /// waits for a place. A transport names the identity in `caller.copy`.
+    pub fn set_copy_caps(&self, total: usize, per_identity: usize, wait: Duration) {
+        self.copies.configure(crate::copy_slots::CopyCaps {
+            total,
+            per_identity,
+            wait,
+        });
+    }
+
     /// Whether this server only hosts (`[server] host_only`).
-    pub(crate) fn hosts_only(&self) -> bool {
+    pub fn hosts_only(&self) -> bool {
         self.host_only
     }
 
     /// Puts the server's policy on a project nobody else can see yet.
     fn apply_policy(&self, project: &mut Project) {
-        project.ext.host_only = self.host_only;
-        project.ext.strict_filter = self.strict_filter;
+        project.ext.hooks = self.hooks.clone();
+        project.ext.policy = self.engine;
         project.ext.unconfined = self.unconfined.contains(project.base_name());
         project.tree_caps = self.intake.tree_caps();
         project
@@ -527,7 +700,7 @@ impl Server {
     }
 
     pub(crate) fn widens_filter(&self) -> bool {
-        !self.host_only && !self.strict_filter
+        self.engine.widens_filter
     }
 
     /// Sets how many times a `land` is planned before it answers `Busy` (default 50). Projects
@@ -592,9 +765,12 @@ impl Server {
         Ok(listener)
     }
 
-    /// Accepts connections forever, one thread per connection; above the cap a connection is
-    /// answered `Busy` and closed without reading from it.
-    pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+    /// Starts what runs on its own: verifiers, the marker tick, the automatic collector and the
+    /// search indexes. [`Server::serve`] does it too; only the first call acts.
+    pub fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = self.me.set(Arc::downgrade(self));
         crate::verify::start_all(self);
         self.start_markers_tick();
@@ -608,11 +784,25 @@ impl Server {
             .spawn(|| {
                 let _ = health::build_id();
             });
+    }
+
+    /// Ends [`Server::serve`] and the periodic work. Requests being answered finish; verifier
+    /// threads end with the process.
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // Wakes the `accept` that is waiting.
+        let _ = UnixStream::connect(self.socket_path());
+    }
+
+    /// Accepts connections until [`Server::shutdown`], one thread per connection; above the cap a connection is
+    /// answered `Busy` and closed without reading from it.
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        self.start();
         let cap = self.connection_cap();
         // One descriptor kept apart: when the process runs out of them, it is given back for a moment to
         // accept the waiting connection and answer it `Busy`, instead of spinning on a failing `accept`.
         let mut spare = File::open("/dev/null").ok();
-        loop {
+        while !self.stopping.load(Ordering::SeqCst) {
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) => {
@@ -630,6 +820,9 @@ impl Server {
                     continue;
                 }
             };
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
             if self.connections.fetch_add(1, Ordering::SeqCst) >= cap {
                 self.connections.fetch_sub(1, Ordering::SeqCst);
                 self.record_door(
@@ -717,7 +910,7 @@ impl Server {
             .spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_secs(60));
-                    let Some(server) = weak.upgrade() else {
+                    let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
                         return;
                     };
                     server.cuts.flush();
@@ -726,6 +919,10 @@ impl Server {
                     }
                 }
             });
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     fn handle_connection(&self, stream: UnixStream) {
@@ -929,6 +1126,9 @@ impl Server {
         crate::caller::refuse_reserved_names(op, args)?;
         crate::caller::refuse_long_fields(op, args)?;
         self.check_caller(op, args)?;
+        if !self.hooks.folders.agents_work_here() {
+            refuse_person_operation(op, args)?;
+        }
         // Before anything looks the project up, so that nothing is done for another one.
         self.with_expected_project(op, args.0, || self.dispatch_checked(request_id, op, args))
     }
@@ -1015,7 +1215,7 @@ impl Server {
         // What a client keeps to send back as `expect_project_id`.
         if matches!(
             op,
-            "project_create" | "import" | "git_import" | "project_copy"
+            "project_create" | "import" | "git_import" | "git_bundle_apply" | "project_copy"
         ) && let Some(map) = result.as_object_mut()
             && let Some(id) = map
                 .get("project")
@@ -1044,6 +1244,8 @@ impl Server {
         match op {
             "ping" => Ok(json!({
                 "capabilities": CAPABILITIES,
+                "version": env!("CARGO_PKG_VERSION"),
+                "built_from": option_env!("JIG_BUILD_TX"),
                 "pid": std::process::id(),
                 "home": self.home,
                 "projects": self.project_names(),
@@ -1061,15 +1263,15 @@ impl Server {
             "cuts_report" => crate::cuts::report_op(&self.cuts, args),
             "cuts_resolve" => self.cuts_resolve(args),
             "health" => self.health(args),
-            "runner_claim" => self.runner_claim(args),
-            "runner_heartbeat" => self.runner_heartbeat(args),
-            "job_tree" => self.job_tree(args),
-            "blob_get" => self.blob_get(args),
-            "runner_result" => self.runner_result(args),
+            "runner_claim" => self.runner_op("runner_claim", args),
+            "runner_heartbeat" => self.runner_op("runner_heartbeat", args),
+            "job_tree" => self.runner_op("job_tree", args),
+            "blob_get" => self.runner_op("blob_get", args),
+            "runner_result" => self.runner_op("runner_result", args),
             "runner_list" => self.runner_list(args),
             "runner_revoke" => self.runner_revoke(args),
             "runner_allow" => self.runner_allow(args),
-            "project_org" => self.project_org(args),
+            "project_group" => self.project_group(args),
             "trunks" => self.trunks_op(args),
             "trunk_create" => self.trunk_create_op(args),
             "trunk_close" => self.trunk_close_op(args),
@@ -1086,6 +1288,8 @@ impl Server {
             "git_import" => self.git_import(request_id, args),
             "blob_missing" => self.blob_missing(args),
             "blob_put" => self.blob_put(args),
+            "git_bundle_put" => self.git_bundle_put(args),
+            "git_bundle_apply" => self.git_bundle_apply(request_id, args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),
@@ -1094,12 +1298,25 @@ impl Server {
                 .project(args.str("project")?)?
                 .git_mirror(args.flag("sync")),
             "git_index" => self.project(args.str("project")?)?.git_index_op(args),
+            "git_push" if args.flag("pull") => {
+                // `jig git pull`: the client fetched into a repository on this machine.
+                if args.flag("over_network") {
+                    return Err(JigError::invalid(
+                        "jig git pull se ejecuta en la máquina del servidor, no por la red",
+                    ));
+                }
+                self.project(args.str("project")?)?.git_pull(
+                    args.str("gitdir")?,
+                    args.str("sha")?,
+                    args.flag("dry_run"),
+                )
+            }
             "git_push" => {
                 let project = self.project(args.str("project")?)?;
                 let (gitdir, sha, base) =
                     (args.str("gitdir")?, args.str("sha")?, args.str("base")?);
                 if args.flag("over_network") {
-                    project.git_push_from_network(&self.intake, gitdir, sha, base)
+                    project.git_push_from_network(&self.intake_for(args), gitdir, sha, base)
                 } else {
                     project.git_push(gitdir, sha, base)
                 }
@@ -1241,9 +1458,12 @@ impl Server {
                 crate::caller::of(args).and_then(|c| c.person).as_ref(),
                 args.opt_str("resolve")?,
             ),
-            "kit" => self
-                .folder_project(args.str("folder")?)?
-                .kit_install(args.str("folder")?, args.opt_str("agent")?),
+            "kit" => self.folder_project(args.str("folder")?)?.kit_op(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.flag("cursor"),
+                args.flag("uninstall"),
+            ),
             "trust" => self.project(args.str("project")?)?.trust_op(
                 args.opt_str("approve")?,
                 args.flag("always"),
@@ -1255,9 +1475,19 @@ impl Server {
                 args.opt_u64("n")?,
                 args.flag("reindex"),
             ),
-            "why" => self
-                .project(args.str("project")?)?
-                .why(args.str("path")?, args.opt_u64("line")?),
+            "why" if args.0.get("folder").is_some_and(|f| !f.is_null()) => {
+                self.folder_project(args.str("folder")?)?.why_draft(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    args.str("path")?,
+                    args.opt_u64("line")?,
+                )
+            }
+            "why" => self.project(args.str("project")?)?.why(
+                args.str("path")?,
+                args.opt_u64("line")?,
+                tx_arg(args)?,
+            ),
             "test_result" => {
                 let exit_code = args
                     .0
@@ -1279,12 +1509,27 @@ impl Server {
                 args.opt_str("agent")?,
                 args.u64("photo")?,
             ),
+            "discard" => {
+                let paths: Vec<String> = match args.0.get("paths").filter(|p| !p.is_null()) {
+                    Some(p) => serde_json::from_value(p.clone())
+                        .map_err(|_| JigError::invalid("'paths' es una lista de rutas"))?,
+                    None => Vec::new(),
+                };
+                self.folder_project(args.str("folder")?)?.discard(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    &paths,
+                    args.flag("all"),
+                )
+            }
             "release" => self
                 .folder_project(args.str("folder")?)?
                 .release(args.str("folder")?, args.opt_str("agent")?),
-            "status" => self
-                .folder_project(args.str("folder")?)?
-                .status(args.str("folder")?, args.opt_str("agent")?),
+            "status" => self.folder_project(args.str("folder")?)?.status(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.flag("no_photo"),
+            ),
             "photos" => self
                 .folder_project(args.str("folder")?)?
                 .photos(args.str("folder")?),
@@ -1345,12 +1590,15 @@ impl Server {
                 // The network drops it for readers without a token.
                 let tx = tx_arg(args)?.unwrap_or_else(|| project.store.tip().0);
                 shown["verification"] = project.verification_of(tx);
-                if !args.flag("hide_org") {
-                    let org = self.project_organization(args.str("project")?)?;
-                    if let (Some(issuer), Some(org)) = crate::runner_access::shown(org.as_deref()) {
-                        shown["organization"] = json!(org);
-                        shown["organization_issuer"] = json!(issuer);
-                    }
+                if args.flag("diff") {
+                    let mut opts = crate::diffs::DiffOpts::from_args(args)?;
+                    opts.hunks = true;
+                    shown["diff"] = project.diff_tx(Some(tx), args.opt_str("path")?, opts)?;
+                }
+                if !args.flag("hide_group")
+                    && let Some(group) = self.group_of_project(args.str("project")?)?
+                {
+                    shown["group"] = json!(group);
                 }
                 Ok(shown)
             }
@@ -1375,8 +1623,16 @@ impl Server {
                 }
             }
             "cat" => {
-                let project = self.project(args.str("project")?)?;
-                let mut out = project.cat(tx_arg(args)?, args.str("path")?)?;
+                // With a folder instead of a project: the file as the folder's base holds it.
+                let folder = args.0.get("folder").and_then(Value::as_str);
+                let project = match folder {
+                    Some(f) => self.folder_project(f)?,
+                    None => self.project(args.str("project")?)?,
+                };
+                let mut out = match folder {
+                    Some(f) => project.cat_base(f, args.opt_str("agent")?, args.str("path")?)?,
+                    None => project.cat(tx_arg(args)?, args.str("path")?)?,
+                };
                 if args.flag("inline") || args.0.get("offset").is_some_and(|v| !v.is_null()) {
                     project.cat_content(
                         &mut out,
@@ -1412,7 +1668,7 @@ impl Server {
         }
     }
 
-    pub(crate) fn project_names(&self) -> Vec<String> {
+    pub fn project_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .projects
             .read()
@@ -1425,7 +1681,7 @@ impl Server {
         names
     }
 
-    pub(crate) fn project(&self, name: &str) -> Result<Arc<Project>> {
+    pub fn project(&self, name: &str) -> Result<Arc<Project>> {
         if let Some(p) = self
             .projects
             .read()
@@ -1477,7 +1733,15 @@ impl Server {
         }
         let write = matches!(
             op,
-            "start" | "sync" | "land" | "release" | "resolve" | "undo" | "split" | "adopt"
+            "start"
+                | "sync"
+                | "land"
+                | "release"
+                | "resolve"
+                | "undo"
+                | "discard"
+                | "split"
+                | "adopt"
         );
         if !write
             && !matches!(
@@ -1534,7 +1798,7 @@ impl Server {
             && mine.agent_explicit
             && let Some(owner) = mine.agent.as_deref()
             && let Some(other) = ["agent", "as"].into_iter().filter_map(text).find(|a| {
-                !a.trim().is_empty() && *a != owner && !crate::subagent::is_ancestor(owner, a)
+                !a.trim().is_empty() && *a != owner && !crate::agent_settings::is_ancestor(owner, a)
             })
         {
             return Err(JigError::invalid(format!(
@@ -1551,6 +1815,18 @@ impl Server {
             JigError::invalid(format!("identificador de carpeta inválido: {folder}"))
         })?;
         self.project(name)
+    }
+
+    /// `[intake]` as this request may use it. On a server that only hosts, only the server's
+    /// administrator reaches a folder of its disk over the network (D89): for anybody else there
+    /// are no import roots.
+    fn intake_for(&self, args: &Args<'_>) -> Cow<'_, Intake> {
+        if self.host_only && args.flag("over_network") && !args.flag("server_admin") {
+            let mut intake = self.intake.clone();
+            intake.import_roots.clear();
+            return Cow::Owned(intake);
+        }
+        Cow::Borrowed(&self.intake)
     }
 
     /// `import(project, dir, template)`: creates the project with `@1` from a photo of `dir`.
@@ -1572,10 +1848,11 @@ impl Server {
         {
             return Ok(replayed);
         }
+        let intake = self.intake_for(args);
         let dir = if over_network {
-            crate::sources::outside_dir(&self.intake, dir)?
+            crate::sources::outside_dir(&intake, dir)?
         } else {
-            crate::sources::source_dir(&self.intake, dir, restricted)?
+            crate::sources::source_dir(&intake, dir, restricted)?
         };
         if !dir.is_dir() {
             return Err(JigError::invalid(format!(
@@ -1688,19 +1965,28 @@ impl Server {
         let repo = args.str("repo")?;
         // A refused source is a failed import too: `import_status` says why.
         self.imports.begin(name)?;
+        let intake = self.intake_for(args);
         let checked = if args.flag("over_network") && !repo.starts_with("https://") {
-            crate::sources::foreign_git_dir(&self.intake, repo).map(|_| ())
+            crate::sources::foreign_git_dir(&intake, repo).map(|_| ())
         } else {
             Ok(())
         };
+        // Whatever the scope, the network does not send the server into its own network.
+        let public_only = (args.flag("over_network") || args.flag("restricted"))
+            && !self.intake.import_allow_private;
         let outcome = checked
-            .and_then(|()| crate::sources::git_source(&self.intake, repo, args.flag("restricted")))
+            .and_then(|()| {
+                // Over the network the folder is bound to the roots again when it is resolved to
+                // be read: a link swapped after the check above does not lead out.
+                let restricted = args.flag("restricted") || args.flag("over_network");
+                crate::sources::git_source(&intake, repo, restricted, public_only)
+            })
             .and_then(|repo| self.git_import_run(request_id, args, &repo));
         self.imports.finish(name, &outcome);
         outcome
     }
 
-    fn git_import_run(
+    pub(crate) fn git_import_run(
         &self,
         request_id: &str,
         args: &Args<'_>,
@@ -1796,12 +2082,13 @@ impl Server {
             .blobs()
             .set_ceiling(Some(quota.map_or(max, |q| q.min(max))));
         let slot = self.reserve_owner_caps(args, args.str("project")?, quota)?;
-        // The one an administrator names, else its creator's.
-        let organization = self
-            .named_for_new(args, args.str("project")?)?
-            .or_else(|| crate::runner_access::creator_organization(&args.0["caller"]));
+        // The one an administrator names, else the one of its creator's token.
+        let group = match self.named_for_new(args, args.str("project")?)? {
+            Some(named) => Some(named),
+            None => args.opt_str("creator_group")?.map(str::to_string),
+        };
         let owner = crate::project::Owner::of(args);
-        crate::project::init_settings(staged.dir(), owner, organization, quota)?;
+        crate::project::init_settings(staged.dir(), owner, group, quota)?;
         // Made over the network: nothing of it runs here until an administrator allows it (D79).
         jig_store::write_server_exec(staged.dir(), !args.flag("over_network"), false)?;
         Ok(slot)
@@ -2101,6 +2388,19 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
             None
         },
         with_shared: args.flag("with_shared"),
+        review: review_arg(args)?,
+    })
+}
+
+/// `review: true` or `review_reason`: the author asks for the change to be held for a person.
+fn review_arg(args: &Args<'_>) -> Result<Option<String>> {
+    let why = args
+        .opt_str("review_reason")?
+        .map(str::trim)
+        .filter(|why| !why.is_empty());
+    Ok(match why {
+        Some(why) => Some(why.to_string()),
+        None => args.flag("review").then(String::new),
     })
 }
 

@@ -35,12 +35,12 @@ struct ProjectSettings {
     /// The identity that created or imported the project, as its transport verified it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
-    /// The verified organization of that identity: whose runners work for the project.
+    /// Whose runners work for the project: an opaque id. Without one the project is a group of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    organization: Option<String>,
-    /// How many times the organization changed: runners start empty after each.
+    group: Option<String>,
+    /// How many times the group changed: runners start empty after each.
     #[serde(default, skip_serializing_if = "is_zero")]
-    org_generation: u64,
+    group_generation: u64,
     /// The `iss` of the token that vouched for `owner` (never the configuration's label); absent in
     /// projects from before it was recorded and in those made on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,7 +50,7 @@ struct ProjectSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_client: Option<String>,
     /// The verified organization of the owner when it made the project, for `[net.limits]` only:
-    /// unlike `organization` it gives nobody's runners anything.
+    /// unlike `group` it gives nobody's runners anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_org: Option<String>,
 }
@@ -78,7 +78,7 @@ impl Owner {
             sub: args.0["caller"]["id"].as_str()?.to_string(),
             issuer: args.0["owner_issuer"].as_str().map(str::to_string),
             client: args.0["owner_client"].as_str().map(str::to_string),
-            org: crate::runner_access::creator_organization(&args.0["caller"]),
+            org: crate::organization::creator_organization(&args.0["caller"]),
         })
     }
 }
@@ -91,10 +91,10 @@ fn is_zero(n: &u64) -> bool {
 pub(crate) fn init_settings(
     store_dir: &Path,
     owner: Option<Owner>,
-    organization: Option<String>,
+    group: Option<String>,
     quota_bytes: Option<u64>,
 ) -> Result<()> {
-    if owner.is_none() && organization.is_none() && quota_bytes.is_none() {
+    if owner.is_none() && group.is_none() && quota_bytes.is_none() {
         return Ok(());
     }
     update_settings(store_dir, |settings| {
@@ -105,31 +105,31 @@ pub(crate) fn init_settings(
             (settings.owner_client, settings.owner_org) = (o.client, o.org);
         }
         // Only when there is one: what says whose the project is never erases the other.
-        if organization.is_some() {
-            settings.organization = organization;
+        if group.is_some() {
+            settings.group = group;
         }
         settings.quota_bytes = quota_bytes;
     })
 }
 
-/// Sets, or removes, the organization of the project stored in `store_dir`.
-pub(crate) fn set_organization(store_dir: &Path, organization: Option<String>) -> Result<()> {
+/// Sets, or removes, the group of the project stored in `store_dir`.
+pub(crate) fn set_group(store_dir: &Path, group: Option<String>) -> Result<()> {
     update_settings(store_dir, |settings| {
-        if settings.organization != organization {
-            settings.organization = organization;
-            settings.org_generation += 1;
+        if settings.group != group {
+            settings.group = group;
+            settings.group_generation += 1;
         }
     })
 }
 
-/// How many times the organization of the project stored in `store_dir` changed.
-pub(crate) fn org_generation(store_dir: &Path) -> Result<u64> {
-    Ok(read_settings(store_dir)?.org_generation)
+/// How many times the group of the project stored in `store_dir` changed.
+pub(crate) fn group_generation(store_dir: &Path) -> Result<u64> {
+    Ok(read_settings(store_dir)?.group_generation)
 }
 
-/// The organization recorded for the project stored in `store_dir`.
-pub(crate) fn organization_of(store_dir: &Path) -> Result<Option<String>> {
-    Ok(read_settings(store_dir)?.organization)
+/// The group recorded for the project stored in `store_dir`.
+pub(crate) fn group_of(store_dir: &Path) -> Result<Option<String>> {
+    Ok(read_settings(store_dir)?.group)
 }
 
 /// The owner recorded for the project stored in `store_dir`.
@@ -304,14 +304,9 @@ pub struct Photo {
 }
 
 impl Project {
-    /// `[server] host_only`: this server runs no project command.
-    pub(crate) fn host_only(&self) -> bool {
-        self.ext.host_only
-    }
-
-    /// Whether the project's `[land]` may widen the server's filter: never with `host_only`.
+    /// Whether the project's `[land]` may widen the server's filter.
     pub(crate) fn widens_filter(&self) -> bool {
-        !self.host_only() && !self.ext.strict_filter
+        self.ext.policy.widens_filter
     }
 
     /// The permission every project command asks for: `Unsupported` (`host_only` or
@@ -399,8 +394,21 @@ impl Project {
     }
 
     /// Whether the project is being, or has been, deleted.
-    pub(crate) fn is_retired(&self) -> bool {
+    pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// The last change of this trunk.
+    pub fn tip(&self) -> TxId {
+        self.store.tip()
+    }
+
+    /// The records of the changes in `range`.
+    pub fn records(
+        &self,
+        range: impl std::ops::RangeBounds<u64>,
+    ) -> Result<Vec<jig_types::TxRecord>> {
+        self.store.records(range)
     }
 
     /// Whether anyone may read this project without a token. Private unless an administrator said otherwise.
@@ -648,7 +656,7 @@ impl FolderCtx<'_> {
                         .card
                         .agent
                         .as_deref()
-                        .is_some_and(|owner| crate::subagent::is_ancestor(agent, owner)) =>
+                        .is_some_and(|owner| crate::agent_settings::is_ancestor(agent, owner)) =>
             {
                 let owner = self.card.agent.as_deref().unwrap_or("");
                 Err(JigError::invalid(format!(
@@ -924,7 +932,7 @@ impl FolderCtx<'_> {
     }
 
     /// The ignore rules the rule files of a tree declare.
-    fn tree_rules(&self, tree: &Manifest) -> Result<TreeRules> {
+    pub(crate) fn tree_rules(&self, tree: &Manifest) -> Result<TreeRules> {
         TreeRules::of_tree(tree, |entry| self.p.store.read(&entry.hash))
     }
 

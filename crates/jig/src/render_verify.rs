@@ -877,6 +877,35 @@ fn accepted_lines(r: &Value) -> String {
         .collect()
 }
 
+/// What each run of the last verification with a failure was for, and what it took.
+fn breakdown_lines(b: &Value) -> String {
+    let Some(runs) = b["runs"].as_array().filter(|r| !r.is_empty()) else {
+        return String::new();
+    };
+    let total: u64 = runs.iter().map(|r| n(r, "ms")).sum();
+    let mut out = format!(
+        "Corridas de la última verificación con fallo (@{}): {} en {:.1} s.\n",
+        n(b, "tip"),
+        runs.len(),
+        total as f64 / 1000.0
+    );
+    for (i, r) in runs.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {}: {} en {:.1} s ({}).\n",
+            i + 1,
+            s(r, "why"),
+            if r["ok"] == true { "pasó" } else { "falló" },
+            n(r, "ms") as f64 / 1000.0,
+            if r["scope"] == "narrow" {
+                "solo lo que falló"
+            } else {
+                s(r, "scope")
+            }
+        ));
+    }
+    out
+}
+
 /// Why the tip can have no green, when the verifier says so.
 fn blocked_line(r: &Value) -> String {
     r["blocked"]["why"]
@@ -1009,6 +1038,7 @@ pub fn verify(r: &Value) -> String {
             s(last, "scope")
         ));
     }
+    out.push_str(&breakdown_lines(&r["breakdown"]));
     let trunk = serde_json::json!({
         "incident": r["incident"],
         "green": r["green"]["tx"],
@@ -1657,6 +1687,24 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn each_run_of_a_failed_verification_says_what_it_was_for() {
+        let text = breakdown_lines(&json!({"tip": 9, "runs": [
+            {"why": "batería", "scope": "full", "ok": false, "ms": 30000},
+            {"why": "sin el culpable", "scope": "narrow", "ok": true, "ms": 1500},
+        ]}));
+        assert!(text.contains("(@9): 2 en 31.5 s"), "{text}");
+        assert!(
+            text.contains("1. batería: falló en 30.0 s (full)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2. sin el culpable: pasó en 1.5 s (solo lo que falló)"),
+            "{text}"
+        );
+        assert_eq!(breakdown_lines(&Value::Null), "");
+    }
 }
 
 /// `jig queue`: who waits, the batch in flight and the last ones (P4.3).
@@ -1900,13 +1948,16 @@ pub fn git_mirror(r: &Value) -> String {
     match r["head_commit"].as_str() {
         None => "El espejo Git de este proyecto todavía no existe. Siguiente paso: jig git mirror --sync lo crea.\n".to_string(),
         Some(head) => format!(
-            "Espejo Git de {}: {} en @{} ({} detrás de la punta @{}), rama main, en {}.\nSiguiente paso: jig git index dice la confirmación de cada @N; jig git mirror --sync lo pone al día.\n",
+            "Espejo Git de {}: {} en @{} ({} detrás de la punta @{}), rama main{}.\nSiguiente paso: jig git index dice la confirmación de cada @N; jig git mirror --sync lo pone al día.\n",
             s(r, "project"),
             head,
             n(r, "exported_up_to"),
             n(r, "lag"),
             n(r, "tip"),
-            s(r, "path"),
+            // Only the local socket says where it is.
+            r["path"]
+                .as_str()
+                .map_or_else(String::new, |p| format!(", en {p}")),
         ),
     }
 }

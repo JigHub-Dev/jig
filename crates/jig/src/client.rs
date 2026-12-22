@@ -41,6 +41,13 @@ pub struct Unavailable(pub String);
 /// A server's refusal of this machine's session, said with the server, the project and what to do.
 fn readable(mut reply: Value, url: &str, project: Option<&str>) -> Value {
     let scope = reply["error"]["details"]["reason"] == "scope";
+    // A scope of the project itself: not said whether it exists or the account does not reach it.
+    let unreached = project.filter(|p| {
+        scope
+            && reply["error"]["details"]["needed"]
+                .as_str()
+                .is_some_and(|n| n.starts_with(&format!("project:{p}:")))
+    });
     if let Some(details) = reply.pointer_mut("/error/details") {
         forget_local_reasons(details);
     }
@@ -53,6 +60,13 @@ fn readable(mut reply: Value, url: &str, project: Option<&str>) -> Value {
         "{url} no deja a esta máquina trabajar{what} ({}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {url} y repite; nada de lo tuyo se ha borrado",
         error["message"].as_str().unwrap_or("no autenticado")
     );
+    let message = match unreached {
+        Some(p) => format!(
+            "no existe el proyecto {p} en {} o tu cuenta no tiene acceso; si es nuevo, créalo antes en la web",
+            url.trim_start_matches("https://")
+        ),
+        None => message,
+    };
     reply["error"] =
         json!({"code": "Forbidden", "message": message, "details": {"reason": "access"}});
     reply
@@ -85,7 +99,7 @@ impl Client {
                 )));
             }
             let project = args["project"].as_str();
-            return match remote.request(id, op, &args) {
+            return match remote.request_renewing(id, op, &args) {
                 Ok(reply) => Ok(readable(reply, remote.url(), project)),
                 Err(e) if e.details["reason"] == "login_revoked" => Ok(readable(
                     json!({"ok": false, "error": {"code": "Unauthenticated", "message": e.message}}),
@@ -271,4 +285,31 @@ fn jigd_path() -> PathBuf {
         }
     }
     Path::new("jigd").to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_out_of_scope_is_not_said_to_exist_or_not() {
+        let refusal = |needed: &str| {
+            json!({"ok": false, "error": {"code": "Forbidden", "message": "m",
+                   "details": {"reason": "scope", "needed": needed}}})
+        };
+        let said = readable(refusal("project:p:land"), "https://a.dev", Some("p"));
+        assert_eq!(
+            said["error"]["message"],
+            "no existe el proyecto p en a.dev o tu cuenta no tiene acceso; si es nuevo, créalo antes en la web"
+        );
+        assert_eq!(said["error"]["code"], "Forbidden");
+        // A scope of the whole server is not about the project.
+        let other = readable(refusal("all:admin"), "https://a.dev", Some("p"));
+        assert!(
+            other["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("jig login")
+        );
+    }
 }

@@ -13,6 +13,7 @@ workspace = true
 jig-types.workspace = true
 jig-fs.workspace = true
 jig-heal.workspace = true
+jig-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true

@@ -7,8 +7,10 @@ pub enum Command {
     Import { dir: String, template: bool },
     /// `jig start "task"`.
     Start { task: String },
-    /// `jig status`.
+    /// `jig status [--no-photo]`.
     Status,
+    /// `jig projects`.
+    Projects,
     /// `jig test [--full] [-- command...]`.
     Test { command: Vec<String>, full: bool },
     /// `jig land "motive" [--allow-mass-delete] [--retry-resolver] [--notes-file F] [--follows @N]...`.
@@ -29,6 +31,10 @@ pub enum Command {
     Resolve { path: String, take: &'static str },
     /// `jig undo <photo>`.
     Undo { photo: u64 },
+    /// `jig discard <path>...` or `jig discard --all`: files of the folder back to its base.
+    Discard { paths: Vec<String>, all: bool },
+    /// `jig cat --base <path>`: a file as the folder's base holds it.
+    CatBase { path: String },
     /// `jig photos`.
     Photos,
     /// `jig release`.
@@ -92,6 +98,13 @@ pub enum Command {
     },
     /// `jig show [@N] [--full]`.
     Show { tx: Option<String>, full: bool },
+    /// `jig show @N --diff [path] --json`: the card of the change and its diff as hunks, in one answer.
+    ShowDiff {
+        tx: String,
+        path: Option<String>,
+        stat: bool,
+        all: bool,
+    },
     /// `jig note @N "text" [--kind K] [--notes-file F]` or `jig note @N --resolve N3`.
     Note {
         tx: String,
@@ -100,7 +113,7 @@ pub enum Command {
         notes_file: Option<String>,
         resolve: Option<String>,
     },
-    /// `jig why <path>[:line]`.
+    /// `jig why <path>[:line]`: in a folder, about its draft.
     Why { target: String },
     /// `jig search "question" [--changes|--code] [-n N] [--reindex] [--status]` (contract F10).
     Search {
@@ -117,8 +130,13 @@ pub enum Command {
         always: bool,
         revoke: bool,
     },
-    /// `jig agent-kit install [--global] | show`.
-    AgentKit { action: String, global: bool },
+    /// `jig agent-kit install [--global] [--cursor] [--print-permissions] | uninstall | show`.
+    AgentKit {
+        action: String,
+        global: bool,
+        cursor: bool,
+        print_permissions: bool,
+    },
     /// `jig cat [@N] <path>`.
     Cat { tx: Option<String>, path: String },
     /// `jig cat [@N] <path> --inline [--offset N] [--length N]`: the content itself (P4 H2).
@@ -154,11 +172,37 @@ pub enum Command {
     },
     /// `jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>`: a new project from
     /// a Git repository (one `@N` per commit with `--history`, else one `@1` with the tree).
+    /// `jig git upload [--branch <rama>] <repositorio local> --project <nombre>`: the history of a
+    /// repository on this machine, sent to the server as a bundle.
+    GitUpload {
+        repo: String,
+        branch: Option<String>,
+        allow_mass_delete: bool,
+    },
     GitImport {
         repo: String,
         branch: Option<String>,
         history: bool,
     },
+    /// `jig git pull <remoto> [--branch <rama>] [--dry-run]`: the new commits of a Git remote enter
+    /// the trunk.
+    GitPull {
+        remote: String,
+        branch: Option<String>,
+    },
+    /// `jig git mirror set <remoto> [--when land|green] [--branch <rama>]`: only a person at a
+    /// terminal, who is shown the destination and asked.
+    GitMirrorSet {
+        remote: String,
+        when: Option<String>,
+        branch: Option<String>,
+    },
+    /// `jig git mirror off`.
+    GitMirrorOff,
+    /// `jig git mirror status`.
+    GitMirrorStatus,
+    /// `jig git mirror run`: pushes what is pending.
+    GitMirrorRun,
     /// `jig verify [--now [--full] [--wait]]`.
     Verify { now: bool, full: bool, wait: bool },
     /// `jig verify --cancel`.
@@ -216,7 +260,18 @@ pub enum Command {
     Trunk(crate::trunk_cmd::TrunkCmd),
     /// `jig stats` (reversion rate by agent and model) and `jig cuts` (the stumbles agents had).
     Metrics(crate::metrics_cmd::MetricsCmd),
-    /// `jig help [topic]` or no command.
+    /// `jig init [<dir>] [--template]`: a new project from a directory, and a folder of it.
+    Init { dir: Option<String>, template: bool },
+    /// `jig open [<task or folder>] [--code]`: where a folder is, and open it in an editor.
+    Open {
+        target: Option<String>,
+        editor: bool,
+    },
+    /// `jig --version` or `jig version`.
+    Version,
+    /// `jig update [--check]`: a newer `jig` from the configured address.
+    Update { check: bool },
+    /// `jig help [topic]`, `jig <command> --help` or no command.
     Help { topic: Option<String> },
 }
 
@@ -310,12 +365,24 @@ pub struct Cli {
     pub as_agent: Option<String>,
     /// `--with-shared` of `jig land --mine`: also the files touched together with other agents.
     pub with_shared: bool,
+    /// `status --no-photo`.
+    pub no_photo: bool,
+    /// `--review` of `jig land` and `jig graft`: hold the change until a person approves it.
+    pub review: bool,
+    /// `--review-reason`: why the review is asked for (implies `--review`); without it, the motive.
+    pub review_reason: Option<String>,
 }
 
 /// One-line usage summary.
-pub const USAGE: &str = "uso: jig <start|status|land|test|sync|resolve|undo|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|help> [argumentos] [--json]";
+pub const USAGE: &str = "uso: jig <init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|version|update|help> [argumentos] [--json]";
 
 const SPLIT_USAGE: &str = "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--dry-run]  (lo que ningún grupo toma queda como borrador)";
+
+/// `A3`: a change held for a person (`jig diff A3`).
+pub(crate) fn approval_token(s: &str) -> bool {
+    s.strip_prefix('A')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 fn tx_token(s: &str) -> bool {
     // `v1@12`, `propuesta/ana-3@verde`: a trunk before the `@` (P1).
@@ -340,6 +407,8 @@ fn range_token(s: &str) -> bool {
         .is_some_and(|(a, b)| tx_token(a) && (b.is_empty() || tx_token(b)))
 }
 
+use crate::newcomer::git_hint;
+
 /// The arguments of `jig diff`: `[@N | @A..@B | @A..] [path]`.
 fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<Command, String> {
     if stat && all {
@@ -355,8 +424,10 @@ fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<C
     }
     let (tx, path) = match rest {
         [] => (None, None),
-        [t] if tx_token(t) || range_token(t) => (Some(t.clone()), None),
-        [t, p] if tx_token(t) || range_token(t) => (Some(t.clone()), Some(p.clone())),
+        [t] if tx_token(t) || range_token(t) || approval_token(t) => (Some(t.clone()), None),
+        [t, p] if tx_token(t) || range_token(t) || approval_token(t) => {
+            (Some(t.clone()), Some(p.clone()))
+        }
         [p] => (None, Some(p.clone())),
         _ => return Err(usage.into()),
     };
@@ -370,6 +441,11 @@ fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<C
 
 /// Parses `args` (without the program name); the error is a one-line Spanish message.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
+    // Before the options: `git commit -m x` or `git pull --rebase` get the hint, not a complaint.
+    if let Some(hint) = args.first().and_then(|verb| git_hint(verb)) {
+        return Err(hint.into());
+    }
+    let (mut help_flag, mut version_flag) = (false, false);
     let mut json = false;
     let mut home = None;
     let mut server = None;
@@ -387,7 +463,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut no_autostart = std::env::var_os("JIG_NO_AUTOSTART").is_some_and(|v| !v.is_empty());
     let mut template = false;
     let mut trust_hash: Option<String> = None;
-    let (mut trust_always, mut trust_revoke, mut trust_help) = (false, false, false);
+    let (mut trust_always, mut trust_revoke) = (false, false);
     let mut allow_mass_delete = false;
     let mut include_private = false;
     let mut skip_export_scan = false;
@@ -406,6 +482,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut push_remote: Option<String> = None;
     let mut green_level: Option<String> = None;
     let mut diff_flag = false;
+    let mut base_flag = false;
+    let mut no_photo = false;
     let mut stat_flag = false;
     let mut dry_run = false;
     let mut mark_flags = crate::mark_cmd::Flags::default();
@@ -414,6 +492,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut land_paths: Vec<String> = Vec::new();
     let mut as_flag: Option<String> = None;
     let mut with_shared_flag = false;
+    let mut review_flag = false;
+    let mut review_reason_flag: Option<String> = None;
     let mut task_cli: Option<String> = None;
     let mut folder_flag: Option<String> = None;
     let mut folder_path: Option<String> = None;
@@ -422,6 +502,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut repack_flag, mut verify_packs_flag) = (false, false);
     let mut max_depth_flag: Option<u64> = None;
     let mut history_flag = false;
+    let mut when_flag: Option<String> = None;
     let mut branch_flag: Option<String> = None;
     let mut notes_file: Option<String> = None;
     let mut links: Vec<(String, u64)> = Vec::new();
@@ -439,6 +520,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut n_given: Option<u64> = None;
     let (mut full, mut now, mut verify, mut global) = (false, false, false, false);
     let (mut once, mut wait, mut recheck) = (false, false, false);
+    let (mut cursor_flag, mut print_permissions) = (false, false);
     let mut positional: Vec<String> = Vec::new();
     let mut passthrough: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -456,7 +538,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--hash" => trust_hash = Some(value(&mut iter, "--hash")?),
             "--always" => trust_always = true,
             "--revoke" => trust_revoke = true,
-            "--help" if positional.first().is_some_and(|c| c == "trust") => trust_help = true,
+            "--help" | "-h" => help_flag = true,
+            "--version" => version_flag = true,
             "--home" => home = Some(value(&mut iter, "--home")?),
             "--server" => server = Some(value(&mut iter, "--server")?),
             "--project" => project = Some(value(&mut iter, "--project")?),
@@ -483,6 +566,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--paths" => {
                 while let Some(next) = iter.clone().next()
                     && !next.starts_with("--")
+                    && next.as_str() != "-h"
                 {
                     let path = iter.next().cloned().unwrap_or_default();
                     land_paths.push(path.clone());
@@ -503,6 +587,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 as_flag = Some(v);
             }
             "--with-shared" => with_shared_flag = true,
+            "--review" => review_flag = true,
+            "--review-reason" => {
+                review_reason_flag = Some(value(&mut iter, "--review-reason")?);
+                review_flag = true;
+            }
             "--until" => extra.until = Some(value(&mut iter, "--until")?),
             "--text" => extra.text = Some(value(&mut iter, "--text")?),
             "--count" => extra.count = true,
@@ -580,6 +669,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--push" => push_remote = Some(value(&mut iter, "--push")?),
             "--history" => history_flag = true,
+            "--when" if positional.first().is_some_and(|c| c == "git") => {
+                when_flag = Some(value(&mut iter, "--when")?)
+            }
             "--branch" => branch_flag = Some(value(&mut iter, "--branch")?),
             "--notes-file" => notes_file = Some(value(&mut iter, "--notes-file")?),
             "--notes" => {
@@ -612,10 +704,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--cancel" => cancel = true,
             "--full" => full = true,
             "--diff" => diff_flag = true,
+            "--base" => base_flag = true,
+            "--no-photo" => no_photo = true,
             "--stat" => stat_flag = true,
             "--now" => now = true,
             "--verify" => verify = true,
             "--global" => global = true,
+            "--cursor" => cursor_flag = true,
+            "--print-permissions" => print_permissions = true,
             "--once" => once = true,
             "--recheck" => recheck = true,
             "--wait" => wait = true,
@@ -631,8 +727,47 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut positional = positional.into_iter();
     let name = positional.next();
     let rest: Vec<String> = positional.collect();
+    // `--help` wins over whatever else the line says of a command that exists.
+    let asked_help = name
+        .as_deref()
+        .filter(|n| help_flag && crate::help::command(n).is_some());
     let command = match name.as_deref() {
-        None | Some("--help") => Command::Help { topic: None },
+        _ if asked_help.is_some() => Command::Help {
+            topic: asked_help.map(str::to_string),
+        },
+        None if version_flag && !help_flag => Command::Version,
+        None => Command::Help { topic: None },
+        Some(_) if version_flag => return Err("uso: jig --version (va solo)".into()),
+        Some("version") => no_args(&rest, Command::Version, "version")?,
+        Some("init") => match rest.as_slice() {
+            [] => Command::Init {
+                dir: None,
+                template,
+            },
+            [dir] => Command::Init {
+                dir: Some(dir.clone()),
+                template,
+            },
+            _ => return Err("uso: jig init [<carpeta>] [--project <nombre>] [--template]".into()),
+        },
+        Some("update") => no_args(
+            &rest,
+            Command::Update {
+                check: ops_flags.wants_check(),
+            },
+            "update [--check] [--json]",
+        )?,
+        Some("open") => match rest.as_slice() {
+            [] => Command::Open {
+                target: None,
+                editor: only_code,
+            },
+            [target] => Command::Open {
+                target: Some(target.clone()),
+                editor: only_code,
+            },
+            _ => return Err("uso: jig open [<carpeta o tarea>] [--code]".into()),
+        },
         Some("help") => Command::Help {
             topic: rest.first().cloned(),
         },
@@ -652,6 +787,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
         }
         Some("status") => no_args(&rest, Command::Status, "status")?,
+        Some("projects") => no_args(&rest, Command::Projects, "projects")?,
         Some("sync") => no_args(&rest, Command::Sync, "sync")?,
         Some("watch") => no_args(&rest, Command::Watch, "watch")?,
         Some("split") => {
@@ -692,9 +828,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 remove: verb == "deny",
             },
             _ => return Err("uso: jig runner allow|deny <iss-url> <id del runner> · jig runner revoke <iss-url> <sub>".into()),
-        },
-        Some("trust") if trust_help => Command::Help {
-            topic: Some("trust".into()),
         },
         Some("trust") => {
             if trust_revoke && (trust_always || trust_hash.is_some()) {
@@ -753,6 +886,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             },
             _ => return Err("uso: jig undo <número de foto> (jig photos las lista)".into()),
         },
+        Some("discard") => {
+            let all = approval_flags.all();
+            if all != rest.is_empty() {
+                return Err("uso: jig discard <ruta>...  ·  jig discard --all  (devuelve a tu base; rutas relativas a la raíz de la carpeta)".into());
+            }
+            Command::Discard {
+                paths: rest.clone(),
+                all,
+            }
+        }
         Some("mark") => Command::Mark(crate::mark_cmd::parse(&rest, &mark_flags)?),
         Some("log") => {
             extra.human = human_flag.clone();
@@ -841,6 +984,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             approval_flags.all(),
             "uso: jig diff [@N | @A..@B | @A..] [ruta] [--stat | --all]  (sin @N: tu borrador contra su base)",
         )?,
+        Some("show") if diff_flag && json && rest.len() <= 2 && rest.first().is_some_and(|t| tx_token(t)) => {
+            if stat_flag && approval_flags.all() {
+                return Err("--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto".into());
+            }
+            Command::ShowDiff {
+                tx: rest[0].clone(),
+                path: rest.get(1).cloned(),
+                stat: stat_flag,
+                all: approval_flags.all(),
+            }
+        }
         Some("show") if diff_flag => diff_command(
             &rest,
             stat_flag,
@@ -909,11 +1063,24 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err(HOOK_USAGE.into()),
         },
         Some("agent-kit") => match rest.as_slice() {
-            [a] if a == "install" || a == "show" => Command::AgentKit {
-                action: a.clone(),
-                global,
-            },
-            _ => return Err("uso: jig agent-kit install [--global] | show".into()),
+            [a] if (a == "install" && !(global && (cursor_flag || print_permissions)))
+                || ((a == "show" || a == "uninstall")
+                    && !(global || cursor_flag || print_permissions)) =>
+            {
+                Command::AgentKit {
+                    action: a.clone(),
+                    global,
+                    cursor: cursor_flag,
+                    print_permissions,
+                }
+            }
+            _ => {
+                return Err("uso: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show".into());
+            }
+        },
+        Some("cat") if base_flag => match rest.as_slice() {
+            [path] if !inline_flag => Command::CatBase { path: path.clone() },
+            _ => return Err("uso: jig cat --base <ruta>".into()),
         },
         Some("cat") if inline_flag => match rest.as_slice() {
             [path] => Command::CatInline {
@@ -974,12 +1141,36 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err("uso: jig export [@N | --green] <carpeta destino>".into()),
         },
         Some("git") => {
-            const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>";
+            const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run";
+            let setting = matches!(rest.as_slice(), [a, b, _] if a == "mirror" && b == "set");
+            if when_flag.is_some() && !setting {
+                return Err("--when solo va con jig git mirror set".into());
+            }
+            if dry_run && rest.first().is_some_and(|c| c == "mirror") {
+                return Err("jig git mirror no tiene --dry-run".into());
+            }
             match rest.as_slice() {
+                [sub, remote] if sub == "pull" => Command::GitPull {
+                    remote: remote.clone(),
+                    branch: branch_flag,
+                },
+                [sub, verb, remote] if sub == "mirror" && verb == "set" => Command::GitMirrorSet {
+                    remote: remote.clone(),
+                    when: when_flag,
+                    branch: branch_flag,
+                },
+                [sub, verb] if sub == "mirror" && verb == "off" => Command::GitMirrorOff,
+                [sub, verb] if sub == "mirror" && verb == "status" => Command::GitMirrorStatus,
+                [sub, verb] if sub == "mirror" && verb == "run" => Command::GitMirrorRun,
                 [sub] if sub == "mirror" => Command::GitMirror { sync: sync_flag },
                 [sub] if sub == "index" => Command::GitIndex {
                     from: extra.from.clone(),
                     to: extra.to.clone(),
+                },
+                [sub, repo] if sub == "upload" && !dry_run => Command::GitUpload {
+                    repo: repo.clone(),
+                    branch: branch_flag,
+                    allow_mass_delete,
                 },
                 [sub, repo] if sub == "import" => Command::GitImport {
                     repo: repo.clone(),
@@ -1139,8 +1330,24 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 limit: n_given,
             },
         )?),
-        Some(other) => return Err(format!("comando desconocido: {other}. {USAGE}")),
+        Some(other) => {
+            return Err(git_hint(other).map_or_else(
+                || format!("comando desconocido: {other}; jig help"),
+                str::to_string,
+            ));
+        }
     };
+    if no_photo && command != Command::Status {
+        return Err("--no-photo solo va con jig status".into());
+    }
+    if review_flag
+        && !matches!(
+            command,
+            Command::Land { .. } | Command::Trunk(crate::trunk_cmd::TrunkCmd::Graft { .. })
+        )
+    {
+        return Err("--review solo va con jig land y jig graft".into());
+    }
     let extra_task_for_land = task_cli;
     let dry_run_for_cli = dry_run;
     Ok(Cli {
@@ -1168,6 +1375,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         mine,
         as_agent: as_flag,
         with_shared: with_shared_flag,
+        no_photo,
+        review: review_flag,
+        review_reason: review_reason_flag,
     })
 }
 
@@ -1186,6 +1396,116 @@ mod tests {
     fn p(args: &[&str]) -> Result<Cli, String> {
         let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         parse(&v)
+    }
+
+    #[test]
+    fn each_git_verb_says_its_jig_way() {
+        for (args, want) in [
+            (&["add", "."][..], "jig land"),
+            (&["commit", "-m", "x"], "jig land"),
+            (&["checkout", "-b", "rama"], "jig start"),
+            (&["switch", "main"], "jig start"),
+            (&["pull", "--rebase"], "jig sync"),
+            (&["fetch"], "jig sync"),
+            (&["push", "--force"], "jig land"),
+            (&["stash", "pop"], "jig undo"),
+            (&["reset", "--hard"], "jig discard"),
+            (&["branch", "-a"], "jig trunk list"),
+            (&["merge", "main"], "jig sync"),
+            (&["rebase", "-i"], "jig sync"),
+            (&["tag", "v1"], "jig mark"),
+            (&["--json", "commit"], "jig land"),
+            (&["--json", "clone"], "jig clone"),
+        ] {
+            let e = p(args).unwrap_err();
+            assert!(e.contains(want), "{args:?}: {e}");
+            assert!(!e.contains("uso: jig <") && e.lines().count() <= 2, "{e}");
+        }
+        for args in [
+            &["status"][..],
+            &["diff"],
+            &["log"],
+            &["blame", "a"],
+            &["why", "a"],
+        ] {
+            assert!(p(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_is_one_short_line() {
+        assert_eq!(
+            p(&["frobnicate"]).unwrap_err(),
+            "comando desconocido: frobnicate; jig help"
+        );
+        assert_eq!(
+            p(&["frobnicate", "--help"]).unwrap_err(),
+            "comando desconocido: frobnicate; jig help"
+        );
+    }
+
+    #[test]
+    fn help_is_accepted_by_every_command() {
+        for args in [
+            &["land", "--help"][..],
+            &["land", "-h"],
+            &["start", "--help"],
+            &["split", "--paths", "a", "-h"],
+            &["trust", "--help"],
+            &["--project", "demo", "status", "-h"],
+            &["restore", "--help"],
+            &["approve", "--help"],
+        ] {
+            let command = args.iter().find(|a| crate::help::command(a).is_some());
+            assert_eq!(
+                p(args).unwrap().command,
+                Command::Help {
+                    topic: command.map(|c| c.to_string())
+                },
+                "{args:?}"
+            );
+        }
+        for args in [&["--help"][..], &["-h"], &[]] {
+            assert_eq!(p(args).unwrap().command, Command::Help { topic: None });
+        }
+        // After `--`, it belongs to the command being run.
+        assert!(matches!(
+            p(&["test", "--", "ls", "--help"]).unwrap().command,
+            Command::Test { .. }
+        ));
+    }
+
+    #[test]
+    fn update_parses_with_and_without_check() {
+        assert_eq!(
+            p(&["update"]).unwrap().command,
+            Command::Update { check: false }
+        );
+        let checking = p(&["update", "--check", "--json"]).unwrap();
+        assert_eq!(checking.command, Command::Update { check: true });
+        assert!(checking.json && p(&["update", "ya"]).is_err());
+    }
+
+    #[test]
+    fn version_init_and_open_parse() {
+        assert_eq!(p(&["--version"]).unwrap().command, Command::Version);
+        assert_eq!(p(&["version"]).unwrap().command, Command::Version);
+        assert!(p(&["status", "--version"]).is_err());
+        assert_eq!(
+            p(&["init"]).unwrap().command,
+            Command::Init {
+                dir: None,
+                template: false
+            }
+        );
+        assert!(p(&["init", "a", "b"]).is_err());
+        assert_eq!(
+            p(&["open", "7", "--code"]).unwrap().command,
+            Command::Open {
+                target: Some("7".into()),
+                editor: true
+            }
+        );
     }
 
     #[test]
@@ -1309,6 +1629,33 @@ mod tests {
     }
 
     #[test]
+    fn diff_takes_a_held_change() {
+        assert!(matches!(
+            p(&["diff", "A3", "src"]).unwrap().command,
+            Command::Diff { tx: Some(id), path: Some(path), .. } if id == "A3" && path == "src"
+        ));
+        assert!(matches!(
+            p(&["diff", "Abc"]).unwrap().command,
+            Command::Diff { tx: None, .. }
+        ));
+    }
+
+    #[test]
+    fn land_and_graft_take_a_review_request() {
+        let cli = p(&["land", "--review", "por qué"]).unwrap();
+        assert!(cli.review);
+        assert_eq!(cli.review_reason, None);
+        assert!(matches!(cli.command, Command::Land { motive, .. } if motive == "por qué"));
+        let cli = p(&["land", "x", "--review-reason", "toca pagos"]).unwrap();
+        assert!(cli.review);
+        assert_eq!(cli.review_reason.as_deref(), Some("toca pagos"));
+        assert!(p(&["graft", "v1@3", "arreglo", "--review"]).unwrap().review);
+        assert!(!p(&["land", "x"]).unwrap().review);
+        assert!(p(&["status", "--review"]).is_err());
+        assert!(p(&["land", "x", "--review-reason"]).is_err());
+    }
+
+    #[test]
     fn land_takes_the_author_it_enters_on_someone_elses_behalf() {
         let cli = p(&["land", "por ella", "--author", "Ana <ana@e.com>"]).unwrap();
         assert_eq!(cli.author.as_deref(), Some("Ana <ana@e.com>"));
@@ -1347,6 +1694,12 @@ mod tests {
             }
         ));
         assert!(p(&["git", "import"]).is_err());
+        assert!(matches!(
+            p(&["git", "upload", "--branch", "dev", "/r"]).unwrap().command,
+            Command::GitUpload { repo, branch: Some(b), allow_mass_delete: false }
+                if repo == "/r" && b == "dev"
+        ));
+        assert!(p(&["git", "upload"]).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! F4: the trunk verifier, `@verde`, culprit search, automatic reversion, incidents and notices
 //! (contract `docs/F4-CONTRATO.md`).
 
+mod failure;
 mod green;
 mod inbox;
 mod notices;
@@ -24,9 +25,13 @@ use crate::config::ProjectConfig;
 use crate::gate::Gate;
 use crate::util::lock;
 
+pub(crate) use failure::{failure_from_json, failure_json};
 pub(crate) use ops::around;
 pub(crate) use receipts::MARKER as RECEIPT_MARK;
-pub(crate) use runner::{VERIFY_ID, changed_lines, machine_quiet, start_all, start_if_serving};
+pub(crate) use runner::{
+    ExecPlan, Executed, Select, VERIFY_ID, VERIFY_SLOT, changed_lines, machine_quiet, start_all,
+    start_if_serving,
+};
 pub use settings::{Mode, Verify, VerifySettings};
 
 /// What the verifier is doing right now (published in the panel).
@@ -61,6 +66,10 @@ pub(crate) struct Runtime {
     pub ran_by: Mutex<Option<serde_json::Value>>,
     /// What runners said in the round in progress.
     pub said: Mutex<Vec<String>>,
+    /// What each run of the round in progress was for (and of the one a reversion chains after it).
+    pub breakdown: Mutex<Vec<serde_json::Value>>,
+    /// The next round continues this one: its runs add to the same breakdown.
+    pub chained: AtomicBool,
     /// The runners that answered in it.
     pub reporters: Mutex<std::collections::BTreeSet<String>>,
     pub reverts: Mutex<RevertIndex>,
@@ -145,10 +154,10 @@ pub(crate) struct Ext {
     pub gate: Gate,
     /// The verifier.
     pub verify: Runtime,
-    /// `[server] host_only` (P16 §3): this server runs no project command.
-    pub host_only: bool,
-    /// `[server] projects_widen_filter = false`: the project's `[land]` can only restrict.
-    pub strict_filter: bool,
+    /// What differs between the programs that carry this engine.
+    pub hooks: crate::hooks::Hooks,
+    /// The rules this program serves the project under.
+    pub policy: crate::policy::EnginePolicy,
     /// `[projects.<name>.sandbox] unconfined`: `jig.toml` may turn the isolation off.
     pub unconfined: bool,
     /// An ignored `sandbox = false` was already written to the activity log.

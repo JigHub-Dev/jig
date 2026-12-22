@@ -9,6 +9,7 @@ mod manifest;
 mod model;
 mod name;
 mod path;
+mod secrets;
 pub mod trunk;
 
 pub use dossier::{
@@ -27,6 +28,7 @@ pub use model::{
 };
 pub use name::{name_key, zone_key};
 pub use path::{RelPath, is_git_dir_name, is_jig_dir_name, is_rename_temp_name};
+pub use secrets::secret_like;
 
 /// Result alias used across jig crates.
 pub type Result<T, E = JigError> = std::result::Result<T, E>;

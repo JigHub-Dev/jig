@@ -370,6 +370,8 @@ pub struct State {
     pub history: Vec<ClosedIncident>,
     /// The last run.
     pub last_run: Option<LastRun>,
+    /// The runs of the last verification that had a failure: what each was for and how long it took.
+    pub breakdown: Option<serde_json::Value>,
     /// Counters.
     pub stats: Stats,
     /// Per test: how often it failed and passed again (F7 §9).

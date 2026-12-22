@@ -207,9 +207,9 @@ pub struct ProjectConfig {
     /// `[agent_kit]` (contract F6 §1.2).
     pub agent_kit: jig_agentkit::AgentKitSettings,
     /// `[subagents]` (petition P14).
-    pub subagents: crate::subagent::SubagentSettings,
+    pub subagents: crate::agent_settings::SubagentSettings,
     /// `[start]` (petition P14).
-    pub start: crate::subagent::StartSettings,
+    pub start: crate::agent_settings::StartSettings,
     /// `[export]`: paths that stay out of public exports.
     pub export: crate::settings::ExportSettings,
     /// `[land]`: the mass-delete brake.

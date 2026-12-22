@@ -70,7 +70,8 @@ fn rig() -> Rig {
     .unwrap();
     ok(
         &server,
-        json!({"id": "i", "op": "import", "args": {"project": "a", "dir": src.path(), "template": true},
+        json!({"id": "i", "op": "import", "args": {"project": "a", "dir": src.path(), "template": true,
+                "creator_group": format!("{ISS} org:acme")},
             "caller": {"id": "ana", "act_as": [], "issuer": ISS,
                 "responsible": {"kind": "org", "id": "acme", "verified": true}}}),
     );
@@ -85,7 +86,8 @@ fn rig() -> Rig {
 /// What the transport says of a runner of `org`.
 fn runner(sub: &str, org: &str) -> Value {
     json!({"sub": sub, "issuer": ISS, "jkt": "key-1", "scopes": ["all:run"],
-        "responsible": {"kind": "org", "id": org}, "name": "torre", "human": "ana"})
+        "responsible": {"kind": "org", "id": org}, "group": format!("{ISS} org:{org}"),
+        "name": "torre", "human": "ana"})
 }
 
 fn ask(server: &Server, who: &Value, op: &str, args: Value) -> Value {
@@ -113,7 +115,7 @@ fn take(rig: &Rig, who: &Value) -> (String, String) {
 }
 
 #[test]
-fn a_runner_of_another_organization_gets_nothing_until_an_administrator_allows_it() {
+fn a_runner_of_another_group_gets_nothing_until_an_administrator_allows_it() {
     let rig = rig();
     let own = runner("runner:own", "acme");
     let other = runner("runner:other", "rivals");
@@ -219,12 +221,12 @@ fn a_project_that_changes_hands_takes_its_jobs_from_the_runners_of_the_old_one()
     let (job, lease) = take(&rig, &old);
     let set = op(
         &rig.server,
-        "project_org",
-        json!({"project": "a", "issuer": ISS, "org": "org:rivals"}),
+        "project_group",
+        json!({"project": "a", "group": format!("{ISS} org:rivals")}),
     );
     assert_eq!(
-        (&set["organization"], &set["withdrawn"]),
-        (&json!("org:rivals"), &json!(1))
+        (&set["group"], &set["generation"], &set["withdrawn"]),
+        (&json!(format!("{ISS} org:rivals")), &json!(1), &json!(1))
     );
 
     let held = json!({"job_id": job, "lease": lease, "hashes": []});
@@ -248,45 +250,42 @@ fn a_project_that_changes_hands_takes_its_jobs_from_the_runners_of_the_old_one()
 
     let got = claim(&rig.server, &runner("runner:new", "rivals"), 20_000);
     assert_eq!(got["job"]["job_id"], job.as_str(), "{got}");
-    assert_eq!(got["job"]["org_generation"], 1, "{got}");
+    assert_eq!(got["job"]["group_generation"], 1, "{got}");
     assert!(claim(&rig.server, &old, 0)["job"].is_null());
     let log = std::fs::read_to_string(rig.home.path().join("projects/.runners/org.log")).unwrap();
     assert!(
-        log.contains("\"organization\":\"https://issuer.test org:rivals\""),
+        log.contains("\"group\":\"https://issuer.test org:rivals\""),
         "{log}"
     );
 }
 
 #[test]
-fn an_administrator_may_name_the_organization_at_creation() {
+fn an_administrator_may_name_the_group_at_creation() {
     let rig = rig();
     let src = tempfile::tempdir().unwrap();
     std::fs::write(src.path().join("a.txt"), "a\n").unwrap();
     ok(
         &rig.server,
         json!({"id": "i2", "op": "import", "args": {"project": "b", "dir": src.path(),
-                "issuer": ISS, "org": "org:team"},
+                "group": "team 7"},
             "caller": {"id": "ana", "act_as": [], "issuer": ISS,
                 "responsible": {"kind": "person", "id": "ana", "verified": true}}}),
     );
     let log = std::fs::read_to_string(rig.home.path().join("projects/.runners/org.log")).unwrap();
     assert!(
-        log.contains("\"project\":\"b\"") && log.contains("org:team"),
+        log.contains("\"project\":\"b\"") && log.contains("\"group\":\"team 7\""),
         "{log}"
     );
     let info = op(&rig.server, "project_info", json!({"project": "b"}));
-    assert_eq!(info["organization"], "org:team", "{info}");
+    assert_eq!(info["group"], "team 7", "{info}");
     let hidden = op(
         &rig.server,
         "project_info",
-        json!({"project": "b", "hide_org": true}),
+        json!({"project": "b", "hide_group": true}),
     );
-    assert!(hidden["organization"].is_null(), "{hidden}");
-    let read = op(&rig.server, "project_org", json!({"project": "b"}));
-    assert_eq!(
-        (&read["organization"], &read["issuer"]),
-        (&json!("org:team"), &json!(ISS))
-    );
+    assert!(hidden["group"].is_null(), "{hidden}");
+    let read = op(&rig.server, "project_group", json!({"project": "b"}));
+    assert_eq!(&read["group"], &json!("team 7"));
 }
 
 #[test]
@@ -347,7 +346,7 @@ fn an_exception_does_not_pass_to_a_project_created_again_under_the_name() {
 }
 
 #[test]
-fn a_copy_of_a_project_has_no_organization_and_no_runner() {
+fn a_copy_of_a_project_has_no_group_and_no_runner() {
     let rig = rig();
     let own = runner("runner:own", "acme");
     ok(
@@ -362,11 +361,11 @@ fn a_copy_of_a_project_has_no_organization_and_no_runner() {
         let reply = ask(&rig.server, &who, "runner_claim", args.clone());
         assert_eq!(reply["result"]["projects"], json!([]), "{reply}");
     }
-    assert!(op(&rig.server, "project_org", json!({"project": "c"}))["organization"].is_null());
+    assert!(op(&rig.server, "project_group", json!({"project": "c"}))["group"].is_null());
     // Everywhere that leaves it without runners says what to do.
-    let todo = "jig project org c <iss-url> <org-id>";
+    let todo = "jig project group c <grupo>";
     let list = op(&rig.server, "runner_list", json!({}));
-    assert_eq!(list["without_organization"], json!(["c"]), "{list}");
+    assert_eq!(list["without_group"], json!(["c"]), "{list}");
     for said in [
         list["hints"][0].clone(),
         op(&rig.server, "verify_status", json!({"project": "c"}))["runner_hint"].clone(),
@@ -377,11 +376,11 @@ fn a_copy_of_a_project_has_no_organization_and_no_runner() {
 }
 
 #[test]
-fn a_runner_is_listed_and_revoked_within_its_organization_and_issuer() {
+fn a_runner_is_listed_and_revoked_within_its_group_and_issuer() {
     let rig = rig();
     let own = runner("runner:own", "acme");
     let (job, lease) = take(&rig, &own);
-    let list = |only: &str| op(&rig.server, "runner_list", json!({"only_org": only}));
+    let list = |only: &str| op(&rig.server, "runner_list", json!({"only_group": only}));
     let mine = list(&format!("{ISS} org:acme"));
     assert_eq!(mine["runners"][0]["job"]["project"], "a", "{mine}");
     let theirs = list(&format!("{ISS} org:rivals"));
@@ -430,11 +429,11 @@ fn a_full_battery_cannot_be_answered_with_nothing_run() {
 }
 
 #[test]
-fn ping_announces_project_org() {
+fn ping_announces_project_group() {
     let rig = rig();
     let pong = op(&rig.server, "ping", json!({}));
     let capabilities = pong["capabilities"].as_array().unwrap();
-    assert!(capabilities.contains(&json!("project_org")), "{pong}");
+    assert!(capabilities.contains(&json!("project_group")), "{pong}");
 }
 
 #[test]
@@ -444,4 +443,52 @@ fn a_revocation_never_takes_an_empty_issuer() {
         json!({"id": "", "op": "runner_revoke", "args": {"id": "runner:old", "issuer": ""}});
     let reply = rig.server.handle_value(empty);
     assert_eq!(reply["ok"], false, "{reply}");
+}
+
+#[test]
+fn the_group_is_compared_as_it_is_and_never_composed_from_the_responsible() {
+    let rig = rig();
+    // The responsible that would have spelled the project's group, with no `group` claim.
+    let mut bare = runner("runner:bare", "acme");
+    bare.as_object_mut().unwrap().remove("group");
+    let got = claim(&rig.server, &bare, 2_000);
+    assert!(got["job"].is_null(), "{got}");
+    assert_eq!(got["reason"], "no_group_match", "{got}");
+    assert!(got["group"].is_null(), "{got}");
+
+    // Any string is a group: what counts is that both are the same.
+    op(
+        &rig.server,
+        "project_group",
+        json!({"project": "a", "group": "Team Ω / 7"}),
+    );
+    bare["group"] = json!("Team Ω / 7");
+    // Connected before the run is asked for, or the server would run it itself.
+    take(&rig, &bare);
+}
+
+#[test]
+fn a_runner_without_a_group_takes_only_what_admitted_it_by_hand() {
+    let rig = rig();
+    let mut bare = runner("runner:bare", "acme");
+    bare.as_object_mut().unwrap().remove("group");
+    op(
+        &rig.server,
+        "runner_allow",
+        json!({"project": "a", "issuer": ISS, "id": "runner:bare"}),
+    );
+    let (job, _) = take(&rig, &bare);
+    assert!(!job.is_empty());
+}
+
+#[test]
+fn a_group_that_matches_no_project_is_said() {
+    let rig = rig();
+    let lost = runner("runner:lost", "nobody");
+    let got = claim(&rig.server, &lost, 0);
+    assert_eq!(got["reason"], "no_group_match", "{got}");
+    assert_eq!(got["group"], json!(format!("{ISS} org:nobody")), "{got}");
+    // An empty queue of a group that matches says nothing.
+    let own = claim(&rig.server, &runner("runner:own", "acme"), 0);
+    assert!(own["reason"].is_null(), "{own}");
 }

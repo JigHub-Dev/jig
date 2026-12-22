@@ -108,7 +108,7 @@ impl Project {
         if !reverts.is_empty() {
             board["reverts"] = Value::Array(reverts);
         }
-        let repairs = self.repair_panel();
+        let repairs = self.ext.hooks.verify.repairs(self);
         if !repairs.is_empty() {
             board["repairs"] = Value::Array(repairs);
         }

@@ -34,7 +34,7 @@ fn jigd_path() -> PathBuf {
     BUILD.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "jig-server", "--bin", "jigd"])
+        cmd.args(["build", "-p", "jigd", "--bin", "jigd"])
             .current_dir(env!("CARGO_MANIFEST_DIR"));
         if dir.ends_with("release") {
             cmd.arg("--release");

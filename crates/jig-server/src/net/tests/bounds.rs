@@ -636,12 +636,13 @@ fn owner_and_organization_both_survive() {
     let fx = Fixture::start("", "");
     let mut maker = Client::new("all:create");
     maker.responsible = Some(("acme", "org"));
+    maker.group = Some("https://issuer.test org:acme");
     let admin = Client::new("all:create all:read all:admin");
     runtime().block_on(async {
         let args = json!({"project": "uno", "files": [{"path": "a", "content": "a"}]});
         let r = fx.call(&maker, true, "project_create", args).await;
         assert_eq!(r.status, 200, "{:?}", r.json());
-        let args = json!({"project": "demo", "as": "dos", "org": "org:acme"});
+        let args = json!({"project": "demo", "as": "dos", "group": "https://issuer.test org:acme"});
         let r = fx.call(&admin, true, "project_copy", args).await;
         assert_eq!(r.status, 200, "{:?}", r.json());
     });
@@ -651,32 +652,181 @@ fn owner_and_organization_both_survive() {
         assert_eq!(record["owner"], "agent-x", "{name}: {record}");
         assert_eq!(record["owner_issuer"], super::ISS, "{name}: {record}");
         assert_eq!(
-            record["organization"],
-            format!("{} org:acme", super::ISS),
+            record["group"], "https://issuer.test org:acme",
             "{name}: {record}"
         );
     }
 }
 
-#[test]
-fn a_server_that_only_hosts_imports_no_folder_of_its_disk_over_the_network() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("a.txt"), "uno\n").unwrap();
+/// A Git repository with one commit in `at`.
+fn repository(at: &std::path::Path) {
+    std::fs::create_dir_all(at).unwrap();
+    std::fs::write(at.join("a.txt"), "uno\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "-qm",
+            "m",
+        ],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(at)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+}
+
+/// A server that only hosts, with `root` as its one import root.
+fn hosting(root: &std::path::Path) -> Fixture {
     let extra = format!(
         "[server]\nhost_only = true\n[intake]\nimport_roots = [\"{}\"]",
-        root.path().display()
+        root.display()
     );
-    let fx = Fixture::start(&extra, "");
+    Fixture::start(&extra, "")
+}
+
+#[test]
+fn a_server_that_only_hosts_lets_its_administrator_import_from_the_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    repository(&repo);
+    let fx = hosting(root.path());
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        for (op, args) in [
+            ("git_import", json!({"project": "cloned", "repo": repo})),
+            ("import", json!({"project": "copied", "dir": repo})),
+        ] {
+            let r = fx.call(&admin, true, op, args).await;
+            assert_eq!(r.json()["ok"], true, "{op}: {:?}", r.json());
+        }
+    });
+}
+
+#[test]
+fn a_server_that_only_hosts_imports_no_folder_for_a_users_token() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    repository(&repo);
+    let fx = hosting(root.path());
     runtime().block_on(async {
         for scope in [
             "all:create all:read",
             "project:nuevo:create project:nuevo:admin",
-            "all:create all:admin",
+            "all:create all:gc all:git_import all:import",
         ] {
-            let args = json!({"project": "nuevo", "dir": root.path()});
-            let r = fx.call(&Client::new(scope), true, "import", args).await;
+            let who = Client::new(scope);
+            let args = json!({"project": "nuevo", "repo": repo, "server_admin": true});
+            let r = fx.call(&who, true, "git_import", args).await;
+            assert_eq!(r.json()["ok"], false, "{scope}: {:?}", r.json());
+            assert_eq!(r.json()["error"]["code"], "Forbidden", "{scope}");
+            assert_eq!(r.json()["error"]["details"]["reason"], "import_root");
+            let args = json!({"project": "nuevo", "dir": repo, "server_admin": true});
+            let r = fx.call(&who, true, "import", args).await;
             assert_eq!(r.json()["ok"], false, "{scope}: {:?}", r.json());
             assert_eq!(r.json()["error"]["details"]["reason"], "no_server_folders");
+        }
+    });
+}
+
+#[test]
+fn a_link_out_of_the_import_roots_is_refused_to_the_administrator_too() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let repo = outside.path().join("repo");
+    repository(&repo);
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    let through = root.path().join("parent");
+    std::os::unix::fs::symlink(outside.path(), &through).unwrap();
+    let fx = hosting(root.path());
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        for path in [link, through.join("repo")] {
+            for (op, key) in [("git_import", "repo"), ("import", "dir")] {
+                let mut args = json!({"project": "nuevo"});
+                args[key] = json!(path);
+                let r = fx.call(&admin, true, op, args).await;
+                assert_eq!(r.json()["ok"], false, "{op}: {:?}", r.json());
+                assert_eq!(r.json()["error"]["details"]["reason"], "import_root");
+            }
+        }
+    });
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&done.stdout).trim().to_string()
+}
+
+/// A clone of the Git mirror of `demo` at `at` with one commit of its own: the arguments that push it.
+fn push_of_a_clone(fx: &Fixture, at: &std::path::Path) -> Value {
+    let mirror = fx.local("git_mirror", json!({"project": "demo", "sync": true}));
+    let path = mirror["path"].as_str().unwrap();
+    let to = at.to_str().unwrap();
+    git(
+        &std::env::temp_dir(),
+        &["clone", "-q", "--no-local", path, to],
+    );
+    std::fs::write(at.join("nuevo.txt"), "n\n").unwrap();
+    git(at, &["add", "-A"]);
+    git(at, &["commit", "-q", "-m", "mine"]);
+    let sha = git(at, &["rev-parse", "HEAD"]);
+    json!({"project": "demo", "gitdir": at, "sha": sha, "base": mirror["head_commit"]})
+}
+
+#[test]
+fn a_server_that_only_hosts_takes_a_push_from_the_roots_from_its_administrator_only() {
+    let root = tempfile::tempdir().unwrap();
+    let fx = hosting(root.path());
+    let push = push_of_a_clone(&fx, &root.path().join("repo"));
+    runtime().block_on(async {
+        let user = Client::new("project:demo:admin project:demo:land all:gc all:git_push");
+        let mut forged = push.clone();
+        forged["server_admin"] = json!(true);
+        let r = fx.call(&user, true, "git_push", forged).await;
+        assert_eq!(r.status, 422, "{:?}", r.json());
+        assert_eq!(r.json()["error"]["details"]["reason"], "no_server_folders");
+        let r = fx
+            .call(&Client::new("all:admin"), true, "git_push", push)
+            .await;
+        assert_eq!(r.json()["ok"], true, "{:?}", r.json());
+        assert_eq!(r.json()["result"]["commits"], 1);
+    });
+}
+
+#[test]
+fn a_push_through_a_link_out_of_the_import_roots_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let fx = hosting(root.path());
+    let push = push_of_a_clone(&fx, &outside.path().join("repo"));
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(outside.path().join("repo"), &link).unwrap();
+    let through = root.path().join("parent");
+    std::os::unix::fs::symlink(outside.path(), &through).unwrap();
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        for path in [link, through.join("repo")] {
+            let mut args = push.clone();
+            args["gitdir"] = json!(path);
+            let r = fx.call(&admin, true, "git_push", args).await;
+            assert_eq!(r.json()["ok"], false, "{:?}", r.json());
+            assert_eq!(r.json()["error"]["details"]["reason"], "import_root");
         }
     });
 }
@@ -977,6 +1127,20 @@ fn an_over_long_short_field_is_refused_over_the_network() {
                 body["error"]["details"]["reason"], "field_too_long",
                 "{body}"
             );
+        }
+    });
+}
+
+#[test]
+fn the_network_does_not_import_from_the_servers_own_network_even_as_admin() {
+    let fx = Fixture::start("", "");
+    let me = Client::new("all:create all:read all:admin");
+    runtime().block_on(async {
+        for repo in ["https://127.0.0.1/r", "https://169.254.169.254/r"] {
+            let args = json!({"project": "inside", "repo": repo});
+            let r = fx.call(&me, true, "git_import", args).await;
+            let reason = r.json()["error"]["details"]["reason"].clone();
+            assert_eq!(reason, "import_address", "{repo}: {:?}", r.json());
         }
     });
 }

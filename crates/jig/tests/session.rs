@@ -28,7 +28,7 @@ fn jigd_path() -> PathBuf {
     BUILD.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "jig-server", "--bin", "jigd"])
+        cmd.args(["build", "-p", "jigd", "--bin", "jigd"])
             .current_dir(env!("CARGO_MANIFEST_DIR"));
         if dir.ends_with("release") {
             cmd.arg("--release");
@@ -127,6 +127,176 @@ impl Drop for Env {
     fn drop(&mut self) {
         self.kill_daemon();
     }
+}
+
+#[test]
+fn a_git_verb_prints_its_jig_way_and_nothing_else() {
+    let env = Env::new();
+    let o = env.jig_in(env.work.path(), &["commit", "-m", "x"], false);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.stderr.contains("jig land") && !o.stderr.contains("uso: jig <"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn help_of_a_command_needs_no_server() {
+    let env = Env::new();
+    for args in [&["land", "--help"][..], &["sync", "-h"], &["help", "init"]] {
+        let o = env.jig_in(env.work.path(), args, false);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        assert!(o.stdout.starts_with("jig "), "{args:?}: {}", o.stdout);
+    }
+    assert!(env.daemon_pid().is_none());
+}
+
+#[test]
+fn version_names_the_server_only_when_it_is_up() {
+    let env = Env::new();
+    let own = format!("jig {}", env!("CARGO_PKG_VERSION"));
+    let down = env.jig(env.work.path(), &["--version"]);
+    assert_eq!(down.code, 0, "{}", down.stderr);
+    assert!(down.stdout.starts_with(&own) && down.stdout.contains("jigd: no responde"));
+    assert!(env.daemon_pid().is_none(), "version started jigd");
+    let src = env.project(&[]);
+    let imported = env.jig(
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    let up = env.jig(env.work.path(), &["version"]);
+    assert!(
+        up.stdout
+            .contains(&format!("jigd {}", env!("CARGO_PKG_VERSION"))),
+        "{}",
+        up.stdout
+    );
+}
+
+/// `jig init` in a directory named `name` with `files`; returns the source and the folder it gave.
+fn init(env: &Env, base: &Path, name: &str, files: &[&str]) -> (PathBuf, PathBuf) {
+    let src = base.join(name);
+    std::fs::create_dir_all(&src).unwrap();
+    for f in files {
+        write(&src, f, "x\n");
+    }
+    let o = env.jig(&src, &["init"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stdout.contains(&format!("Proyecto {name} creado")),
+        "{}",
+        o.stdout
+    );
+    let folder = PathBuf::from(o.stdout.lines().next().unwrap());
+    assert!(folder.join(".jig/folder.json").is_file(), "{}", o.stdout);
+    (src, folder)
+}
+
+#[test]
+fn init_takes_an_empty_directory_and_one_with_files() {
+    let env = Env::new();
+    let base = tempfile::tempdir().unwrap();
+    let (_, empty) = init(&env, base.path(), "vacio", &[]);
+    write(&empty, "primero.txt", "hola\n");
+    let landed = env.jig(&empty, &["land", "primer archivo"]);
+    assert_eq!(landed.code, 0, "{}{}", landed.stdout, landed.stderr);
+
+    let (src, full) = init(&env, base.path(), "lleno", &["a.txt", "d/b.txt"]);
+    assert_eq!(read(&full, "d/b.txt"), "x\n");
+    // With two projects, the imported directory still says which one is meant.
+    let log = env.jig(&src.join("d"), &["log"]);
+    assert_eq!(log.code, 0, "{}", log.stderr);
+    let again = env.jig(&src, &["init"]);
+    assert_ne!(again.code, 0);
+    assert!(again.stderr.contains("jig start"), "{}", again.stderr);
+    let inside = env.jig(&full, &["init"]);
+    assert_eq!(inside.code, 2, "{}", inside.stderr);
+}
+
+#[test]
+fn open_prints_the_folder_and_hands_it_to_the_editor() {
+    let env = Env::new();
+    let base = tempfile::tempdir().unwrap();
+    let (src, folder) = init(&env, base.path(), "demo", &["a.txt"]);
+    let here = env.jig(&folder, &["open"]);
+    let shown = |o: &Out| std::fs::canonicalize(o.stdout.trim()).unwrap();
+    let real = std::fs::canonicalize(&folder).unwrap();
+    assert_eq!(shown(&here), real, "{}", here.stderr);
+    for target in ["1", "primer"] {
+        let o = env.jig(&src, &["open", target]);
+        assert_eq!(shown(&o), real, "{target}: {}", o.stderr);
+    }
+    assert_eq!(env.jig(&src, &["open", "nada"]).code, 2);
+
+    // A stand-in `code`, alone on the PATH.
+    let bin = tempfile::tempdir().unwrap();
+    let marker = bin.path().join("abierto");
+    let code = bin.path().join("code");
+    std::fs::write(
+        &code,
+        format!("#!/bin/sh\necho \"$1\" > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = env.jig_full(
+        &folder,
+        &["open", "--code"],
+        true,
+        Some("agente-prueba"),
+        &[("PATH", bin.path().to_str().unwrap())],
+    );
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        std::fs::canonicalize(std::fs::read_to_string(&marker).unwrap().trim()).unwrap(),
+        real
+    );
+}
+
+#[test]
+fn without_a_terminal_no_agent_is_made_up() {
+    let env = Env::new();
+    let src = env.project(&[]);
+    let imported = env.jig(
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    let start = || {
+        env.jig_full(
+            env.work.path(),
+            &["start", "misma tarea"],
+            true,
+            None,
+            &[("USER", "alguien")],
+        )
+    };
+    let (a, b) = (start(), start());
+    assert_eq!((a.code, b.code), (0, 0), "{}{}", a.stderr, b.stderr);
+    assert_ne!(a.stdout.lines().next(), b.stdout.lines().next());
+}
+
+#[test]
+fn update_without_an_address_says_it_is_not_configured() {
+    let env = Env::new();
+    let run = |args: &[&str]| {
+        env.jig_full(
+            env.work.path(),
+            args,
+            false,
+            None,
+            &[("JIG_UPDATE_URL", "")],
+        )
+    };
+    let o = run(&["update"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("no está configurada"), "{}", o.stderr);
+    let j = run(&["update", "--check", "--json"]);
+    let v: Value = serde_json::from_str(&j.stdout).unwrap();
+    assert_eq!(v["status"], "unconfigured");
 }
 
 fn write(root: &Path, rel: &str, content: &str) {

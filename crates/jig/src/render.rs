@@ -454,6 +454,12 @@ pub fn start(r: &Value) -> String {
     };
     out.push_str(&origin);
     out.push('\n');
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        out.push_str(&format!("Aviso: {}.\n", s(w, "message")));
+        if !s(w, "next").is_empty() {
+            out.push_str(&format!("Siguiente paso: {}.\n", s(w, "next")));
+        }
+    }
     out.push_str(&format!(
         "Puesto {}; puertos desde {} (variables en .jig/env).\n",
         n(r, "slot"),
@@ -905,6 +911,10 @@ pub fn land_next(r: &Value) -> String {
     )
 }
 
+/// Where the server writes what went wrong.
+const SERVER_LOG: &str =
+    "jigd.out y jigd.err en el hogar de jig, ~/.jig salvo otro, en la máquina del servidor";
+
 /// What the client prints for a failed request, and the exit code it maps to.
 pub fn error(e: &Value) -> (String, u8) {
     let code = s(e, "code");
@@ -1083,7 +1093,18 @@ pub fn error(e: &Value) -> (String, u8) {
         }
         ("InvalidArgument", _) => (format!("Argumento inválido: {message}\n"), 2),
         ("Busy" | "TooBusy", _) => (format!("Ocupado: {message}. Se puede reintentar.\n"), 5),
-        ("NotFound", _) => (format!("No existe: {message}\n"), 1),
+        ("NotFound", _) => {
+            let next = match s(details, "next") {
+                "" => {
+                    "comprueba el nombre: jig status (tu carpeta), jig photos (sus fotos), jig log (los cambios), jig tree (los archivos)"
+                }
+                next => next,
+            };
+            (
+                format!("No existe: {message}\nSiguiente paso: {next}.\n"),
+                1,
+            )
+        }
         ("Unsupported", _) => (format!("No se puede: {message}\n"), 8),
         ("Forbidden", "untrusted_commands") => (format!("jig: {message}\n"), crate::EXIT_UNTRUSTED),
         ("Forbidden", _) => {
@@ -1117,7 +1138,24 @@ pub fn error(e: &Value) -> (String, u8) {
             9,
         ),
         ("Io", "offline") => (format!("Sin conexión: {message}\n"), 1),
-        ("Io" | "Internal" | "Corrupt", _) => (format!("Error: {message}\n"), 1),
+        ("Io", _) => (
+            format!(
+                "Error: {message}\nSiguiente paso: repite el comando; si sigue, jig health y mira el log del servidor ({SERVER_LOG}).\n"
+            ),
+            1,
+        ),
+        ("Internal", _) => (
+            format!(
+                "Error: {message}\nSiguiente paso: repite el comando una vez; si sigue, es un fallo de jig: jig health, el log del servidor ({SERVER_LOG}) y avisa a quien lo administra.\n"
+            ),
+            1,
+        ),
+        ("Corrupt", _) => (
+            format!(
+                "Error: {message}\nSiguiente paso: no borres nada; jig health, el log del servidor ({SERVER_LOG}) y avisa a quien lo administra (puede hacer falta un respaldo: jig backup --list).\n"
+            ),
+            1,
+        ),
         _ => (format!("Error {code}: {message}\n"), 1),
     }
 }
@@ -1170,6 +1208,14 @@ pub fn diff_page(r: &Value, first: bool) -> String {
         "draft" => (
             format!("tu borrador contra su base @{}", n(label, "base_tx")),
             "jig diff".to_string(),
+        ),
+        "approval" => (
+            format!(
+                "{} «{}» (pendiente, contra su base)",
+                s(label, "id"),
+                short(s(label, "motive").lines().next().unwrap_or(""), 70)
+            ),
+            format!("jig diff {}", s(label, "id")),
         ),
         "range" => (
             format!(
@@ -1327,6 +1373,50 @@ pub fn undo(r: &Value) -> String {
     )
 }
 
+/// `jig discard`.
+pub fn discard(r: &Value) -> String {
+    let total = n(r, "total");
+    let mut out = if total == 0 {
+        "Nada que descartar: ninguno de esos archivos difiere de tu base.\n".to_string()
+    } else {
+        format!("Devueltos a tu base: {}.\n", files(total))
+    };
+    let listed: Vec<&Value> = r["discarded"].as_array().into_iter().flatten().collect();
+    for f in &listed {
+        let what = match s(f, "change") {
+            "new" => "quitado (era nuevo)",
+            "deleted" => "recuperado (lo habías borrado)",
+            _ => "restaurado",
+        };
+        out.push_str(&format!("  {}  {what}\n", s(f, "path")));
+    }
+    if total > listed.len() as u64 {
+        out.push_str(&format!("  … y {} más\n", total - listed.len() as u64));
+    }
+    for (key, what) in [
+        ("ignored", "Ignorados, no se tocan"),
+        (
+            "skipped",
+            "No se pudieron cambiar (mira qué hay en esa ruta y repite)",
+        ),
+    ] {
+        let paths: Vec<&str> = r[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(SHOWN)
+            .collect();
+        if !paths.is_empty() {
+            out.push_str(&format!("{what}: {}.\n", paths.join(", ")));
+        }
+    }
+    if let Some(undo) = r["undo"].as_str() {
+        out.push_str(&format!("Para recuperarlo: {undo}\n"));
+    }
+    out
+}
+
 /// `jig release`.
 pub fn release(r: &Value) -> String {
     if r.get("already").and_then(Value::as_bool) == Some(true) {
@@ -1452,6 +1542,34 @@ pub fn show(r: &Value) -> String {
             _ => "M",
         };
         out.push_str(&format!("  {mark} {}\n", s(c, "path")));
+    }
+    out
+}
+
+/// `jig projects`.
+pub fn projects(r: &Value) -> String {
+    let public: Vec<&str> = r["public"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut out = String::new();
+    for name in r["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let mark = if public.contains(&name) {
+            "  (público)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("{name}{mark}\n"));
+    }
+    if out.is_empty() {
+        out.push_str("No hay proyectos: jig import <carpeta> --project <nombre>.\n");
     }
     out
 }

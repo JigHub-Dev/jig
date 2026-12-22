@@ -23,10 +23,10 @@ pub enum DeriveCmd {
     Show { project: Option<String> },
     /// `jig project public [<proyecto>] [--off]`: anyone may read it without a token, or no longer.
     Public { project: Option<String>, on: bool },
-    /// `jig project org <proyecto> [<iss-url> <org-id>]`: whose runners work for it.
-    Org {
+    /// `jig project group <proyecto> [<grupo>]`: whose runners work for it.
+    Group {
         project: String,
-        set: Option<(String, String)>,
+        set: Option<String>,
     },
     /// `jig project server-exec <proyecto> on|off`: whether the server may run its commands.
     ServerExec { project: String, allow: bool },
@@ -86,7 +86,7 @@ pub fn is_ours(name: &str, rest: &[String]) -> bool {
         "copy" | "derivatives" => true,
         "project" => rest
             .first()
-            .is_some_and(|s| matches!(s.as_str(), "show" | "public" | "server-exec" | "org")),
+            .is_some_and(|s| matches!(s.as_str(), "show" | "public" | "server-exec" | "group")),
         _ => false,
     }
 }
@@ -131,17 +131,17 @@ pub fn parse(
                 allow: v == "on",
             })
         }
-        ("project", [sub, p]) if sub == "org" => Ok(DeriveCmd::Org {
+        ("project", [sub, p]) if sub == "group" => Ok(DeriveCmd::Group {
             project: p.clone(),
             set: None,
         }),
-        ("project", [sub, p, issuer, org]) if sub == "org" => Ok(DeriveCmd::Org {
+        ("project", [sub, p, group]) if sub == "group" => Ok(DeriveCmd::Group {
             project: p.clone(),
-            set: Some((issuer.clone(), org.clone())),
+            set: Some(group.clone()),
         }),
         ("copy", _) => Err("uso: jig copy <origen> --as <nuevo> [--until @N] [--no-notes] [--share-store=clone|link|none]".into()),
         ("derivatives", _) => Err("uso: jig derivatives [<proyecto>]".into()),
-        _ => Err("uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project org <proyecto> [<iss-url> <org-id>]".into()),
+        _ => Err("uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project group <proyecto> [<grupo>]".into()),
     }
 }
 
@@ -294,23 +294,19 @@ impl App {
                     }
                 })
             }
-            DeriveCmd::Org { project, set } => {
+            DeriveCmd::Group { project, set } => {
                 let mut args = json!({"project": project});
-                if let Some((issuer, org)) = set {
-                    // A bare id is an organization's; `person:<id>` is a person's.
-                    let kind = if org.contains(':') { "" } else { "org:" };
-                    args["issuer"] = json!(issuer);
-                    args["org"] = json!(format!("{kind}{org}"));
+                if let Some(group) = set {
+                    args["group"] = json!(group);
                 }
-                let r = self.request("project_org", args);
-                self.finish(r, |r| match r["organization"].as_str() {
-                    Some(org) => format!(
-                        "{}: {org} de {}; sus trabajos van a los runners de esa organización.\n",
-                        s(r, "project"),
-                        s(r, "issuer")
+                let r = self.request("project_group", args);
+                self.finish(r, |r| match r["group"].as_str() {
+                    Some(group) => format!(
+                        "{}: {group}; sus trabajos van a los runners de ese grupo.\n",
+                        s(r, "project")
                     ),
                     None => format!(
-                        "{p} no tiene organización. Para darle una: jig project org {p} <iss-url> <org-id>\n",
+                        "{p} no tiene grupo. Para darle uno: jig project group {p} <grupo>\n",
                         p = s(r, "project")
                     ),
                 })
@@ -387,13 +383,16 @@ mod tests {
         assert!(p(&["runner", "revoke", "", "runner:mini"]).is_err());
         assert!(p(&["derivatives", "a", "b"]).is_err());
         assert!(matches!(
-            p(&["project", "org", "x", "https://one.test", "acme"]),
-            Ok(Command::Derive(super::DeriveCmd::Org { set: Some(_), .. }))
+            p(&["project", "group", "x", "g-acme"]),
+            Ok(Command::Derive(super::DeriveCmd::Group {
+                set: Some(_),
+                ..
+            }))
         ));
         assert!(matches!(
-            p(&["project", "org", "x"]),
-            Ok(Command::Derive(super::DeriveCmd::Org { set: None, .. }))
+            p(&["project", "group", "x"]),
+            Ok(Command::Derive(super::DeriveCmd::Group { set: None, .. }))
         ));
-        assert!(p(&["project", "org", "x", "acme"]).is_err());
+        assert!(p(&["project", "group", "x", "a", "b"]).is_err());
     }
 }

@@ -88,7 +88,7 @@ Runners al restaurar:
   salió el respaldo. Si ese hogar está ahora en otra ruta, pásala con `--revoked-from <hogar>`; si no se puede leer, el restore se detiene y
   lo pide. La salida dice si encontró su lista y cuántas entradas quedaron.
 - El respaldo lleva `org.log` y `allow.log`, pero no las excepciones (`allow.json`). Después de restaurar, quien administra debe revisar las
-  organizaciones de los proyectos, volver a admitir a los runners que haga falta y repetir las revocaciones posteriores al respaldo que no
+  grupos de los proyectos, volver a admitir a los runners que haga falta y repetir las revocaciones posteriores al respaldo que no
   estuvieran en ninguna lista.
 - Las revocaciones van por la cadena `iss` del emisor: si cambias el emisor configurado, dejan de aplicarse y hay que repetirlas.
 - Si `jigd` no arranca porque no puede leer `projects/.runners/denied`, corrige el archivo que nombra el error; borrarlo levanta las

@@ -8,7 +8,6 @@
 //! a change that deletes a `.git` or `.jig` path of the trunk, which no folder holds.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
@@ -24,14 +23,13 @@ use serde_json::{Value, json};
 
 use crate::approval::{NewApproval, change_rows_of};
 use crate::batch::{Job, Outcome};
-use crate::card::{FolderCard, FolderState};
 use crate::dossier::LandExtras;
 use crate::landfilter::{MAX_LINK, check_link};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
 use crate::rulemerge::MergeKit;
 use crate::server::{Server, land_extras};
-use crate::util::{Args, Result, now_ms};
+use crate::util::{Args, Result};
 
 /// The most files one request carries. Their content may be named by hash (`blob`, see
 /// `blob_put`), so what bounds a change is the request itself and `[intake] land_max_mb`.
@@ -41,22 +39,22 @@ const MAX_FILES: usize = 20_000;
 const MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// One element of `files`.
-struct InlineFile {
-    path: RelPath,
+pub(crate) struct InlineFile {
+    pub(crate) path: RelPath,
     /// `None` deletes the path.
-    content: Option<Content>,
-    executable: Option<bool>,
+    pub(crate) content: Option<Content>,
+    pub(crate) executable: Option<bool>,
     /// The content is the target of a symbolic link.
-    symlink: bool,
+    pub(crate) symlink: bool,
     /// What the client's edit started from, when it is not what `base` holds for the path: the entry,
     /// or `None` for a path it did not have.
-    base: Option<Option<Entry>>,
-    unchanged_since: Option<u64>,
+    pub(crate) base: Option<Option<Entry>>,
+    pub(crate) unchanged_since: Option<u64>,
 }
 
 /// What a file is to hold.
-struct Content {
-    hash: Hash,
+pub(crate) struct Content {
+    pub(crate) hash: Hash,
     /// Zero until the upload a `blob` names has been looked up.
     size: u64,
     /// The content the request carries; `None` for a `blob`.
@@ -240,8 +238,37 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
     Ok(out)
 }
 
+impl InlineFile {
+    /// A file of a commit that is already in the store (`git_bundle_apply`).
+    pub(crate) fn stored(path: RelPath, hash: Hash, size: u64, mode: &str) -> InlineFile {
+        InlineFile {
+            path,
+            content: Some(Content {
+                hash,
+                size,
+                bytes: None,
+            }),
+            executable: Some(mode == "100755"),
+            symlink: mode == "120000",
+            base: None,
+            unchanged_since: None,
+        }
+    }
+
+    pub(crate) fn deleted(path: RelPath) -> InlineFile {
+        InlineFile {
+            path,
+            content: None,
+            executable: None,
+            symlink: false,
+            base: None,
+            unchanged_since: None,
+        }
+    }
+}
+
 /// `base` with the files applied.
-fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manifest> {
+pub(crate) fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manifest> {
     let mut next = base.clone();
     // Deletions first, so that a file may become a directory (or the other way round).
     for f in files.iter().filter(|f| f.content.is_none()) {
@@ -289,7 +316,7 @@ fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manife
 
 /// The trunk with the sent paths as they were where the client's edit started: at `@base`, or what
 /// each file says of itself. Joining from there is the three-way union of a folder left behind.
-fn started_from(
+pub(crate) fn started_from(
     store: &Store,
     tip: &Manifest,
     files: &[InlineFile],
@@ -319,54 +346,32 @@ fn started_from(
     Ok(old)
 }
 
-/// What a three-way union was given, to say which contents clashed.
-struct Sides {
-    old: Manifest,
-    mine: Manifest,
+/// A `land` with its files inside, about to take the route through a folder.
+pub(crate) struct FolderLand<'a, 'p> {
+    pub(crate) request_id: &'a str,
+    pub(crate) args: &'a Args<'a>,
+    pub(crate) project: &'p std::sync::Arc<Project>,
+    pub(crate) files: &'a [InlineFile],
+    pub(crate) base: Option<u64>,
+    pub(crate) extras: LandExtras,
+    /// What `files` names by hash, held until something else names it.
+    pub(crate) named: Option<crate::gc::Pinned>,
 }
 
-/// Writes the files into the fresh folder and checks that they are part of its draft.
-fn write_files(
-    project: &Project,
-    folder: &str,
-    files: &[InlineFile],
-    base: Option<u64>,
-    undo: &mut Option<(Manifest, Manifest, u64)>,
-) -> Result<Sides> {
-    project.with_folder(folder, |ctx| {
-        let current = ctx.base()?;
-        let old = match base {
-            Some(n) => started_from(&ctx.p.store, &current, files, n)?,
-            None => current.clone(),
-        };
-        let next = edited(&ctx.p.store, &old, files)?;
-        let tx = base.unwrap_or(ctx.card.base_tx);
-        *undo = Some((current.clone(), next.clone(), ctx.card.base_tx));
-        ctx.scratch = true;
-        ctx.rebase_apply(&current, &next, &old, TxId(tx))?;
-        let written = ctx.photo("land")?.manifest;
-        let lost: Vec<&str> = files
-            .iter()
-            .filter(|f| {
-                let want = f.content.as_ref().map(|c| c.hash);
-                written.get(&f.path).map(|e| e.hash) != want
-            })
-            .map(|f| f.path.as_str())
-            .collect();
-        if lost.is_empty() {
-            return Ok(Sides { old, mine: next });
-        }
-        Err(JigError::invalid(format!(
-            "{} no puede entrar: el proyecto ignora esa ruta",
-            lost.join(", ")
-        ))
-        .with_details(json!({"reason": "ignored_path", "paths": lost})))
-    })
+/// What a three-way union was given, to say which contents clashed.
+pub(crate) struct Sides {
+    pub(crate) old: Manifest,
+    pub(crate) mine: Manifest,
 }
 
 /// A clash of a `land` with `base`: `reason: "merge"`, and for each path the contents of the three
 /// sides and the changes of the trunk that touched it.
-fn merge_refusal(project: &Project, mut e: JigError, sides: &Sides, base: u64) -> JigError {
+pub(crate) fn merge_refusal(
+    project: &Project,
+    mut e: JigError,
+    sides: &Sides,
+    base: u64,
+) -> JigError {
     if e.details["reason"] != "file_conflict" {
         return e;
     }
@@ -418,7 +423,7 @@ fn refuse_over_quota(project: &Project, files: &[InlineFile]) -> Result<()> {
 
 /// What the scan of a folder holding `tree` would refuse or leave out of the sent files: a path the
 /// security rules block, or one the rules of the project ignore.
-fn check_sent(project: &Project, tree: &Manifest, files: &[InlineFile]) -> Result<()> {
+pub(crate) fn check_sent(project: &Project, tree: &Manifest, files: &[InlineFile]) -> Result<()> {
     // Before any path is matched against a rule.
     for f in files.iter().filter(|f| f.content.is_some()) {
         jig_types::check_path_bounds(f.path.as_str())?;
@@ -530,10 +535,11 @@ fn preview(
         })
         .collect();
     let net = diff(&tip_manifest, &merged.merged);
+    let review = extras.review.as_deref();
     let reasons = if conflicts.is_empty() {
-        project.approval_reasons(&tip_manifest, &merged.merged, &net)?
+        project.hold_reasons(&tip_manifest, &merged.merged, &net, review, "")?
     } else {
-        project.approval_reasons(&sides.old, &sides.mine, &mine)?
+        project.hold_reasons(&sides.old, &sides.mine, &mine, review, "")?
     };
     let mut answer = json!({
         "dry_run": true,
@@ -580,7 +586,7 @@ impl Server {
     /// The `land` of `files` in a server that keeps no folder: what `land_once` asks of a draft,
     /// asked of the tree the files make, which then enters through the queue.
     #[allow(clippy::too_many_arguments)]
-    fn land_without_folder(
+    pub(crate) fn land_without_folder(
         &self,
         request_id: &str,
         args: &Args<'_>,
@@ -671,7 +677,7 @@ impl Server {
         let photo_hash = store.put_manifest(&next)?;
         store.sync_blobs()?;
         let base_tx = base.unwrap_or(tip.0);
-        let reasons = project.approval_reasons(&old, &next, &mine)?;
+        let reasons = project.hold_reasons(&old, &next, &mine, extras.review.as_deref(), motive)?;
         if !reasons.is_empty() {
             let held = project.open_approval(NewApproval {
                 request_id,
@@ -802,7 +808,7 @@ impl Server {
         project.ensure_open()?;
         // What `files` names by hash may be old and unreferenced already: pinned before it is looked
         // for, inside the gate so that no collection is deleting meanwhile.
-        let mut named = {
+        let named = {
             let _gate = project.ext.gate.enter();
             Some(
                 project.pin(
@@ -836,7 +842,13 @@ impl Server {
         // the change that takes one out is made in the store.
         let holds_pair =
             !jig_types::same_key_pairs(project.tip_state()?.1.entries.keys()).is_empty();
-        if project.host_only() || deletes_reserved || holds_pair {
+        let through_folder = project
+            .ext
+            .hooks
+            .land
+            .clone()
+            .filter(|_| !(project.ext.policy.lands_in_store || deletes_reserved || holds_pair));
+        let Some(route) = through_folder else {
             return self.land_without_folder(
                 request_id,
                 args,
@@ -846,77 +858,19 @@ impl Server {
                 extras,
                 motive.trim(),
             );
-        }
-        // A task of its own, so that `start` never hands over a folder somebody is working in.
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let task = format!(
-            "{label} [{}-{}]",
-            now_ms(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let agent = args.opt_str("agent")?;
-        let started = project.start_core(
-            &task,
-            agent,
-            args.opt_str("model")?,
-            args.opt_str("human")?,
-            crate::caller::responsible_of(args)?.as_ref(),
-        )?;
-        let folder = started["folder"]
-            .as_str()
-            .ok_or_else(|| JigError::internal("start sin carpeta"))?
-            .to_string();
-        // `release` announces the folder; its start is announced too, for whoever follows the diary.
-        project.emit(
-            "folder_started",
-            json!({"folder": folder, "agent": agent, "task": task, "base_tx": started["base_tx"]}),
-        );
-        let trial = jig_store::Trial::new(false);
-        let mut undo = None;
-        let landed = trial.run(|| {
-            write_files(&project, &folder, &files, base, &mut undo).and_then(|sides| {
-                // The folder names them now, and a refusal for room must be able to take them back.
-                drop(named.take());
-                self.land_folder(request_id, args, &folder, extras)
-                    .map_err(|e| match base {
-                        Some(n) => merge_refusal(&project, e, &sides, n),
-                        None => e,
-                    })
-            })
-        });
-        let full = matches!(&landed, Err(e) if e.code == ErrorCode::QuotaExceeded);
-        // Refused for room: the folder goes back to the trunk, so that nobody stores those files later.
-        if full && let Some((before, written, tx)) = undo {
-            let back = project.with_folder(&folder, |ctx| {
-                ctx.scratch = true;
-                ctx.rebase_apply(&written, &before, &before, TxId(tx))?;
-                Ok(())
-            });
-            if let Err(e) = back {
-                self.log_event(
-                    json!({"event": "inline_undo_failed", "folder": folder, "message": e.message}),
-                );
-            }
-        }
-        // Whatever happened, the folder is nobody's: a refused change is not kept as a draft.
-        // The card is read as it is: a write left unfinished must not keep the folder busy.
-        let held = FolderCard::load(&project.cards_dir(), &folder)
-            .is_ok_and(|card| card.state == FolderState::Busy);
-        if held {
-            match project.release_scratch(&folder, agent) {
-                Ok(released) if !released["warnings"].is_null() => self.log_event(
-                    json!({"event": "inline_release_warning", "folder": folder, "warnings": released["warnings"]}),
-                ),
-                Ok(_) => {}
-                Err(e) => self.log_event(
-                    json!({"event": "inline_release_failed", "folder": folder, "message": e.message}),
-                ),
-            }
-        }
-        if full {
-            project.forget_refused(&folder, trial.stored(), true);
-        }
-        landed
+        };
+        route.land_through_folder(
+            self,
+            FolderLand {
+                request_id,
+                args,
+                project: &project,
+                files: &files,
+                base,
+                extras,
+                named,
+            },
+        )
     }
 }
 
@@ -1003,6 +957,16 @@ mod tests {
             "ok",
             json!({"project": "demo", "motive": "desde la web", "agent": "ana", "files": fine}),
         );
+    }
+
+    #[test]
+    fn a_refused_blocked_file_does_not_stay_for_the_next_land() {
+        let fx = fixture(None);
+        let file = |path: &str| json!([{"path": path, "content": "x\n"}]);
+        let refused = fx.land("l1", file(".env"), json!({}));
+        assert_eq!(refused["error"]["code"], "BlockedPath", "{refused}");
+        let next = fx.land("l2", file("c.txt"), json!({}));
+        assert_eq!(next["result"]["tx"], 2, "{next}");
     }
 
     #[test]

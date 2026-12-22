@@ -47,7 +47,7 @@ pub fn bins() -> &'static Bins {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "jig", "-p", "jig-server", "--bins"])
+        cmd.args(["build", "-p", "jig", "-p", "jigd", "--bins"])
             .arg("--manifest-path")
             .arg(&manifest);
         if profile == "release" {

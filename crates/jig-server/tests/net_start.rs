@@ -30,7 +30,7 @@ fn run_to_exit(net: &str) -> (Option<i32>, String) {
     let home = tempfile::Builder::new().prefix("h").tempdir().unwrap();
     let work = tempfile::Builder::new().prefix("w").tempdir().unwrap();
     let cfg = config(dir.path(), net);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_jigd"))
+    let mut child = Command::new(common::jigd())
         .arg("--home")
         .arg(home.path())
         .arg("--work")

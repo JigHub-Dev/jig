@@ -394,6 +394,123 @@ fn an_approved_change_that_no_longer_joins_comes_back_blocked() {
     assert_eq!(started["approvals"][0]["state"], "blocked", "{started}");
 }
 
+/// A project without `[approval]`, and a change of `a1` held because it asked for a review.
+fn asked_for_review() -> (Daemon, tempfile::TempDir, Value) {
+    let d = Daemon::launch();
+    let p = synthetic_project(&[("src/free.txt", "a\n")]);
+    d.import("q", p.path(), false);
+    let (folder, path) = d.start("q", "tarea", "a1");
+    write(&path, "src/free.txt", "a\nb\n");
+    let r = d.ok(
+        "land",
+        json!({"folder": folder, "agent": "a1", "motive": "suma b", "review_reason": "mira la b"}),
+    );
+    (d, p, r)
+}
+
+#[test]
+fn a_review_land_is_held_with_no_zone() {
+    let (d, _p, r) = asked_for_review();
+    assert_eq!(r["pending"], true, "{r}");
+    assert_eq!(r["landed"], false);
+    assert_eq!(r["released"], true);
+    assert_eq!(r["requested_by_author"], true);
+    assert_eq!(r["reasons"].as_array().unwrap().len(), 1);
+    assert_eq!(r["reasons"][0]["kind"], "review");
+    assert_eq!(r["reasons"][0]["reason"], "mira la b");
+    assert_eq!(d.tip("q"), 1);
+}
+
+#[test]
+fn approving_a_requested_review_brings_the_change_in() {
+    let (d, _p, r) = asked_for_review();
+    let decided = d.ok(
+        "approve",
+        json!({"project": "q", "id": r["approval"], "by": "ana"}),
+    );
+    assert_eq!(decided["state"], "landed", "{decided}");
+    assert_eq!(d.tip("q"), 2);
+}
+
+#[test]
+fn rejecting_a_requested_review_leaves_the_trunk_and_the_author_may_withdraw() {
+    let (d, _p, r) = asked_for_review();
+    let rejected = d.ok(
+        "reject",
+        json!({"project": "q", "id": r["approval"], "by": "a1", "agent": "a1", "reason": "lo retiro"}),
+    );
+    assert_eq!(rejected["state"], "rejected", "{rejected}");
+    assert_eq!(d.tip("q"), 1);
+}
+
+#[test]
+fn the_author_cannot_approve_the_review_it_asked_for() {
+    let (d, _p, r) = asked_for_review();
+    let e = d.err(
+        "approve",
+        json!({"project": "q", "id": r["approval"], "by": "a1", "agent": "a1"}),
+    );
+    assert_eq!(e["details"]["reason"], "self_approval", "{e}");
+    assert_eq!(d.tip("q"), 1);
+}
+
+#[test]
+fn requested_by_author_shows_in_status_the_list_and_events() {
+    let (d, _p, r) = asked_for_review();
+    let list = d.ok("approvals", json!({"project": "q"}));
+    assert_eq!(list["approvals"][0]["requested_by_author"], true, "{list}");
+    let started = d.ok(
+        "start",
+        json!({"project": "q", "task": "otra", "agent": "a1"}),
+    );
+    let status = d.ok(
+        "status",
+        json!({"folder": started["folder"], "agent": "a1"}),
+    );
+    assert_eq!(status["approvals"][0]["id"], r["approval"], "{status}");
+    assert_eq!(status["approvals"][0]["requested_by_author"], true);
+    let page = d.ok("events", json!({"project": "q", "after": 0}));
+    let held = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "approval_pending")
+        .cloned()
+        .unwrap_or_else(|| panic!("{page}"));
+    assert!(
+        held.to_string().contains("\"requested_by_author\":true"),
+        "{held}"
+    );
+}
+
+#[test]
+fn a_held_change_can_be_read_as_a_diff() {
+    let (d, _p, r) = asked_for_review();
+    let diff = d.ok(
+        "approval",
+        json!({"project": "q", "id": r["approval"], "diff": true}),
+    );
+    assert_eq!(diff["label"]["kind"], "approval", "{diff}");
+    assert_eq!(diff["files"][0]["path"], "src/free.txt");
+    assert!(diff["files"][0]["diff"].as_str().unwrap().contains("+b"));
+}
+
+#[test]
+fn a_review_land_with_its_files_inside_is_held() {
+    let (d, _p) = setup(&[]);
+    let tip = d.tip("p");
+    let r = d.ok(
+        "land",
+        json!({"project": "p", "agent": "a1", "motive": "en línea", "review": true,
+               "files": [{"path": "src/free.txt", "content": "otra\n"}]}),
+    );
+    assert_eq!(r["pending"], true, "{r}");
+    assert_eq!(r["requested_by_author"], true);
+    // With no reason of its own, the motive is what is recorded.
+    assert_eq!(r["reasons"][0]["reason"], "en línea");
+    assert_eq!(d.tip("p"), tip);
+}
+
 #[test]
 fn an_agent_cannot_approve_its_own_change() {
     let (d, _p) = setup(&[]);

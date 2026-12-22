@@ -57,6 +57,11 @@ impl Server {
         }
         project.ensure_open()?;
         let extras = land_extras(args)?;
+        if extras.review.is_some() {
+            return Err(JigError::invalid(
+                "revert no pide revisión: 'review' va con land y graft",
+            ));
+        }
         let responsible = crate::caller::responsible_of(args)?;
         if responsible.is_none() && project.tip_config()?.project.require_responsible {
             return Err(JigError::forbidden(

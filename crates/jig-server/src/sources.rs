@@ -1,5 +1,6 @@
 //! What `import` and `git_import` may read from. A `restricted` caller (a token without `admin` on the
-//! new project) reads only from `[intake] import_roots` and from public `https` addresses. A Git source is
+//! new project) reads only from `[intake] import_roots` and from `https`. A request from the network,
+//! whatever its scope, reaches only public addresses (unless `[net] import_allow_private`). A Git source is
 //! always copied first into a bare repository of jig's own, with a `git` that runs no hook, reads neither
 //! the source's configuration nor the machine's, speaks only `https` and `file`, and has a time and a size
 //! limit; the history is then read from that copy.
@@ -73,21 +74,31 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || ip.is_documentation()
         || a == 0
+        // Reserved (240/4).
+        || a >= 240
         // Carrier-grade NAT (100.64/10).
-        || (a == 100 && (64..128).contains(&b)))
+        || (a == 100 && (64..128).contains(&b))
+        // Benchmarking (198.18/15).
+        || (a == 198 && (18..20).contains(&b))
+        // Protocol assignments (192.0.0/24).
+        || matches!(ip.octets(), [192, 0, 0, _]))
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return public_v4(v4);
     }
-    let first = ip.segments()[0];
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || first & 0xfe00 == 0xfc00
-        || first & 0xffc0 == 0xfe80)
+    let s = ip.segments();
+    // NAT64 (64:ff9b::/96): what counts is the IPv4 address behind it.
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let [.., a, b, c, d] = ip.octets();
+        return public_v4(Ipv4Addr::new(a, b, c, d));
+    }
+    // Only global unicast (2000::/3), without the ranges that carry another address inside (6to4,
+    // Teredo) or are for documentation.
+    s[0] & 0xe000 == 0x2000 && s[0] != 0x2002 && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
 }
 
 fn public_ip(ip: IpAddr) -> bool {
@@ -97,8 +108,8 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// An `https` address without credentials; a restricted caller may not name the server's own network.
-fn https_source(url: &str, restricted: bool) -> Result<GitSource> {
+/// An `https` address without credentials; with `public_only` it may not lead to the server's own network.
+fn https_source(url: &str, public_only: bool) -> Result<GitSource> {
     let rest = url.strip_prefix("https://").unwrap_or_default();
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') || url.chars().any(char::is_whitespace) {
@@ -107,7 +118,7 @@ fn https_source(url: &str, restricted: bool) -> Result<GitSource> {
         ));
     }
     let mut pin = None;
-    if restricted {
+    if public_only {
         let (host, port, literal) = host_and_port(authority)?;
         let addresses: Vec<IpAddr> = (host, port)
             .to_socket_addrs()
@@ -120,7 +131,7 @@ fn https_source(url: &str, restricted: bool) -> Result<GitSource> {
         if addresses.iter().any(|&ip| !public_ip(ip)) {
             return Err(refused(
                 "import_address",
-                "esa dirección es de la red del servidor: sin admin solo se importa de direcciones públicas",
+                "esa dirección no es pública: por la red solo se importa de direcciones públicas ([net] import_allow_private de jigd.toml)",
             ));
         }
         // A literal address is not resolved again; a name would be.
@@ -130,7 +141,7 @@ fn https_source(url: &str, restricted: bool) -> Result<GitSource> {
     }
     Ok(GitSource::Https {
         url: url.to_string(),
-        restricted,
+        restricted: public_only,
         pin,
     })
 }
@@ -205,16 +216,21 @@ fn require_pinning_git() -> Result<()> {
     if version < PIN_SINCE {
         return Err(refused(
             "import_address",
-            "el git de este servidor es anterior a 2.37 y no puede fijar la dirección comprobada: sin admin no se importa por nombre",
+            "el git de este servidor es anterior a 2.37 y no puede fijar la dirección comprobada: así no se importa por nombre",
         ));
     }
     Ok(())
 }
 
-/// Reads the `repo` argument of `git_import`.
-pub(crate) fn git_source(intake: &Intake, repo: &str, restricted: bool) -> Result<GitSource> {
+/// Reads the `repo` argument of `git_import`. `restricted` bounds the folders, `public_only` the addresses.
+pub(crate) fn git_source(
+    intake: &Intake,
+    repo: &str,
+    restricted: bool,
+    public_only: bool,
+) -> Result<GitSource> {
     if repo.starts_with("https://") {
-        return https_source(repo, restricted);
+        return https_source(repo, public_only);
     }
     if !repo.starts_with('/') {
         return Err(JigError::invalid(
@@ -255,7 +271,7 @@ fn borrowed(what: &str) -> JigError {
 }
 
 /// The folder a request from the network may read, whatever its scope: inside `[intake] import_roots`
-/// (with none, nothing) and not named through a link.
+/// (with none, nothing; a server that only hosts has none but for its administrator) and not named through a link.
 pub(crate) fn outside_dir(intake: &Intake, dir: &Path) -> Result<PathBuf> {
     let resolved = source_dir(intake, dir, true)?;
     // Without a trailing slash, which would follow the link.
@@ -539,13 +555,20 @@ pub(crate) fn clone_bare(
         "core.fsmonitor=false",
         "protocol.allow=never",
         "protocol.https.allow=always",
-        "protocol.file.allow=always",
         "http.followRedirects=false",
         "http.lowSpeedLimit=1000",
         "http.lowSpeedTime=60",
     ] {
         cmd.arg("-c").arg(setting);
     }
+    // Only a folder is read through `file`.
+    let protocol = match source {
+        GitSource::Dir(_) => {
+            cmd.args(["-c", "protocol.file.allow=always"]);
+            "file"
+        }
+        GitSource::Https { .. } => "https",
+    };
     if let GitSource::Https {
         restricted: true,
         pin,
@@ -568,7 +591,7 @@ pub(crate) fn clone_bare(
         .map_or(Path::new("/dev/null"), |file| file.path());
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_ALLOW_PROTOCOL", "https:file")
+        .env("GIT_ALLOW_PROTOCOL", protocol)
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
         .args([
@@ -683,18 +706,18 @@ mod tests {
             "r",
             "https://u:p@h/r",
         ] {
-            assert!(git_source(&none, bad, false).is_err(), "{bad}");
+            assert!(git_source(&none, bad, false, false).is_err(), "{bad}");
         }
         for own in [
             "https://127.0.0.1/r",
             "https://10.1.2.3/r",
             "https://[::1]:8443/r",
         ] {
-            let e = git_source(&none, own, true).unwrap_err();
+            let e = git_source(&none, own, false, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Forbidden, "{own}");
-            assert!(git_source(&none, own, false).is_ok(), "{own}");
+            assert!(git_source(&none, own, false, false).is_ok(), "{own}");
         }
-        assert!(git_source(&none, "https://8.8.8.8/r", true).is_ok());
+        assert!(git_source(&none, "https://8.8.8.8/r", true, true).is_ok());
         for odd in [
             "https://2130706433/r",
             "https://0x7f.1/r",
@@ -702,7 +725,39 @@ mod tests {
             "https://h.example./r",
             "https://8.8.8.8:x/r",
         ] {
-            assert!(git_source(&none, odd, true).is_err(), "{odd}");
+            assert!(git_source(&none, odd, true, true).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn only_public_addresses_are_public() {
+        for own in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "2002:7f00:1::",
+            "2001::1",
+        ] {
+            assert!(!public_ip(own.parse().unwrap()), "{own}");
+        }
+        for public in ["8.8.8.8", "2001:4860:4860::8888", "64:ff9b::808:808"] {
+            assert!(public_ip(public.parse().unwrap()), "{public}");
         }
     }
 

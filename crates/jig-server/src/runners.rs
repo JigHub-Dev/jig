@@ -4,19 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use jig_fs::{WriteOptions, write_atomic};
-use jig_runner::queue::{ID_SEPARATOR, JobResult, Org, RunnerCard, Who, runner_key};
+use jig_net::runner::{Beat, BlobChunk, Claim, Claimed, Lease, RunnerHost, RunnerId};
+use jig_runner::queue::{ID_SEPARATOR, JobResult, JobSpec, Org, RunnerCard, Who, runner_key};
 use jig_store::{read_revoked, seen_file, write_revoked};
-use jig_types::{ErrorCode, Hash, JigError, ResponsibleKind};
+use jig_types::{ErrorCode, Hash, JigError, Manifest, ResponsibleKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runner_access::{no_org_hint, organization};
+use crate::organization::no_group_hint;
 use crate::server::Server;
 use crate::util::{Args, Result, lock, now_ms};
 
@@ -33,7 +32,7 @@ struct Identity {
     /// The whole identity (`sub`, issuer, key): what a lease belongs to.
     holder: String,
     scopes: Vec<String>,
-    organization: Option<String>,
+    group: Option<String>,
     card: RunnerCard,
     owners: Vec<String>,
     org_owner: Option<String>,
@@ -47,54 +46,39 @@ impl Identity {
     }
 }
 
-fn identity(args: &Args<'_>) -> Result<Identity> {
-    let who = &args.0["runner"];
-    let id = who["sub"]
-        .as_str()
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        .ok_or_else(|| {
-            JigError::new(
-                ErrorCode::Forbidden,
-                "esta operación es de runners: exige un token con el alcance run, por la red",
-            )
-        })?;
-    let text = |key: &str| who[key].as_str().map(str::to_string);
-    let jkt = text("jkt");
-    let issuer = text("issuer").unwrap_or_default();
-    let holder = [id, &issuer, jkt.as_deref().unwrap_or_default()].join(&ID_SEPARATOR.to_string());
-    let organization = organization(&issuer, &who["responsible"]);
+fn identity(who: &RunnerId) -> Identity {
+    let id = who.sub.clone();
+    let jkt = who.jkt.clone();
+    let issuer = who.issuer.clone();
+    let holder =
+        [id.as_str(), &issuer, jkt.as_deref().unwrap_or_default()].join(&ID_SEPARATOR.to_string());
+    // The token's own word, compared as it is: never composed, never read.
+    let group = who.group.clone();
     let card = RunnerCard {
-        issuer: text("issuer"),
-        name: text("name"),
-        // Without the issuer: it has its own field.
-        organization: organization
-            .as_deref()
-            .and_then(|o| o.split_once(' '))
-            .map(|(_, o)| o.to_string()),
-        registered_by: text("human"),
+        issuer: (!issuer.is_empty()).then(|| issuer.clone()),
+        name: who.name.clone(),
+        group: group.clone(),
+        registered_by: who.human.clone(),
     };
-    let responsible = &who["responsible"];
-    let kind = responsible["kind"]
-        .as_str()
-        .and_then(ResponsibleKind::parse);
-    let org = responsible["id"]
-        .as_str()
+    let kind = (who.responsible_kind.as_deref()).and_then(ResponsibleKind::parse);
+    let org = (who.responsible.as_deref())
+        // Only an object says a kind, so only one can be an organization's.
         .filter(|id| kind == Some(ResponsibleKind::Org) && !id.is_empty() && !issuer.is_empty())
         .map(|id| Org {
             issuer: issuer.clone(),
             responsible: id.to_string(),
         });
-    let name = |k: &str| {
-        let value = who[k]["id"].as_str().or_else(|| who[k].as_str());
+    let name = |value: &Option<String>| {
         // Spelling does not make two people out of one.
         value
+            .as_deref()
             .map(|owner| owner.trim().to_lowercase())
             .filter(|owner| !owner.is_empty())
     };
-    let responsible = name("responsible");
+    let responsible = name(&who.responsible);
     // A person is their id (a name can change) and also their name (a token may carry no id): two
     // runners that share either are one person's.
-    let mut human: Vec<String> = [name("human_id"), name("human")]
+    let mut human: Vec<String> = [name(&who.human_id), name(&who.human)]
         .into_iter()
         .flatten()
         .collect();
@@ -106,18 +90,18 @@ fn identity(args: &Args<'_>) -> Result<Identity> {
     } else {
         (responsible.into_iter().chain(human).collect(), None)
     };
-    Ok(Identity {
-        id: id.to_string(),
+    Identity {
+        id,
         jkt,
         issuer,
         holder,
-        scopes: strings(&who["scopes"]),
-        organization,
+        scopes: who.scopes.clone(),
+        group,
         card,
         owners,
         org_owner,
         org,
-    })
+    }
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -224,20 +208,29 @@ impl Server {
         Ok(())
     }
 
-    fn projects_without_organization(&self) -> Vec<String> {
+    /// Whether some project of this server is of the group `own`. No group matches none.
+    fn any_project_of(&self, own: Option<&str>) -> bool {
+        own.is_some()
+            && self
+                .project_names()
+                .iter()
+                .any(|p| matches!(self.group_of_project(p), Ok(g) if g.as_deref() == own))
+    }
+
+    fn projects_without_group(&self) -> Vec<String> {
         let mut names = self.project_names();
-        names.retain(|p| matches!(self.project_organization(p), Ok(None)));
+        names.retain(|p| matches!(self.group_of_project(p), Ok(None)));
         names.sort();
         names
     }
 
     /// The projects no runner reaches by itself, when this server has runners at all.
-    pub(crate) fn runner_organization_warnings(&self) -> Vec<String> {
+    pub(crate) fn runner_group_warnings(&self) -> Vec<String> {
         if read_seen(self).is_ok_and(|seen| seen.is_empty()) {
             return Vec::new();
         }
-        let without = self.projects_without_organization();
-        without.iter().map(|p| no_org_hint(p)).collect()
+        let without = self.projects_without_group();
+        without.iter().map(|p| no_group_hint(p)).collect()
     }
 
     /// Whether this request may still touch a job of `project`: asked on every one, not only when the
@@ -249,14 +242,14 @@ impl Server {
         if !crate::net::runner_may(&who.scopes, project) {
             return refused("el token no puede correr ese proyecto", "scope");
         }
-        let own = who.organization.as_deref();
+        let own = who.group.as_deref();
         if !self.runner_may_serve(&who.issuer, &who.id, own, project) {
-            if matches!(self.project_organization(project), Ok(None)) {
-                return refused(&no_org_hint(project), "organization");
+            if matches!(self.group_of_project(project), Ok(None)) {
+                return refused(&no_group_hint(project), "group");
             }
             return refused(
-                "el proyecto es de otra organización y nadie ha admitido a este runner",
-                "organization",
+                "el proyecto es de otro grupo y nadie ha admitido a este runner",
+                "group",
             );
         }
         Ok(())
@@ -274,177 +267,21 @@ impl Server {
             .inspect_err(|_| self.runners.release(job_id, lease))
     }
 
-    pub(crate) fn runner_claim(&self, args: &Args<'_>) -> Result<Value> {
-        let who = identity(args)?;
-        let labels = strings(&args.0["labels"]);
-        let only = strings(&args.0["projects"]);
-        let allowed: Vec<String> = self
-            .project_names()
-            .into_iter()
-            .filter(|p| crate::net::runner_may(&who.scopes, p))
-            .collect();
-        // What it holds of a project its token or organization no longer reaches goes back.
-        self.runners.release_runner(&who.holder_key(), |p| {
-            let own = who.organization.as_deref();
-            !allowed.iter().any(|a| a == p) || !self.runner_may_serve(&who.issuer, &who.id, own, p)
-        });
-        remember(
-            self,
-            &who.holder_key(),
-            &allowed,
-            crate::net::runner_may_all(&who.scopes),
-        )?;
-        let wanted: Vec<String> = allowed
-            .into_iter()
-            .filter(|p| only.is_empty() || only.contains(p))
-            .collect();
-        // Asked again while it waits: a project may change hands meanwhile.
-        let served = || -> Vec<String> {
-            let own = who.organization.as_deref();
-            wanted
-                .iter()
-                .filter(|p| self.runner_may_serve(&who.issuer, &who.id, own, p))
-                .cloned()
-                .collect()
-        };
-        self.runners.introduce(&who.holder, who.card.clone());
-        self.runners.identify(
-            &who.holder,
-            Who {
-                jkt: who.jkt.clone().unwrap_or_default(),
-                issuer: who.issuer.clone(),
-                owners: who.owners.clone(),
-                org_owner: who.org_owner.clone(),
-                org: who.org.clone(),
-                trust_org: self.trust_own_org_runners,
-            },
-        );
-        let wait = args.0["wait_ms"].as_u64().unwrap_or(0).min(MAX_WAIT_MS);
-        let deadline = Instant::now() + Duration::from_millis(wait);
-        loop {
-            let projects = served();
-            if let Some((mut job, lease)) =
-                self.runners
-                    .claim(&who.holder, &labels, &projects, now_ms())?
-            {
-                (job.project_id, job.org_generation) = self.project_instance(&job.project)?;
-                return Ok(
-                    json!({"job": job, "lease": lease, "lease_s": self.runners.lease_ms() / 1000}),
-                );
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(json!({"job": null, "projects": projects}));
-            }
-            self.runners.wait(left.min(Duration::from_secs(1)));
-        }
-    }
-
-    pub(crate) fn runner_heartbeat(&self, args: &Args<'_>) -> Result<Value> {
-        let who = identity(args)?;
-        let (job_id, lease) = (args.str("job_id")?, args.str("lease")?);
-        // Allowed first, renewed after. A job that is gone, or no longer its, is told by the renewal.
-        if let Ok((job, _)) = self.runners.leased(&who.holder, job_id, lease, now_ms()) {
-            self.authorize_holder(&who, &job.project, job_id, lease)?;
-        }
-        let cancel = self
-            .runners
-            .heartbeat(&who.holder, job_id, lease, now_ms())?;
-        Ok(json!({"lease_s": self.runners.lease_ms() / 1000, "cancel": cancel}))
-    }
-
-    pub(crate) fn job_tree(&self, args: &Args<'_>) -> Result<Value> {
-        let who = identity(args)?;
-        let (job_id, lease) = (args.str("job_id")?, args.str("lease")?);
-        let (job, tree) = self.runners.leased(&who.holder, job_id, lease, now_ms())?;
-        self.authorize_holder(&who, &job.project, job_id, lease)?;
-        Ok(json!({"manifest": *tree}))
-    }
-
-    /// Contents of the tree of the leased job, at most [`BLOB_PAGE`] bytes per answer. `offset` is into
-    /// the first hash; a content cut short carries `next`.
-    pub(crate) fn blob_get(&self, args: &Args<'_>) -> Result<Value> {
-        let who = identity(args)?;
-        let (job_id, lease) = (args.str("job_id")?, args.str("lease")?);
-        let (job, tree) = self.runners.leased(&who.holder, job_id, lease, now_ms())?;
-        self.authorize_holder(&who, &job.project, job_id, lease)?;
-        let project = self.trunk_project(&job.project, &job.trunk)?;
-        let mut offset = usize::try_from(args.0["offset"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let mut room = BLOB_PAGE;
-        let mut blobs = Vec::new();
-        for text in strings(&args.0["hashes"]) {
-            if room == 0 {
-                break;
-            }
-            let hash = Hash::from_hex(&text)?;
-            if !tree.entries.values().any(|e| e.hash == hash) {
-                return Err(JigError::new(
-                    ErrorCode::Forbidden,
-                    "ese contenido no es del árbol del trabajo",
-                ));
-            }
-            let bytes = project.store.blobs().read_verified(&hash)?;
-            let from = offset.min(bytes.len());
-            let to = bytes.len().min(from + room);
-            room -= to - from;
-            let next = (to < bytes.len()).then_some(to);
-            blobs.push(
-                json!({"hash": text, "data": STANDARD.encode(&bytes[from..to]), "next": next}),
-            );
-            offset = 0;
-            if next.is_some() {
-                break;
-            }
-        }
-        Ok(json!({"blobs": blobs}))
-    }
-
-    /// Accepts a result: signed by the key of the token, for the current lease and the job's tree.
-    pub(crate) fn runner_result(&self, args: &Args<'_>) -> Result<Value> {
-        let who = identity(args)?;
-        let signed = args.str("signed")?;
-        let bad = |why: String| {
-            JigError::new(ErrorCode::Forbidden, format!("firma del resultado: {why}"))
-                .with_details(json!({"reason": "bad_signature"}))
-        };
-        let jkt = who
-            .jkt
-            .as_deref()
-            .ok_or_else(|| bad("el token no trae cnf.jkt".into()))?;
-        let payload = crate::net::runner_signed(signed, jkt).map_err(bad)?;
-        let result: JobResult = serde_json::from_value(payload)
-            .map_err(|e| JigError::invalid(format!("resultado ilegible: {e}")))?;
-        let lease = args.str("lease")?;
-        let (job, _) = self
-            .runners
-            .leased(&who.holder, &result.job_id, lease, now_ms())?;
-        self.authorize_holder(&who, &job.project, &result.job_id, lease)?;
-        self.runners
-            .complete(&who.holder, lease, result, now_ms())?;
-        // The proof of who said so stays with the project.
-        if let Ok(project) = self.project(&job.project) {
-            let dir = project.store.dir().join("verify");
-            let line = json!({"job": job.job_id, "tx": job.tx, "runner": who.id, "kid": jkt, "signed": signed});
-            let _ = std::fs::create_dir_all(&dir).and_then(|()| {
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(dir.join("runner-results.jsonl"))?;
-                writeln!(file, "{line}")
-            });
-        }
-        Ok(json!({"accepted": true}))
+    /// The runner operations of the socket: the same reading and writing as over the network.
+    pub(crate) fn runner_op(&self, op: &str, args: &Args<'_>) -> Result<Value> {
+        let who = RunnerId::from_value(&args.0["runner"])?;
+        jig_net::runner::answer(self, &who, op, args.0)
     }
 
     pub(crate) fn runner_list(&self, args: &Args<'_>) -> Result<Value> {
-        // `only_org`: the transport's word for a caller that does not administer the server.
-        let mine = args.opt_str("only_org")?;
+        // `only_group`: the transport's word for a caller that does not administer the server.
+        let mine = args.opt_str("only_group")?;
         let theirs: Option<HashSet<String>> = mine.map(|mine| {
             self.project_names()
                 .into_iter()
                 .filter(|p| {
-                    let org = self.project_organization(p);
-                    org.is_ok_and(|o| o.as_deref() == Some(mine))
+                    let group = self.group_of_project(p);
+                    group.is_ok_and(|g| g.as_deref() == Some(mine))
                 })
                 .collect()
         });
@@ -460,7 +297,7 @@ impl Server {
         if let Some(mine) = mine {
             runners.retain_mut(|r| {
                 r.projects.retain(|p| visible(p));
-                r.organization.as_deref() == Some(mine) || !r.projects.is_empty()
+                r.group.as_deref() == Some(mine) || !r.projects.is_empty()
             });
         }
         let mut answer = json!({"runners": runners, "queued": queued});
@@ -468,13 +305,14 @@ impl Server {
         if mine.is_none() {
             let asked = args.opt_str("project")?;
             let without: Vec<String> = self
-                .projects_without_organization()
+                .projects_without_group()
                 .into_iter()
                 .filter(|p| asked.is_none_or(|a| a == p))
                 .collect();
             if !without.is_empty() {
-                answer["hints"] = json!(without.iter().map(|p| no_org_hint(p)).collect::<Vec<_>>());
-                answer["without_organization"] = json!(without);
+                answer["hints"] =
+                    json!(without.iter().map(|p| no_group_hint(p)).collect::<Vec<_>>());
+                answer["without_group"] = json!(without);
             }
         }
         Ok(answer)
@@ -538,6 +376,194 @@ impl Server {
         let requeued = self.runners.revoke(&key);
         saved.map_err(|e| not_saved(e, requeued))?;
         Ok(json!({"revoked": true, "requeued": requeued}))
+    }
+}
+
+/// Who may ask what, what may be downloaded and whose signature counts.
+impl RunnerHost for Server {
+    type Job = JobSpec;
+    type Report = JobResult;
+
+    /// Through the same door as the socket: the activity log, the upkeep and the scrubbing of errors.
+    fn run(&self, who: &RunnerId, op: &str, args: &Value, id: &Value) -> Value {
+        let mut response = self.handle_value(json!({
+            "id": id, "op": op, "args": args, "runner": who.to_value(),
+            "caller": {"id": who.sub, "act_as": []},
+        }));
+        if let Some(error) = response.get_mut("error") {
+            self.scrub(error);
+        }
+        response
+    }
+
+    fn claim(&self, who: &RunnerId, req: &Claim) -> Result<Claimed<JobSpec>> {
+        let who = identity(who);
+        let labels = &req.labels;
+        let only = &req.projects;
+        let allowed: Vec<String> = self
+            .project_names()
+            .into_iter()
+            .filter(|p| crate::net::runner_may(&who.scopes, p))
+            .collect();
+        // What it holds of a project its token or group no longer reaches goes back.
+        self.runners.release_runner(&who.holder_key(), |p| {
+            let own = who.group.as_deref();
+            !allowed.iter().any(|a| a == p) || !self.runner_may_serve(&who.issuer, &who.id, own, p)
+        });
+        remember(
+            self,
+            &who.holder_key(),
+            &allowed,
+            crate::net::runner_may_all(&who.scopes),
+        )?;
+        let wanted: Vec<String> = allowed
+            .into_iter()
+            .filter(|p| only.is_empty() || only.contains(p))
+            .collect();
+        // Asked again while it waits: a project may change hands meanwhile.
+        let served = || -> Vec<String> {
+            let own = who.group.as_deref();
+            wanted
+                .iter()
+                .filter(|p| self.runner_may_serve(&who.issuer, &who.id, own, p))
+                .cloned()
+                .collect()
+        };
+        self.runners.introduce(&who.holder, who.card.clone());
+        self.runners.identify(
+            &who.holder,
+            Who {
+                jkt: who.jkt.clone().unwrap_or_default(),
+                issuer: who.issuer.clone(),
+                owners: who.owners.clone(),
+                org_owner: who.org_owner.clone(),
+                org: who.org.clone(),
+                trust_org: self.trust_own_org_runners,
+            },
+        );
+        let wait = u64::try_from(req.wait.as_millis()).unwrap_or(u64::MAX);
+        let deadline = Instant::now() + Duration::from_millis(wait.min(MAX_WAIT_MS));
+        loop {
+            let projects = served();
+            if let Some((mut job, lease)) =
+                self.runners
+                    .claim(&who.holder, labels, &projects, now_ms())?
+            {
+                (job.project_id, job.group_generation) = self.project_instance(&job.project)?;
+                return Ok(Claimed::Job {
+                    job,
+                    lease,
+                    lease_s: self.runners.lease_ms() / 1000,
+                });
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Said so that a group that matches nothing is never mistaken for an empty queue.
+                let no_group_match =
+                    projects.is_empty() && !self.any_project_of(who.group.as_deref());
+                return Ok(Claimed::Empty {
+                    projects,
+                    no_group_match,
+                });
+            }
+            self.runners.wait(left.min(Duration::from_secs(1)));
+        }
+    }
+
+    fn heartbeat(&self, who: &RunnerId, l: Lease<'_>) -> Result<Beat> {
+        let who = identity(who);
+        // Allowed first, renewed after. A job that is gone, or no longer its, is told by the renewal.
+        if let Ok((job, _)) = self
+            .runners
+            .leased(&who.holder, l.job_id, l.token, now_ms())
+        {
+            self.authorize_holder(&who, &job.project, l.job_id, l.token)?;
+        }
+        let cancel = self
+            .runners
+            .heartbeat(&who.holder, l.job_id, l.token, now_ms())?;
+        Ok(Beat {
+            lease_s: self.runners.lease_ms() / 1000,
+            cancel,
+        })
+    }
+
+    fn tree(&self, who: &RunnerId, l: Lease<'_>) -> Result<Arc<Manifest>> {
+        let who = identity(who);
+        let (job, tree) = self
+            .runners
+            .leased(&who.holder, l.job_id, l.token, now_ms())?;
+        self.authorize_holder(&who, &job.project, l.job_id, l.token)?;
+        Ok(tree)
+    }
+
+    /// At most [`BLOB_PAGE`] bytes per answer.
+    fn blobs(
+        &self,
+        who: &RunnerId,
+        l: Lease<'_>,
+        hashes: &[String],
+        mut offset: usize,
+    ) -> Result<Vec<BlobChunk>> {
+        let who = identity(who);
+        let (job, tree) = self
+            .runners
+            .leased(&who.holder, l.job_id, l.token, now_ms())?;
+        self.authorize_holder(&who, &job.project, l.job_id, l.token)?;
+        let project = self.trunk_project(&job.project, &job.trunk)?;
+        let mut room = BLOB_PAGE;
+        let mut blobs = Vec::new();
+        for text in hashes {
+            if room == 0 {
+                break;
+            }
+            let hash = Hash::from_hex(text)?;
+            if !tree.entries.values().any(|e| e.hash == hash) {
+                return Err(JigError::new(
+                    ErrorCode::Forbidden,
+                    "ese contenido no es del árbol del trabajo",
+                ));
+            }
+            let bytes = project.store.blobs().read_verified(&hash)?;
+            let from = offset.min(bytes.len());
+            let to = bytes.len().min(from + room);
+            room -= to - from;
+            let next = (to < bytes.len()).then_some(to);
+            blobs.push(BlobChunk {
+                hash: text.clone(),
+                data: bytes[from..to].to_vec(),
+                next,
+            });
+            offset = 0;
+            if next.is_some() {
+                break;
+            }
+        }
+        Ok(blobs)
+    }
+
+    fn report(&self, who: &RunnerId, lease: &str, result: JobResult, signed: &str) -> Result<()> {
+        let who = identity(who);
+        let jkt = who.jkt.as_deref().unwrap_or_default();
+        let (job, _) = self
+            .runners
+            .leased(&who.holder, &result.job_id, lease, now_ms())?;
+        self.authorize_holder(&who, &job.project, &result.job_id, lease)?;
+        self.runners
+            .complete(&who.holder, lease, result, now_ms())?;
+        // The proof of who said so stays with the project.
+        if let Ok(project) = self.project(&job.project) {
+            let dir = project.store.dir().join("verify");
+            let line = json!({"job": job.job_id, "tx": job.tx, "runner": who.id, "kid": jkt, "signed": signed});
+            let _ = std::fs::create_dir_all(&dir).and_then(|()| {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("runner-results.jsonl"))?;
+                writeln!(file, "{line}")
+            });
+        }
+        Ok(())
     }
 }
 

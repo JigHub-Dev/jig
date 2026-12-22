@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use jig_types::{ErrorCode, Hash, JigError, Manifest, TxId, TxRecord};
 
 pub use backup::{
-    BACKUP_PREFIX, BackupManifest, BackupOptions, BackupReport, MANIFEST_NAME, ProjectBackup,
-    RestoreOptions, RestoreReport, RestoredRevocations, VerifyReport, backup, list_backups,
-    restore, verify_backup,
+    BACKUP_PREFIX, BackupManifest, BackupOptions, BackupProgress, BackupReport, MANIFEST_NAME,
+    ProjectBackup, RestoreOptions, RestoreReport, RestoredRevocations, VerifyReport, backup,
+    backup_with_progress, blob_files, list_backups, restore, verify_backup,
 };
 pub use blobs::{BlobCounters, BlobStore};
 pub use blobs::{BlobUsage, Reservation, Trial};

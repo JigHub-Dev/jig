@@ -1,14 +1,14 @@
-//! Folder operations: `start`, `photo`, `sync`, `resolve`, `undo`, `release`, `test_result`, `status`, `folders`.
+//! Folder operations: `start`, `photo`, `sync`, `resolve`, `undo`, `discard`, `release`, `test_result`, `status`, `folders`.
 
 use jig_core::{FolderAction, Take, diff, draft, merge_files, resolve, sync_plan};
 use jig_scan::clone_tree;
 use jig_types::limits::{AGENT_PART_MAX, AGENT_PATH_MAX};
-use jig_types::{ErrorCode, JigError, Manifest, PhotoId, RelPath, TxId};
+use jig_types::{ChangeOp, ErrorCode, JigError, Manifest, PhotoId, RelPath, TxId, name_key};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::card::{FolderCard, FolderState};
+use crate::card::{FolderCard, FolderState, PhotoRecord};
 use crate::config::MAX_FOLDERS;
 use crate::ledger::{self, LedgerEntry};
 use crate::project::{FolderCtx, Project, TipState};
@@ -230,6 +230,201 @@ impl FolderCtx<'_> {
         self.write_ignore(&cfg, &tip_manifest)?;
         self.install_kit(&cfg, &tip_manifest);
         self.save()
+    }
+
+    /// The newest photo that shows anything (a folder emptied by hand and then photographed shows
+    /// nothing) when it holds work that has not entered, with the number of files of that work.
+    fn lost_work(&self) -> Result<Option<(PhotoRecord, usize)>> {
+        let base = self.base()?;
+        for record in self.card.photos.iter().rev() {
+            let held = self.p.store.read_manifest(&record.manifest)?;
+            if held.is_empty() {
+                continue;
+            }
+            let pending = draft(&base, &held).len();
+            return Ok((pending > 0).then(|| (record.clone(), pending)));
+        }
+        Ok(None)
+    }
+
+    /// Makes again a folder deleted by hand and returns the warning that says so. With unlanded work
+    /// in a photo it is made at the base it had, so that `undo` of that photo brings back exactly
+    /// that work (over the tip it would also take back what others landed meanwhile).
+    fn recreate(&mut self) -> Result<Value> {
+        let Some((photo, pending)) = self.lost_work()? else {
+            self.reset_for()?;
+            return Ok(json!({
+                "code": "folder_recreated",
+                "message": "la carpeta se había borrado y se creó de nuevo con la última versión; ninguna foto guarda trabajo sin entrar: lo que hubieras editado sin que jig lo fotografiara se perdió",
+                "next": "jig status",
+            }));
+        };
+        let path = self.path();
+        std::fs::create_dir_all(&path)?;
+        self.forget_scan();
+        let base = self.base()?;
+        let cfg = self.p.tip_state()?.2;
+        let base_tx = TxId(self.card.base_tx);
+        self.write_env_files(&cfg)?;
+        self.rebase_apply(&Manifest::new(), &base, &base, base_tx)?;
+        self.write_ignore(&cfg, &base)?;
+        self.install_kit(&cfg, &base);
+        self.save()?;
+        Ok(json!({
+            "code": "folder_recreated",
+            "message": format!(
+                "la carpeta se había borrado y se creó de nuevo en tu base @{}; la foto {} guarda lo que no había entrado (archivos: {pending}); lo editado después de esa foto se perdió",
+                base_tx.0, photo.id.0
+            ),
+            "next": format!("jig undo {} lo recupera (después jig sync trae lo nuevo del tronco)", photo.id.0),
+            "photo": photo.id.0,
+        }))
+    }
+
+    /// `raw` (relative to the root of the folder, or absolute inside it) as a path of the project.
+    fn inside(&self, raw: &str) -> Result<RelPath> {
+        let outside = || {
+            JigError::invalid(format!(
+                "{raw} está fuera de la carpeta {} ({}): usa rutas relativas a su raíz",
+                self.card.id, self.card.path
+            ))
+        };
+        let mut rest = raw.to_string();
+        if raw.starts_with('/') {
+            let asked = std::path::Path::new(raw);
+            let real = std::fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
+            rest = asked
+                .strip_prefix(self.path())
+                .or_else(|_| asked.strip_prefix(&real))
+                .ok()
+                .and_then(std::path::Path::to_str)
+                .ok_or_else(outside)?
+                .to_string();
+        }
+        if rest.split('/').any(|c| c == "..") {
+            return Err(outside());
+        }
+        let mut rest = rest.as_str();
+        while let Some(shorter) = rest.strip_prefix("./") {
+            rest = shorter;
+        }
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() || rest == "." {
+            return Err(JigError::invalid(
+                "esa ruta es la carpeta entera: para descartarlo todo usa jig discard --all",
+            ));
+        }
+        RelPath::new(rest)
+    }
+
+    /// Brings the named files (all of them when `named` is empty) back to the folder's base, after a
+    /// safety photo. What the folder's rules or the base's rules ignore is never touched.
+    fn discard(&mut self, named: &[RelPath]) -> Result<Value> {
+        let photo = self.photo("discard")?;
+        let base = self.base()?;
+        let folds = self.folds();
+        // Where the disk folds names, both spellings are one file.
+        let key = |p: &RelPath| match folds {
+            true => name_key(p.as_str()),
+            false => p.as_str().to_string(),
+        };
+        let covers = |named: &RelPath, path: &RelPath| {
+            key(path)
+                .strip_prefix(&key(named))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut ignored: Vec<String> = Vec::new();
+        for name in named {
+            let known = base
+                .entries
+                .keys()
+                .chain(photo.manifest.entries.keys())
+                .any(|p| covers(name, p));
+            if known {
+                continue;
+            }
+            if std::fs::symlink_metadata(name.to_fs_path(&self.path())).is_err() {
+                return Err(JigError::not_found(format!(
+                    "{name} no está en la carpeta ni en su base"
+                ))
+                .with_details(json!({"next": "jig status lista lo que llevas cambiado (rutas relativas a la raíz de la carpeta)"})));
+            }
+            ignored.push(name.as_str().to_string());
+        }
+        let mut rules = self.tree_rules(&base)?;
+        let mut to = photo.manifest.clone();
+        let mut chosen: Vec<(RelPath, &str)> = Vec::new();
+        for change in diff(&base, &photo.manifest) {
+            if !named.is_empty() && !named.iter().any(|n| covers(n, &change.path)) {
+                continue;
+            }
+            let kind = match change.op {
+                // New only because the draft changed the ignore rules: the base never claimed it.
+                ChangeOp::Add(_) if rules.is_ignored(&change.path) => {
+                    ignored.push(change.path.as_str().to_string());
+                    continue;
+                }
+                ChangeOp::Add(_) => {
+                    to.entries.remove(&change.path);
+                    "new"
+                }
+                ChangeOp::Modify { from, .. } => {
+                    to.entries.insert(change.path.clone(), from);
+                    "modified"
+                }
+                ChangeOp::Delete(from) => {
+                    to.entries.insert(change.path.clone(), from);
+                    "deleted"
+                }
+            };
+            chosen.push((change.path, kind));
+        }
+        to.prune_dirs();
+        if let Err(e) = to.validate() {
+            return Err(JigError::invalid(format!(
+                "no se puede descartar solo eso: una ruta es archivo en la base y carpeta en la tuya, o al revés ({}). Descarta también la ruta que la contiene, o jig discard --all",
+                e.message
+            )));
+        }
+        self.p.store.sync_blobs()?;
+        let mut out = self.apply(&photo.manifest, &to)?;
+        if !out.skipped_ignored.is_empty() {
+            // A rule file came back with the rest: under its rules those paths may not be ignored.
+            let again = self.apply(&photo.manifest, &to)?;
+            out.written.extend(again.written);
+            out.deleted.extend(again.deleted);
+            out.skipped_dirty = again.skipped_dirty;
+            out.skipped_ignored = again.skipped_ignored;
+        }
+        let skipped: Vec<String> = out
+            .skipped_dirty
+            .iter()
+            .chain(&out.skipped_ignored)
+            .map(|p| p.as_str().to_string())
+            .collect();
+        chosen.retain(|(path, _)| !skipped.iter().any(|s| s == path.as_str()));
+        self.card
+            .marked
+            .retain(|m| !chosen.iter().any(|(path, _)| path.as_str() == m.path));
+        self.save()?;
+        // `folders` and `board` read the latest photo.
+        self.photo("discarded")?;
+        let listed: Vec<Value> = chosen
+            .iter()
+            .take(LIST_CAP)
+            .map(|(path, kind)| json!({"path": path.as_str(), "change": kind}))
+            .collect();
+        Ok(json!({
+            "folder": self.card.id,
+            "discarded": listed,
+            "total": chosen.len(),
+            "written": out.written.len(),
+            "deleted": out.deleted.len(),
+            "safety_photo": photo.id.0,
+            "undo": (!chosen.is_empty()).then(|| format!("jig undo {}", photo.id.0)),
+            "ignored": ignored,
+            "skipped": skipped,
+        }))
     }
 
     /// A change may enter the trunk while the folder is being prepared: the folder must leave `start`
@@ -652,18 +847,19 @@ impl Project {
                     match self.with_folder(&id, |ctx| {
                         // A folder deleted by hand is made again, not reported as if it were there.
                         let gone = ctx.is_for(&who) && !ctx.path().is_dir();
-                        if gone {
-                            ctx.reset_for()?;
-                        }
+                        let recreated = match gone {
+                            true => Some(ctx.recreate()?),
+                            false => None,
+                        };
                         let mut report = ctx.existing_report(&who)?;
-                        if gone && let Some(report) = report.as_mut() {
+                        if let Some(warning) = recreated
+                            && let Some(report) = report.as_mut()
+                        {
                             if !report["warnings"].is_array() {
                                 report["warnings"] = json!([]);
                             }
                             if let Some(warnings) = report["warnings"].as_array_mut() {
-                                warnings.push(json!({"code": "folder_recreated",
-                                    "message": "la carpeta se había borrado y se creó de nuevo con la última versión; lo que no había entrado no está en ella",
-                                    "next": ""}));
+                                warnings.push(warning);
                             }
                         }
                         if report.is_some() {
@@ -1045,6 +1241,7 @@ impl Project {
                         "la carpeta {} no tiene la foto {photo_id}",
                         ctx.card.id
                     ))
+                    .with_details(json!({"next": "jig photos lista las fotos de tu carpeta y jig undo <foto> vuelve a una"}))
                 })?;
             let wanted = self.store.read_manifest(&target.manifest)?;
             let safety = ctx.photo("undo")?;
@@ -1065,6 +1262,49 @@ impl Project {
                 "deleted": out.deleted.len(),
                 "skipped": skipped,
             }))
+        })
+    }
+
+    /// `discard(folder, paths | all)`: files of the folder back to its base (not to the tip), with a
+    /// safety photo that `undo` takes back.
+    pub fn discard(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        paths: &[String],
+        all: bool,
+    ) -> Result<Value> {
+        if all != paths.is_empty() {
+            return Err(JigError::invalid(
+                "di qué descartar: jig discard <ruta>... o jig discard --all (una de las dos)",
+            ));
+        }
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            ctx.require_busy()?;
+            // Every path is checked before anything is written.
+            let named = paths
+                .iter()
+                .map(|p| ctx.inside(p))
+                .collect::<Result<Vec<_>>>()?;
+            ctx.discard(&named)
+        })
+    }
+
+    /// `cat(folder, path)`: a file as the folder's base holds it.
+    pub fn cat_base(&self, folder: &str, caller: Option<&str>, path: &str) -> Result<Value> {
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            let path = ctx.inside(path)?;
+            let base = ctx.base()?;
+            let entry = base.get(&path).ok_or_else(|| {
+                JigError::not_found(format!(
+                    "{path} no está en la base de la carpeta (@{}): es nuevo, está ignorado o la ruta no es esa",
+                    ctx.card.base_tx
+                ))
+                .with_details(json!({"next": "jig status lista lo que llevas cambiado; jig tree lista los archivos del tronco"}))
+            })?;
+            self.entry_report(ctx.card.base_tx, &path, entry)
         })
     }
 
@@ -1226,13 +1466,17 @@ impl Project {
     }
 
     /// `status(folder)`: the folder's draft, conflicts and distance from the trunk.
-    pub fn status(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+    pub fn status(&self, folder: &str, caller: Option<&str>, no_photo: bool) -> Result<Value> {
         self.even_when_full(folder, |ctx| {
             ctx.check_owner(caller)?;
             // The scan is recorded as a photo (an unchanged folder reuses the last one): `folders`,
             // `board` and the dashboard read the latest photo and must agree with what `status` just
-            // counted (contract F7 §2.5).
-            let photo = ctx.photo("status")?;
+            // counted (contract F7 §2.5). `no_photo` is for programs that refresh often: they only scan.
+            let photo = if no_photo {
+                ctx.scan()?
+            } else {
+                ctx.photo("status")?
+            };
             let base = ctx.base()?;
             let (tip, tip_manifest, cfg) = self.tip_state()?;
             let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
@@ -1365,6 +1609,46 @@ pub(crate) mod tests {
     }
 
     const NINE: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+
+    #[test]
+    fn why_of_a_draft_tells_unlanded_lines_from_the_trunk_change_of_the_rest() {
+        let s = setup();
+        let mine = format!("nueva\n{}", NINE.replace("l5", "MIO"));
+        std::fs::write(s.dir.join("doc.txt"), mine).unwrap();
+        let why = |line| {
+            s.project
+                .why_draft(&s.folder, Some("a1"), "doc.txt", Some(line))
+                .unwrap()
+        };
+        for draft in [1, 6] {
+            let out = why(draft);
+            assert_eq!(out["line"]["draft"], true, "{out}");
+            assert!(out["line"]["tx"].is_null(), "{out}");
+        }
+        // Line 7 of the draft is line 6 of the trunk.
+        let out = why(7);
+        assert_eq!(out["line"]["tx"], 1, "{out}");
+        assert_eq!(out["line"]["line"], 7, "{out}");
+        assert_eq!(out["line"]["text"], "l6", "{out}");
+        assert!(out["line"].get("draft").is_none(), "{out}");
+    }
+
+    #[test]
+    fn status_without_a_photo_sees_the_draft_and_records_nothing() {
+        let s = setup();
+        let photos = || {
+            s.project.photos(&s.folder).unwrap()["photos"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let before = photos();
+        let quiet = s.project.status(&s.folder, Some("a1"), true).unwrap();
+        assert!(quiet["draft"].to_string().contains("doc.txt"), "{quiet}");
+        assert_eq!(photos(), before);
+        s.project.status(&s.folder, Some("a1"), false).unwrap();
+        assert_eq!(photos(), before + 1);
+    }
 
     fn tree(store: &jig_store::Store, files: &[(&str, &str)]) -> Manifest {
         let mut m = Manifest::new();

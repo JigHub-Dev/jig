@@ -242,7 +242,7 @@ impl Project {
     /// fails still counts, and a later change cannot take a stricter rule back unnoticed.
     pub(crate) fn note_rules(&self, cfg: &ProjectConfig, tip: u64) -> Result<()> {
         // Commands nobody at this machine approved are never remembered to be run later.
-        if self.require_trust(cfg).is_err() {
+        if self.ext.hooks.upstream.require_trust(self, cfg).is_err() {
             return Ok(());
         }
         let found = self.in_force();
@@ -351,7 +351,7 @@ impl Project {
     ) -> Result<Value> {
         // A server that only hosts is reached by many: nothing but a verified person will do there.
         // Elsewhere, without one, this is a guard against mistakes and not a boundary.
-        if person.is_none() && (agent.is_some() || self.host_only()) {
+        if person.is_none() && (agent.is_some() || self.ext.policy.rules_need_person) {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
                 "aceptar reglas de verde lo decide una persona, nunca un agente: pídeselo",

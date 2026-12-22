@@ -1255,8 +1255,8 @@ fn of_one_organisation(
     lab.body_human = body_human;
     lab.human_ids = human_ids;
     lab.ok(
-        "project_org",
-        json!({"project": "demo", "org": "org:X", "issuer": ISS}),
+        "project_group",
+        json!({"project": "demo", "group": format!("{ISS} org:X")}),
     );
     second_runner_decides(&lab, same_key);
     lab

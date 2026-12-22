@@ -60,6 +60,13 @@ pub struct Flags {
     service: ServiceOpts,
 }
 
+impl Flags {
+    /// `--check`, which `jig update` takes too.
+    pub(crate) fn wants_check(&self) -> bool {
+        self.check
+    }
+}
+
 /// `36h`, `90m`, `2d`, `45s` or a plain number of seconds.
 pub fn parse_span(text: &str) -> Result<u64, String> {
     let t = text.trim();
@@ -190,7 +197,7 @@ pub fn parse(name: &str, rest: &[String], flags: Flags) -> Result<OpsCmd, String
             })
         }
         ("backup", _) => Err("uso: jig backup [<destino>] [--project P] [--keep N] [--quick] | jig backup [<destino>] --list".into()),
-        ("restore", _) => Err("uso: jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from <hogar-original>] | jig restore --check <respaldo>".into()),
+        ("restore", _) => Err("uso: jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from <hogar-original>] | jig restore --check <respaldo>  (para descartar cambios de tu carpeta, como `git restore`: jig discard o jig undo <foto>)".into()),
         ("health", _) => Err("uso: jig health [--json] [--backups <carpeta>] [--max-backup-age 36h]".into()),
         _ => Err("uso: jig service <install|uninstall|status|print> [--label L] [--work D] [--dash P] [--system] [--no-start] [--takeover] [--linger] [--bin RUTA] [--unit-dir D] [--run-as USUARIO]".into()),
     }
@@ -530,7 +537,7 @@ impl App {
             ));
         }
         text.push_str(
-            "Revisa las organizaciones de los proyectos (jig project org) y repite las revocaciones que falten.\n",
+            "Revisa los grupos de los proyectos (jig project group) y repite las revocaciones que falten.\n",
         );
         text.push_str(&format!(
             "Para usarlo: jigd --home {} --work <carpeta de trabajo>\n",
@@ -645,6 +652,9 @@ pub fn health_text(h: &Value) -> String {
                 u(&s["connections"]).unwrap_or(0),
                 u(&s["max_connections"]).unwrap_or(0)
             ));
+        }
+        if let Some(why) = s["host_only_why"].as_str() {
+            text.push_str(&format!("host_only: {why}\n"));
         }
         if let Some(cuts) = u(&s["open_cuts"]).filter(|c| *c > 0) {
             text.push_str(&format!(

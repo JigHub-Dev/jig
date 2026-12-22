@@ -536,3 +536,31 @@ fn a_backup_that_names_a_path_is_not_restored() {
         assert!(!new_home.exists());
     }
 }
+
+#[test]
+fn a_backup_counts_what_it_copies_and_checks() {
+    let (home, _store) = make_home(3);
+    let blobs = blob_files(&home.path().join("projects/demo"));
+    let files = blobs.len() as u64;
+    let bytes: u64 = blobs.iter().map(|(_, len)| len).sum();
+    assert!(files > 0 && bytes > 0);
+    let progress = std::sync::Arc::new(BackupProgress::default());
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup_with_progress(
+        home.path(),
+        dest.path(),
+        &BackupOptions::default(),
+        Some(progress.clone()),
+    )
+    .unwrap();
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(load(&progress.files), files);
+    assert!(load(&progress.manifests) > 0);
+    assert_eq!(load(&progress.manifests_checked), load(&progress.manifests));
+    assert!(
+        verify_backup(&report.dir, false, &[])
+            .unwrap()
+            .problems
+            .is_empty()
+    );
+}

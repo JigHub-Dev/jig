@@ -37,6 +37,11 @@ impl Server {
                 args.flag("ack"),
                 args.opt_u64("limit")?.unwrap_or(20) as usize,
             ),
+            "approval" if args.flag("diff") => self.project(args.str("project")?)?.approval_diff(
+                args.str("id")?,
+                args.opt_str("path")?,
+                crate::diffs::DiffOpts::from_args(args)?,
+            ),
             "approval" => self
                 .project(args.str("project")?)?
                 .approval_show(args.str("id")?),

@@ -237,8 +237,14 @@ fn main() -> ExitCode {
             }
         );
     }
+    if let Some(listeners) = host_only.exposed_and_off() {
+        eprintln!(
+            "jigd: AVISO: host_only = false y jigd es accesible desde fuera de esta máquina ({}): quien pueda entrar cambios en un proyecto con server_exec ejecuta comandos en este servidor sin aislamiento",
+            listeners.join(", ")
+        );
+    }
     let policy = ServerPolicy {
-        host_only,
+        host_only: host_only.on(),
         projects_widen_filter: widen_filter,
         intake,
         delegates,
@@ -251,6 +257,7 @@ fn main() -> ExitCode {
                 .with_limits(settings.read_timeout, settings.max_connections)
                 .with_auto_gc(auto_gc)
                 .with_net_config(settings.net_config.clone())
+                .with_host_only_origin(&host_only)
                 .with_delete_backups(delete_backups);
             let s = match settings.activity_max_bytes {
                 Some(bytes) => s.with_activity_max_bytes(bytes),

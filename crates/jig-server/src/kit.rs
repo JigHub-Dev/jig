@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use jig_agentkit::{
+    AgentKitSettings, cursor,
     hooks::{merge_settings, merge_settings_with},
     texts,
 };
@@ -67,16 +68,29 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
 impl FolderCtx<'_> {
     /// Installs (or renews, or removes) the kit; never fails the caller.
     pub(crate) fn install_kit(&self, cfg: &ProjectConfig, tip: &Manifest) {
-        if let Err(e) = self.install_kit_inner(cfg, tip) {
-            self.p.ext.event(json!({
-                "event": "agent_kit_error",
-                "folder": self.card.id,
-                "message": e.message,
-            }));
-        }
+        self.install_kit_asked(cfg, tip, false);
     }
 
-    fn install_kit_inner(&self, cfg: &ProjectConfig, tip: &Manifest) -> Result<()> {
+    /// Like [`Self::install_kit`]; `cursor` asks for Cursor's files where there is no `.cursor/` yet.
+    /// Returns the files left alone because they are not as jig wrote them, each with the reason.
+    fn install_kit_asked(&self, cfg: &ProjectConfig, tip: &Manifest, cursor: bool) -> Vec<String> {
+        self.install_kit_inner(cfg, tip, cursor)
+            .unwrap_or_else(|e| {
+                self.p.ext.event(json!({
+                    "event": "agent_kit_error",
+                    "folder": self.card.id,
+                    "message": e.message,
+                }));
+                vec![e.message]
+            })
+    }
+
+    fn install_kit_inner(
+        &self,
+        cfg: &ProjectConfig,
+        tip: &Manifest,
+        cursor_asked: bool,
+    ) -> Result<Vec<String>> {
         let root: PathBuf = self.path();
         let list_path = root.join(".jig").join(GENERATED_LIST);
         let previous: BTreeSet<String> = std::fs::read_to_string(&list_path)
@@ -137,6 +151,9 @@ impl FolderCtx<'_> {
         };
         let had_settings = previous.contains(SETTINGS_FILE);
 
+        let cursor = cursor_plan(&root, tip, kit, agents, &bin, &previous, cursor_asked);
+        wanted.extend(cursor.listed.iter().map(|r| (*r).to_string()));
+
         // The list first, so a scan never sees a generated file that is not listed.
         if hooks_text.is_some() {
             wanted.insert(SETTINGS_FILE.to_string());
@@ -166,9 +183,30 @@ impl FolderCtx<'_> {
                 }
             }
         }
+        if let Some(text) = &cursor.rule {
+            write_if_changed(&root.join(cursor::RULE_FILE), text)?;
+        }
+        match &cursor.hooks {
+            Some(Some(text)) => {
+                write_if_changed(&root.join(cursor::HOOKS_FILE), text)?;
+            }
+            Some(None) => {
+                let _ = std::fs::remove_file(root.join(cursor::HOOKS_FILE));
+            }
+            None => {}
+        }
+        for message in &cursor.refused {
+            self.p.ext.event(json!({
+                "event": "agent_kit_error",
+                "folder": self.card.id,
+                "message": message,
+            }));
+        }
         // What an earlier install made and this one no longer wants.
         for old in previous.difference(&wanted) {
             if old == SETTINGS_FILE
+                || old == cursor::HOOKS_FILE
+                || (old == cursor::RULE_FILE && tracked(tip, old))
                 || old.contains("..")
                 || old.starts_with('/')
                 || through_link(&root, old)
@@ -191,20 +229,192 @@ impl FolderCtx<'_> {
         });
         let info_text = serde_json::to_string_pretty(&info).map_err(jig_types::JigError::from)?;
         write_if_changed(&root.join(".jig").join("agent-kit.json"), &info_text)?;
-        Ok(())
+        Ok(cursor.refused)
+    }
+
+    /// Takes out of the folder what carries jig's mark and nobody changed; returns what was removed
+    /// and what was left.
+    fn uninstall_kit(
+        &self,
+        cfg: &ProjectConfig,
+        tip: &Manifest,
+    ) -> Result<(Vec<&'static str>, Vec<&'static str>)> {
+        let root: PathBuf = self.path();
+        let agents = texts::Agents {
+            may_test: cfg.verify.agents_test(),
+            check: cfg.commands.check.as_deref(),
+        };
+        let bin = jig_bin();
+        let (mut removed, mut kept) = (Vec::new(), Vec::new());
+        for rel in [
+            RULES_FILE,
+            AGENTS_OWN,
+            AGENTS_SIDE,
+            SKILL_FILE,
+            SETTINGS_FILE,
+            cursor::RULE_FILE,
+            cursor::HOOKS_FILE,
+        ] {
+            if tracked(tip, rel) || through_link(&root, rel) {
+                continue;
+            }
+            let path = root.join(rel);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // `Some(None)`: the whole file goes; `Some(Some(rest))`: only jig's part.
+            let change: Option<Option<String>> = match rel {
+                SKILL_FILE => (text == texts::skill(agents)).then_some(None),
+                cursor::RULE_FILE => cursor::is_untouched(&text).then_some(None),
+                SETTINGS_FILE => merge_settings(Some(&text), &bin, false)
+                    .ok()
+                    .filter(|_| text.contains(" hook session-start")),
+                cursor::HOOKS_FILE => cursor::merge_hooks(Some(&text), &bin, false)
+                    .ok()
+                    .filter(|_| cursor::has_hook(&text)),
+                _ => (text.contains(texts::BEGIN) && texts::without_block(&text).is_none())
+                    .then_some(None),
+            };
+            match change {
+                Some(None) => {
+                    std::fs::remove_file(&path)?;
+                    removed.push(rel);
+                    // Only the directories left empty; `remove_dir` refuses the others.
+                    for dir in path.ancestors().skip(1).take_while(|d| *d != root) {
+                        if std::fs::remove_dir(dir).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Some(Some(rest)) => {
+                    write_if_changed(&path, &rest)?;
+                    removed.push(rel);
+                }
+                None => kept.push(rel),
+            }
+        }
+        // What is still there and jig listed stays out of the trunk.
+        let list_path = root.join(".jig").join(GENERATED_LIST);
+        if let Ok(list) = std::fs::read_to_string(&list_path) {
+            let left: String = list
+                .lines()
+                .filter(|l| root.join(l.trim_end_matches('/')).exists())
+                .map(|l| format!("{l}\n"))
+                .collect();
+            write_if_changed(&list_path, &left)?;
+        }
+        Ok((removed, kept))
     }
 }
 
+/// What to do with Cursor's two files.
+#[derive(Default)]
+struct CursorPlan {
+    /// The rule to write.
+    rule: Option<String>,
+    /// The hooks file to write (`Some(None)`: to remove).
+    hooks: Option<Option<String>>,
+    /// Paths to keep out of the trunk.
+    listed: Vec<&'static str>,
+    refused: Vec<String>,
+}
+
+fn cursor_plan(
+    root: &Path,
+    tip: &Manifest,
+    kit: &AgentKitSettings,
+    agents: texts::Agents<'_>,
+    bin: &str,
+    previous: &BTreeSet<String>,
+    asked: bool,
+) -> CursorPlan {
+    let mut plan = CursorPlan::default();
+    let wanted = asked || root.join(".cursor").is_dir();
+    let ours = |rel: &str| !tracked(tip, rel) && !through_link(root, rel);
+
+    if ours(cursor::RULE_FILE) {
+        let path = root.join(cursor::RULE_FILE);
+        let found = path
+            .exists()
+            .then(|| std::fs::read_to_string(&path).unwrap_or_default());
+        let edited = found.as_deref().is_some_and(|t| !cursor::is_untouched(t));
+        let listed = previous.contains(cursor::RULE_FILE);
+        if edited {
+            // Only what jig once generated stays out of the trunk: a rule of the person's is theirs.
+            if listed {
+                plan.listed.push(cursor::RULE_FILE);
+            }
+            if wanted && kit.has("instructions") {
+                plan.refused.push(format!(
+                    "{}: editado o sin la marca de jig; no se sobrescribe (bórralo para que jig lo genere de nuevo)",
+                    cursor::RULE_FILE
+                ));
+            }
+        } else if wanted && kit.has("instructions") {
+            plan.rule = Some(cursor::rule_file(
+                kit.lang(),
+                &kit.block_test_commands,
+                agents,
+            ));
+            plan.listed.push(cursor::RULE_FILE);
+        }
+    }
+
+    if ours(cursor::HOOKS_FILE) {
+        let existing = std::fs::read_to_string(root.join(cursor::HOOKS_FILE)).ok();
+        let listed = previous.contains(cursor::HOOKS_FILE);
+        let install = wanted && kit.has("hooks");
+        if install && !listed && root.join(cursor::HOOKS_FILE).exists() {
+            if !existing.as_deref().is_some_and(cursor::has_hook) {
+                plan.refused.push(format!(
+                    "{}: ya existe y no es de jig; no se toca (puedes añadir a mano un hook sessionStart con «{bin} hook session-start»)",
+                    cursor::HOOKS_FILE
+                ));
+            }
+        } else if install || listed {
+            match cursor::merge_hooks(existing.as_deref(), bin, install) {
+                Ok(text) => {
+                    if text.is_some() {
+                        plan.listed.push(cursor::HOOKS_FILE);
+                    }
+                    plan.hooks = Some(text);
+                }
+                Err(message) => {
+                    if listed {
+                        plan.listed.push(cursor::HOOKS_FILE);
+                    }
+                    plan.refused.push(message);
+                }
+            }
+        }
+    }
+    plan
+}
+
 impl crate::project::Project {
-    /// `kit(folder)`: installs the agent kit again in a folder (what `jig agent-kit install` asks).
-    pub fn kit_install(&self, folder: &str, caller: Option<&str>) -> Result<serde_json::Value> {
+    /// `kit(folder)`: installs the agent kit again in a folder (what `jig agent-kit install` asks),
+    /// or takes it out (`uninstall`).
+    pub fn kit_op(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        cursor: bool,
+        uninstall: bool,
+    ) -> Result<serde_json::Value> {
         self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
             let (_, tip_manifest, cfg) = self.tip_state()?;
-            ctx.install_kit(&cfg, &tip_manifest);
+            if uninstall {
+                let (removed, kept) = ctx.uninstall_kit(&cfg, &tip_manifest)?;
+                return Ok(json!({"removed": removed, "kept": kept}));
+            }
+            let refused = ctx.install_kit_asked(&cfg, &tip_manifest, cursor);
             let list = std::fs::read_to_string(ctx.path().join(".jig").join(GENERATED_LIST))
                 .unwrap_or_default();
-            Ok(json!({"generated": list.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>()}))
+            Ok(json!({
+                "generated": list.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+                "refused": refused,
+            }))
         })
     }
 }

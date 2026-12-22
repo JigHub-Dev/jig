@@ -30,7 +30,7 @@ pub const EXTENDED_PRE_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Agent";
 /// Seconds Claude Code waits for a jig hook before giving up.
 pub const HOOK_TIMEOUT_S: u64 = 5;
 
-fn quote(bin: &str) -> String {
+pub(crate) fn quote(bin: &str) -> String {
     if bin
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-+@:".contains(c))

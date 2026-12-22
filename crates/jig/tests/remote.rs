@@ -36,7 +36,7 @@ fn jigd_path() -> PathBuf {
     BUILD.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "jig-server", "--bin", "jigd"])
+        cmd.args(["build", "-p", "jigd", "--bin", "jigd"])
             .current_dir(env!("CARGO_MANIFEST_DIR"));
         if dir.ends_with("release") {
             cmd.arg("--release");
@@ -513,8 +513,8 @@ fn what_only_the_server_decides_goes_to_it_from_a_folder_of_a_clone() {
             "runner allow|deny",
         ),
         (
-            &["project", "org", "demo", "https://one.test", "acme"],
-            "project org demo",
+            &["project", "group", "demo", "g-acme"],
+            "project group demo",
         ),
     ];
     for (args, hint) in cases {
@@ -529,12 +529,12 @@ fn what_only_the_server_decides_goes_to_it_from_a_folder_of_a_clone() {
 
     // With it they reach the server, with the session of the clone.
     let server = ["--server", cloud.url.as_str()];
-    let org = ["project", "org", "demo", "https://one.test", "acme"];
-    ana.must(&cloud, &folder, &[&server[..], &org].concat());
+    let group = ["project", "group", "demo", "g-acme"];
+    ana.must(&cloud, &folder, &[&server[..], &group].concat());
     let reply = cloud
         .server
-        .handle_value(json!({"id": "o", "op": "project_org", "args": {"project": "demo"}}));
-    assert_eq!(reply["result"]["organization"], "org:acme", "{reply}");
+        .handle_value(json!({"id": "o", "op": "project_group", "args": {"project": "demo"}}));
+    assert_eq!(reply["result"]["group"], "g-acme", "{reply}");
     let allow = ["runner", "allow", "https://one.test", "runner:mini"];
     let allowed = ana.must(&cloud, &folder, &[&server[..], &allow].concat());
     assert!(

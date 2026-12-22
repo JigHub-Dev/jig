@@ -95,7 +95,7 @@ impl Default for SearchState {
 /// Starts the background indexer of `project` once, when the server is serving.
 pub(crate) fn start_if_serving(project: &Arc<Project>) {
     if !crate::verify::serving()
-        || project.replica().is_some()
+        || project.ext.hooks.upstream.written_elsewhere(project)
         || project.search.started.swap(true, Ordering::SeqCst)
     {
         return;

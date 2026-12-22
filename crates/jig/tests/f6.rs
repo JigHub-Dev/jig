@@ -29,7 +29,7 @@ fn jigd_path() -> PathBuf {
     BUILD.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "jig-server", "--bin", "jigd"])
+        cmd.args(["build", "-p", "jigd", "--bin", "jigd"])
             .current_dir(env!("CARGO_MANIFEST_DIR"));
         if dir.ends_with("release") {
             cmd.arg("--release");
@@ -137,6 +137,28 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         self.kill_daemon();
+    }
+}
+
+#[test]
+fn print_permissions_never_writes() {
+    let env = Env::new();
+    let (_p, folder) = env.folder(&[], "algo");
+    std::fs::create_dir_all(folder.join(".cursor")).unwrap();
+    let settings = folder.join(".claude/settings.local.json");
+    let before = std::fs::read_to_string(&settings).unwrap();
+    let r = env.jig(&folder, &["agent-kit", "install", "--print-permissions"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("land *)") && r.stdout.contains("cli-config.json"));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
+    for never in [
+        ".cursor/rules",
+        ".cursor/hooks.json",
+        ".cursor/cli.json",
+        ".cursor/permissions.json",
+        ".claude/settings.json",
+    ] {
+        assert!(!folder.join(never).exists(), "{never}");
     }
 }
 
@@ -1271,4 +1293,87 @@ fn accepting_green_rules_without_a_terminal_is_refused_for_anyone() {
         assert!(said.contains("lo decide una persona"), "{said}");
         assert!(said.contains("terminal"), "{said}");
     }
+}
+
+fn answer(env: &Env, cwd: &Path, args: &[&str]) -> Value {
+    let o = env.jig(cwd, args);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    serde_json::from_str::<Value>(&o.stdout).unwrap()["result"].clone()
+}
+
+#[test]
+fn why_in_a_folder_is_about_its_draft() {
+    let env = Env::new();
+    let (p, folder) = env.folder(&[], "cambiar a");
+    write(&folder, "src/a.txt", "cero\nuno\ndos\ntres\n");
+    let mine = answer(&env, &folder, &["why", "src/a.txt:1", "--json"]);
+    assert_eq!(mine["line"]["draft"], true, "{mine}");
+    let kept = answer(&env, &folder, &["why", "src/a.txt:3", "--json"]);
+    assert_eq!(kept["line"]["tx"], 1, "{kept}");
+    assert_eq!(kept["line"]["text"], "dos", "{kept}");
+    let said = env.jig(&folder, &["why", "src/a.txt:1"]);
+    assert!(
+        said.stdout.contains("sin entrar todavía"),
+        "{}",
+        said.stdout
+    );
+    let id = id_of(&folder);
+    let outside = answer(
+        &env,
+        p.path(),
+        &["why", "src/a.txt:1", "--folder", &id, "--json"],
+    );
+    assert_eq!(outside["line"]["draft"], true, "{outside}");
+    let trunk = answer(
+        &env,
+        p.path(),
+        &["why", "src/a.txt:1", "--project", "demo", "--json"],
+    );
+    assert_eq!(trunk["line"]["text"], "uno", "{trunk}");
+}
+
+#[test]
+fn projects_lists_what_the_server_has() {
+    let env = Env::new();
+    let (p, folder) = env.folder(&[], "mirar");
+    let listed = answer(&env, p.path(), &["projects", "--json"]);
+    assert_eq!(listed["projects"], json!(["demo"]), "{listed}");
+    assert_eq!(env.jig(&folder, &["projects"]).stdout, "demo\n");
+}
+
+#[test]
+fn status_no_photo_leaves_the_photos_as_they_were() {
+    let env = Env::new();
+    let (_p, folder) = env.folder(&[], "mirar");
+    write(&folder, "src/a.txt", "uno\nDOS\ntres\n");
+    let photos = || answer(&env, &folder, &["photos", "--json"])["photos"].clone();
+    let before = photos();
+    let status = answer(&env, &folder, &["status", "--no-photo", "--json"]);
+    assert!(
+        status["draft"].to_string().contains("src/a.txt"),
+        "{status}"
+    );
+    assert_eq!(photos(), before);
+    assert_eq!(env.jig(&folder, &["log", "--no-photo"]).code, 2);
+}
+
+#[test]
+fn show_json_diff_brings_the_card_and_the_hunks_at_once() {
+    let env = Env::new();
+    let (_p, folder) = env.folder(&[], "cambiar a");
+    write(&folder, "src/a.txt", "uno\nDOS\ntres\n");
+    assert_eq!(env.jig(&folder, &["land", "pone DOS"]).code, 0);
+    let shown = answer(&env, &folder, &["show", "@2", "--diff", "--json"]);
+    assert_eq!(shown["motive"], "pone DOS", "{shown}");
+    assert_eq!(shown["changes"][0]["path"], "src/a.txt", "{shown}");
+    let file = &shown["diff"]["files"][0];
+    assert!(file.get("diff").is_none(), "{shown}");
+    assert_eq!(file["hunks"][0]["old_start"], 1, "{shown}");
+    assert_eq!(
+        file["hunks"][0]["lines"][1],
+        json!({"kind": "del", "text": "dos"}),
+        "{shown}"
+    );
+    let all = answer(&env, &folder, &["show", "@2", "--diff", "--all", "--json"]);
+    assert_eq!(all["diff"]["files"][0]["hunks"], file["hunks"], "{all}");
 }

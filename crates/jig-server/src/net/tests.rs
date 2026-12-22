@@ -731,6 +731,7 @@ fn account(sub: &str, human: Option<&str>) -> Principal {
         responsible: None,
         responsible_kind: None,
         responsible_display: None,
+        group: None,
         runner_name: None,
         human_id: None,
         act_as: None,

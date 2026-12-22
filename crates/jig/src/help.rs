@@ -21,10 +21,414 @@ pub const TOPICS: [&str; 15] = [
     "operacion",
 ];
 
+/// Every command: its name, how it is written, what it does, and the topic that says more.
+const COMMANDS: &[(&str, &str, &str, &str)] = &[
+    (
+        "init",
+        "jig init [<carpeta>] [--project <nombre>] [--template]",
+        "crea un proyecto con lo que hay en la carpeta (por omisión, la actual; puede estar vacía) y te da tu carpeta de trabajo.",
+        "ciclo",
+    ),
+    (
+        "start",
+        "jig start \"tarea\" [--project P] [--trunk T]",
+        "te da una carpeta propia en la punta del tronco; la primera línea es su ruta.",
+        "ciclo",
+    ),
+    (
+        "open",
+        "jig open [<carpeta o tarea>] [--code]",
+        "dice la ruta de tu carpeta o de la que nombres; con --code la abre en VS Code (o en $EDITOR).",
+        "ciclo",
+    ),
+    (
+        "status",
+        "jig status [--no-photo]",
+        "borrador, choques y distancia al tronco.",
+        "ciclo",
+    ),
+    (
+        "projects",
+        "jig projects",
+        "los proyectos que puedes ver.",
+        "ciclo",
+    ),
+    (
+        "discard",
+        "jig discard <ruta>... | --all",
+        "devuelve archivos de tu carpeta a tu base, con una foto antes.",
+        "ciclo",
+    ),
+    (
+        "land",
+        "jig land \"por qué\" [--paths <rutas>] [--notes -] [--follows|--fixes|--relates @N]",
+        "tu cambio entra en el tronco como @N.",
+        "ficha",
+    ),
+    (
+        "test",
+        "jig test [--full] [-- comando]",
+        "comando manual de personas: corre el check del proyecto en tu carpeta.",
+        "pruebas",
+    ),
+    (
+        "sync",
+        "jig sync",
+        "trae el tronco a tu carpeta y marca lo que choca.",
+        "choques",
+    ),
+    (
+        "resolve",
+        "jig resolve <ruta> [--theirs|--mine]",
+        "cierra un archivo en conflicto.",
+        "choques",
+    ),
+    (
+        "undo",
+        "jig undo <foto>",
+        "vuelve tu carpeta a un estado anterior (jig photos).",
+        "ciclo",
+    ),
+    (
+        "photos",
+        "jig photos",
+        "los estados guardados de tu carpeta.",
+        "ciclo",
+    ),
+    (
+        "release",
+        "jig release",
+        "suelta tu carpeta al terminar.",
+        "ciclo",
+    ),
+    (
+        "log",
+        "jig log [@A..@B] [-n N] [--path P] [--agent A] [--since 2h]",
+        "los cambios del tronco.",
+        "ficha",
+    ),
+    (
+        "events",
+        "jig events [--after N] [-n N] [--follow]",
+        "el diario del servidor.",
+        "operacion",
+    ),
+    (
+        "mark",
+        "jig mark create|move|delete|list|show",
+        "nombres para un cambio del tronco (las etiquetas de Git).",
+        "git",
+    ),
+    (
+        "blame",
+        "jig blame [@N] <ruta> [--follow]",
+        "qué cambio escribió cada línea.",
+        "ficha",
+    ),
+    ("queue", "jig queue", "quién espera para entrar.", "ciclo"),
+    (
+        "tests",
+        "jig tests [@N] [--detail]",
+        "cómo cubrió el verificador un cambio.",
+        "pruebas",
+    ),
+    (
+        "runs",
+        "jig runs [--before N] [-n N]",
+        "las corridas del verificador.",
+        "pruebas",
+    ),
+    (
+        "zones",
+        "jig zones [<ruta>]",
+        "las zonas que piden aprobación.",
+        "aprobaciones",
+    ),
+    (
+        "tree",
+        "jig tree [@N] [<carpeta>]",
+        "lo que hay en una carpeta de un cambio.",
+        "ficha",
+    ),
+    (
+        "show",
+        "jig show [@N] [--full|--diff]",
+        "la ficha de un cambio.",
+        "ficha",
+    ),
+    (
+        "diff",
+        "jig diff [@N | @A..@B] [ruta] [--stat|--all]",
+        "tu borrador contra su base, o el diff de cambios.",
+        "ficha",
+    ),
+    (
+        "why",
+        "jig why <ruta>[:línea]",
+        "por qué el código es como es.",
+        "ficha",
+    ),
+    (
+        "search",
+        "jig search \"pregunta\" [--changes|--code]",
+        "busca por significado en el código y los cambios.",
+        "buscar",
+    ),
+    (
+        "note",
+        "jig note @N \"texto\" [--kind K] | --resolve N3",
+        "añade una nota de revisión a un cambio.",
+        "notas",
+    ),
+    (
+        "cat",
+        "jig cat [@N] <ruta>",
+        "el contenido de un archivo en un cambio.",
+        "ficha",
+    ),
+    (
+        "export",
+        "jig export [@N | --green] <carpeta>",
+        "escribe el árbol de un cambio en una carpeta.",
+        "pruebas",
+    ),
+    (
+        "git",
+        "jig git export <carpeta> | jig git import <repo> --project <nombre>",
+        "el puente con Git.",
+        "git",
+    ),
+    (
+        "folders",
+        "jig folders",
+        "las carpetas de trabajo del proyecto.",
+        "subagentes",
+    ),
+    (
+        "verify",
+        "jig verify [--now [--full] [--wait]]",
+        "estado de la verificación y del verde.",
+        "pruebas",
+    ),
+    (
+        "reapply",
+        "jig reapply @N",
+        "trae un cambio revertido como borrador.",
+        "revertidos",
+    ),
+    (
+        "revert",
+        "jig revert @N [--reason \"motivo\"] [--dry-run]",
+        "deshace un cambio que ya entró.",
+        "revertidos",
+    ),
+    (
+        "repair",
+        "jig repair @N [--once|--recheck] [--wait]",
+        "pide que se repare un cambio revertido.",
+        "revertidos",
+    ),
+    (
+        "gc",
+        "jig gc [--dry-run] [--repack]",
+        "recupera disco del almacén.",
+        "operacion",
+    ),
+    (
+        "board",
+        "jig board",
+        "lo pendiente del proyecto de un vistazo.",
+        "ciclo",
+    ),
+    (
+        "approvals",
+        "jig approvals",
+        "los cambios que esperan aprobación.",
+        "aprobaciones",
+    ),
+    (
+        "approve",
+        "jig approve A3",
+        "aprueba un cambio (personas).",
+        "aprobaciones",
+    ),
+    (
+        "reject",
+        "jig reject A3",
+        "rechaza un cambio (personas).",
+        "aprobaciones",
+    ),
+    (
+        "reclaim",
+        "jig reclaim A3",
+        "trae de vuelta un cambio rechazado.",
+        "aprobaciones",
+    ),
+    ("dash", "jig dash", "el tablero web.", "operacion"),
+    (
+        "copy",
+        "jig copy <origen> --as <nuevo>",
+        "copia un proyecto con su historia.",
+        "operacion",
+    ),
+    (
+        "derivatives",
+        "jig derivatives [<proyecto>]",
+        "quién se copió de quién.",
+        "operacion",
+    ),
+    (
+        "project",
+        "jig project show|public|server-exec|group [<proyecto>]",
+        "ajustes de un proyecto en el servidor.",
+        "operacion",
+    ),
+    (
+        "backup",
+        "jig backup [<destino>] [--list]",
+        "respaldo sin parar el servidor.",
+        "operacion",
+    ),
+    (
+        "restore",
+        "jig restore <respaldo> <hogar-nuevo> | --check <respaldo>",
+        "restaura un respaldo (no es `git restore`).",
+        "operacion",
+    ),
+    (
+        "health",
+        "jig health [--json]",
+        "estado del servidor.",
+        "operacion",
+    ),
+    (
+        "service",
+        "jig service install|uninstall|status|print",
+        "jigd como servicio del sistema.",
+        "operacion",
+    ),
+    (
+        "stats",
+        "jig stats [--since 30d] [--by agent,model|human|task]",
+        "tasa de reversión por agente y modelo.",
+        "operacion",
+    ),
+    (
+        "cuts",
+        "jig cuts [<id>] [--all]",
+        "los tropiezos de los agentes con jig.",
+        "operacion",
+    ),
+    (
+        "import",
+        "jig import <carpeta> --project <nombre> [--template]",
+        "crea un proyecto desde una carpeta (jig init hace además tu carpeta).",
+        "ciclo",
+    ),
+    (
+        "agent-kit",
+        "jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show",
+        "las instrucciones y hooks para agentes.",
+        "kit",
+    ),
+    (
+        "split",
+        "jig split --paths <ruta>... --motive \"por qué\" [--then …]",
+        "un borrador mezclado entra como varios cambios.",
+        "subagentes",
+    ),
+    (
+        "adopt",
+        "jig adopt <carpeta-hija>",
+        "toma el borrador de la carpeta de un subagente.",
+        "subagentes",
+    ),
+    (
+        "trunk",
+        "jig trunk create|list|show|close",
+        "más de un tronco por proyecto.",
+        "troncos",
+    ),
+    (
+        "graft",
+        "jig graft v1@12 \"motivo\" [--squash]",
+        "lleva un cambio de un tronco a otro.",
+        "troncos",
+    ),
+    (
+        "watch",
+        "jig watch",
+        "muestra los cambios nuevos según entran.",
+        "ciclo",
+    ),
+    (
+        "trust",
+        "jig trust [--hash <huella> | --always | --revoke]",
+        "aprueba las órdenes de un proyecto clonado.",
+        "pruebas",
+    ),
+    (
+        "login",
+        "jig login <https://servidor>",
+        "entra en el servidor de otra máquina.",
+        "operacion",
+    ),
+    (
+        "clone",
+        "jig clone <https://servidor/proyecto>",
+        "copia un proyecto de un servidor para trabajar aquí.",
+        "operacion",
+    ),
+    (
+        "runner",
+        "jig runner allow|deny|revoke <iss-url> <id>",
+        "qué runners atienden este proyecto.",
+        "operacion",
+    ),
+    (
+        "hook",
+        "jig hook <evento>",
+        "lo llama Claude Code; no es para personas.",
+        "kit",
+    ),
+    (
+        "version",
+        "jig --version",
+        "la versión de jig y la del servidor, si responde.",
+        "operacion",
+    ),
+    (
+        "update",
+        "jig update [--check] [--json]",
+        "instala un jig más nuevo desde la dirección que configures (firmado; no hay ninguna por omisión).",
+        "operacion",
+    ),
+    (
+        "help",
+        "jig help [tema o comando]  ·  jig <comando> --help",
+        "esta ayuda.",
+        "ciclo",
+    ),
+];
+
+/// The help of one command.
+pub fn command(name: &str) -> Option<String> {
+    COMMANDS
+        .iter()
+        .find(|c| c.0 == name)
+        .map(|(_, usage, what, topic)| {
+            format!(
+                "{usage}\n  {what}\nMás: jig help {topic}. Con --json, la respuesta como objeto.\n"
+            )
+        })
+}
+
 const OVERVIEW: &str = "jig es el control de versiones de este proyecto (no hay Git). El ciclo:
   1. jig start \"tarea\"     te da una carpeta propia (la primera línea es su ruta)
   2. edita ahí              con tus herramientas de siempre
   3. jig land \"por qué\"    entra tu cambio como @N; el servidor lo une con el tronco
+Proyecto nuevo: jig init (desde su carpeta). jig open dice dónde está tu carpeta. De otra máquina: jig login y jig clone.
+jig <comando> --help explica cada comando; jig --version, la versión. ¿Vienes de Git? jig help git.
 No compiles ni pruebes nada (ni cargo, ni clippy, ni fmt, ni jig test): solo el servidor compila y prueba, al verificar después de entrar según el modo del proyecto (jig verify lo dice), y solo si el proyecto tiene verificación ([verify] en jig.toml).
 Manda lo que diga tu proyecto: con [verify] agents_test = false sí puedes compilar y correr su comprobación o lint, pero no pruebas.
 En una copia de un servidor, jig avisa al terminar una orden si hay cambios nuevos; jig watch los muestra según entran, mientras corra.
@@ -36,8 +440,11 @@ pub fn text(topic: Option<&str>) -> String {
     match topic {
         None => format!("{USAGE}\n\n{OVERVIEW}{}.\n", TOPICS.join(", ")),
         Some("ciclo") => "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta).
-jig status dice qué llevas (borrador, choques, distancia al tronco). jig sync trae lo nuevo del tronco.
-jig photos / jig undo <foto> vuelven a un estado anterior de tu carpeta. Nunca edites fuera de tu carpeta.
+jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo no guarda foto de la carpeta (para programas que refrescan a menudo). jig sync trae lo nuevo del tronco.
+jig projects lista los proyectos que puedes ver.
+Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
+jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Lo ya
+entrado se deshace con jig revert @N. Nunca edites fuera de tu carpeta.
 Para un cambio que merezca explicación: jig land \"motivo corto\" --notes - --follows @N <<'EOF' … EOF (la nota por la entrada estándar; jig help ficha).
 Siguiente paso: jig start \"tarea\".\n"
             .to_string(),
@@ -74,7 +481,11 @@ Si el tronco tiene un incidente que no es tuyo, sigue trabajando y entrando camb
   Tu carpeta queda libre: sigue con otra cosa.
   jig approvals          dice cuándo hubo decisión
   jig reclaim A3         si lo rechazaron, trae el cambio de vuelta a tu carpeta
-Aprobar o rechazar (jig approve, jig reject) es de personas; no lo hagas tú.\n"
+Aprobar o rechazar (jig approve, jig reject) es de personas; no lo hagas tú.
+Pedir revisión aunque ninguna zona la exija:
+  jig land \"por qué\" --review [--review-reason \"qué mirar\"]   (también jig graft … --review)
+  jig approvals          el id (A3); jig diff A3 [ruta] enseña lo pendiente
+  jig reject A3 \"lo retiro\" retira tu propia petición\n"
             .to_string(),
         Some("notas") => "Notas después de entrar (revisión independiente):
   jig note @N \"texto\" --kind review-ok|review-concern|info [--notes-file f]
@@ -87,7 +498,7 @@ Una review-concern abierta aparece en jig status del autor y en jig board. No re
   (--notes-file nota.md también vale; si nota.md está dentro de la carpeta, jig lo deja fuera del cambio y lo borra)
                      --follows @N --fixes @N --relates @N   (enlaces; el servidor añade reverts, reapplies, batch-with...)
                      --author \"Ana <ana@x.com>\"   (el cambio lo escribió otra persona: exige permiso act_as; la ficha guarda el autor declarado y quién lo unió, comprobado)
-Consultar: jig show @N (jig show @N --diff o jig diff @N [ruta]: el diff por archivo; jig diff @A..@B [ruta]: el neto de un rango; --stat resumen, --all todo el texto), jig log --path <ruta> --agent <a> --since 2h, jig why <ruta>[:línea]. Todo acepta --json.\n"
+Consultar: jig show @N (jig show @N --diff o jig diff @N [ruta]: el diff por archivo; jig diff @A..@B [ruta]: el neto de un rango; --stat resumen, --all todo el texto), jig log --path <ruta> --agent <a> --since 2h, jig why <ruta>[:línea] (en tu carpeta, o con --folder <carpeta>, habla de tu borrador: las líneas tuyas salen «sin entrar todavía»). Todo acepta --json; jig show @N --diff --json trae la ficha y el diff por tramos en una respuesta.\n"
             .to_string(),
         Some("pruebas") => "Quién prueba: el servidor, después de entrar («unir primero, probar después»), según el modo del proyecto (en manual, solo con jig verify --now). Solo si el proyecto tiene verificación; sin ella nada se prueba solo.
   Los agentes no compilan ni prueban nada (ni cargo, ni clippy, ni fmt, ni jig test). Con [verify] agents_test = false
@@ -142,7 +553,7 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
   jig derivatives [<proyecto>] · jig project show [<proyecto>]   quién se copió de quién y con quién comparte contenidos
   jig project public [<proyecto>] [--off]   deja leer el proyecto sin token (solo lectura, con límites de uso); privado por defecto
   jig project server-exec <proyecto> on|off  permite (o no) que el servidor ejecute los comandos del proyecto; uno creado por red nace en off (con on, quien pueda hacer land ejecuta código en el servidor)
-  jig project org <proyecto> [<iss-url> <org-id>]   de qué organización son los runners que trabajan en él (administración); sin ella, ninguno salvo `jig runner allow`
+  jig project group <proyecto> [<grupo>]   de qué grupo son los runners que trabajan en él (administración); sin él, ninguno salvo `jig runner allow`
   jig runner revoke <iss-url> <sub>   deja de atender a ese runner de ese emisor
   jig backup [<destino>] [--project P] [--keep N] [--quick]   respaldo consistente sin parar jigd: fija el registro en un punto, copia (clona
         si el disco puede) blobs y estado, y lo verifica (cada registro por su CRC, cada blob por su hash BLAKE3). Destino por omisión:
@@ -150,6 +561,9 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
   jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from H]   verifica todo el respaldo y solo entonces escribe; nunca sobre un hogar
         existente. jig restore --check <respaldo> solo verifica. <respaldo> puede ser la carpeta de respaldos (toma el más reciente).
         Un proyecto de un respaldo que no dice server_exec queda en off; --server-exec on lo deja en on (un off guardado se conserva).
+  jig update [--check]                  instala (--check: solo dice si hay) un jig y un jigd más nuevos. Dirección: update_url en
+        <hogar>/config o JIG_UPDATE_URL (sin ella no hace nada). Exige la firma ed25519 del manifiesto (update_key o JIG_UPDATE_KEY, o la
+        compilada) y el sha256 de cada binario; lo anterior queda como .old y solo reinicia jigd si lo lleva jig service.
   jig login <https://servidor>          entra en el servidor de otra máquina; después --server <url> o JIG_REMOTE para log, show, diff, cat
   jig clone <https://servidor/proyecto> copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor
   jig service install|uninstall|status|print [--label L] [--work D] [--dash P] [--takeover] [--no-start] [--system] [--linger]
@@ -165,7 +579,11 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
         su cuenta. jig cuts resolve <id> @N lo marca arreglado por ese cambio; si reaparece en un binario nuevo se reabre solo.
         jig cuts reopen <id> lo abre a mano.\n"
             .to_string(),
-        Some("git") => "Espejo Git de solo salida (una confirmación por cada @N del tronco):
+        Some("git") => "De Git a jig: init → jig init · clone → jig clone · add y commit → jig land · push → jig land · pull → jig sync ·
+checkout/switch → jig start y jig open · branch → carpetas y troncos · merge/rebase → jig sync · stash → otra carpeta o jig undo ·
+restore/reset → jig discard · tag → jig mark · status, diff, log y blame existen igual.
+
+Espejo Git de solo salida (una confirmación por cada @N del tronco):
   jig git export <dir>                  crea o pone al día un repositorio Git en <dir> (rama main); repetirlo solo añade los @N nuevos
   jig git export @N <dir>               solo hasta @N · --green[=full|fast]: solo hasta el último verde
   jig git export --push <remoto> <dir>  además empuja main con las credenciales de Git ya configuradas (nunca fuerza)
@@ -174,7 +592,19 @@ el mismo tronco da siempre los mismos SHA, así que se puede rehacer desde cero.
 carpetas vacías: en el espejo no existen (jig export sí las conserva). No edites ni hagas commit en el espejo: jig es el origen.
 Se hace con git fast-import, así que necesita git instalado. Dentro de una carpeta de jig no uses git: esto es otra cosa.
 
+Traer lo nuevo de un remoto (con tu git y tus credenciales; solo en la máquina del servidor):
+  jig git pull <url o ruta> [--branch <rama>] [--dry-run]   un @N por confirmación nueva; no repite lo que salió de jig;
+                                        si las historias divergieron, para y lista cada lado sin tocar el tronco
+
+Espejo a un remoto, apagado mientras no lo enciendas; lo empuja tu jig, nunca el servidor, y nunca fuerza:
+  jig git mirror set <url o ruta> [--when land|green] [--branch <rama>]   solo una persona, en su terminal: dice a
+                                        dónde empujaría y pregunta
+  jig git mirror run                    empuja lo pendiente
+  jig git mirror status · jig git mirror off
+
 Entrada desde Git:
+  jig git upload <repo local> --project <nombre> [--branch <rama>]   sube la historia de un repositorio de TU máquina, también
+                                        a un servidor remoto: proyecto nuevo (@1..@N) o solo avance directo sobre el que hay
   jig git import --history <repo> --project <nombre>   proyecto nuevo con un @N por confirmación (primer padre de main; --branch <rama>)
   jig git import <repo> --project <nombre>             sin historia: un solo @1 con el árbol de la punta
   git clone jig::<proyecto> · git fetch · git push origin main   (git-remote-jig; el push entra como un land por confirmación)
@@ -195,13 +625,18 @@ Siguiente paso: jig status.\n"
         Some("kit") => "El kit para agentes lo instala jig en cada carpeta: instrucciones (.claude/rules/jig-agent-kit.md y AGENTS.md o AGENTS.jig.md),
 hooks de Claude Code (jig hook ...) y la skill jig. Nada de eso entra al tronco. Se configura en [agent_kit] de jig.toml.
   jig agent-kit install      lo reinstala en esta carpeta
+  jig agent-kit install --cursor   además, la regla y el hook de Cursor (solos si la carpeta ya tiene .cursor/)
+  jig agent-kit install --print-permissions   imprime las reglas de permiso propuestas; no escribe nada
+  jig agent-kit uninstall    quita de esta carpeta lo que jig generó y nadie cambió
   jig agent-kit install --global   lo instala en ~/.claude (lo hace la persona, no un agente)
   jig agent-kit show         imprime el bloque de instrucciones\n"
             .to_string(),
-        Some(other) => format!(
-            "No hay ayuda para «{other}». Temas: {}. jig help sin argumentos da el resumen.\n",
-            TOPICS.join(", ")
-        ),
+        Some(other) => command(other).unwrap_or_else(|| {
+            format!(
+                "No hay ayuda para «{other}». Temas: {}. jig help sin argumentos da el resumen.\n",
+                TOPICS.join(", ")
+            )
+        }),
     }
 }
 
@@ -226,6 +661,23 @@ mod tests {
         assert!(text(Some("ficha")).contains("--notes - <<'EOF'"));
         let o = text(None);
         assert!(o.contains("No compiles ni pruebes nada") && o.contains("jig land"));
+    }
+
+    #[test]
+    fn every_command_of_the_usage_line_has_its_help() {
+        let names = USAGE
+            .split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .map(|(names, _)| names)
+            .unwrap();
+        for name in names.split('|') {
+            let h = command(name).unwrap_or_else(|| panic!("sin ayuda: {name}"));
+            assert!(h.contains("jig "), "{name}");
+        }
+        for (name, _, _, topic) in COMMANDS {
+            assert!(TOPICS.contains(topic), "{name}: {topic}");
+        }
+        assert!(text(Some("land")).starts_with("jig land"));
     }
 
     #[test]

@@ -63,6 +63,15 @@ fn a_trunk_is_born_from_a_change_shares_the_contents_and_grows_on_its_own() {
     ));
     landed(&land_on(&d, None, "a1", &[("b.txt", "x\ny\n")], "y"));
     assert_eq!(d.tip("p"), 3);
+    let plan = d.ok("trunks", json!({"project": "p", "plan": true}));
+    assert!(
+        plan["first_trunk_copy"]["files"].as_u64().unwrap() > 0,
+        "{plan}"
+    );
+    assert!(
+        plan["first_trunk_copy"]["bytes"].as_u64().unwrap() > 0,
+        "{plan}"
+    );
     let blobs = std::fs::read_dir(d.home.path().join("projects/p/blobs"))
         .unwrap()
         .count();
@@ -70,10 +79,23 @@ fn a_trunk_is_born_from_a_change_shares_the_contents_and_grows_on_its_own() {
     let made = create(&d, "v1", "principal@2");
     assert_eq!(made["created"], true, "{made}");
     assert_eq!(made["origin"], json!({"trunk": "principal", "tx": 2}));
-    assert!(
-        made["backup"].is_string(),
-        "the first trunk takes a copy first: {made}"
+    let copy = Path::new(
+        made["backup"]
+            .as_str()
+            .expect("the first trunk takes a copy first"),
     );
+    assert!(
+        jig_store::verify_backup(copy, false, &[])
+            .unwrap()
+            .problems
+            .is_empty()
+    );
+    let saved = Path::new(made["info_before"].as_str().unwrap());
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(saved.join("project.json")).unwrap()).unwrap();
+    assert!(before["format_version"].as_u64().unwrap() < 3, "{before}");
+    let plan = d.ok("trunks", json!({"project": "p", "plan": true}));
+    assert_eq!(plan["first_trunk_copy"], Value::Null, "{plan}");
     // v1@1 has the tree of principal@2: no copy of contents.
     let v1_log = d.ok("log", json!({"project": "p", "trunk": "v1"}));
     assert_eq!(v1_log["tip"], 1);
@@ -349,6 +371,13 @@ fn after_a_clashing_graft_lands_in_a_folder_of_a_trunk_the_next_land_and_graft_a
         "land",
         json!({"folder": folder, "agent": "g1", "motive": "a mano"}),
     ));
+    // What came from principal, clashes and all, is not pending to go back: only v1's own change.
+    let show = d.ok("trunks", json!({"project": "p", "name": "v1"}));
+    assert_eq!(
+        show["pending_graft"]["ranges"],
+        json!([{"from": 2, "to": 2}]),
+        "{show}"
+    );
     write(&path, "c.txt", "aparte\n");
     let own = landed(&d.call(
         "land",
@@ -368,6 +397,12 @@ fn after_a_clashing_graft_lands_in_a_folder_of_a_trunk_the_next_land_and_graft_a
         json!({"folder": folder, "agent": "g1", "source": format!("principal@{next}"), "motive": "lleva CUATRO"}),
     );
     assert_eq!(grafted["landed"], true, "{grafted}");
+    let show = d.ok("trunks", json!({"project": "p", "name": "v1"}));
+    assert_eq!(
+        show["pending_graft"]["ranges"],
+        json!([{"from": 2, "to": 2}, {"from": 4, "to": 4}]),
+        "{show}"
+    );
 }
 
 #[test]

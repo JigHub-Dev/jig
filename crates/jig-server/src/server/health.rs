@@ -299,7 +299,7 @@ impl Server {
                 }
             }
         }
-        for hint in self.runner_organization_warnings() {
+        for hint in self.runner_group_warnings() {
             problems.push(("warn", hint));
         }
         let open_cuts = self.cuts.open_count();
@@ -576,6 +576,8 @@ impl Server {
                 "open_files": open_files,
                 "nofile_soft": nofile_soft,
                 "open_cuts": open_cuts,
+                "host_only": self.hosts_only(),
+                "host_only_why": self.host_only_why,
             },
             "projects": projects,
             "broken": broken,

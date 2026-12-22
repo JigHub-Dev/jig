@@ -1,0 +1,20 @@
+# The program of a person: the server library with `person` on, so its working folders and its commands.
+[package]
+name = "jigd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "jigd"
+path = "src/main.rs"
+
+[dependencies]
+jig-fs.workspace = true
+jig-resolver.workspace = true
+jig-server = { workspace = true, features = ["person"] }

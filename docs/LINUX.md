@@ -117,6 +117,12 @@ los dos filtra por puerto.
 
 `JIG_SANDBOX_BACKEND=bwrap` o `landlock` fuerza uno (para pruebas); forzar `landlock` no sustituye la opción.
 
+## Servidor accesible desde fuera
+
+Si en `[net]` de `jigd.toml` hay un `listen` o `listen_http` que no es de loopback, `behind_proxy = true`, `trusted_proxies` o un
+`public_url` de otro host, `jigd` arranca con `host_only` encendido: no ejecuta comandos de ningún proyecto. Para que los
+ejecute hay que escribir `host_only = false` en `[server]`; corren sin aislamiento. Ver `docs/PROTOCOLO.md`, «`host_only`».
+
 ## Probar jig en una VM Linux desde el Mac
 
 Usada para validar esta fase (Lima, Ubuntu 24.04 arm64, 4 CPU, 8 GB; un volumen btrfs de 30 GB en un archivo

@@ -16,11 +16,11 @@ use serde_json::Value;
 
 /// A refusal; the text is for the server's log and is never sent to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Denied(pub String, pub Option<Busy>);
+pub struct Denied(pub String, pub Option<Busy>);
 
 /// A refusal for a cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Busy {
+pub struct Busy {
     /// When to come back.
     pub after_s: u64,
     /// Whether this one goes to the record.
@@ -28,12 +28,12 @@ pub(crate) struct Busy {
 }
 
 impl Denied {
-    pub(crate) fn new(reason: impl Into<String>) -> Denied {
+    pub fn new(reason: impl Into<String>) -> Denied {
         Denied(reason.into(), None)
     }
 
     /// Not a bad credential: a cap, to come back after `after_s` seconds.
-    pub(crate) fn busy(reason: impl Into<String>, after_s: u64, record: bool) -> Denied {
+    pub fn busy(reason: impl Into<String>, after_s: u64, record: bool) -> Denied {
         Denied(reason.into(), Some(Busy { after_s, record }))
     }
 }
@@ -44,11 +44,11 @@ impl std::fmt::Display for Denied {
     }
 }
 
-pub(crate) type Check<T> = std::result::Result<T, Denied>;
+pub type Check<T> = std::result::Result<T, Denied>;
 
 /// Kind of key a JWK holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyKind {
+pub enum KeyKind {
     /// `OKP` with curve `Ed25519`.
     Okp,
     /// `EC` with curve `P-256`.
@@ -59,7 +59,7 @@ pub(crate) enum KeyKind {
 
 /// A signature algorithm that has a verifier compiled in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Alg {
+pub enum Alg {
     /// RFC 9864 fully specified Ed25519.
     Ed25519,
     /// The ambiguous `EdDSA` of RFC 8037, restricted to the Ed25519 curve (external issuers only).
@@ -70,7 +70,7 @@ pub(crate) enum Alg {
 
 impl Alg {
     /// The table of algorithm identifiers. `None` for anything not compiled in (`none`, `ML-DSA-65`, `HS256`…).
-    pub(crate) fn from_name(name: &str) -> Option<Alg> {
+    pub fn from_name(name: &str) -> Option<Alg> {
         match name {
             "Ed25519" => Some(Alg::Ed25519),
             "EdDSA" => Some(Alg::EdDsa),
@@ -80,7 +80,7 @@ impl Alg {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Alg::Ed25519 => "Ed25519",
             Alg::EdDsa => "EdDSA",
@@ -89,7 +89,7 @@ impl Alg {
         }
     }
 
-    pub(crate) fn key_kind(self) -> KeyKind {
+    pub fn key_kind(self) -> KeyKind {
         match self {
             Alg::Ed25519 | Alg::EdDsa => KeyKind::Okp,
             Alg::Es256 => KeyKind::Ec,
@@ -106,23 +106,23 @@ impl Alg {
     }
 }
 
-pub(crate) fn b64(bytes: &[u8]) -> String {
+pub fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub(crate) fn unb64(text: &str) -> Check<Vec<u8>> {
+pub fn unb64(text: &str) -> Check<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(text.as_bytes())
         .map_err(|_| Denied::new("base64url inválido"))
 }
 
-pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
+pub fn sha256(data: &[u8]) -> Vec<u8> {
     digest::digest(&digest::SHA256, data).as_ref().to_vec()
 }
 
 /// A public key ready for `ring`, with the RFC 7638 thumbprint of its JWK.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PublicKey {
+pub struct PublicKey {
     pub kind: KeyKind,
     /// The key in the form `ring` takes: 32 bytes (Ed25519), `04||x||y` (P-256), DER `RSAPublicKey` (RSA).
     pub bytes: Vec<u8>,
@@ -132,7 +132,7 @@ pub(crate) struct PublicKey {
 
 /// A key of a JWKS: its `kid`, the algorithm its member `alg` pins (if any) and the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Jwk {
+pub struct Jwk {
     pub kid: Option<String>,
     pub alg: Option<String>,
     pub key: PublicKey,
@@ -187,7 +187,7 @@ fn rsa_public_key(n: &[u8], e: &[u8]) -> Vec<u8> {
 impl Jwk {
     /// Reads a JWK. A key with private members (`d`, `p`, `q`…) is refused: a JWKS or a proof must
     /// carry only public keys.
-    pub(crate) fn parse(value: &Value) -> Check<Jwk> {
+    pub fn parse(value: &Value) -> Check<Jwk> {
         for private in ["d", "p", "q", "dp", "dq", "qi", "k"] {
             if value.get(private).is_some() {
                 return Err(Denied::new("la clave trae miembros privados"));
@@ -252,7 +252,7 @@ impl Jwk {
 
     /// Reads a JWKS (`{"keys": [...]}`) or a single JWK. A key that does not parse is skipped, but a
     /// set with no usable key is an error.
-    pub(crate) fn parse_set(text: &str) -> Check<Vec<Jwk>> {
+    pub fn parse_set(text: &str) -> Check<Vec<Jwk>> {
         let value: Value =
             serde_json::from_str(text).map_err(|e| Denied::new(format!("JWKS inválido: {e}")))?;
         let keys = match value.get("keys").and_then(Value::as_array) {
@@ -267,7 +267,7 @@ impl Jwk {
 }
 
 /// A token split in its three parts, decoded but not verified.
-pub(crate) struct Parts<'a> {
+pub struct Parts<'a> {
     pub header: Value,
     pub payload: Value,
     /// `header.payload` exactly as received: what the signature covers.
@@ -276,7 +276,7 @@ pub(crate) struct Parts<'a> {
 }
 
 /// Splits and decodes a compact JWT. Refuses a token over `max_len` bytes.
-pub(crate) fn split(token: &str, max_len: usize) -> Check<Parts<'_>> {
+pub fn split(token: &str, max_len: usize) -> Check<Parts<'_>> {
     if token.len() > max_len {
         return Err(Denied::new("el token es demasiado grande"));
     }
@@ -305,12 +305,7 @@ pub(crate) fn split(token: &str, max_len: usize) -> Check<Parts<'_>> {
 
 /// Checks the signature of `signing_input` with `key` under `alg`. The key type must be the one the
 /// algorithm needs: a token never chooses a different kind of key than the one the set declares.
-pub(crate) fn verify(
-    alg: Alg,
-    key: &PublicKey,
-    signing_input: &str,
-    signature: &[u8],
-) -> Check<()> {
+pub fn verify(alg: Alg, key: &PublicKey, signing_input: &str, signature: &[u8]) -> Check<()> {
     if key.kind != alg.key_kind() {
         return Err(Denied::new("el tipo de clave no corresponde al algoritmo"));
     }

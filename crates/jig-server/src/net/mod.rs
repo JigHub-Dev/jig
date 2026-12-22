@@ -9,14 +9,13 @@
 mod all_events;
 mod anonymous;
 mod audit;
-mod auth;
+pub(crate) use jig_net::auth;
 mod config;
-pub(crate) mod dpop;
+pub(crate) use jig_net::dpop;
 #[cfg(test)]
 pub(crate) mod hold;
 mod http;
-mod jwks;
-mod jwt;
+use jig_net::{jwks, jwt};
 mod limit;
 mod policy;
 mod scope;
@@ -24,15 +23,12 @@ mod scope;
 mod tests;
 mod tip;
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use jig_types::JigError;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::Semaphore;
-use tokio_rustls::TlsAcceptor;
 
 pub use audit::ACCESS_LOG;
 pub use config::{Approvers, NET_CONFIG_FILE, NetConfig};
@@ -69,34 +65,6 @@ pub(crate) fn may_revoke_runners(scopes: &[String], project: Option<&str>) -> bo
     scope::permits(scopes, scope::Class::Runners, "runner_revoke", at)
 }
 
-/// The longest signed result accepted.
-const MAX_SIGNED_BYTES: usize = 2 * 1024 * 1024;
-
-/// The payload of a result a runner signed: a compact JWS with its Ed25519 key in the header, which must be
-/// the key its token is bound to (`jkt`).
-pub(crate) fn runner_signed(
-    signed: &str,
-    jkt: &str,
-) -> std::result::Result<serde_json::Value, String> {
-    let parts = jwt::split(signed, MAX_SIGNED_BYTES).map_err(|e| e.0)?;
-    if parts.header.get("alg").and_then(serde_json::Value::as_str) != Some("Ed25519") {
-        return Err("se firma con Ed25519".into());
-    }
-    let jwk = parts.header.get("jwk").ok_or("falta jwk en la cabecera")?;
-    let key = jwt::Jwk::parse(jwk).map_err(|e| e.0)?.key;
-    if key.thumbprint != jkt {
-        return Err("la clave no es la del token".into());
-    }
-    jwt::verify(
-        jwt::Alg::Ed25519,
-        &key,
-        parts.signing_input,
-        &parts.signature,
-    )
-    .map_err(|e| e.0)?;
-    Ok(parts.payload)
-}
-
 /// Reads the network configuration (`<home>/jigd.toml`, or `explicit`). `None`: the network is off.
 pub fn load_net_config(home: &Path, explicit: Option<&Path>) -> Result<Option<NetConfig>> {
     config::load(home, explicit)
@@ -107,8 +75,9 @@ pub fn load_delegates(home: &Path, explicit: Option<&Path>) -> Result<Vec<String
     config::load_delegates(home, explicit)
 }
 
-/// Whether this server only hosts (`[server] host_only`): it runs no project command.
-pub fn load_host_only(home: &Path, explicit: Option<&Path>) -> Result<bool> {
+/// Whether this server only hosts (`[server] host_only`, on by default when `[net]` says it is
+/// reached from outside): it runs no project command.
+pub fn load_host_only(home: &Path, explicit: Option<&Path>) -> Result<crate::policy::HostOnly> {
     config::load_host_only(home, explicit)
 }
 
@@ -152,40 +121,6 @@ pub struct NetHandle {
     pub listen_http: Option<SocketAddr>,
 }
 
-fn tls_acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor> {
-    let fail = |what: &str, e: &dyn std::fmt::Display| {
-        JigError::invalid(format!("configuración de red inválida: {what}: {e}"))
-    };
-    let certs = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| fail(&format!("no se pudo leer {}", cert.display()), &e))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| fail(&format!("certificado ilegible en {}", cert.display()), &e))?;
-    if certs.is_empty() {
-        return Err(fail(
-            &format!("{} no trae ningún certificado", cert.display()),
-            &"vacío",
-        ));
-    }
-    let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|e| fail(&format!("no se pudo leer la clave {}", key.display()), &e))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fail("versiones de TLS", &e))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| fail("certificado y clave no coinciden", &e))?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
-}
-
-fn bind(addr: SocketAddr, what: &str) -> Result<TcpListener> {
-    let listener = TcpListener::bind(addr)
-        .map_err(|e| JigError::invalid(format!("no se pudo escuchar en {what} {addr}: {e}")))?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
 impl Server {
     /// Starts the network listeners in their own threads. Everything that can be wrong with the
     /// configuration (keys that cannot be read, a certificate that does not match, an address in use)
@@ -199,28 +134,31 @@ impl Server {
         auth.check_keys(http::wall_clock_ms())
             .map_err(|e| JigError::invalid(format!("configuración de red inválida: {e}")))?;
         let access = audit::Access::open(self.home())?;
-        let acceptor = cfg
-            .tls
-            .as_ref()
-            .map(|(cert, key)| tls_acceptor(cert, key))
-            .transpose()?;
-        let listen = cfg.listen.map(|a| bind(a, "listen")).transpose()?;
-        let listen_http = cfg
-            .listen_http
-            .map(|a| bind(a, "listen_http"))
-            .transpose()?;
-        for socket in [&listen, &listen_http].into_iter().flatten() {
-            if let Ok(addr) = socket.local_addr() {
-                crate::project_exec::note_listening(addr.port());
-            }
-        }
-        let handle = NetHandle {
-            listen: listen.as_ref().and_then(|l| l.local_addr().ok()),
-            listen_http: listen_http.as_ref().and_then(|l| l.local_addr().ok()),
-        };
         let _ = self.net_limits.set(cfg.limits.clone());
         let issuers = cfg.issuers.iter().map(|i| (i.name.clone(), i.iss.clone()));
         let _ = self.net_issuers.set(issuers.collect());
+        let auth = Arc::new(auth);
+        // Every open stream and every request waits in a blocking thread: with fewer threads than
+        // places, the streams would leave the requests queued behind them.
+        let (requests, streams) = cfg.limits.totals();
+        let listen = jig_net::serve::ListenConfig {
+            listen: cfg.listen,
+            listen_http: cfg.listen_http,
+            tls: cfg.tls.clone(),
+            trusted_proxies: cfg.trusted_proxies.clone(),
+            public_url: cfg.public_url.clone(),
+            max_connections: cfg.max_connections,
+            max_header_bytes: cfg.max_header_bytes,
+            max_concurrent_streams: cfg.max_concurrent_streams,
+            idle_timeout: cfg.idle_timeout,
+            request_timeout: cfg.request_timeout,
+            runner_requests: cfg.limits.requests,
+            per_runner_requests: cfg.limits.per_identity_requests,
+            blocking_threads: (requests.saturating_add(streams))
+                .saturating_add(cfg.limits.requests)
+                .saturating_add((cfg.max_in_flight / 4).max(1))
+                .saturating_add(64),
+        };
         let shared = Arc::new(http::Shared {
             server: Arc::clone(self),
             anon_in_flight: Arc::new(Semaphore::new((cfg.max_in_flight / 4).max(1))),
@@ -251,47 +189,18 @@ impl Server {
             clock: http::wall_clock_ms,
             limiter: Default::default(),
             access,
-            auth,
+            auth: Arc::clone(&auth),
             cfg,
         });
-        let connections = Arc::new(Semaphore::new(shared.cfg.max_connections));
-        // Every open stream and every request waits in a blocking thread: with fewer threads than
-        // places, the streams would leave the requests queued behind them.
-        let (requests, streams) = shared.cfg.limits.totals();
-        let blocking = requests
-            .saturating_add(streams)
-            .saturating_add((shared.cfg.max_in_flight / 4).max(1))
-            .saturating_add(64);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(blocking)
-            .thread_name("jig-net")
-            .enable_all()
-            .build()
-            .map_err(|e| JigError::internal(format!("no se pudo crear el motor de red: {e}")))?;
-        std::thread::Builder::new()
-            .name("jig-net-main".into())
-            .spawn(move || {
-                runtime.block_on(async move {
-                    let mut loops = Vec::new();
-                    for (listener, tls) in [(listen, acceptor), (listen_http, None)] {
-                        let Some(listener) = listener else { continue };
-                        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
-                            continue;
-                        };
-                        loops.push(tokio::spawn(http::accept_loop(
-                            Arc::clone(&shared),
-                            listener,
-                            tls,
-                            Arc::clone(&connections),
-                        )));
-                    }
-                    for l in loops {
-                        let _ = l.await;
-                    }
-                });
-            })
-            .map_err(|e| JigError::internal(format!("no se pudo arrancar la red: {e}")))?;
-        Ok(handle)
+        let routes = Arc::new(http::Routes(shared));
+        let handle = jig_net::serve::serve(listen, auth, Arc::clone(self), routes)?;
+        let (listen, listen_http) = handle.addrs();
+        for addr in [listen, listen_http].into_iter().flatten() {
+            crate::project_exec::note_listening(addr.port());
+        }
+        Ok(NetHandle {
+            listen,
+            listen_http,
+        })
     }
 }

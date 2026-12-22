@@ -380,7 +380,13 @@ pub fn why(r: &Value) -> String {
     );
     let line = &r["line"];
     if line.is_object() {
-        if line["tx"].is_null() {
+        if line["draft"] == true {
+            out.push_str(&format!(
+                "Línea {} («{}»): sin entrar todavía (es de tu borrador).\n",
+                n(line, "line"),
+                flat(s(line, "text"))
+            ));
+        } else if line["tx"].is_null() {
             out.push_str(&format!(
                 "Línea {}: no se pudo atribuir a un cambio.\n",
                 n(line, "line")

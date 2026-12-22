@@ -159,6 +159,7 @@ fn reason_line(r: &Value) -> String {
             s(r, "to")
         ),
         "policy" => "cambia las reglas de aprobación del proyecto".into(),
+        "review" => format!("el autor pidió revisión: «{}»", s(r, "reason")),
         "config" => {
             let keys: Vec<&str> = r["keys"]
                 .as_array()
@@ -190,6 +191,11 @@ pub fn render_pending(r: &Value) -> String {
 Cuando una persona decida, `jig approvals` te lo dice; si lo rechaza, `jig reclaim {id}` lo trae de vuelta.\n",
         s(r, "folder")
     ));
+    if r["requested_by_author"] == true {
+        text.push_str(&format!(
+            "Para retirarlo: `jig reject {id} \"lo retiro\"` y, si quieres seguir con él, `jig reclaim {id}`.\n"
+        ));
+    }
     text
 }
 
@@ -222,8 +228,13 @@ pub fn notices(r: &Value) -> String {
                 n(a, "tx")
             ),
             "pending" => {
+                let asked = if a["requested_by_author"] == true {
+                    " (pediste revisión)"
+                } else {
+                    ""
+                };
                 text.push_str(&format!(
-                    "Tu cambio {id} («{}») sigue esperando a una persona.\n",
+                    "Tu cambio {id} («{}») sigue esperando a una persona{asked}.\n",
                     s(a, "motive")
                 ));
                 continue;

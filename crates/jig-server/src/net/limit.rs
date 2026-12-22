@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::config::PublicLimits;
 use crate::util::lock;
+pub(crate) use jig_net::serve::ip_key;
 
 #[derive(Debug)]
 struct Bucket {
@@ -32,17 +33,6 @@ pub(crate) struct Limiter {
 const MAX_BUCKETS: usize = 50_000;
 /// How often the ones that are full again, which say nothing, are forgotten.
 const SWEEP_MS: u64 = 60_000;
-
-/// What counts as one address: an IPv4 address, or an IPv6 /64 (one machine holds all of it).
-pub(crate) fn ip_key(ip: IpAddr) -> String {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => format!("ip:{v4}"),
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            format!("ip:{:x}:{:x}:{:x}:{:x}/64", s[0], s[1], s[2], s[3])
-        }
-    }
-}
 
 /// The keys an address spends from: itself and its block (IPv4 /24, IPv6 /48).
 fn keys(ip: IpAddr) -> [String; 2] {

@@ -2,12 +2,12 @@
 //! reversion (contract F4 §2 and §3).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jig_core::{Glob, RegenRequest, diff};
-use jig_runner::exec::{self, Battery, Task, Workspace};
+use jig_runner::exec::{Battery, Task};
 use jig_runner::queue::{
     GROUPS_LABEL, JobSpec, NewJob, Step, key_id, labels_cover, own_labels, required_labels,
 };
@@ -15,10 +15,10 @@ use std::collections::BTreeSet;
 
 use jig_heal::hint_scores;
 use jig_heal::{
-    Decision, FailedTest, Failure, Location, Probe, Reason, Undo, Without, World, expand_rerun,
-    failing_tests, files_touching, investigate_with, last_touching, layout, parse_failure,
-    pick_hint, resolve_file, restrict, split_groups, static_error_files, strong_suspects,
-    summarize, undo_change,
+    Decision, FailedTest, Failure, Location, Probe, Reason, Undo, Without, World, auto_rerun,
+    detect, expand_rerun, failing_tests, files_touching, investigate_with, last_touching, layout,
+    nothing_to_run, parse_failure, pick_hint, resolve_file, restrict, split_groups,
+    static_error_files, strong_suspects, summarize, undo_change,
 };
 use jig_types::{
     Author, ChangeOp, Entry, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxKind, TxRecord,
@@ -34,8 +34,7 @@ use super::state::{
     clip,
 };
 use super::{Mode, Running, Verify};
-use crate::affected::{Ask, Picked, shell_quote, zone_exports};
-use crate::card::{FolderCard, FolderState};
+use crate::affected::{shell_quote, zone_exports};
 use crate::config::ProjectConfig;
 use crate::land::validate_config_change;
 use crate::project::Project;
@@ -49,7 +48,7 @@ pub(crate) const VERIFY_ID: &str = "_verify";
 /// Name of the verifier folder inside the project's folders root.
 const VERIFY_DIR: &str = ".verify";
 /// The slot (port range) of the verifier folder: far from the agents' slots.
-const VERIFY_SLOT: u32 = 999;
+pub(crate) const VERIFY_SLOT: u32 = 999;
 /// Bytes of failing output kept in reports and incidents.
 const OUTPUT_KEEP: usize = 4000;
 /// How many tests a report lists.
@@ -157,7 +156,7 @@ pub(crate) fn start_all(server: &Server) {
 pub(crate) fn start_if_serving(project: &Arc<Project>) {
     // A replica's trunk is judged in its server.
     if !super::serving()
-        || project.replica().is_some()
+        || project.ext.hooks.upstream.written_elsewhere(project)
         || project
             .ext
             .verify
@@ -170,7 +169,7 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
     let _ = std::thread::Builder::new()
         .name(format!("verify-{}", p.name))
         .spawn(move || p.verifier_loop());
-    crate::repair::start_worker(project);
+    project.ext.hooks.verify.started(project);
     // Approved changes that could not enter (a trunk that moved too fast) are tried again now and
     // then, not only when the server starts (review RB17).
     let p = Arc::clone(project);
@@ -267,7 +266,7 @@ fn responsible_of(record: &TxRecord) -> Responsible {
 }
 
 /// How the battery will be run on a tree.
-enum What<'a> {
+pub(crate) enum What<'a> {
     /// Exactly this command.
     Command {
         command: &'a str,
@@ -285,20 +284,20 @@ enum What<'a> {
     },
 }
 
-pub(super) struct Select<'a> {
-    pub(super) v: &'a Verify,
-    pub(super) changed: &'a [String],
-    pub(super) base_tx: u64,
-    pub(super) tip_tx: u64,
-    pub(super) full_due: bool,
+pub(crate) struct Select<'a> {
+    pub(crate) v: &'a Verify,
+    pub(crate) changed: &'a [String],
+    pub(crate) base_tx: u64,
+    pub(crate) tip_tx: u64,
+    pub(crate) full_due: bool,
     /// The commands of the test groups this run includes.
-    pub(super) groups: Vec<String>,
+    pub(crate) groups: Vec<String>,
 }
 
 impl What<'_> {
     /// What the executor (`jig_runner::exec`, the same for every runner) is asked to do, and the scope
     /// a plain command was given.
-    fn task(&self, cfg: &ProjectConfig) -> (Task, &'static str) {
+    pub(crate) fn task(&self, cfg: &ProjectConfig) -> (Task, &'static str) {
         match self {
             What::Command {
                 command,
@@ -349,80 +348,36 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The embedded runner's workspace: the verifier folder.
-struct InFolder<'a, 'p> {
-    ctx: &'a mut crate::project::FolderCtx<'p>,
-    cfg: &'a ProjectConfig,
-}
-
-impl Workspace for InFolder<'_, '_> {
-    fn dir(&self) -> PathBuf {
-        self.ctx.path()
-    }
-
-    fn battery(&mut self, line: &str, timeout: Duration) -> Result<CommandOutcome> {
-        let line = self.ctx.p.niced(line);
-        self.ctx.run(&line, self.cfg, Some(timeout))
-    }
-
-    fn helper(&mut self, line: &str, timeout: Duration) -> Result<CommandOutcome> {
-        self.ctx.run(line, self.cfg, Some(timeout))
-    }
-}
-
-struct ExecPlan<'a> {
-    tree: &'a Manifest,
-    regen: &'a [RegenRequest],
-    what: What<'a>,
+pub(crate) struct ExecPlan<'a> {
+    pub(crate) tree: &'a Manifest,
+    pub(crate) regen: &'a [RegenRequest],
+    pub(crate) what: What<'a>,
 }
 
 /// What a session in the verifier folder produced.
-struct Executed {
-    regenerated: Vec<(RelPath, Option<Entry>)>,
+pub(crate) struct Executed {
+    pub(crate) regenerated: Vec<(RelPath, Option<Entry>)>,
     /// `None` when nothing was run (`NONE`, or only materializing).
-    run: Option<CommandOutcome>,
-    command: String,
+    pub(crate) run: Option<CommandOutcome>,
+    pub(crate) command: String,
     /// What the receipt of this run records; not `command` when a runner ran only a selection.
-    ran_as: String,
-    scope: &'static str,
+    pub(crate) ran_as: String,
+    pub(crate) scope: &'static str,
     /// Why `affected` was not used, when it was configured and ignored.
-    fallback: Option<String>,
+    pub(crate) fallback: Option<String>,
     /// The packages `affected` picked.
-    selected: Vec<String>,
+    pub(crate) selected: Vec<String>,
     /// Shell `export`s that went before the command (zones touched, selection): the repeat gets them too.
-    env: String,
+    pub(crate) env: String,
     /// The runner that ran it; `None` when the server did.
-    by: Option<String>,
-}
-
-/// What the `affected` command said, or why it could not be used (the shared path, `crate::affected`).
-pub(super) fn pick_affected(
-    ctx: &mut crate::project::FolderCtx<'_>,
-    cfg: &ProjectConfig,
-    s: &Select<'_>,
-    affected: &str,
-    zone_env: &str,
-) -> std::result::Result<Picked, String> {
-    let dir = ctx.path().to_path_buf();
-    crate::affected::pick(
-        &Ask {
-            affected,
-            changed: s.changed,
-            base_tx: s.base_tx,
-            tip_tx: s.tip_tx,
-            zone_env,
-            dir: &dir,
-        },
-        s.v.affected_timeout,
-        |line, limit| ctx.run(line, cfg, Some(limit)).map_err(|e| e.message),
-    )
+    pub(crate) by: Option<String>,
 }
 
 impl Project {
     // ---- small pieces ----
 
     /// The command line the verifier runs: at low priority when the round is an `idle` one.
-    fn niced(&self, command: &str) -> String {
+    pub(crate) fn niced(&self, command: &str) -> String {
         if self
             .ext
             .verify
@@ -609,7 +564,7 @@ impl Project {
                 json!({"changes": unverified, "since_ms": since_ms, "reason": reason})
             });
         // Said when it matters: a runner is connected, or this server cannot run the battery itself.
-        let runner_hint = self.no_organization().filter(|_| {
+        let runner_hint = self.no_group().filter(|_| {
             !self.embedded_may_run(&cfg)
                 || self
                     .ext
@@ -642,6 +597,7 @@ impl Project {
             "green_tested": st.tested().map(marker),
             "running": running.map(|r| json!({"phase": r.phase, "tip": r.tip, "since_ms": r.since_ms, "runs": r.runs})),
             "last_run": st.last_run,
+            "breakdown": st.breakdown,
             "incident": st.incident.as_ref().map(state::incident_json),
             "held": self.held_view(&st),
             "inconclusive": st.inconclusive,
@@ -660,7 +616,7 @@ impl Project {
                 }))
                 .collect::<Vec<_>>(),
             "suppressed": st.suppressed.iter().rev().take(PANEL_REVERTS).collect::<Vec<_>>(),
-            "repairs": self.repair_panel(),
+            "repairs": self.ext.hooks.verify.repairs(self),
             "stats": st.stats,
         }))
     }
@@ -683,7 +639,7 @@ impl Project {
     /// The trunk's health as the commands show it (`None` when the project does not verify).
     pub(crate) fn trunk_view(&self, agent: Option<&str>) -> Option<Value> {
         // A replica's trunk is judged in its server: nothing here to say about it.
-        if self.replica().is_some() {
+        if self.ext.hooks.upstream.written_elsewhere(self) {
             return None;
         }
         let cfg = self.cfg_cached().ok()?;
@@ -837,56 +793,6 @@ impl Project {
         self.work_default.join(&self.name).join(VERIFY_DIR)
     }
 
-    /// Makes sure the verifier folder exists and is a working copy of the project (cloned from the
-    /// template like any folder and kept between runs so its build caches stay warm).
-    fn ensure_verify_dir(&self) -> Result<()> {
-        let ready = match FolderCard::load(&self.cards_dir(), VERIFY_ID) {
-            Ok(card) => card.state == FolderState::Busy && Path::new(&card.path).is_dir(),
-            Err(e) if e.code == ErrorCode::NotFound => false,
-            Err(e) => return Err(e),
-        };
-        if ready {
-            return Ok(());
-        }
-        let path = self.verify_dir();
-        let _ = std::fs::remove_dir_all(&path);
-        let card = FolderCard {
-            id: VERIFY_ID.into(),
-            project: self.base_name().to_string(),
-            path: path.to_string_lossy().into_owned(),
-            state: FolderState::Creating,
-            task: Some("verificación".into()),
-            agent: Some("verificación".into()),
-            model: None,
-            human: None,
-            responsible: None,
-            graft: None,
-            agent_explicit: true,
-            base: self.store.put_manifest(&Manifest::new())?,
-            base_tx: 0,
-            slot: VERIFY_SLOT,
-            photos: Vec::new(),
-            next_photo: 1,
-            created_unix_ms: now_ms(),
-            pending: None,
-            task_started_ms: None,
-            clone_mode: None,
-            marked: Vec::new(),
-            lineage: Default::default(),
-        };
-        self.store.sync_blobs()?;
-        card.save(&self.cards_dir(), true)?;
-        let made = {
-            let _gate = self.ext.gate.enter();
-            self.with_folder(VERIFY_ID, |ctx| ctx.populate())
-        };
-        if made.is_err() {
-            let _ = std::fs::remove_dir_all(&path);
-            let _ = std::fs::remove_file(self.cards_dir().join(format!("{VERIFY_ID}.json")));
-        }
-        made
-    }
-
     /// One session in the verifier folder: bring it to `plan.tree`, regenerate, and run what the plan says.
     fn exec_in_verify(&self, cfg: &ProjectConfig, plan: ExecPlan<'_>) -> Result<Executed> {
         self.cancel_point()?;
@@ -946,59 +852,20 @@ impl Project {
         if !self.embedded_may_run(cfg) {
             let mut why =
                 "sin probar: no hay ningún runner conectado para este proyecto".to_string();
-            if let Some(hint) = self.no_organization() {
+            if let Some(hint) = self.no_group() {
                 why = format!("{why}. {hint}");
             }
             return Err(
                 JigError::new(ErrorCode::Busy, why).with_details(json!({"reason": "no_runner"}))
             );
         }
-        self.ensure_verify_dir()?;
-        self.with_folder(VERIFY_ID, |ctx| {
-            // Writing the folder and regenerating make references: inside the gate. The battery itself
-            // runs outside it, so a collection never waits for (nor freezes the project during) a run.
-            let (regenerated, gate) = {
-                let gate = self.ext.gate.enter();
-                let from = ctx.scan()?.manifest;
-                ctx.apply(&from, plan.tree)?;
-                ctx.drop_stale_outputs(cfg, plan.regen, plan.tree)?;
-                let regenerated = if plan.regen.is_empty() {
-                    Vec::new()
-                } else {
-                    ctx.regenerate(cfg, plan.regen)?
-                };
-                (regenerated, gate)
-            };
-            drop(gate);
-            let (task, given) = plan.what.task(cfg);
-            let ran = exec::execute(&mut InFolder { ctx, cfg }, &task)?;
-            Ok(Executed {
-                regenerated,
-                run: ran.run,
-                ran_as: ran.command.clone(),
-                command: ran.command,
-                scope: match ran.scope {
-                    exec::Scope::Full => "full",
-                    exec::Scope::Affected => "affected",
-                    exec::Scope::Unchanged => "unchanged",
-                    exec::Scope::Check => "check",
-                    exec::Scope::Given => given,
-                },
-                fallback: ran.fallback,
-                selected: ran.selected,
-                env: ran.env,
-                by: None,
-            })
-        })
+        self.ext.hooks.executor.verify(self, cfg, plan)
     }
 
-    /// What to do about a project of no organization; `None` when it has one.
-    fn no_organization(&self) -> Option<String> {
-        matches!(
-            crate::project::organization_of(self.store.root_dir()),
-            Ok(None)
-        )
-        .then(|| crate::runner_access::no_org_hint(self.base_name()))
+    /// What to do about a project of no group; `None` when it has one.
+    fn no_group(&self) -> Option<String> {
+        matches!(crate::project::group_of(self.store.root_dir()), Ok(None))
+            .then(|| crate::organization::no_group_hint(self.base_name()))
     }
 
     /// Whether the labels this machine has satisfy `[verify] runs_on`.
@@ -1060,7 +927,7 @@ impl Project {
                 project: self.base_name().to_string(),
                 // Said when a runner takes the job: they may change while it waits.
                 project_id: String::new(),
-                org_generation: 0,
+                group_generation: 0,
                 trunk: self.trunk().to_string(),
                 tx: self.store.tip().0,
                 manifest: hash.to_hex(),
@@ -1520,6 +1387,16 @@ impl Project {
     }
 
     /// Stores the receipt of a run and counts it; returns the receipt's file name and the failing tests.
+    /// Adds a run to the breakdown `jig verify` shows.
+    fn note_step(&self, why: &str, scope: &str, out: &CommandOutcome) {
+        let mut runs = lock(&self.ext.verify.breakdown);
+        if runs.len() < 100 {
+            runs.push(
+                json!({"why": why, "scope": scope, "ok": out.success(), "ms": out.duration_ms}),
+            );
+        }
+    }
+
     fn record_run(
         &self,
         manifest: &Hash,
@@ -1770,7 +1647,14 @@ impl Project {
             }
         }
         rt.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !rt.chained.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            lock(&rt.breakdown).clear();
+        }
         let result = self.verify_round(&cfg, &v, full);
+        let runs = lock(&rt.breakdown).clone();
+        if runs.iter().any(|r| r["ok"] == false) {
+            self.update_state(|s| s.breakdown = Some(json!({"tip": tip, "runs": runs})))?;
+        }
         *lock(&rt.last_end) = Some(Instant::now());
         // Cleared first: `cancel_run` sets the flag under the same lock only while a round runs.
         self.clear_running();
@@ -2017,6 +1901,7 @@ impl Project {
                 .store(tip.0, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         };
+        self.note_step("batería", ex.scope, &out);
         let (receipt, tests) =
             self.record_run(&tip_rec.manifest, &ex.ran_as, ex.scope, &out, tip.0, false)?;
         let detected_ms = now_ms();
@@ -2091,6 +1976,7 @@ impl Project {
         if full && self.store.tip() != tip {
             // The full run reverted a culprit: the new tip gets its full verification right away (usually a
             // receipt of the search's own run), so the full marker does not wait for another request.
+            rt.chained.store(true, std::sync::atomic::Ordering::SeqCst);
             rt.force_full();
         }
         Ok(())
@@ -2254,8 +2140,13 @@ impl Project {
 
     /// The rerun command for `failure`, when the project configured an analyzer and a template and the
     /// analysis names what failed (contract F7 §4).
-    fn narrow_command(v: &Verify, failure: Option<&Failure>) -> Option<String> {
-        expand_rerun(v.rerun.as_ref()?, failure?, v.format.as_ref()?)
+    /// From `[verify] rerun` when there is one; otherwise derived from `command`, the battery that
+    /// failed, when it is a test runner jig knows.
+    fn narrow_command(v: &Verify, command: &str, failure: Option<&Failure>) -> Option<String> {
+        match &v.rerun {
+            Some(template) => expand_rerun(template, failure?, v.format.as_ref()?),
+            None => auto_rerun(command, failure?, v.format.as_ref()?),
+        }
     }
 
     /// Runs `command` on `manifest` in the verifier folder and records the run.
@@ -2266,6 +2157,7 @@ impl Project {
         f: &Failing<'_>,
         command: &str,
         scope: &'static str,
+        why: &str,
     ) -> Result<(CommandOutcome, String, Vec<String>)> {
         let line = crate::affected::with_env(f.env, command);
         let ex = self.exec_in_verify(
@@ -2284,6 +2176,7 @@ impl Project {
             .run
             .clone()
             .ok_or_else(|| JigError::internal("la repetición no corrió"))?;
+        self.note_step(why, scope, &out);
         let (receipt, tests) = self.record_run(
             &f.tip_rec.manifest,
             command,
@@ -2546,6 +2439,12 @@ impl Project {
 
     fn heal(&self, cfg: &Arc<ProjectConfig>, v: &Verify, f: Failing<'_>) -> Result<()> {
         let tip = f.tip_rec.id;
+        // Without `failure_format` the analyzer is recognized from what failed.
+        let mut v = v.clone();
+        if v.format.is_none() {
+            v.format = detect(&f.first.output);
+        }
+        let v = &v;
         let first_failure = v
             .format
             .as_ref()
@@ -2554,20 +2453,27 @@ impl Project {
         if self.revert_static(cfg, v, &f, first_failure.as_ref())? {
             return Ok(());
         }
-        let mut narrow = Self::narrow_command(v, first_failure.as_ref());
+        let mut narrow = Self::narrow_command(v, f.command, first_failure.as_ref());
         self.set_running("repeat", tip.0, 1);
         let (mut command, mut scope): (String, &'static str) = match &narrow {
             Some(c) => (c.clone(), "narrow"),
             None => (f.command.to_string(), f.scope),
         };
         let (mut second, mut receipt2, mut tests2) =
-            self.run_and_record(cfg, v, &f, &command, scope)?;
-        if second.success() && narrow.is_some() {
+            self.run_and_record(cfg, v, &f, &command, scope, "repetición")?;
+        // A derived command whose failure names nothing may simply not work here.
+        let unread = v.rerun.is_none()
+            && !no_signal(&second)
+            && v.format
+                .as_ref()
+                .is_some_and(|fm| parse_failure(fm, &second.output).is_empty());
+        if narrow.is_some() && (second.success() || unread) {
             // It did not fail alone: only the full command can say whether it was unstable.
             narrow = None;
             command = f.command.to_string();
             scope = f.scope;
-            (second, receipt2, tests2) = self.run_and_record(cfg, v, &f, &command, scope)?;
+            (second, receipt2, tests2) =
+                self.run_and_record(cfg, v, &f, &command, scope, "repetición entera")?;
         }
         if second.success() {
             let note = Flaky {
@@ -2623,10 +2529,11 @@ impl Project {
                 labels.extend(b.labels());
                 let tests = labels.clone();
                 let why = "las dos corridas fallaron en pruebas distintas";
-                let Some(cmd) = Self::narrow_command(v, Some(&b)) else {
+                let Some(cmd) = Self::narrow_command(v, f.command, Some(&b)) else {
                     return self.dismiss_failure(tip.0, &tests, &labels, why);
                 };
-                let (third, _, tests3) = self.run_and_record(cfg, v, &f, &cmd, "narrow")?;
+                let (third, _, tests3) =
+                    self.run_and_record(cfg, v, &f, &cmd, "narrow", "confirmación")?;
                 if third.success() {
                     return self.dismiss_failure(tip.0, &tests, &labels, why);
                 }
@@ -2694,7 +2601,7 @@ impl Project {
                 failed_packages: failure.failed_packages.clone(),
                 ..rest
             };
-            if let Some(cmd) = Self::narrow_command(v, Some(&rest)) {
+            if let Some(cmd) = Self::narrow_command(v, f.command, Some(&rest)) {
                 failure = rest;
                 narrow = Some(cmd.clone());
                 command = cmd;
@@ -2816,7 +2723,7 @@ impl Project {
         if groups.len() > 1 {
             for g in &groups {
                 let sub = failure_of(&failure, &items, g);
-                match Self::narrow_command(v, Some(&sub)) {
+                match Self::narrow_command(v, f.command, Some(&sub)) {
                     Some(c) => commands.push((c, "narrow")),
                     None => break,
                 }
@@ -2995,6 +2902,8 @@ impl Project {
             v,
             kit: &kit,
             command: r.command.clone(),
+            whole: f.command.to_string(),
+            why: "búsqueda",
             env: f.env.to_string(),
             scope: r.scope,
             tip_tx: tip.0,
@@ -3005,6 +2914,7 @@ impl Project {
             runs: 0,
             pass: HashSet::from([green.manifest]),
             ran: HashSet::new(),
+            failed: HashSet::new(),
             error: None,
             tested: None,
             last_tree: None,
@@ -3508,9 +3418,7 @@ impl Project {
                 .failure_format
                 .as_deref()
                 .and_then(|f| jig_heal::Format::parse(f).ok())
-                .map(|fmt| {
-                    crate::repair::failure_json(&jig_heal::parse_failure(&fmt, r.output), r.tests)
-                })
+                .map(|fmt| super::failure_json(&jig_heal::parse_failure(&fmt, r.output), r.tests))
                 .unwrap_or(Value::Null);
             let report = json!({
                 "of": culprit,
@@ -3577,7 +3485,8 @@ impl Project {
             // The repairer (F11) is told after the reversion is in: it never holds the verifier up.
             // There is nothing to redo when what was undone is a revert.
             if r.culprit.kind == TxKind::Land {
-                self.repair_after_revert(r.culprit, revert_tx.0, r.tests);
+                let hooks = &self.ext.hooks.verify;
+                hooks.reverted(self, r.culprit, revert_tx.0, r.tests);
             }
             drop(notices);
             self.verify_notify();
@@ -3834,6 +3743,10 @@ struct Probing<'a> {
     v: &'a Verify,
     kit: &'a MergeKit<'a>,
     command: String,
+    /// The command that failed on the tip, when `command` is only what failed.
+    whole: String,
+    /// What the run being asked for is for, as `jig verify` shows it.
+    why: &'static str,
     /// The `export`s of the failing run (zones, selection): every probe gets them.
     env: String,
     scope: &'static str,
@@ -3849,6 +3762,8 @@ struct Probing<'a> {
     pass: HashSet<Hash>,
     /// Trees that passed in a run made during this very search (the server saw it).
     ran: HashSet<Hash>,
+    /// Trees that failed in this search.
+    failed: HashSet<Hash>,
     error: Option<JigError>,
     /// The tree that passed without the culprit: `(tip, hash)`.
     tested: Option<(u64, Hash)>,
@@ -3909,6 +3824,9 @@ impl Probing<'_> {
                 }
                 Reuse::Nothing => {}
             }
+            if !matches!(reuse, Reuse::Nothing) && self.failed.contains(&hash) {
+                return Ok(Probe::Fail { ran: false });
+            }
         }
         if self.left == 0 {
             return Ok(Probe::OutOfBudget);
@@ -3917,24 +3835,45 @@ impl Probing<'_> {
         self.runs += 1;
         self.p
             .set_running("search", self.tip_tx, self.runs as u64 + 2);
-        // The same `export`s the failing run had (zones, JIG_TOUCHED...): the search repeats that run on
-        // earlier trees, so the command must see what it saw (contract F12.1).
-        let line = format!("{}{}", self.env, self.command);
-        let ex = self.p.exec_in_verify(
-            self.cfg,
-            ExecPlan {
-                tree,
-                regen,
-                what: What::Command {
-                    command: &line,
-                    timeout: self.v.timeout,
-                    scope: self.scope,
+        let mut command = self.command.clone();
+        let mut scope = self.scope;
+        let (ex, out, missing) = loop {
+            // The same `export`s the failing run had (zones, JIG_TOUCHED...): the search repeats that
+            // run on earlier trees, so the command must see what it saw (contract F12.1).
+            let line = format!("{}{}", self.env, command);
+            let mut ex = self.p.exec_in_verify(
+                self.cfg,
+                ExecPlan {
+                    tree,
+                    regen,
+                    what: What::Command {
+                        command: &line,
+                        timeout: self.v.timeout,
+                        scope,
+                    },
                 },
-            },
-        )?;
-        let out = ex
-            .run
-            .ok_or_else(|| JigError::internal("la corrida no corrió"))?;
+            )?;
+            let out = ex
+                .run
+                .take()
+                .ok_or_else(|| JigError::internal("la corrida no corrió"))?;
+            self.p.note_step(self.why, scope, &out);
+            let missing = scope == "narrow"
+                && !out.success()
+                && self
+                    .v
+                    .format
+                    .as_ref()
+                    .is_some_and(|f| nothing_to_run(f, &out.output));
+            // A test this tree does not have can stop the others from running: with several, the
+            // whole battery says.
+            if missing && self.tip_tests.len() > 1 {
+                command = self.whole.clone();
+                scope = "full";
+                continue;
+            }
+            break (ex, out, missing);
+        };
         let mut final_tree = tree.clone();
         for (path, entry) in &ex.regenerated {
             match entry {
@@ -3946,20 +3885,20 @@ impl Probing<'_> {
         self.p.store.sync_blobs()?;
         self.last_tree = Some(hash);
         let tip = self.tip_tx;
-        self.p
-            .record_run(&hash, &self.command, self.scope, &out, tip, true)?;
+        self.p.record_run(&hash, &command, scope, &out, tip, true)?;
         if out.success() {
             self.pass.insert(hash);
             self.ran.insert(hash);
             Ok(Probe::Pass { ran: true })
         } else if no_signal(&out) {
             Ok(Probe::NoSignal)
-        } else if self.only_other_tests(&out.output) {
+        } else if missing || self.only_other_tests(&out.output) {
             // The tests of the tip did not fail here: for this search the tree passes.
             self.pass.insert(hash);
             self.ran.insert(hash);
             Ok(Probe::Pass { ran: true })
         } else {
+            self.failed.insert(hash);
             Ok(Probe::Fail { ran: true })
         }
     }
@@ -4010,6 +3949,7 @@ impl Probing<'_> {
 
 impl World for Probing<'_> {
     fn prefix(&mut self, k: usize) -> Probe {
+        self.why = "búsqueda";
         let result = self
             .manifest_of(k)
             .and_then(|m| self.run_tree(&m, &[], Reuse::Anything));
@@ -4017,6 +3957,11 @@ impl World for Probing<'_> {
     }
 
     fn repeat_prefix(&mut self, k: usize) -> Probe {
+        self.why = if k == 0 {
+            "sobre el último verde"
+        } else {
+            "repetir el primero que falla"
+        };
         let result = self
             .manifest_of(k)
             .and_then(|m| self.run_tree(&m, &[], Reuse::Nothing));
@@ -4035,11 +3980,13 @@ impl World for Probing<'_> {
             }
             current = redo.tree;
         }
+        self.why = "el culpable con solo parte de lo anterior";
         let result = self.run_tree(&current, &[], Reuse::Anything);
         Some(self.guard(result))
     }
 
     fn without(&mut self, c: usize) -> Without {
+        self.why = "sin el culpable";
         let n = self.records.len();
         let probe = if c == n {
             self.manifest_of(n - 1)

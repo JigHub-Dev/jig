@@ -6,6 +6,9 @@ use jig_core::ConflictKind;
 use jig_types::{Change, ChangeOp, ErrorCode, JigError};
 use serde_json::{Value, json};
 
+/// The file of a server's settings, under its home.
+pub const NET_CONFIG_FILE: &str = "jigd.toml";
+
 /// Result alias of the server crate.
 pub type Result<T> = std::result::Result<T, JigError>;
 

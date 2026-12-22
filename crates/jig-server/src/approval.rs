@@ -20,7 +20,7 @@ use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::{FolderCtx, Photo, Project};
 use crate::rulemerge::MergeKit;
-use crate::util::{Result, lock, now_ms};
+use crate::util::{Result, busy, lock, now_ms};
 
 /// Command names a project may declare as sensitive.
 const COMMAND_NAMES: [&str; 5] = ["setup", "relocate", "check", "test", "regenerate"];
@@ -274,6 +274,11 @@ impl Approval {
         format!("approval-{}-{}", self.project, self.id)
     }
 
+    /// Held because whoever landed it asked for a review (`land --review`).
+    fn requested_by_author(&self) -> bool {
+        self.reasons.iter().any(|r| r["kind"] == "review")
+    }
+
     fn summary(&self) -> Value {
         json!({
             "id": self.id,
@@ -287,6 +292,7 @@ impl Approval {
             "base_tx": self.base_tx,
             "created_unix_ms": self.created_unix_ms,
             "reasons": self.reasons,
+            "requested_by_author": self.requested_by_author(),
             "files_total": self.files_total,
             "paths": self.files.iter().take(SUMMARY_PATHS).map(|f| json!({"path": f.path, "op": f.op, "secret_like": f.secret_like})).collect::<Vec<_>>(),
             "decision": self.decision,
@@ -307,6 +313,12 @@ impl Approval {
         v["photo"] = json!(self.photo);
         v["landed_unix_ms"] = json!(self.landed_unix_ms);
         v
+    }
+
+    /// The id, when the change has yet to enter: pending, or approved and not in the trunk yet.
+    pub(crate) fn waiting_id(&self) -> Option<&str> {
+        matches!(self.state, ApprovalState::Pending | ApprovalState::Approved)
+            .then_some(self.id.as_str())
     }
 
     pub(crate) fn state_name(&self) -> &'static str {
@@ -443,7 +455,7 @@ fn file_rows(changes: &[Change]) -> Vec<FileRow> {
                 path: c.path.as_str().to_string(),
                 op: op.into(),
                 size,
-                secret_like: jig_dash::secret_like(c.path.as_str()),
+                secret_like: jig_types::secret_like(c.path.as_str()),
             }
         })
         .collect()
@@ -568,13 +580,7 @@ impl Project {
         if !policy.enabled() || mine.is_empty() {
             return Ok(Vec::new());
         }
-        // A configuration that cannot enter is refused by the normal path; never hold a change that
-        // a person could approve and the trunk would still reject.
-        if mine.iter().any(|c| c.path.as_str() == CONFIG_FILE)
-            && ProjectConfig::from_manifest(&self.store, photo)
-                .and_then(|cfg| cfg.validate())
-                .is_err()
-        {
+        if self.config_refused(photo, mine) {
             return Ok(Vec::new());
         }
         let mut reasons = Vec::new();
@@ -647,10 +653,53 @@ impl Project {
         Ok(reasons)
     }
 
+    /// A configuration that cannot enter is refused by the normal path; never hold a change that
+    /// a person could approve and the trunk would still reject.
+    fn config_refused(&self, photo: &Manifest, mine: &[Change]) -> bool {
+        mine.iter().any(|c| c.path.as_str() == CONFIG_FILE)
+            && ProjectConfig::from_manifest(&self.store, photo)
+                .and_then(|cfg| cfg.validate())
+                .is_err()
+    }
+
+    /// [`Project::approval_reasons`] plus the review its author asked for (`review`: why, or empty to
+    /// take `motive`), which holds the change whether or not the project has an `[approval]` table.
+    pub(crate) fn hold_reasons(
+        &self,
+        base: &Manifest,
+        photo: &Manifest,
+        mine: &[Change],
+        review: Option<&str>,
+        motive: &str,
+    ) -> Result<Vec<Value>> {
+        let mut reasons = self.approval_reasons(base, photo, mine)?;
+        if let Some(why) = review
+            && !mine.is_empty()
+            && !self.config_refused(photo, mine)
+        {
+            let why = if why.is_empty() { motive } else { why };
+            reasons.push(json!({
+                "kind": "review",
+                "trigger": "author",
+                "requested_by_author": true,
+                "reason": why,
+            }));
+        }
+        Ok(reasons)
+    }
+
+    /// Held while a held change is recorded; `project_delete` holds it too.
+    pub(crate) fn approval_turn(&self) -> Arc<Mutex<()>> {
+        lock_for(format!("{}|{}|new", self.home.display(), self.name))
+    }
+
     /// Creates the record of a held change, or returns the one that already exists for it.
     pub(crate) fn open_approval(&self, new: NewApproval<'_>) -> Result<Approval> {
-        let creating = lock_for(format!("{}|{}|new", self.home.display(), self.name));
+        let creating = self.approval_turn();
         let _turn = lock(&creating);
+        if self.is_retired() {
+            return Err(busy("el proyecto se está borrando: no se retiene nada"));
+        }
         let existing = self.list_approvals();
         if let Some(found) = existing.iter().find(|a| {
             a.request_id == new.request_id
@@ -704,7 +753,7 @@ impl Project {
         self.save_approval(&a)?;
         self.emit(
             "approval_pending",
-            json!({"id": a.id, "folder": a.folder, "agent": a.agent, "task": a.task}),
+            json!({"id": a.id, "folder": a.folder, "agent": a.agent, "task": a.task, "requested_by_author": a.requested_by_author()}),
         );
         Ok(a)
     }
@@ -762,6 +811,21 @@ impl Project {
         Ok(self.load_approval(id)?.full())
     }
 
+    /// `approval(project, id, diff: true, path?)`: the held change against the base it was made on, in
+    /// the shape of `diff`, for whoever reviews it.
+    pub(crate) fn approval_diff(
+        &self,
+        id: &str,
+        only: Option<&str>,
+        opts: crate::diffs::DiffOpts,
+    ) -> Result<Value> {
+        let a = self.load_approval(id)?;
+        let base = self.store.read_manifest(&a.base)?;
+        let held = self.store.read_manifest(&a.photo)?;
+        let label = json!({"kind": "approval", "id": a.id, "motive": a.motive});
+        Ok(self.diff_of(label, &draft(&base, &held), only, opts))
+    }
+
     /// What an agent still has to be told about its held changes (decided and not yet read).
     pub(crate) fn approval_notices(&self, agent: Option<&str>) -> Value {
         let Some(agent) = agent else {
@@ -783,6 +847,7 @@ impl Project {
                     "id": a.id,
                     "state": a.state.name(),
                     "motive": a.motive,
+                    "requested_by_author": a.requested_by_author(),
                     "note": a.decision.as_ref().and_then(|d| d.reason.clone()),
                     "tx": a.tx,
                     "report": a.report.as_ref().and_then(|r| r.get("message")).cloned(),
@@ -1217,22 +1282,24 @@ impl FolderCtx<'_> {
         if self.preapproved.is_some() {
             return Ok(None);
         }
-        let reasons = self.p.approval_reasons(base, &photo.manifest, mine)?;
+        let extras = self.p.dossier.extras_for(&self.card.id).unwrap_or_default();
+        let reasons = self.p.hold_reasons(
+            base,
+            &photo.manifest,
+            mine,
+            extras.review.as_deref(),
+            motive,
+        )?;
         if reasons.is_empty() {
             return Ok(None);
         }
         self.p.store.sync_blobs()?;
-        let delegated = self
-            .p
-            .dossier
-            .extras_for(&self.card.id)
-            .and_then(|e| e.author);
         let a = self.p.open_approval(NewApproval {
             request_id,
             folder: &self.card.id,
             agent: self.card.agent.as_deref(),
             model: self.card.model.as_deref(),
-            author: delegated.as_deref(),
+            author: extras.author.as_deref(),
             responsible: self.card.responsible.clone(),
             task: self.card.task.as_deref().unwrap_or(""),
             motive,
@@ -1251,6 +1318,7 @@ impl FolderCtx<'_> {
             "folder": self.card.id,
             "motive": a.motive,
             "reasons": a.reasons,
+            "requested_by_author": a.requested_by_author(),
             "files": {"total": a.files_total, "changes": change_rows(&a), "cap": LIST_CAP},
             "released": true,
         });
@@ -1328,6 +1396,7 @@ pub(crate) fn change_rows_of(a: &Approval) -> Value {
         "folder": Value::Null,
         "motive": a.motive,
         "reasons": a.reasons,
+        "requested_by_author": a.requested_by_author(),
         "files": {"total": a.files_total, "changes": change_rows(a), "cap": LIST_CAP},
     })
 }

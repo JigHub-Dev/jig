@@ -232,7 +232,7 @@ pub(crate) fn refuse_reserved_names(op: &str, args: &Args<'_>) -> Result<()> {
 }
 
 /// The short text arguments, their limit and how a refusal names them.
-const SHORT_FIELDS: [(&str, &str, usize); 11] = [
+const SHORT_FIELDS: [(&str, &str, usize); 12] = [
     ("task", "la tarea", limits::TASK_MAX),
     ("record_task", "la tarea", limits::TASK_MAX),
     ("subtask", "la subtarea", limits::TASK_MAX),
@@ -240,6 +240,11 @@ const SHORT_FIELDS: [(&str, &str, usize); 11] = [
     ("reason", "el motivo", limits::REASON_MAX),
     ("purpose", "el propósito", limits::REASON_MAX),
     ("note", "la nota", limits::REASON_MAX),
+    (
+        "review_reason",
+        "el motivo de la revisión",
+        limits::REASON_MAX,
+    ),
     ("author", "el autor", limits::PERSON_MAX),
     ("human", "el nombre de la persona", limits::PERSON_MAX),
     ("model", "el modelo", limits::LABEL_MAX),

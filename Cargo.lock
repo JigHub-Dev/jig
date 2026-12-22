@@ -474,6 +474,7 @@ dependencies = [
  "jig-types",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "tempfile",
@@ -546,6 +547,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jig-net"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jig-types",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "jig-resolver"
 version = "0.1.0"
 dependencies = [
@@ -568,6 +587,7 @@ dependencies = [
  "hyper-util",
  "jig-fs",
  "jig-heal",
+ "jig-net",
  "jig-types",
  "ring",
  "rustls",
@@ -619,10 +639,12 @@ dependencies = [
  "jig-fs",
  "jig-git",
  "jig-heal",
+ "jig-net",
  "jig-resolver",
  "jig-runner",
  "jig-scan",
  "jig-search",
+ "jig-server",
  "jig-store",
  "jig-types",
  "rcgen",
@@ -670,6 +692,15 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-normalization",
+]
+
+[[package]]
+name = "jigd"
+version = "0.1.0"
+dependencies = [
+ "jig-fs",
+ "jig-resolver",
+ "jig-server",
 ]
 
 [[package]]

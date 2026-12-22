@@ -76,9 +76,9 @@ const READ_ONLY: [&str; 36] = [
     "[", "true", "false", "sort", "uniq", "diff", "stat", "file", "which", "jaq", "jq", "tree",
     "du", "df", "date", "sleep", "env", "printenv", "cut", "tr", "basename", "dirname", "realpath",
 ];
-const JIG_READ: [&str; 16] = [
+const JIG_READ: [&str; 17] = [
     "help", "cat", "log", "show", "search", "why", "tree", "diff", "blame", "events", "board",
-    "health", "folders", "export", "version", "photos",
+    "health", "folders", "export", "version", "photos", "projects",
 ];
 
 fn base_name(word: &str) -> &str {

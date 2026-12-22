@@ -96,14 +96,14 @@ const LEAVE_CHECK: Duration = Duration::from_millis(100);
 /// Set when the client a wait is for goes away. Only the wait for events looks at it: it changes
 /// nothing, so it can stop half way.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Leave(Arc<AtomicBool>);
+pub struct Leave(Arc<AtomicBool>);
 
 thread_local! {
     static LEAVE: RefCell<Option<Leave>> = const { RefCell::new(None) };
 }
 
 /// What [`EventLog::since`] finds.
-pub(crate) struct Since {
+pub struct Since {
     /// Each with its stamp, oldest first.
     pub events: Vec<(u64, Value)>,
     /// More wait before `below`.
@@ -120,7 +120,7 @@ static LAST_STAMP: AtomicU64 = AtomicU64::new(0);
 
 /// A number that orders the events of every diary of this server: microseconds since the epoch,
 /// never the same twice and never going back.
-pub(crate) fn stamp() -> u64 {
+pub fn stamp() -> u64 {
     let now = now_ms().saturating_mul(1000);
     let mut last = LAST_STAMP.load(Ordering::SeqCst);
     loop {
@@ -140,7 +140,7 @@ fn stamp_of(event: &Value) -> u64 {
 }
 
 /// The most deleted diaries remembered.
-pub(crate) const DELETED_KEPT: usize = 1000;
+pub const DELETED_KEPT: usize = 1000;
 const DELETED_LOG: &str = "deleted-diaries.log";
 
 impl crate::server::Server {
@@ -163,7 +163,7 @@ impl crate::server::Server {
     }
 
     /// The diaries of deleted projects, oldest first, with the stamp of each deletion.
-    pub(crate) fn deleted_diaries(&self) -> Vec<(u64, String)> {
+    pub fn deleted_diaries(&self) -> Vec<(u64, String)> {
         std::fs::read_to_string(self.home.join(DELETED_LOG))
             .unwrap_or_default()
             .lines()
@@ -176,7 +176,7 @@ impl crate::server::Server {
 }
 
 /// Sets its [`Leave`] when dropped.
-pub(crate) struct Gone(Leave);
+pub struct Gone(Leave);
 
 impl Drop for Gone {
     fn drop(&mut self) {
@@ -185,17 +185,22 @@ impl Drop for Gone {
 }
 
 impl Leave {
+    /// The one a transport sets once its client has left.
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Leave {
+        Leave(flag)
+    }
+
     /// To be kept by whatever lasts as long as the client is there.
-    pub(crate) fn on_drop(&self) -> Gone {
+    pub fn on_drop(&self) -> Gone {
         Gone(self.clone())
     }
 
-    pub(crate) fn left(&self) -> bool {
+    pub fn left(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 
     /// Runs `work` on this thread; the waits for events in it end once the client has left.
-    pub(crate) fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+    pub fn during<T>(&self, work: impl FnOnce() -> T) -> T {
         /// Clears the thread even if `work` panics: threads are reused.
         struct Clear;
         impl Drop for Clear {
@@ -364,12 +369,12 @@ impl EventLog {
         inner.bytes_in_file = 0;
     }
 
-    pub(crate) fn epoch(&self) -> &str {
+    pub fn epoch(&self) -> &str {
         &self.epoch
     }
 
     /// The events with a stamp after `after` and before `below`, at most `limit`.
-    pub(crate) fn since(&self, after: u64, below: u64, limit: usize) -> Since {
+    pub fn since(&self, after: u64, below: u64, limit: usize) -> Since {
         let inner = lock(&self.inner);
         let head = inner.next_seq - 1;
         let start = inner.ring.partition_point(|e| stamp_of(e) <= after);
@@ -410,7 +415,7 @@ impl EventLog {
     }
 
     /// [`EventLog::head`] for a reader that will resume from it.
-    pub(crate) fn head_for_reader(&self) -> u64 {
+    pub fn head_for_reader(&self) -> u64 {
         let head = self.head();
         self.hand_out(head);
         head
@@ -522,7 +527,7 @@ impl Inner {
 }
 
 /// `text` cut to at most `max` bytes, on a character boundary.
-pub(crate) fn cut(mut text: String, max: usize) -> String {
+pub fn cut(mut text: String, max: usize) -> String {
     if text.len() > max {
         let end = (0..=max).rev().find(|i| text.is_char_boundary(*i));
         text.truncate(end.unwrap_or(0));
@@ -582,20 +587,20 @@ fn bound(event: &mut Value) -> usize {
 
 impl crate::project::Project {
     /// The diary of this project.
-    pub(crate) fn events(&self) -> &EventLog {
+    pub fn events(&self) -> &EventLog {
         self.ext.events.get_or_init(|| {
             EventLog::open(self.store.dir(), self.base_name()).on_trunk(self.trunk())
         })
     }
 
     /// Records an event; never fails the operation that caused it.
-    pub(crate) fn emit(&self, kind: &str, data: Value) {
+    pub fn emit(&self, kind: &str, data: Value) {
         self.events().emit(kind, data);
     }
 
     /// `events(project, after?, limit?, wait_ms?)`: the diary from a cursor. Without `after` it
     /// answers the head so a client starts from now; `after: 0` reads from the oldest kept event.
-    pub(crate) fn events_op(
+    pub fn events_op(
         &self,
         after: Option<u64>,
         limit: Option<u64>,

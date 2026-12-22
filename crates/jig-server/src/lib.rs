@@ -6,6 +6,7 @@
 
 mod activity;
 mod affected;
+mod agent_settings;
 mod approval;
 mod auth;
 mod authorship;
@@ -34,16 +35,21 @@ mod gate;
 mod gc;
 mod gitbridge;
 mod gitindex;
+mod gitupload;
 mod graft;
+mod group_migration;
+mod hooks;
 mod inline_land;
 mod kit;
 mod land;
 mod landfilter;
 mod ledger;
 mod lifecycle;
+mod local_exec;
 mod markers;
 mod markers_ops;
 mod net;
+mod organization;
 mod owner_caps;
 mod policy;
 mod presence;
@@ -82,13 +88,16 @@ pub use autogc::{AutoGc, load_auto_gc};
 pub use caller::{Caller, Person};
 pub use card::{FolderCard, FolderState, PhotoRecord};
 pub use config::{CONFIG_FILE, ProjectConfig};
+pub use events::{DELETED_KEPT, EventLog, Gone, Leave, Page, Since, cut, stamp};
 pub use lifecycle::DeleteBackups;
 pub use net::{
     ACCESS_LOG, Approvers, NET_CONFIG_FILE, NetConfig, NetHandle, load_allow_landlock_only,
     load_delegates, load_delete_backups, load_host_only, load_net_config,
     load_projects_widen_filter, load_trust_own_org_runners, load_unconfined,
 };
-pub use policy::ServerPolicy;
+pub use policy::{HostOnly, ServerPolicy};
 pub use project::Project;
-pub use server::{DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, OPERATIONS, SOCKET_NAME, Server};
+pub use server::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, EngineConfig, OPERATIONS, SOCKET_NAME, Server,
+};
 pub use usage::{Intake, load_intake};

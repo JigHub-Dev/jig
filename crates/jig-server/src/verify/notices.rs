@@ -108,7 +108,7 @@ impl Project {
             "time_ms": time_ms,
             "report": format!("jig show @{revert_tx}"),
             "recover": format!("jig reapply @{of}"),
-            "repair": self.repair_brief(of),
+            "repair": self.ext.hooks.verify.repair_of(self, of),
         }))
     }
 

@@ -142,7 +142,8 @@ impl Project {
     }
 
     /// The records of this trunk that no graft to `dest` carries over yet, as ranges `(from, to)`.
-    /// The first record of a trunk (its birth) is not a change to carry over.
+    /// The first record of a trunk (its birth) is not a change to carry over, and neither is one that
+    /// was grafted here from `dest`: `dest` already has it, also when its clashes were settled by hand.
     pub(crate) fn pending_graft(&self, dest: &Project) -> Vec<(u64, u64)> {
         let done: Vec<(u64, u64)> = dest
             .grafts_into()
@@ -150,11 +151,17 @@ impl Project {
             .filter(|(_, g)| g.trunk == self.trunk())
             .map(|(_, g)| (g.from, g.to))
             .collect();
+        let came_from_dest: Vec<u64> = self
+            .grafts_into()
+            .into_iter()
+            .filter(|(_, g)| g.trunk == dest.trunk())
+            .map(|(tx, _)| tx)
+            .collect();
         let tip = self.store.tip().0;
         let first = if self.trunk() == PRINCIPAL { 1 } else { 2 };
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for tx in first..=tip {
-            if done.iter().any(|(a, b)| *a <= tx && tx <= *b) {
+            if came_from_dest.contains(&tx) || done.iter().any(|(a, b)| *a <= tx && tx <= *b) {
                 continue;
             }
             match ranges.last_mut() {
@@ -473,7 +480,13 @@ impl Project {
             let clashes_at = merged.clash.as_ref().map(|(from, _)| label(*from));
             let warnings = self.graft_screen(&merged, req.allow_mass_delete)?;
             let net = diff(&merged.tip_manifest, &merged.result);
-            let reasons = self.approval_reasons(&merged.tip_manifest, &merged.result, &net)?;
+            let reasons = self.hold_reasons(
+                &merged.tip_manifest,
+                &merged.result,
+                &net,
+                req.extras.review.as_deref(),
+                req.motive,
+            )?;
             if req.dry_run {
                 let zones = zone_names(&reasons);
                 let nothing = conflicts.is_empty() && net.is_empty();
@@ -515,7 +528,7 @@ impl Project {
             self.store.sync_blobs()?;
             if !reasons.is_empty() && steps.len() > 1 {
                 return Err(JigError::invalid(
-                    "este rango toca una zona que espera la aprobación de una persona: injértalo como un solo cambio con squash",
+                    "este rango espera la aprobación de una persona (por zona o porque pediste revisión): injértalo como un solo cambio con squash",
                 )
                 .with_details(json!({"reason": "needs_squash", "reasons": reasons})));
             }
@@ -760,6 +773,12 @@ impl FolderCtx<'_> {
         if req.dry_run {
             return self.p.graft_trunk(origin, source, steps, req, &who);
         }
+        if req.extras.review.is_some() && steps.len() > 1 {
+            return Err(JigError::invalid(
+                "para pedir revisión, injerta el rango como un solo cambio con squash",
+            )
+            .with_details(json!({"reason": "needs_squash"})));
+        }
         let photo = self.photo("graft")?;
         let base = self.base()?;
         if draft(&base, &photo.manifest).is_empty() {
@@ -791,7 +810,13 @@ impl FolderCtx<'_> {
         if merged.clash.is_none()
             && self
                 .p
-                .approval_reasons(&merged.tip_manifest, &merged.result, &net)?
+                .hold_reasons(
+                    &merged.tip_manifest,
+                    &merged.result,
+                    &net,
+                    req.extras.review.as_deref(),
+                    req.motive,
+                )?
                 .is_empty()
             && self.p.revert_list()?.is_empty()
         {
@@ -808,6 +833,12 @@ impl FolderCtx<'_> {
                 format!("{}-g{from}", req.request_id)
             };
             match self.graft_step(origin, source, *from, *to, req, &step_id)? {
+                // Held for a person: nothing entered, and the folder is already free.
+                Step::Landed(mut v) if v["pending"] == true => {
+                    v["grafted"] = json!(grafted);
+                    v["trunk"] = json!(self.p.trunk());
+                    return Ok(v);
+                }
                 Step::Landed(v) => grafted.push(v),
                 Step::Marked(mut v) => {
                     v["grafted"] = json!(grafted);
@@ -894,6 +925,7 @@ impl FolderCtx<'_> {
                 merged_by: req.extras.merged_by.clone(),
                 notes: req.extras.notes.clone(),
                 links: req.extras.links.clone(),
+                review: req.extras.review.clone(),
                 ..Default::default()
             };
             self.p.dossier.set_extras(&self.card.id, extras);

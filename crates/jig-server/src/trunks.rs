@@ -15,7 +15,9 @@
 //! `[trunks] max` bounds how many are open; a trunk nobody works on is closed by itself (§5.1).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock, Weak};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use jig_store::TrunkMeta;
 use jig_types::{
@@ -28,6 +30,40 @@ use crate::caller;
 use crate::project::Project;
 use crate::server::Server;
 use crate::util::{Args, Result, lock, now_ms};
+
+/// The copies before a first trunk running now, by home and project: files and bytes to copy, and
+/// how far each is.
+type Copies = BTreeMap<(PathBuf, String), (u64, u64, Arc<jig_store::BackupProgress>)>;
+static COPIES: Mutex<Copies> = Mutex::new(BTreeMap::new());
+
+/// Refuses a trunk whose name is taken, or one more than the project allows.
+fn refuse_new_trunk(root: &Project, project_name: &str, name: &str) -> Result<()> {
+    let metas = root.store.trunk_metas()?;
+    if metas.iter().any(|m| m.name == name) {
+        return Err(
+            JigError::new(ErrorCode::Conflict, format!("el tronco {name} ya existe"))
+                .with_details(json!({"next": format!("jig trunk show {name}")})),
+        );
+    }
+    let open: Vec<&TrunkMeta> = metas.iter().filter(|m| m.is_open()).collect();
+    let max = root.trunk_limit();
+    if open.len() + 1 >= max {
+        return Err(JigError::new(
+            ErrorCode::TrunkLimit,
+            format!(
+                "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido)",
+                open.len() + 1
+            ),
+        )
+        .with_details(json!({
+            "open": std::iter::once(PRINCIPAL.to_string()).chain(open.iter().map(|m| m.name.clone())).collect::<Vec<_>>(),
+            "closable": open.iter().filter(|m| !m.keep).map(|m| m.name.clone()).collect::<Vec<_>>(),
+            "max": max,
+            "next": "jig trunk close <nombre> cierra un tronco que ya no uses; [trunks] max en jig.toml sube el límite",
+        })));
+    }
+    Ok(())
+}
 
 /// The name of the first trunk.
 pub const PRINCIPAL_NAME: &str = PRINCIPAL;
@@ -49,6 +85,9 @@ pub fn idle_check_every() -> std::time::Duration {
             std::time::Duration::from_millis,
         )
 }
+
+/// Held while a trunk is created, and by `project_delete` while it removes a project.
+pub(crate) static CREATING_TRUNK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The trunks of one project: how an instance finds its siblings.
 #[derive(Debug)]
@@ -385,7 +424,7 @@ impl Project {
 
 impl Server {
     /// Every trunk instance of every project (not only `principal`).
-    pub(crate) fn all_instances(&self) -> Vec<Arc<Project>> {
+    pub fn all_instances(&self) -> Vec<Arc<Project>> {
         let mut v: Vec<Arc<Project>> = self
             .projects
             .read()
@@ -398,7 +437,7 @@ impl Server {
     }
 
     /// The instance of `trunk` of `project`.
-    pub(crate) fn trunk_project(&self, project: &str, trunk: &str) -> Result<Arc<Project>> {
+    pub fn trunk_project(&self, project: &str, trunk: &str) -> Result<Arc<Project>> {
         if trunk == PRINCIPAL {
             return self.project(project);
         }
@@ -424,11 +463,11 @@ impl Server {
     pub(crate) fn attach_trunk(&self, root: &Arc<Project>, trunk: &str) -> Result<Arc<Project>> {
         let mut instance = root.open_trunk_instance(trunk)?;
         // Before anything else: the trunk is never served with less than the root is.
-        instance.ext.host_only = root.ext.host_only;
-        instance.ext.strict_filter = root.ext.strict_filter;
+        instance.ext.hooks = root.ext.hooks.clone();
+        instance.ext.policy = root.ext.policy;
         instance.ext.unconfined = root.ext.unconfined;
-        let killed = instance.reap_leftover_commands()?;
-        let (abandoned, released) = instance.recover_reservations()?;
+        let folders = Arc::clone(&instance.ext.hooks.folders);
+        let (killed, abandoned, released) = folders.recover(&instance)?;
         self.log_event(json!({
             "event": "recovery",
             "project": root.name,
@@ -491,6 +530,9 @@ impl Server {
             "max": max,
             "next": "jig trunk show <nombre> trae el detalle; jig trunk create <nombre> --from principal@N --purpose \"…\" abre otro",
         });
+        if args.flag("plan") {
+            out["first_trunk_copy"] = self.first_trunk_copy(&root)?;
+        }
         // The detail of one trunk: what it still has to graft and what was already grafted.
         if let Some(wanted) = args.opt_str("name")? {
             let this = self.trunk_project(name, wanted)?;
@@ -511,8 +553,7 @@ impl Server {
             } else {
                 format!(
                     "jig graft {wanted}@{}..{wanted}@{} \"motivo\" --squash (o sin --squash, cambio por cambio) desde una carpeta de {to}",
-                    ranges[0].0,
-                    ranges[ranges.len() - 1].1
+                    ranges[0].0, ranges[0].1
                 )
             });
         }
@@ -537,33 +578,7 @@ impl Server {
             ));
         }
         let origin_text = args.opt_str("origin")?.unwrap_or("principal@tip");
-        // One at a time per project: the limit and the name are checked and the trunk created together.
-        static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = lock(&CREATING);
-        let metas = root.store.trunk_metas()?;
-        if metas.iter().any(|m| m.name == name) {
-            return Err(
-                JigError::new(ErrorCode::Conflict, format!("el tronco {name} ya existe"))
-                    .with_details(json!({"next": format!("jig trunk show {name}")})),
-            );
-        }
-        let open: Vec<&TrunkMeta> = metas.iter().filter(|m| m.is_open()).collect();
-        let max = root.trunk_limit();
-        if open.len() + 1 >= max {
-            return Err(JigError::new(
-                ErrorCode::TrunkLimit,
-                format!(
-                    "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido)",
-                    open.len() + 1
-                ),
-            )
-            .with_details(json!({
-                "open": std::iter::once(PRINCIPAL.to_string()).chain(open.iter().map(|m| m.name.clone())).collect::<Vec<_>>(),
-                "closable": open.iter().filter(|m| !m.keep).map(|m| m.name.clone()).collect::<Vec<_>>(),
-                "max": max,
-                "next": "jig trunk close <nombre> cierra un tronco que ya no uses; [trunks] max en jig.toml sube el límite",
-            })));
-        }
+        refuse_new_trunk(&root, project_name, &name)?;
         // Where it is born from: `tronco@N` (or `@N`, `tronco@tip`, `tronco@verde`).
         let r = TxRef::parse(origin_text).ok_or_else(|| {
             JigError::invalid(format!(
@@ -588,23 +603,6 @@ impl Server {
         let by = caller::of(args)
             .map(|c| c.id)
             .or_else(|| args.opt_str("agent").ok().flatten().map(str::to_string));
-        // The first trunk to be added turns the project into format 3: take a copy first, as a repack does.
-        let backup = if root.store.format_version_on_disk()? < jig_store::FORMAT_VERSION_TRUNKS {
-            let dest = self.home.join("backups-before-trunks");
-            std::fs::create_dir_all(&dest)?;
-            let report = jig_store::backup(
-                &self.home,
-                &dest,
-                &jig_store::BackupOptions {
-                    projects: vec![root.base_name().to_string()],
-                    quick: true,
-                    keep: None,
-                },
-            )?;
-            Some(report.dir.to_string_lossy().into_owned())
-        } else {
-            None
-        };
         let manifest = root.store.read_manifest(&born.manifest)?;
         let record = TxRecord {
             by_verifier: false,
@@ -644,6 +642,28 @@ impl Server {
             grafted_to: None,
             warned_unix_ms: None,
         };
+        // The first trunk turns the project into format 3: a full copy first, as a repack does. It is
+        // taken before the creation lock (the store is only added to, so it is consistent while
+        // changes keep entering).
+        let backup = self.copy_before_first_trunk(&root)?;
+        // One at a time: the limit and the name are checked again and the trunk created together.
+        let _turn = lock(&CREATING_TRUNK);
+        if root.is_retired() {
+            return Err(JigError::not_found(format!(
+                "el proyecto {project_name} no existe"
+            )));
+        }
+        refuse_new_trunk(&root, project_name, &name)?;
+        // The way back to an older jigd without losing what entered since the copy.
+        let saved = self
+            .home
+            .join("backups-before-trunks")
+            .join(root.base_name())
+            .join(format!("project-json-{}", now_ms()));
+        let info_before = root
+            .store
+            .save_info_before_trunks(&saved)?
+            .then(|| saved.to_string_lossy().into_owned());
         root.store.sync_blobs()?;
         root.store.create_trunk(&meta, &record)?;
         let instance = match self.attach_trunk(&root, &name) {
@@ -673,8 +693,64 @@ impl Server {
             "tip": 1,
             "row": row,
             "backup": backup,
+            "info_before": info_before,
             "next": format!("jig start \"tarea\" --trunk {name} abre una carpeta atada a este tronco; jig graft {name}@N --to {} lo lleva de vuelta", from_trunk),
         }))
+    }
+
+    /// The full copy of a project that has no extra trunk yet; `None` when it already has format 3.
+    fn copy_before_first_trunk(&self, root: &Project) -> Result<Option<String>> {
+        // One copy at a time: they share the destination, whose lock refuses a second one.
+        static COPYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = lock(&COPYING);
+        if root.store.format_version_on_disk()? >= jig_store::FORMAT_VERSION_TRUNKS {
+            return Ok(None);
+        }
+        let dest = self.home.join("backups-before-trunks");
+        std::fs::create_dir_all(&dest)?;
+        let key = (self.home.clone(), root.base_name().to_string());
+        let (files, bytes) = self.blob_files_of(root.base_name());
+        let progress = Arc::new(jig_store::BackupProgress::default());
+        lock(&COPIES).insert(key.clone(), (files, bytes, Arc::clone(&progress)));
+        let report = jig_store::backup_with_progress(
+            &self.home,
+            &dest,
+            &jig_store::BackupOptions {
+                projects: vec![root.base_name().to_string()],
+                quick: true,
+                keep: None,
+            },
+            Some(progress),
+        );
+        lock(&COPIES).remove(&key);
+        Ok(Some(report?.dir.to_string_lossy().into_owned()))
+    }
+
+    fn blob_files_of(&self, project: &str) -> (u64, u64) {
+        jig_store::blob_files(&self.home.join("projects").join(project))
+    }
+
+    /// What `trunks` says with `plan`: the copy the first trunk will take, and how far it is when it
+    /// is running. `null` once the project has format 3.
+    fn first_trunk_copy(&self, root: &Project) -> Result<Value> {
+        if root.store.format_version_on_disk()? >= jig_store::FORMAT_VERSION_TRUNKS {
+            return Ok(Value::Null);
+        }
+        let key = (self.home.clone(), root.base_name().to_string());
+        let running = lock(&COPIES).get(&key).cloned();
+        Ok(match running {
+            Some((files, bytes, p)) => json!({
+                "files": files,
+                "bytes": bytes,
+                "copied": p.files.load(Ordering::Relaxed),
+                "manifests": p.manifests.load(Ordering::Relaxed),
+                "manifests_checked": p.manifests_checked.load(Ordering::Relaxed),
+            }),
+            None => {
+                let (files, bytes) = self.blob_files_of(root.base_name());
+                json!({"files": files, "bytes": bytes})
+            }
+        })
     }
 
     /// `trunk_close(project, name, grafted_to?, reason?, by?)`.
@@ -768,7 +844,9 @@ impl Project {
 
 /// Operations about the project as a whole or about the trunks themselves: a `trunk` argument means
 /// nothing to them (or is theirs to read), so the request is not pointed at an instance.
-const NOT_ROUTED: [&str; 22] = [
+const NOT_ROUTED: [&str; 24] = [
+    "git_bundle_put",
+    "git_bundle_apply",
     "notices",
     "notice_claim",
     "notice_close",
@@ -952,6 +1030,8 @@ impl Server {
                 | "trunk_close"
                 | "import"
                 | "git_import"
+                | "git_bundle_put"
+                | "git_bundle_apply"
                 | "project_create"
                 | "project_delete"
                 | "import_status"

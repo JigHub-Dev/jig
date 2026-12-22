@@ -10,7 +10,7 @@ fn jigd_path() -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut build = Command::new(cargo);
     build
-        .args(["build", "-p", "jig-server", "--bin", "jigd"])
+        .args(["build", "-p", "jigd", "--bin", "jigd"])
         .current_dir(env!("CARGO_MANIFEST_DIR"));
     if jigd.parent().is_some_and(|d| d.ends_with("release")) {
         build.arg("--release");

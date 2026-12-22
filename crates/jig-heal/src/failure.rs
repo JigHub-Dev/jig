@@ -181,6 +181,8 @@ pub enum Format {
     Go,
     /// `cargo test`.
     Cargo,
+    /// pytest: the short test summary (`FAILED path::test`).
+    Pytest,
     /// Vitest / Jest console reporter.
     Vitest,
     /// Playwright list/line reporter.
@@ -202,6 +204,7 @@ impl Format {
         Ok(match spec.trim() {
             "go" => Format::Go,
             "cargo" => Format::Cargo,
+            "pytest" => Format::Pytest,
             "vitest" | "jest" => Format::Vitest,
             "playwright" => Format::Playwright,
             "tap" => Format::Tap,
@@ -243,6 +246,7 @@ pub fn parse_failure(format: &Format, output: &str) -> Failure {
     let mut failure = match format {
         Format::Go => go(output),
         Format::Cargo => cargo(output),
+        Format::Pytest => pytest(output),
         Format::Vitest => vitest(output),
         Format::Playwright => playwright(output),
         Format::Tap => tap(output),
@@ -669,6 +673,75 @@ fn cargo_target(args: &str) -> (String, String) {
 // ---------------------------------------------------------------------------------------------
 // Vitest / Jest, Playwright, TAP, JUnit, custom pattern (best effort)
 // ---------------------------------------------------------------------------------------------
+
+/// The node id at the start of a summary line: a parameter may hold spaces.
+fn node_id(rest: &str) -> &str {
+    let space = rest.find(' ').unwrap_or(rest.len());
+    match rest.find('[') {
+        Some(open) if open < space => {
+            let end = rest
+                .find("] - ")
+                .map(|i| i + 1)
+                .or_else(|| rest.rfind(']').map(|i| i + 1));
+            &rest[..end.unwrap_or(space)]
+        }
+        _ => &rest[..space],
+    }
+}
+
+fn pytest(output: &str) -> Failure {
+    let mut f = Failure::default();
+    // The traceback sections of the run: `___ name ___` and the lines it points to.
+    let mut sections: Vec<(String, Vec<(String, u32)>)> = Vec::new();
+    let mut summary = !output.contains("short test summary info");
+    for raw in output.lines() {
+        let line = raw.trim_end();
+        if line.contains("short test summary info") {
+            summary = true;
+            continue;
+        }
+        if line.starts_with("___") && line.ends_with("___") {
+            let name = line.trim_matches(['_', ' ']);
+            sections.push((name.to_string(), Vec::new()));
+            continue;
+        }
+        if let Some((file, l)) = file_line(line).filter(|(file, _)| file.ends_with(".py")) {
+            if let Some((_, at)) = sections.last_mut() {
+                at.push((file, l));
+            }
+            continue;
+        }
+        if !summary {
+            continue;
+        }
+        let (rest, error) = match line.strip_prefix("FAILED ") {
+            Some(rest) => (rest, false),
+            None => match line.strip_prefix("ERROR ") {
+                Some(rest) => (rest, true),
+                None => continue,
+            },
+        };
+        let id = node_id(rest);
+        if let Some((_, inside)) = id.split_once("::") {
+            let i = f.add_test(TestId {
+                package: String::new(),
+                name: id.to_string(),
+                target: String::new(),
+            });
+            let title = inside.replace("::", ".");
+            for (name, at) in &sections {
+                if name.ends_with(&title) {
+                    for (file, l) in at {
+                        f.locate(i, loc(file.clone(), *l, ""));
+                    }
+                }
+            }
+        } else if error && id.ends_with(".py") {
+            f.add_package(id);
+        }
+    }
+    f
+}
 
 fn vitest(output: &str) -> Failure {
     let mut f = Failure::default();

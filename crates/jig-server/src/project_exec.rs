@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use crate::config::ProjectConfig;
 use crate::project::Project;
-use crate::run::{CommandOutcome, RunSpec, run_shell};
+use crate::run::{CommandOutcome, RunSpec};
 use crate::util::Result;
 
 /// The TCP ports this process serves (dashboard and network): no resolver or repairer connects to them.
@@ -31,8 +31,8 @@ pub(crate) fn listening_ports() -> Vec<u16> {
 impl Project {
     /// Why this server runs no command of this project; `None` when it may.
     pub(crate) fn exec_off(&self) -> Option<&'static str> {
-        if self.host_only() {
-            Some("host_only")
+        if let Some(why) = self.ext.hooks.executor.refusal() {
+            Some(why)
         // A deleted project still held somewhere allows nothing, whatever took its name since.
         } else if !self.runs_allowed() {
             Some("server_exec_off")
@@ -74,7 +74,7 @@ impl Project {
     pub(crate) fn run_project_shell(&self, spec: &RunSpec<'_>) -> Result<CommandOutcome> {
         self.refuse_when_closed()?;
         self.require_trust(&self.tip_config()?)?;
-        run_shell(spec)
+        self.ext.hooks.executor.shell(spec)
     }
 
     /// Runs the project's resolver or repairer. The outer error is the refusal; the inner one is the
@@ -150,7 +150,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::create(home.path(), "p").unwrap();
         let mut project = Project::from_store(home.path(), work.path(), store);
-        project.ext.host_only = true;
+        project.ext.hooks = crate::hooks::Hooks::local_without_exec();
         let witness = dir.path().join("testigo");
         let command = format!("echo ran >> {}", witness.display());
 

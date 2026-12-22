@@ -1,5 +1,6 @@
-//! The Claude Code permission rules `jig` proposes so that agents are not asked about each working
-//! command. It only reads settings and prints: the person adds the rules, `jig` never writes them.
+//! The permission rules `jig` proposes, for Claude Code and Cursor, so that agents are not asked about
+//! each working command. It only reads settings and prints: the person adds the rules, `jig` never
+//! writes them.
 
 use std::path::{Path, PathBuf};
 
@@ -78,19 +79,85 @@ fn proposal(settings: &[Option<String>], bins: &[String]) -> Option<String> {
     ))
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The installed `jig`, else the one running.
+fn installed_bin(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|h| h.join(".jig/bin/jig"))
+        .filter(|p| p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+}
+
+/// The text of `jig agent-kit install --print-permissions`. `folder` is the project and root of the
+/// jig folder it runs in.
+pub fn print(folder: Option<(&str, &Path)>, project: Option<&str>) -> String {
+    let home = home_dir();
+    let project = project.or(folder.map(|f| f.0)).unwrap_or("<proyecto>");
+    let folders = folder
+        .filter(|f| f.0 == project)
+        .and_then(|f| f.1.parent().map(Path::to_path_buf))
+        .or_else(|| home.as_ref().map(|h| h.join("jig-work").join(project)))
+        .unwrap_or_else(|| PathBuf::from("~/jig-work").join(project));
+    let bins =
+        installed_bin(home.as_deref()).map_or_else(Vec::new, |b| spellings(&b, home.as_deref()));
+    suggestion(&bins, &folders, home.as_deref())
+}
+
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|r| format!("    {}", Value::from(r.as_str())))
+        .collect::<Vec<_>>()
+        .join(",\n")
+}
+
+fn suggestion(bins: &[String], folders: &Path, home: Option<&Path>) -> String {
+    let full = folders.display().to_string();
+    // Claude Code writes a path under the home with `~/` and any other absolute one with `//`.
+    let claude_dir = match home.and_then(|h| folders.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None if full.starts_with('/') => format!("/{full}"),
+        None => full.clone(),
+    };
+    let commands: Vec<String> = bins
+        .iter()
+        .flat_map(|b| WRITES.iter().map(move |c| format!("{b} {c}")))
+        .collect();
+    let mut claude = vec![format!("Edit({claude_dir}/**)")];
+    claude.extend(commands.iter().map(|c| format!("Bash({c} *)")));
+    let mut text = format!(
+        "Reglas propuestas. jig no las escribe: revísalas y añade a mano las que quieras.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n",
+        quoted_list(&claude)
+    );
+    if !commands.is_empty() {
+        text.push_str(&format!(
+            "\nCursor (editor), ~/.cursor/permissions.json. Ojo: esta clave sustituye a la lista que tengas en los ajustes del editor:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n",
+            quoted_list(&commands)
+        ));
+    }
+    text.push_str(&format!(
+        "\nCursor CLI, ~/.cursor/cli-config.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n  No se propone ninguna regla Shell(...): la forma documentada solo mira la primera palabra y dejaría pasar cualquier orden de jig, también trust y approve.\n",
+        quoted_list(&[format!("Write({full}/**)")])
+    ));
+    if bins.is_empty() {
+        text.push_str("\nLa ruta de jig tiene caracteres que una regla no puede expresar: no se proponen reglas de órdenes.\n");
+    }
+    text.push_str("\nLas reglas de escritura cubren todas las carpetas de este proyecto, también las de otros agentes.\n");
+    text
+}
+
 /// The text `jig health` adds, from the user's settings and those of the current directory.
 pub fn hint() -> Option<String> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = home_dir();
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".claude")))?;
-    let installed = home.as_ref().map(|h| h.join(".jig/bin/jig"));
-    let bin = installed
-        .filter(|p| p.is_file())
-        .or_else(|| std::env::current_exe().ok())?;
+    let bin = installed_bin(home.as_deref())?;
     let mut files = vec![config.join("settings.json")];
     if let Ok(cwd) = std::env::current_dir() {
         files.push(cwd.join(".claude/settings.json"));
@@ -111,10 +178,30 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{proposal, spellings};
+    use super::{proposal, spellings, suggestion};
+
+    #[test]
+    fn the_printed_permissions_cover_the_folders_and_only_the_three_commands() {
+        let home = Path::new("/u/ana");
+        let bins = spellings(Path::new("/u/ana/.jig/bin/jig"), Some(home));
+        let text = suggestion(&bins, Path::new("/u/ana/jig-work/demo"), Some(home));
+        for wanted in [
+            "\"Edit(~/jig-work/demo/**)\"",
+            "\"Write(/u/ana/jig-work/demo/**)\"",
+            "\"Bash(~/.jig/bin/jig land *)\"",
+            "\"~/.jig/bin/jig release\"",
+        ] {
+            assert!(text.contains(wanted), "{wanted}: {text}");
+        }
+        for never in [" trust *", "jig trust\"", "Shell(~", "jig *)"] {
+            assert!(!text.contains(never), "{never}: {text}");
+        }
+        let away = suggestion(&bins, Path::new("/srv/work/demo"), Some(home));
+        assert!(away.contains("\"Edit(//srv/work/demo/**)\""), "{away}");
+    }
 
     /// Every command that only a person may run: none may be let through by a proposed rule.
-    const PERSON_ONLY: [&str; 17] = [
+    const PERSON_ONLY: [&str; 18] = [
         "trust",
         "trust --always",
         "verify --accept-rules @2 --reason x",
@@ -126,12 +213,13 @@ mod tests {
         "runner allow https://i r",
         "runner deny https://i r",
         "runner revoke https://i r",
-        "project org demo https://i o",
+        "project group demo g",
         "project server-exec demo on",
         "project public demo",
         "service install",
         "agent-kit install --global",
         "test --full",
+        "git mirror set /r.git",
     ];
 
     #[test]

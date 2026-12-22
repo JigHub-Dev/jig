@@ -491,6 +491,45 @@ impl App {
         }
     }
 
+    /// Restarts `jigd` when `jig service` (with its default name) is what runs the one of this home:
+    /// its file names this binary and this home, and the service manager has it. `None` otherwise.
+    pub(crate) fn restart_managed(&self, jigd: &Path) -> Result<Option<String>, String> {
+        let opts = ServiceOpts {
+            bin: Some(jigd.to_string_lossy().into_owned()),
+            ..ServiceOpts::default()
+        };
+        let spec = self.service_spec(&opts)?;
+        let path = self.unit_path(&spec, &opts)?;
+        let Ok(unit) = std::fs::read_to_string(&path) else {
+            return Ok(None);
+        };
+        let names = |p: &Path| {
+            let p = p.to_string_lossy();
+            unit.contains(p.as_ref()) || unit.contains(&xml(&p))
+        };
+        if !names(&spec.bin) || !names(&spec.home) {
+            return Ok(None);
+        }
+        if cfg!(target_os = "macos") {
+            let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
+            if launchctl_state(&uid, &spec.label).is_none() {
+                return Ok(None);
+            }
+            let target = format!("{}/{}", launchd_domain(&uid, &spec.label), spec.label);
+            run_ctl("launchctl", &["kickstart", "-k", &target])?;
+        } else {
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if self.systemctl(&spec, &["is-active", &file]).is_err() {
+                return Ok(None);
+            }
+            self.systemctl(&spec, &["restart", &file])?;
+        }
+        Ok(Some(spec.label))
+    }
+
     fn service_done(&self, result: Result<String, String>) -> u8 {
         match result {
             Ok(text) => {

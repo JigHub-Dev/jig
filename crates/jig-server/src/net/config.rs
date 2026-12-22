@@ -25,6 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+
+use crate::policy::HostOnly;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -36,9 +38,11 @@ use crate::copy_slots::CopyCaps;
 use super::jwks::{self, JwksUrl};
 use super::jwt::Alg;
 use crate::util::Result;
+use jig_net::auth::normalize_typ;
+pub(crate) use jig_net::auth::{DpopMode, IssuerConfig, KeySource};
+pub(crate) use jig_net::serve::Cidr;
 
-/// Name of the configuration file inside the jig home.
-pub const NET_CONFIG_FILE: &str = "jigd.toml";
+pub use crate::util::NET_CONFIG_FILE;
 
 fn bad(message: impl std::fmt::Display) -> JigError {
     JigError::invalid(format!("configuración de red inválida: {message}"))
@@ -102,9 +106,8 @@ struct ResolverSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerSection {
-    /// Run no command of any project (P16 §3).
-    #[serde(default)]
-    host_only: bool,
+    /// Run no command of any project (P16 §3). Absent: on when `[net]` listens outside loopback.
+    host_only: Option<bool>,
     /// Whether runners of one organisation confirm each other's failures (default false).
     #[serde(default)]
     trust_own_org_runners: bool,
@@ -164,6 +167,10 @@ pub struct PublicLimits {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NetSection {
+    /// Read by `load_intake`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    import_allow_private: bool,
     /// `host:port` of the HTTPS listener (HTTP/2 and HTTP/1.1 over rustls).
     listen: Option<String>,
     tls_cert: Option<PathBuf>,
@@ -387,40 +394,6 @@ impl EntrySeen {
     }
 }
 
-/// A block of addresses, `10.0.0.0/8` or `::1/128`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Cidr {
-    addr: IpAddr,
-    len: u32,
-}
-
-impl Cidr {
-    fn parse(text: &str) -> Option<Cidr> {
-        let (addr, len) = match text.split_once('/') {
-            Some((a, l)) => (a, Some(l)),
-            None => (text, None),
-        };
-        let addr: IpAddr = addr.parse().ok()?;
-        let bits = if addr.is_ipv4() { 32 } else { 128 };
-        let len = match len {
-            Some(l) => l.parse().ok()?,
-            None => bits,
-        };
-        // A block of everything would let any client write its own address.
-        (1..=bits).contains(&len).then_some(Cidr { addr, len })
-    }
-
-    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip.to_canonical()) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)) >> (32 - self.len) == 0,
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                (u128::from(a) ^ u128::from(b)) >> (128 - self.len) == 0
-            }
-            _ => false,
-        }
-    }
-}
-
 fn d_max_connections() -> usize {
     256
 }
@@ -497,6 +470,8 @@ struct IssuerSection {
     revoked_file: Option<PathBuf>,
     #[serde(default = "d_token_bytes")]
     max_token_bytes: usize,
+    /// The claim whose value is the group of an identity; without it this issuer gives none.
+    group_claim: Option<String>,
 }
 
 fn d_algs() -> Vec<String> {
@@ -537,46 +512,6 @@ fn d_jwks_max() -> usize {
 }
 fn d_token_bytes() -> usize {
     8192
-}
-
-/// Whether DPoP proofs are demanded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DpopMode {
-    /// Every token must be bound to a key and every request carry its proof.
-    Required,
-    /// A token with `cnf.jkt` needs its proof; one without is accepted as a bearer token.
-    Optional,
-    /// Proofs are not looked at (a token that carries `cnf.jkt` is still refused as a bearer token).
-    Off,
-}
-
-/// Where an issuer's keys come from.
-#[derive(Debug, Clone)]
-pub(crate) enum KeySource {
-    JwksFile(PathBuf),
-    /// Downloaded over HTTPS, cached, renewed.
-    JwksUrl(JwksUrl),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct IssuerConfig {
-    pub name: String,
-    pub iss: String,
-    pub audience: String,
-    pub source: KeySource,
-    pub algs: Vec<Alg>,
-    pub dpop: DpopMode,
-    pub dpop_algs: Vec<Alg>,
-    pub dpop_window_s: u64,
-    pub typ: Vec<String>,
-    pub max_lifetime_s: u64,
-    pub leeway_s: u64,
-    pub scope_claim: String,
-    pub require_client_id: bool,
-    pub jwks_cache_s: u64,
-    pub jwks_min_refresh_s: u64,
-    pub revoked_file: Option<PathBuf>,
-    pub max_token_bytes: usize,
 }
 
 /// Who may decide approvals over the network.
@@ -729,9 +664,56 @@ pub(crate) fn load_agent_reads(home: &Path, explicit: Option<&Path>) -> AgentRea
     }
 }
 
-/// `[server] host_only` of `jigd.toml` (or of `explicit`); `false` without the file.
-pub(crate) fn load_host_only(home: &Path, explicit: Option<&Path>) -> Result<bool> {
-    Ok(load_server_section(home, explicit)?.host_only)
+/// `[server] host_only` of `jigd.toml` (or of `explicit`). Without it, on when `[net]` says the
+/// server is reached from outside: a listener that is not loopback, a proxy in front of it, or a
+/// `public_url` of another host. What does not parse counts as outside.
+pub(crate) fn load_host_only(home: &Path, explicit: Option<&Path>) -> Result<HostOnly> {
+    let file = load_file(home, explicit)?;
+    let exposed = file.net.as_ref().map(exposure).unwrap_or_default();
+    Ok(HostOnly::decide(file.server.host_only, exposed))
+}
+
+/// Each sign of `[net]` that the server is reached from outside, as the reason `health` gives and
+/// the setting that says so. The first one is the reason shown.
+fn exposure(net: &NetSection) -> Vec<(&'static str, String)> {
+    let mut signs = Vec::new();
+    for (field, addr) in [("listen", &net.listen), ("listen_http", &net.listen_http)] {
+        if let Some(addr) = addr
+            && !addr
+                .parse::<SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback())
+        {
+            signs.push(("on: non-local listener", format!("{field} = \"{addr}\"")));
+        }
+    }
+    if net.behind_proxy {
+        signs.push(("on: behind a proxy", "behind_proxy = true".to_string()));
+    }
+    if !net.trusted_proxies.is_empty() {
+        signs.push(("on: behind a proxy", "trusted_proxies".to_string()));
+    }
+    if let Some(url) = &net.public_url
+        && !is_local_url(url)
+    {
+        signs.push(("on: public url", format!("public_url = \"{url}\"")));
+    }
+    signs
+}
+
+/// Whether the host of an `http(s)` URL is `localhost` or a loopback address.
+fn is_local_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next(),
+        None => host_port.split(':').next(),
+    }
+    .unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// `[server] trust_own_org_runners` of `jigd.toml`; `false` without it.
@@ -956,6 +938,7 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
             jwks_min_refresh_s: i.jwks_min_refresh_s,
             revoked_file: i.revoked_file.map(|p| resolve(base, p)),
             max_token_bytes: i.max_token_bytes,
+            group_claim: i.group_claim,
         });
     }
     let login_issuer = match &net.login_issuer {
@@ -1147,14 +1130,6 @@ fn limits_of(
         projects_total_quota_gb: section.projects_total_quota_gb.unwrap_or(2000),
         exempt,
     })
-}
-
-/// `typ` values compare without the optional `application/` prefix and without case (RFC 9068 §2.1).
-pub(crate) fn normalize_typ(typ: &str) -> String {
-    let lower = typ.to_ascii_lowercase();
-    lower
-        .strip_prefix("application/")
-        .map_or(lower.clone(), str::to_string)
 }
 
 #[cfg(test)]

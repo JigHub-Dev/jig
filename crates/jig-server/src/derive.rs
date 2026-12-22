@@ -177,8 +177,8 @@ impl Server {
                     jig_store::write_server_exec(staged.dir(), allow, review)?;
                     // Never the source's, nor the caller's: a copy of a public project must not run on
                     // anyone's runners until an administrator says whose it is.
-                    if let Some(org) = self.named_for_new(args, name)? {
-                        crate::project::set_organization(staged.dir(), Some(org))?;
+                    if let Some(group) = self.named_for_new(args, name)? {
+                        crate::project::set_group(staged.dir(), Some(group))?;
                     }
                     Ok((report, origin))
                 })
@@ -264,12 +264,10 @@ impl Server {
             "shares_store_with": shares_store_with(&self.home, name)?,
         });
         // Only for whoever administers it.
-        if !args.flag("hide_org") {
-            let org = self.project_organization(name)?;
-            if let (Some(issuer), Some(org)) = crate::runner_access::shown(org.as_deref()) {
-                info["organization"] = json!(org);
-                info["organization_issuer"] = json!(issuer);
-            }
+        if !args.flag("hide_group")
+            && let Some(group) = self.group_of_project(name)?
+        {
+            info["group"] = json!(group);
         }
         Ok(info)
     }

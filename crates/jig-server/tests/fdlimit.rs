@@ -26,7 +26,7 @@ impl Limited {
         let child = Command::new("sh")
             .arg("-c")
             .arg(format!("{ulimit}; exec \"$0\" \"$@\""))
-            .arg(env!("CARGO_BIN_EXE_jigd"))
+            .arg(common::jigd())
             .arg("--home")
             .arg(home.path())
             .arg("--work")

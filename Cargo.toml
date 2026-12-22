@@ -9,11 +9,13 @@ members = [
     "crates/jig-dash",
     "crates/jig-git",
     "crates/jig-heal",
+    "crates/jig-net",
     "crates/jig-agentkit",
     "crates/jig-affected",
     "crates/jig-resolver",
     "crates/jig-runner",
     "crates/jig-server",
+    "crates/jigd",
     "crates/jig",
     "crates/jig-sim",
     "crates/jig-search",
@@ -22,8 +24,8 @@ exclude = ["tools", "lab", "resolvers", "embed"]
 
 # Edges Cargo does not see (contract F4 §7): the tests of these crates run the binaries of the others.
 [workspace.metadata.jig-affected.implicit]
-jig = ["jig-server"]
-jig-sim = ["jig", "jig-server"]
+jig = ["jig-server", "jigd"]
+jig-sim = ["jig", "jig-server", "jigd"]
 
 # Faster cold builds of dev and test: line tables keep file:line in panics and
 # backtraces; variables for a debugger are not needed here. Dependencies need no debug info at all.
@@ -72,6 +74,7 @@ jig-core = { path = "crates/jig-core" }
 jig-dash = { path = "crates/jig-dash" }
 jig-git = { path = "crates/jig-git" }
 jig-heal = { path = "crates/jig-heal" }
+jig-net = { path = "crates/jig-net" }
 jig-agentkit = { path = "crates/jig-agentkit" }
 jig-resolver = { path = "crates/jig-resolver" }
 jig-runner = { path = "crates/jig-runner" }

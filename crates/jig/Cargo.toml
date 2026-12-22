@@ -19,9 +19,10 @@ libc.workspace = true
 unicode-normalization.workspace = true
 jig-agentkit.workspace = true
 serde_json.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
-jig-server = { workspace = true, features = ["test-rig"] }
+jig-server = { workspace = true, features = ["test-rig", "person"] }
 rcgen = { workspace = true, features = ["ring", "pem"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 tempfile.workspace = true

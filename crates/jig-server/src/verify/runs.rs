@@ -87,8 +87,11 @@ impl Project {
         });
         let parsed = n.output.and_then(|out| {
             let cfg = self.cfg_cached().ok()?;
-            let fmt = jig_heal::Format::parse(cfg.verify.failure_format.as_deref()?).ok()?;
-            Some(crate::repair::failure_json(
+            let fmt = match cfg.verify.failure_format.as_deref() {
+                Some(declared) => jig_heal::Format::parse(declared).ok()?,
+                None => jig_heal::detect(out)?,
+            };
+            Some(super::failure_json(
                 &jig_heal::parse_failure(&fmt, out),
                 n.failing,
             ))

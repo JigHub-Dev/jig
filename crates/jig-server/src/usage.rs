@@ -43,6 +43,10 @@ pub struct Intake {
     pub changes_per_import: u64,
     /// Commits one `git_push` may bring.
     pub push_commits: u64,
+    /// `[net] import_allow_private`: whether `git_import` from the network may reach addresses that
+    /// are not public.
+    #[serde(skip)]
+    pub import_allow_private: bool,
 }
 
 /// What bounds the trees and commits of an import or a push.
@@ -99,6 +103,7 @@ impl Default for Intake {
             entries_per_commit: 200_000,
             changes_per_import: 5_000_000,
             push_commits: 10_000,
+            import_allow_private: false,
         }
     }
 }
@@ -129,7 +134,10 @@ impl Intake {
 
 /// `[intake]` of `<home>/jigd.toml` (or `explicit`); the defaults when there is no file or table.
 pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
-    let path = explicit.map_or_else(|| home.join(crate::net::NET_CONFIG_FILE), Path::to_path_buf);
+    let path = explicit.map_or_else(
+        || home.join(crate::util::NET_CONFIG_FILE),
+        Path::to_path_buf,
+    );
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
@@ -141,10 +149,19 @@ pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
     struct File {
         #[serde(default)]
         intake: Intake,
+        #[serde(default)]
+        net: Net,
+    }
+    #[derive(Deserialize, Default)]
+    struct Net {
+        #[serde(default)]
+        import_allow_private: bool,
     }
     let file: File = toml::from_str(&text)
         .map_err(|e| JigError::invalid(format!("jigd.toml [intake]: {}", e.message())))?;
-    Ok(file.intake)
+    let mut intake = file.intake;
+    intake.import_allow_private = file.net.import_allow_private;
+    Ok(intake)
 }
 
 /// Whether `e` says the content was not stored for lack of room.
@@ -700,6 +717,16 @@ mod tests {
 #[cfg(test)]
 mod tree_caps_tests {
     use super::Intake;
+
+    #[test]
+    fn private_import_is_off_unless_net_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let load = || super::load_intake(home.path(), None).unwrap();
+        assert!(!load().import_allow_private);
+        let file = home.path().join(crate::util::NET_CONFIG_FILE);
+        std::fs::write(file, "[net]\nimport_allow_private = true\n").unwrap();
+        assert!(load().import_allow_private);
+    }
 
     #[test]
     fn a_tree_over_its_entries_or_a_history_over_its_changes_is_refused() {

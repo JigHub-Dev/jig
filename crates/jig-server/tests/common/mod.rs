@@ -10,6 +10,32 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// `jigd` of this run: its crate is another one, so it is built once and found next to the tests.
+pub fn jigd() -> &'static Path {
+    static JIGD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    JIGD.get_or_init(|| {
+        // The test sits under `deps` or `build`, depending on cargo's layout.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe
+            .ancestors()
+            .find(|p| p.ends_with("deps") || p.ends_with("build"))
+            .and_then(Path::parent)
+            .unwrap();
+        let jigd = dir.join("jigd");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let mut build = Command::new(cargo);
+        build
+            .args(["build", "-p", "jigd", "--bin", "jigd"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if dir.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success(), "could not build jigd");
+        assert!(jigd.is_file(), "jigd not found at {}", jigd.display());
+        jigd
+    })
+}
+
 /// A running `jigd` with its own temporary home and folders root.
 pub struct Daemon {
     pub home: TempDir,
@@ -70,7 +96,7 @@ impl Daemon {
     }
 
     fn spawn(&mut self) {
-        let child = Command::new(env!("CARGO_BIN_EXE_jigd"))
+        let child = Command::new(jigd())
             .arg("--home")
             .arg(self.home.path())
             .arg("--work")

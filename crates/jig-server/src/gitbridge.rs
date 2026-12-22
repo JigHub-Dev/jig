@@ -44,13 +44,13 @@ const MAX_CONFIG_BYTES: u64 = 1 << 20;
 /// The most bytes of all the commit messages of one `git_push`, which are held until it ends.
 const MAX_PUSH_MESSAGE_BYTES: usize = 64 << 20;
 /// About what one entry adds to a manifest besides its path.
-const MANIFEST_ENTRY_BYTES: u64 = 140;
+pub(crate) const MANIFEST_ENTRY_BYTES: u64 = 140;
 
 /// How `git_push` runs `git` in a directory: as it is for the local socket, isolated for the network.
 type GitIn<'a> = &'a dyn Fn(Option<&Path>) -> std::process::Command;
 
 /// The tree Git calls empty.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 // ---- messages and identities ----
 
@@ -88,7 +88,7 @@ fn capped(field: &str, text: String, max: usize, cuts: &mut Vec<Truncated>) -> S
 }
 
 /// What a commit message says, with its short fields cut to their limits, and which were.
-fn capped_message(message: &str) -> (Parsed, Vec<Truncated>) {
+pub(crate) fn capped_message(message: &str) -> (Parsed, Vec<Truncated>) {
     let mut p = parse_message(message);
     let mut cuts = Vec::new();
     p.motive = capped("motive", p.motive, limits::REASON_MAX, &mut cuts);
@@ -197,7 +197,7 @@ pub(crate) fn origin_arg(args: &Args<'_>) -> Result<Option<GitOrigin>> {
 }
 
 /// Runs a `git diff-tree -z` and reads its changes as they come (see [`read_raws`]).
-fn raws_of(mut cmd: std::process::Command, max_changes: usize) -> Result<Vec<Raw>> {
+pub(crate) fn raws_of(mut cmd: std::process::Command, max_changes: usize) -> Result<Vec<Raw>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd
         .spawn()
@@ -860,7 +860,7 @@ impl Project {
             LOG_FORMAT,
             &format!("{base}..{sha}"),
         ]);
-        let commits = push_headers(log)?;
+        let commits = push_headers(log, false)?;
         if commits.is_empty() {
             return Err(nff(
                 "no hay confirmaciones nuevas en la historia de primer padre",
@@ -872,14 +872,8 @@ impl Project {
             &base[..12.min(base.len())],
             &sha[..12.min(sha.len())]
         );
-        let started = self.start(&task, Some("git-push"), None)?;
-        let folder = started["folder"].as_str().unwrap_or_default().to_string();
-        let root = PathBuf::from(started["path"].as_str().unwrap_or_default());
-        let result = self.replay_commits(repo, &folder, &root, base, &commits, git_in, max_bytes);
-        if let Err(e) = self.release_scratch(&folder, Some("git-push")) {
-            eprintln!("jig: no se pudo soltar {folder} del push: {}", e.message);
-        }
-        let entered = result?;
+        let entered =
+            self.replay_in_scratch(&task, repo, base, tip, &commits, git_in, max_bytes)?;
         let (_, head, tip) = self.mirror_sync()?;
         let mut response = json!({
             "commits": entered.len(),
@@ -890,6 +884,38 @@ impl Project {
         crate::batch::carry_check(&mut response, &entered);
         response["entered"] = Value::Array(entered);
         Ok(response)
+    }
+
+    /// Replays `commits` over `base` (the trunk at `@tip`) from a folder of its own, one `land` each.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_in_scratch(
+        &self,
+        task: &str,
+        repo: &Path,
+        base: &str,
+        tip: u64,
+        commits: &[Header],
+        git_in: GitIn<'_>,
+        max_bytes: u64,
+    ) -> Result<Vec<Value>> {
+        let started = self.start(task, Some("git-push"), None)?;
+        let folder = started["folder"].as_str().unwrap_or_default().to_string();
+        let root = PathBuf::from(started["path"].as_str().unwrap_or_default());
+        // Each commit writes whole files: over a trunk that moved since it was compared, they could
+        // undo what just entered.
+        let result = if started["base_tx"].as_u64().is_some_and(|b| b != tip) {
+            Err(JigError::new(
+                ErrorCode::Conflict,
+                "el tronco avanzó mientras se preparaba la entrada: vuelve a intentarlo",
+            )
+            .with_details(json!({"reason": "stale", "tip": started["base_tx"]})))
+        } else {
+            self.replay_commits(repo, &folder, &root, base, commits, git_in, max_bytes)
+        };
+        if let Err(e) = self.release_scratch(&folder, Some("git-push")) {
+            eprintln!("jig: no se pudo soltar {folder} del push: {}", e.message);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,8 +1049,29 @@ impl Project {
     }
 }
 
+/// The commits of `range` along the first parents, oldest first, within the bounds of a push.
+/// `cut_identity` keeps an over-long author or committer cut, for history nobody here can amend.
+pub(crate) fn headers_in(
+    mut log: std::process::Command,
+    range: &str,
+    cut_identity: bool,
+) -> Result<Vec<Header>> {
+    log.args([
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--no-patch",
+        "--no-mailmap",
+        "-z",
+        "--date=raw",
+        LOG_FORMAT,
+        range,
+    ]);
+    push_headers(log, cut_identity)
+}
+
 /// The refusal of the commit `sha` of a push, after `done` of them entered.
-fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
+pub(crate) fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
     let mut msg = format!(
         "la confirmación {} no entró: {}",
         &sha[..12.min(sha.len())],
@@ -1038,7 +1085,7 @@ fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
 
 /// Reads the headers of the commits of a push from `log` as they come. A message is never cut here:
 /// its author can still amend it.
-fn push_headers(mut log: std::process::Command) -> Result<Vec<Header>> {
+fn push_headers(mut log: std::process::Command, cut_identity: bool) -> Result<Vec<Header>> {
     log.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = log
         .spawn()
@@ -1055,7 +1102,7 @@ fn push_headers(mut log: std::process::Command) -> Result<Vec<Header>> {
             ))
             .with_details(json!({"reason": "message_too_long", "max": MAX_TOKEN_BYTES})));
         }
-        if header.author_length.is_some() || header.committer_length.is_some() {
+        if !cut_identity && (header.author_length.is_some() || header.committer_length.is_some()) {
             return Err(JigError::invalid(format!(
                 "la confirmación {short} tiene un autor o confirmador de más de {IDENT_NAME_MAX} caracteres de nombre o {IDENT_EMAIL_MAX} de correo: acórtalo y vuelve a empujar"
             ))
@@ -1087,7 +1134,7 @@ fn push_headers(mut log: std::process::Command) -> Result<Vec<Header>> {
 
 /// The path of a Git tree entry. Git's own tools refuse `..` and `.git`, but a hand-made tree can
 /// hold them: a `.git` written to disk brings its own configuration and hooks, and `.jig` is jig's.
-fn safe_path(raw: &str) -> Result<RelPath> {
+pub(crate) fn safe_path(raw: &str) -> Result<RelPath> {
     // Before the path is matched against any ignore rule.
     jig_types::check_path_bounds(raw)?;
     let path = RelPath::new(raw)?;
@@ -1265,6 +1312,8 @@ fn respelled(root: &Path, path: &str, dirs: &std::collections::HashSet<String>) 
     }
     path.to_string()
 }
+
+mod pull;
 
 #[cfg(test)]
 mod tests;

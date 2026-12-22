@@ -1,11 +1,6 @@
 [commands]
 test = "cargo test --workspace -j 3 -- --test-threads=3"
 
-# Private paths never leave in a public export: `jig export` and `jig git export` fail
-# if the tree, or for git the history, holds any of these, unless `--include-private` is given.
-[export]
-private = ["crates/jig-cloud*/**", "cloud/**"]
-
 [folders]
 template_exclude = ["target", "lab"]
 

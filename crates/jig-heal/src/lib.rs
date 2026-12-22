@@ -5,6 +5,7 @@
 //! Nothing here touches the file system, a clock or a process: the server implements [`World`] with
 //! real test runs and acts on the [`Outcome`] that comes back.
 
+mod auto;
 mod failure;
 mod hints;
 mod plan;
@@ -12,6 +13,7 @@ mod rerun;
 mod search;
 mod suspects;
 
+pub use auto::{auto_rerun, detect, nothing_to_run};
 pub use failure::{
     FailedTest, Failure, Format, Location, MAX_TESTS, TestId, clean_name, parse_failure,
     static_error_files,

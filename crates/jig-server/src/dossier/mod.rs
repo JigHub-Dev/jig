@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 use jig_types::{
-    AgentTest, ChangeOp, Dossier, ErrorCode, Evidence, JigError, Link, LinkKind, TxId, TxKind,
-    TxRecord,
+    AgentTest, ChangeOp, Dossier, ErrorCode, Evidence, Hash, JigError, Link, LinkKind, Manifest,
+    TxId, TxKind, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +63,8 @@ pub(crate) struct LandExtras {
     pub mine: Option<String>,
     /// With `mine`: also enter the files this agent touched together with others.
     pub with_shared: bool,
+    /// `land --review`: hold the change for a person; why, or empty to take the motive.
+    pub review: Option<String>,
 }
 
 /// The in-memory side of the cards of one project.
@@ -516,10 +518,15 @@ impl Project {
     }
 
     /// `why(path, line?)`: the changes that touched a file and, with a line, the one that introduced it.
-    pub(crate) fn why(&self, path: &str, line: Option<u64>) -> Result<Value> {
+    /// `tx` answers as of that change instead of the tip.
+    pub(crate) fn why(&self, path: &str, line: Option<u64>, tx: Option<u64>) -> Result<Value> {
         let rel = jig_types::RelPath::new(path.trim_start_matches("./"))?;
-        let txs: Vec<u64> =
-            self.with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())?;
+        let at = self.tx_id(tx)?;
+        let txs: Vec<u64> = self
+            .with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())?
+            .into_iter()
+            .filter(|t| *t <= at.0)
+            .collect();
         if txs.is_empty() {
             return Err(JigError::not_found(format!(
                 "ningún cambio del tronco tocó {rel}; jig log --path <ruta> busca por ruta"
@@ -543,9 +550,131 @@ impl Project {
             "changes": changes,
         });
         if let Some(line) = line {
-            out["line"] = self.why_line(&rel, &txs, line)?;
+            out["line"] = self.why_line(&rel, &txs, line, at)?;
         }
         Ok(out)
+    }
+
+    /// `why(folder, path, line?)`: the same about the draft of a folder. A line the draft added or
+    /// changed answers `draft: true`; the others answer for the trunk change that last wrote them.
+    pub(crate) fn why_draft(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        path: &str,
+        line: Option<u64>,
+    ) -> Result<Value> {
+        let rel = jig_types::RelPath::new(path.trim_start_matches("./"))?;
+        let file = |m: &Manifest| {
+            m.get(&rel)
+                .filter(|e| matches!(e.kind, jig_types::EntryKind::File { .. }))
+                .copied()
+        };
+        self.even_when_full(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            let (base_tx, base) = (ctx.card.base_tx, file(&ctx.base()?));
+            // The line in the draft, and where it sits in the base (`None`: the draft wrote it).
+            let asked = match line {
+                None => None,
+                Some(n) => {
+                    let entry = file(&ctx.scan()?.manifest).ok_or_else(|| {
+                        JigError::not_found(format!("{rel} no está en tu borrador"))
+                    })?;
+                    if entry.size as usize > BLAME_MAX_BYTES {
+                        return Err(JigError::invalid(format!(
+                            "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                            entry.size
+                        )));
+                    }
+                    let current = self.store.read(&entry.hash)?;
+                    let lines = jig_core::split_lines(&current);
+                    if n == 0 || n as usize > lines.len() {
+                        return Err(JigError::invalid(format!(
+                            "{rel} tiene {} líneas; pediste la {n}",
+                            lines.len()
+                        )));
+                    }
+                    let in_base = match base {
+                        Some(b) => line_in_base(&self.store.read(&b.hash)?, &current, n as usize - 1),
+                        None => None,
+                    };
+                    Some((n, shown_line(lines[n as usize - 1]), in_base))
+                }
+            };
+            let in_base = asked.as_ref().and_then(|a| a.2);
+            let replica = self.replica();
+            // The base of one path may hold another change than `base_tx` (a partial `sync`). A copy
+            // has no history to search: its server answers as of `base_tx` and the text is compared.
+            let (at, known) = match (base, &replica) {
+                (Some(b), None) => match self.tx_holding(&rel, &b.hash, base_tx)? {
+                    Some(at) => (at, true),
+                    None => (TxId(base_tx), false),
+                },
+                _ => (TxId(base_tx), true),
+            };
+            let wanted = in_base.filter(|_| known).map(|i| i as u64 + 1);
+            let history = match &replica {
+                Some(replica) => {
+                    let mut args = json!({"project": self.base_name(), "path": rel.as_str(), "line": wanted, "tx": at.0});
+                    if self.trunk() != jig_types::trunk::PRINCIPAL {
+                        args["trunk"] = json!(self.trunk());
+                    }
+                    self.ask_server(replica, "why", &args)
+                }
+                None => self.why(rel.as_str(), wanted, Some(at.0)),
+            };
+            let mut out = match history {
+                Ok(out) => out,
+                // A file the draft adds has no history, which is an answer about its lines.
+                Err(e) if e.code == ErrorCode::NotFound && line.is_some() => {
+                    json!({"path": rel.as_str(), "touched_by": 0, "changes": []})
+                }
+                Err(e) => return Err(e),
+            };
+            out["tip"] = json!(self.store.tip().0);
+            out["folder"] = json!(ctx.card.id);
+            out["base_tx"] = json!(base_tx);
+            if let Some((n, text, in_base)) = asked {
+                let found = out["line"].take();
+                out["line"] = match in_base {
+                    None => json!({"line": n, "text": text, "tx": null, "draft": true}),
+                    Some(_) if found["text"] == json!(text) => {
+                        let mut found = found;
+                        found["line"] = json!(n);
+                        found
+                    }
+                    Some(_) => json!({"line": n, "text": text, "tx": null}),
+                };
+            }
+            Ok(out)
+        })
+    }
+
+    /// The change whose content of `rel` is `hash`: `prefer` if it holds it, else the newest that left it.
+    fn tx_holding(
+        &self,
+        rel: &jig_types::RelPath,
+        hash: &Hash,
+        prefer: u64,
+    ) -> Result<Option<TxId>> {
+        let holds = |tx: TxId| -> Result<bool> {
+            Ok(self
+                .store
+                .manifest(tx)?
+                .get(rel)
+                .is_some_and(|e| e.hash == *hash))
+        };
+        if holds(TxId(prefer))? {
+            return Ok(Some(TxId(prefer)));
+        }
+        let txs: Vec<u64> =
+            self.with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())?;
+        for tx in txs.iter().rev() {
+            if holds(TxId(*tx))? {
+                return Ok(Some(TxId(*tx)));
+            }
+        }
+        Ok(None)
     }
 
     fn why_entry(&self, r: &TxRecord, op: &str) -> Value {
@@ -606,8 +735,13 @@ impl Project {
         blame::origin_of_line(&current, &steps, line as usize - 1)
     }
 
-    fn why_line(&self, rel: &jig_types::RelPath, txs: &[u64], line: u64) -> Result<Value> {
-        let tip = self.store.tip();
+    fn why_line(
+        &self,
+        rel: &jig_types::RelPath,
+        txs: &[u64],
+        line: u64,
+        tip: TxId,
+    ) -> Result<Value> {
         let manifest = self.store.manifest(tip)?;
         let entry = manifest
             .get(rel)
@@ -648,12 +782,7 @@ impl Project {
             steps.push(blame::Step { tx: *tx, before });
         }
         let origin = blame::origin_of_line(&current, &steps, line as usize - 1);
-        let text = String::from_utf8_lossy(lines[line as usize - 1]);
-        let text: String = text
-            .trim_end_matches(['\n', '\r'])
-            .chars()
-            .take(200)
-            .collect();
+        let text = shown_line(lines[line as usize - 1]);
         Ok(match origin {
             Some(tx) => {
                 let r = self.store.record(TxId(tx))?;
@@ -844,6 +973,30 @@ pub(crate) fn final_dossier(
     ev.batch_id = batch_id;
     d.evidence = Some(ev);
     d
+}
+
+/// A line as `why` shows it: without its end, cut at 200 characters.
+fn shown_line(line: &[u8]) -> String {
+    String::from_utf8_lossy(line)
+        .trim_end_matches(['\n', '\r'])
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// Where line `at` (0-based) of `draft` sits in `base`; `None` when the draft added or changed it.
+fn line_in_base(base: &[u8], draft: &[u8], at: usize) -> Option<usize> {
+    let mut index = at;
+    for h in jig_core::line_hunks(base, draft) {
+        if at < h.b_start {
+            break;
+        }
+        if at < h.b_end {
+            return None;
+        }
+        index = h.a_end + (at - h.b_end);
+    }
+    Some(index)
 }
 
 #[cfg(test)]

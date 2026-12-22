@@ -45,6 +45,8 @@ pub struct DiffOpts {
     pub from: usize,
     /// The most rows of `files` (with `stat`); the totals still count the whole change.
     pub limit: Option<usize>,
+    /// Each file brings `hunks` instead of the `diff` text (`show` with `diff: true`).
+    pub hunks: bool,
 }
 
 impl DiffOpts {
@@ -63,6 +65,7 @@ impl DiffOpts {
             all,
             from: args.opt_u64("from")?.unwrap_or(0) as usize,
             limit,
+            hunks: false,
         })
     }
 }
@@ -168,6 +171,56 @@ pub(crate) fn unified_named(
         i = j + 1;
     }
     Some((out, added, removed))
+}
+
+/// The `@@` stretches of a diff that [`unified_named`] wrote, one object per line.
+fn hunks_of(diff: &str) -> Vec<Value> {
+    // `-4,3` or `+4,3` as `(4, 3)`.
+    let span = |s: &str| {
+        let (start, lines) = s.get(1..)?.split_once(',')?;
+        Some((start.parse::<u64>().ok()?, lines.parse::<u64>().ok()?))
+    };
+    let mut hunks: Vec<(Value, Vec<Value>)> = Vec::new();
+    // The two first lines name the files.
+    for line in diff.split_terminator('\n').skip(2) {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            let mut parts = header.split(' ');
+            let old = parts.next().and_then(span).unwrap_or_default();
+            let new = parts.next().and_then(span).unwrap_or_default();
+            let head = json!({"old_start": old.0, "old_lines": old.1, "new_start": new.0, "new_lines": new.1});
+            hunks.push((head, Vec::new()));
+        } else if let Some((_, lines)) = hunks.last_mut() {
+            let mut chars = line.chars();
+            let kind = match chars.next() {
+                Some('+') => "add",
+                Some('-') => "del",
+                Some('\\') => {
+                    if let Some(last) = lines.last_mut() {
+                        last["no_newline"] = json!(true);
+                    }
+                    continue;
+                }
+                _ => "context",
+            };
+            lines.push(json!({"kind": kind, "text": chars.as_str()}));
+        }
+    }
+    hunks
+        .into_iter()
+        .map(|(mut head, lines)| {
+            head["lines"] = Value::Array(lines);
+            head
+        })
+        .collect()
+}
+
+/// Puts `hunks` in the place of the text of the files that still carry it.
+fn structure(files: &mut [Value]) {
+    for f in files {
+        if let Some(Value::String(diff)) = f.as_object_mut().and_then(|o| o.remove("diff")) {
+            f["hunks"] = Value::Array(hunks_of(&diff));
+        }
+    }
 }
 
 fn matches_path(path: &str, filter: Option<&str>) -> bool {
@@ -534,6 +587,9 @@ impl Project {
             out["shown"] = json!(page.len());
             out["hidden"] = json!(0);
             out["next"] = json!(next);
+            if opts.hunks {
+                structure(&mut page);
+            }
             out["files"] = json!(page);
             return out;
         }
@@ -570,6 +626,9 @@ impl Project {
         out["stat_only"] = json!(opts.stat);
         out["added"] = json!(added);
         out["removed"] = json!(removed);
+        if opts.hunks {
+            structure(&mut files);
+        }
         out["files"] = json!(files);
         out
     }
@@ -634,6 +693,26 @@ impl FolderCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunks_carry_the_numbers_and_the_lines_of_the_diff() {
+        let (diff, ..) = unified("a", Some(b"1\n-- x\n3\n"), Some(b"1\n++ y\n3")).unwrap();
+        let hunks = hunks_of(&diff);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0]["old_start"], 1);
+        assert_eq!(hunks[0]["old_lines"], 3);
+        assert_eq!(hunks[0]["new_lines"], 3);
+        assert_eq!(
+            hunks[0]["lines"],
+            json!([
+                {"kind": "context", "text": "1"},
+                {"kind": "del", "text": "-- x"},
+                {"kind": "del", "text": "3"},
+                {"kind": "add", "text": "++ y"},
+                {"kind": "add", "text": "3", "no_newline": true},
+            ])
+        );
+    }
 
     #[test]
     fn a_modified_file_gets_context_and_hunk_headers() {

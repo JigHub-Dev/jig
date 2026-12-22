@@ -1,8 +1,12 @@
 //! `jig trunk` and `jig graft`: more than one trunk per project (petition P1).
 //! `jig trunk create|list|show|close` and `jig graft <tronco@N> "motivo"`.
 
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
+use crate::client::{Client, new_request_id};
 use crate::{App, err};
 
 /// Usage of `jig trunk`.
@@ -149,11 +153,18 @@ impl App {
             };
             let r = self.request(
                 "graft",
-                json!({"folder": folder, "agent": agent, "source": source, "motive": motive, "squash": squash, "again": again, "author": self.cli.author, "dry_run": self.cli.dry_run}),
+                json!({"folder": folder, "agent": agent, "source": source, "motive": motive, "squash": squash, "again": again, "author": self.cli.author, "dry_run": self.cli.dry_run, "review": self.cli.review, "review_reason": self.cli.review_reason}),
             );
             let conflicted = matches!(&r, Err(crate::Fail::Server { error, .. }) if error["details"]["reason"] == "graft_conflict");
+            let pending = crate::approval_cmd::is_pending(&r);
             let shown = self.finish(r, grafted);
-            return if conflicted { 3 } else { shown };
+            return if conflicted {
+                3
+            } else if shown == 0 && pending {
+                crate::approval_cmd::EXIT_PENDING
+            } else {
+                shown
+            };
         }
         let project = match self.project() {
             Ok(p) => p,
@@ -166,10 +177,13 @@ impl App {
                 purpose,
                 keep,
             } => {
+                // Said on stderr, so `--json` stays whole.
+                let watch = self.announce_first_trunk_copy(&project);
                 let r = self.request(
                     "trunk_create",
                     json!({"project": project, "name": name, "origin": from, "purpose": purpose, "keep": keep, "agent": agent}),
                 );
+                drop(watch);
                 self.finish(r, created)
             }
             TrunkCmd::List => {
@@ -199,6 +213,70 @@ impl App {
     }
 }
 
+impl App {
+    /// Before the first extra trunk of a project: says what the one-time copy is, and keeps saying
+    /// how far it is until what it returns is dropped. Nothing when there is no copy to take.
+    fn announce_first_trunk_copy(&self, project: &str) -> Option<Sender<()>> {
+        if self.client.remote.is_some() {
+            return None;
+        }
+        let args = json!({"project": project, "plan": true});
+        let reply = self
+            .client
+            .call(&new_request_id(), "trunks", args.clone())
+            .ok()?;
+        let plan = reply["result"]["first_trunk_copy"].as_object()?;
+        let dest = self.client.home.join("backups-before-trunks");
+        err(&copy_warning(
+            plan.get("files").and_then(Value::as_u64).unwrap_or(0),
+            plan.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            &dest.display().to_string(),
+        ));
+        let (socket, home) = (self.client.socket.clone(), self.client.home.clone());
+        let (stop, stopped) = channel::<()>();
+        std::thread::spawn(move || {
+            // A connection of its own: the main one is waiting for the answer of `trunk_create`.
+            let client = Client {
+                socket,
+                home,
+                autostart: false,
+                remote: None,
+            };
+            while stopped.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout) {
+                let Ok(reply) = client.call_once(&new_request_id(), "trunks", args.clone()) else {
+                    continue;
+                };
+                if let Some(line) = copy_line(&reply["result"]["first_trunk_copy"]) {
+                    err(&line);
+                }
+            }
+        });
+        Some(stop)
+    }
+}
+
+/// How often the progress of the copy is said.
+const EVERY: Duration = Duration::from_secs(3);
+
+fn copy_warning(files: u64, bytes: u64, dest: &str) -> String {
+    format!(
+        "Primer tronco extra de este proyecto: antes se copia su almacén, una sola vez ({files} archivos, {} MiB) a {dest}. Puede tardar varios minutos.\n",
+        bytes.div_ceil(1 << 20)
+    )
+}
+
+/// The line for a running copy; `None` when the answer says of none.
+fn copy_line(state: &Value) -> Option<String> {
+    let n = |key: &str| state[key].as_u64();
+    let (copied, files) = (n("copied")?, n("files")?);
+    let (checked, manifests) = (n("manifests_checked")?, n("manifests")?);
+    Some(if manifests == 0 {
+        format!("Copiando el almacén: {copied} de {files} archivos.\n")
+    } else {
+        format!("Comprobando la copia: {checked} de {manifests} manifiestos.\n")
+    })
+}
+
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -214,6 +292,9 @@ fn created(r: &Value) -> String {
         out.push_str(&format!(
             "Primer tronco extra: el proyecto pasó al formato 3 (un jigd anterior ya no lo abre). Copia previa en {b}.\n"
         ));
+    }
+    if let Some(i) = r["info_before"].as_str() {
+        out.push_str(&format!("El project.json anterior quedó en {i}.\n"));
     }
     out.push_str(&format!("Siguiente paso: {}\n", s(r, "next")));
     out
@@ -336,6 +417,9 @@ fn closed(r: &Value) -> String {
 }
 
 fn grafted(r: &Value) -> String {
+    if r["pending"] == true {
+        return crate::approval_cmd::render_pending(r);
+    }
     if r["dry_run"] == true {
         let paths: Vec<&str> = r["conflicts"]
             .as_array()
@@ -383,6 +467,28 @@ mod tests {
     fn p(name: &str, args: &[&str], flags: Flags) -> Result<TrunkCmd, String> {
         let rest: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         parse(name, &rest, flags, Some("principal@50".into()), None)
+    }
+
+    #[test]
+    fn the_copy_before_the_first_trunk_is_announced_and_followed() {
+        assert_eq!(
+            copy_warning(1200, (5 << 20) + 1, "/h/backups-before-trunks"),
+            "Primer tronco extra de este proyecto: antes se copia su almacén, una sola vez (1200 archivos, 6 MiB) a /h/backups-before-trunks. Puede tardar varios minutos.\n"
+        );
+        let state = |checked: u64, manifests: u64| serde_json::json!({"files": 10, "bytes": 1, "copied": 4, "manifests": manifests, "manifests_checked": checked});
+        assert_eq!(
+            copy_line(&state(0, 0)).unwrap(),
+            "Copiando el almacén: 4 de 10 archivos.\n"
+        );
+        assert_eq!(
+            copy_line(&state(2, 7)).unwrap(),
+            "Comprobando la copia: 2 de 7 manifiestos.\n"
+        );
+        assert_eq!(
+            copy_line(&serde_json::json!({"files": 10, "bytes": 1})),
+            None
+        );
+        assert_eq!(copy_line(&Value::Null), None);
     }
 
     #[test]

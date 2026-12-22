@@ -56,7 +56,7 @@ pub fn public_id(runner: &str) -> &str {
 pub struct RunnerCard {
     pub issuer: Option<String>,
     pub name: Option<String>,
-    pub organization: Option<String>,
+    pub group: Option<String>,
     /// The identity that registered it.
     pub registered_by: Option<String>,
 }
@@ -69,9 +69,9 @@ pub struct JobSpec {
     /// The project's own id: one deleted and created again under the same name has another.
     #[serde(default)]
     pub project_id: String,
-    /// How many times the project changed organization.
+    /// How many times the project changed group.
     #[serde(default)]
-    pub org_generation: u64,
+    pub group_generation: u64,
     pub trunk: String,
     pub tx: u64,
     /// Hash of the tree under test.
@@ -177,9 +177,9 @@ pub enum Step {
 /// A runner that spoke recently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunnerInfo {
-    /// `<iss> <kind>:<id>`, to decide who sees the runner; not part of the answer.
+    /// The group of its token, to decide who sees the runner; not part of the answer.
     #[serde(skip)]
-    pub organization: Option<String>,
+    pub group: Option<String>,
     pub id: String,
     /// The `iss` of its token: two runners may share an `id` under two issuers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -925,10 +925,7 @@ impl Queue {
                     .nth(1)
                     .filter(|i| !i.is_empty())
                     .map(str::to_string),
-                organization: s.cards.get(id).and_then(|c| {
-                    let org = c.organization.as_deref()?;
-                    Some(format!("{} {org}", c.issuer.as_deref().unwrap_or_default()))
-                }),
+                group: s.cards.get(id).and_then(|c| c.group.clone()),
                 labels: p.labels.clone(),
                 projects: p.projects.clone(),
                 last_seen_ms: p.last_seen_ms,
@@ -999,7 +996,7 @@ mod tests {
                 job_id: String::new(),
                 project: project.into(),
                 project_id: "p".into(),
-                org_generation: 0,
+                group_generation: 0,
                 trunk: "principal".into(),
                 tx: 1,
                 manifest: "m".into(),

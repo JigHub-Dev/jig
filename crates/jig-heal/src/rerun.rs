@@ -139,6 +139,7 @@ fn is_test_runner(words: &[&str]) -> bool {
         "npx" | "bunx" => js(at(1)),
         "node" => at(1) == "--test",
         "python" | "python3" => at(1) == "-m" && at(2) == "pytest",
+        "uv" | "poetry" => at(1) == "run" && at(2) == "pytest",
         // A script of the project, which gets the names as arguments.
         "bash" | "sh" => !at(1).starts_with('-') && at(1).ends_with(".sh"),
         _ => false,

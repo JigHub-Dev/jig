@@ -141,6 +141,22 @@ fn plain_name(name: &str) -> Result<&str> {
     }
 }
 
+/// Says once, until it changes, that the server has no project of this runner's group.
+fn say_group_mismatch(claimed: &serde_json::Value) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let mismatch = claimed["reason"] == "no_group_match";
+    if SAID.swap(mismatch, Ordering::SeqCst) || !mismatch {
+        return;
+    }
+    let group = claimed["group"]
+        .as_str()
+        .unwrap_or("(el token no trae group)");
+    eprintln!(
+        "no_group_match: ningún proyecto del servidor es del grupo de este runner: {group}. Solo \
+         trabajará en los proyectos que lo admitan con `jig runner allow`."
+    );
+}
+
 impl Worker {
     /// To be called once when the runner starts: see [`crate::area`].
     pub fn remove_old_layout(&self) {
@@ -158,6 +174,7 @@ impl Worker {
             json!({"labels": labels, "projects": self.limits.projects, "wait_ms": wait_ms}),
         )?;
         if claimed["job"].is_null() {
+            say_group_mismatch(&claimed);
             return Ok(None);
         }
         let job: JobSpec = serde_json::from_value(claimed["job"].clone())
@@ -235,7 +252,7 @@ impl Worker {
             &self.dir,
             self.client.server(),
             &job.project_id,
-            job.org_generation,
+            job.group_generation,
         );
         let trunk = plain_name(&job.trunk)?;
         let root = area.work(trunk);

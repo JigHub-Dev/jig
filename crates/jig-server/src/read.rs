@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use jig_core::Glob;
 use jig_types::{
-    ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRecord,
+    ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -139,13 +139,18 @@ impl Project {
         let entry = manifest
             .get(&path)
             .ok_or_else(|| JigError::not_found(format!("{path} no existe en {id}")))?;
+        self.entry_report(id.0, &path, entry)
+    }
+
+    /// The answer of `cat` for `entry`, held at `path` by the tree of change `tx`.
+    pub(crate) fn entry_report(&self, tx: u64, path: &RelPath, entry: &Entry) -> Result<Value> {
         let (kind, executable) = match entry.kind {
             EntryKind::File { executable } => ("file", executable),
             EntryKind::Symlink => ("symlink", false),
             EntryKind::Dir => ("dir", false),
         };
         let mut out = json!({
-            "tx": id.0,
+            "tx": tx,
             "path": path.as_str(),
             "kind": kind,
             "executable": executable,

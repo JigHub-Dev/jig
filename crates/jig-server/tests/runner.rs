@@ -55,7 +55,7 @@ fn rig(projects: &[&str]) -> Rig {
         format!(
             "[net]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"{dir}/cert.pem\"\ntls_key = \"{dir}/key.pem\"\n\
              public_url = \"{PUBLIC}\"\n\n[auth.issuers.main]\niss = \"{ISS}\"\naudience = \"{PUBLIC}\"\n\
-             jwks = \"file://{dir}/jwks.json\"\n"
+             jwks = \"file://{dir}/jwks.json\"\ngroup_claim = \"group\"\n"
         ),
     )
     .unwrap();
@@ -82,6 +82,7 @@ fn rig(projects: &[&str]) -> Rig {
             "iss": ISS, "aud": PUBLIC, "sub": "runner:mini", "scope": scope.join(" "),
             "client_id": "doble", "jti": "runner-token-1", "iat": now, "exp": now + 300,
             "responsible": "acme", "responsible_kind": "org", "human": "ana", "runner_name": "torre",
+            "group": "https://issuer.test org:acme",
             "cnf": {"jkt": key.thumbprint()},
         }),
     );
@@ -122,7 +123,7 @@ fn import(server: &Server, project: &str, command: &str) {
     .unwrap();
     // As the network transport would say who imports it: somebody of the runner's organization.
     let reply = server.handle_value(json!({"id": format!("i-{project}"), "op": "import",
-        "args": {"project": project, "dir": src.path(), "template": true},
+        "args": {"project": project, "dir": src.path(), "template": true, "creator_group": "https://issuer.test org:acme"},
         "caller": {"id": "ana", "act_as": [], "issuer": ISS,
             "responsible": {"kind": "org", "id": "acme", "verified": true}}}));
     assert_eq!(reply["ok"], true, "{reply}");
@@ -242,7 +243,10 @@ fn a_runner_over_https_verifies_the_tip_and_it_turns_green() {
             for place in ["green", "last_run"] {
                 let by = &status[place]["runner"];
                 assert_eq!(by["name"], "torre", "{place}: {status}");
-                assert_eq!(by["organization"], "org:acme", "{place}: {status}");
+                assert_eq!(
+                    by["group"], "https://issuer.test org:acme",
+                    "{place}: {status}"
+                );
                 assert_eq!(by["registered_by"], "ana", "{place}: {status}");
                 assert_eq!(by["issuer"], ISS, "{place}: {status}");
                 assert!(by["id"].is_string(), "{place}: {status}");
@@ -305,8 +309,8 @@ fn the_audit_log_names_the_verified_issuer_and_not_what_the_client_says() {
             "by_issuer": "https://forged.test"}),
         ),
         (
-            "project_org",
-            json!({"project": "demo", "org": "org:two", "args": forged}),
+            "project_group",
+            json!({"project": "demo", "group": format!("{ISS} org:two"), "args": forged}),
         ),
     ] {
         rig.worker.client.call(op, args).unwrap();

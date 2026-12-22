@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 pub use guard::{Rejection, check_headers, check_post};
 pub use http::{Request, Response};
-pub use state::{build_state, random_hex, secret_like};
+pub use state::{build_state, random_hex};
 
 /// The page, with `__NONCE__` where the per-response nonce goes.
 const PAGE: &str = include_str!("page.html");

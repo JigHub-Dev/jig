@@ -40,8 +40,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_types::{EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
@@ -150,6 +150,39 @@ pub struct BackupOptions {
     pub quick: bool,
     /// Keep only this many backups in the destination (the new one included).
     pub keep: Option<usize>,
+}
+
+/// How far a running backup is, for whoever wants to say so (see [`backup_with_progress`]).
+#[derive(Debug, Default)]
+pub struct BackupProgress {
+    /// Loose blobs and pack files copied or cloned so far.
+    pub files: AtomicU64,
+    /// Manifests the closure check has to read.
+    pub manifests: AtomicU64,
+    /// Manifests it has read.
+    pub manifests_checked: AtomicU64,
+}
+
+/// What a backup of the project in `project` will copy from `blobs/`: `(files, bytes)`. Only a walk
+/// with one `stat` per file, nothing is read.
+pub fn blob_files(project: &Path) -> (u64, u64) {
+    let (mut files, mut bytes) = (0, 0);
+    let blobs = project.join("blobs");
+    count_blobs(&blobs, &mut files, &mut bytes);
+    for entry in fs::read_dir(blobs.join("packs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(m) = entry.metadata()
+            && m.is_file()
+            && !entry.file_name().to_string_lossy().starts_with('.')
+        {
+            files += 1;
+            bytes += m.len();
+        }
+    }
+    (files, bytes)
 }
 
 /// What [`backup`] did.
@@ -367,6 +400,9 @@ struct Counts {
     /// Files whose data was written (not cloned): flushed before the backup is published.
     to_sync: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
+    progress: Option<Arc<BackupProgress>>,
+    /// Whether the files copied through this are the ones `progress` counts (the blobs).
+    counted: bool,
 }
 
 fn is_not_found(e: &std::io::Error) -> bool {
@@ -430,6 +466,9 @@ fn copy_one(from: &Path, to: &Path, only_missing: bool, c: &mut Counts) -> Resul
             } else {
                 c.copied += 1;
                 c.to_sync.push(to.to_path_buf());
+            }
+            if let Some(p) = c.progress.as_ref().filter(|_| c.counted) {
+                p.files.fetch_add(1, Ordering::Relaxed);
             }
         }
         Err(e) if is_not_found(&e) => c.vanished += 1,
@@ -695,7 +734,16 @@ fn crc32_of_file(path: &Path) -> Result<u32> {
 // ------------------------------------------------------------------------------------------------
 
 /// What the pinned trunk needs that the blobs do not have (the first [`MAX_PROBLEMS`]).
-fn check_closure(blobs: &BlobView, records: &[TxRecord]) -> (Vec<String>, u64) {
+fn check_closure(
+    blobs: &BlobView,
+    records: &[TxRecord],
+    progress: Option<&BackupProgress>,
+) -> (Vec<String>, u64) {
+    if let Some(p) = progress {
+        let all: HashSet<Hash> = records.iter().map(|r| r.manifest).collect();
+        p.manifests.store(all.len() as u64, Ordering::Relaxed);
+        p.manifests_checked.store(0, Ordering::Relaxed);
+    }
     let mut problems = Vec::new();
     let mut seen_manifests: HashSet<Hash> = HashSet::new();
     let mut seen_contents: HashSet<Hash> = HashSet::new();
@@ -716,6 +764,9 @@ fn check_closure(blobs: &BlobView, records: &[TxRecord]) -> (Vec<String>, u64) {
         }
         if !seen_manifests.insert(record.manifest) {
             continue;
+        }
+        if let Some(p) = progress {
+            p.manifests_checked.fetch_add(1, Ordering::Relaxed);
         }
         let manifest = match blobs
             .read_verified(&record.manifest)
@@ -921,6 +972,7 @@ fn verify_project(
     project_root: &Path,
     expected: &ProjectBackup,
     deep: bool,
+    closure: bool,
     report: &mut VerifyReport,
 ) {
     let name = &expected.name;
@@ -1023,7 +1075,11 @@ fn verify_project(
     }
     let blobs_root = project_root.join("blobs");
     let view = BlobView::open(&blobs_root);
-    let (problems, contents) = check_closure(&view, &all_records);
+    let (problems, contents) = if closure {
+        check_closure(&view, &all_records, None)
+    } else {
+        (Vec::new(), 0)
+    };
     for p in problems {
         report.problem(format!("{name}: {p}"));
     }
@@ -1051,6 +1107,12 @@ fn verify_project(
 /// `only` limits the check to those projects (empty: all). Problems are collected in the report, not
 /// returned as an error; use [`VerifyReport::into_result`] when any problem should fail.
 pub fn verify_backup(dir: &Path, quick: bool, only: &[String]) -> Result<VerifyReport> {
+    verify_dir(dir, quick, only, true)
+}
+
+/// [`verify_backup`]; without `closure` for the backup just built, whose closure was checked as its
+/// blobs were copied and need not be walked a second time.
+fn verify_dir(dir: &Path, quick: bool, only: &[String], closure: bool) -> Result<VerifyReport> {
     let manifest = read_manifest_file(dir)?;
     let mut report = VerifyReport::default();
     for name in only {
@@ -1072,7 +1134,7 @@ pub fn verify_backup(dir: &Path, quick: bool, only: &[String]) -> Result<VerifyR
             ));
             continue;
         }
-        verify_project(&root, expected, !quick, &mut report);
+        verify_project(&root, expected, !quick, closure, &mut report);
     }
     Ok(report)
 }
@@ -1165,7 +1227,11 @@ fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<
     let mut missing = Vec::new();
     let mut packed = (0u64, 0u64);
     for attempt in 0..CLOSURE_ATTEMPTS {
-        let mut blob_counts = Counts::default();
+        let mut blob_counts = Counts {
+            progress: c.progress.clone(),
+            counted: true,
+            ..Counts::default()
+        };
         copy_blobs(
             &src.join("blobs"),
             &blobs_dst,
@@ -1179,7 +1245,7 @@ fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<
         c.to_sync.extend(blob_counts.to_sync);
         c.dirs.extend(blob_counts.dirs);
         let view = BlobView::open(&blobs_dst);
-        missing = check_closure(&view, &all_records).0;
+        missing = check_closure(&view, &all_records, c.progress.as_deref()).0;
         packed = (
             view.packs.map.len() as u64,
             view.packs.packs.iter().map(|p| p.pack_len).sum(),
@@ -1302,6 +1368,16 @@ fn remove_stale_partials(dest: &Path) {
 /// The backup is built in `.jig-backup-…partial` and renamed to `jig-backup-<UTC time>` only when it
 /// is complete and verified, so a crash or a failed check leaves no backup that looks usable.
 pub fn backup(home: &Path, dest: &Path, options: &BackupOptions) -> Result<BackupReport> {
+    backup_with_progress(home, dest, options, None)
+}
+
+/// [`backup`], counting in `progress` what it has done so far.
+pub fn backup_with_progress(
+    home: &Path,
+    dest: &Path,
+    options: &BackupOptions,
+    progress: Option<Arc<BackupProgress>>,
+) -> Result<BackupReport> {
     let projects_dir = home.join("projects");
     if !projects_dir.is_dir() {
         return Err(JigError::not_found(format!(
@@ -1351,7 +1427,7 @@ pub fn backup(home: &Path, dest: &Path, options: &BackupOptions) -> Result<Backu
         final_name = format!("{base}-{n}");
     }
     let staging = dest.join(format!(".{final_name}.partial"));
-    let result = build_backup(home, &staging, &names, created, options);
+    let result = build_backup(home, &staging, &names, created, options, progress);
     let (manifest, counts, copy_ms, verify) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -1387,10 +1463,14 @@ fn build_backup(
     names: &[String],
     created: u64,
     options: &BackupOptions,
+    progress: Option<Arc<BackupProgress>>,
 ) -> Result<Built> {
     let copy_started = Instant::now();
     fs::create_dir_all(staging.join("projects"))?;
-    let mut counts = Counts::default();
+    let mut counts = Counts {
+        progress,
+        ..Counts::default()
+    };
     let mut projects = Vec::new();
     for name in names {
         projects.push(backup_project(
@@ -1432,7 +1512,7 @@ fn build_backup(
     )?;
     let copy_ms = copy_started.elapsed().as_millis() as u64;
     let verify_started = Instant::now();
-    let report = verify_backup(staging, options.quick, &[])?.into_result()?;
+    let report = verify_dir(staging, options.quick, &[], false)?.into_result()?;
     let verify = (verify_started.elapsed().as_millis() as u64, report.hashed);
     Ok((manifest, counts, copy_ms, verify))
 }

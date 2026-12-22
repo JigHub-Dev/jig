@@ -1,0 +1,17 @@
+[package]
+name = "f3-bench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Measurement tooling only (contract F3 §A.12): it reads the history of the real project with `git`
+# (read-only, on a copy of its object store) to build a bank of conflict packages, and runs a resolver
+# command over them. Nothing here is part of the product.
+[dependencies]
+jig-core = { path = "../../crates/jig-core" }
+jig-types = { path = "../../crates/jig-types" }
+jig-resolver = { path = "../../crates/jig-resolver" }
+serde_json = "=1.0.157"
+
+[workspace]

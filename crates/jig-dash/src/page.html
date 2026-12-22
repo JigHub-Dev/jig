@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>jig · tablero</title>
+<style nonce="__NONCE__">
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --ink: #14181f; --muted: #4f5b6b; --line: #d5dae1;
+  --accent: #0b5cad; --ok: #14663a; --warn: #8a4b00; --bad: #a11d33; --focus: #0b5cad;
+  --okbg: #e3f4ea; --warnbg: #fff1d6; --badbg: #fde5e8; --bar: #5b8fc9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11151b; --card: #1a2029; --ink: #eef1f5; --muted: #a9b4c3; --line: #364050;
+    --accent: #7db5f0; --ok: #7fd9a2; --warn: #f2c06b; --bad: #ff9aa9; --focus: #7db5f0;
+    --okbg: #17352436; --warnbg: #3b2d10; --badbg: #44171f; --bar: #4f7fb3;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; justify-content: space-between; padding: .75rem 1rem; border-bottom: 1px solid var(--line); background: var(--card); }
+h1 { font-size: 1.15rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 .5rem; }
+h3 { font-size: .95rem; margin: 1rem 0 .4rem; color: var(--muted); }
+main { display: grid; gap: 1rem; padding: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); max-width: 90rem; margin: 0 auto; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: .85rem 1rem; min-width: 0; }
+section.wide { grid-column: 1 / -1; }
+label { color: var(--muted); font-size: .9rem; }
+select, input, textarea, button { font: inherit; color: inherit; }
+select, input, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; max-width: 100%; }
+button { background: var(--card); border: 1px solid var(--accent); color: var(--accent); border-radius: 6px; padding: .35rem .8rem; cursor: pointer; }
+button.primary { background: var(--accent); color: var(--bg); }
+button.danger { border-color: var(--bad); color: var(--bad); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.muted { color: var(--muted); }
+.big { font-size: 2.2rem; font-weight: 700; line-height: 1.1; }
+.row { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: baseline; }
+ul.list { list-style: none; margin: 0; padding: 0; display: grid; gap: .55rem; }
+ul.list li { border-top: 1px solid var(--line); padding-top: .5rem; overflow-wrap: anywhere; }
+ul.list li:first-child { border-top: 0; padding-top: 0; }
+.tag { display: inline-block; font-size: .8rem; padding: .05rem .5rem; border-radius: 999px; border: 1px solid var(--line); }
+.tag.ok { background: var(--okbg); color: var(--ok); border-color: var(--ok); }
+.tag.warn { background: var(--warnbg); color: var(--warn); border-color: var(--warn); }
+.tag.bad { background: var(--badbg); color: var(--bad); border-color: var(--bad); }
+.banner { border-radius: 8px; padding: .5rem .75rem; margin: 0 0 .5rem; }
+.banner.warn { background: var(--warnbg); color: var(--warn); border: 1px solid var(--warn); }
+.banner.bad { background: var(--badbg); color: var(--bad); border: 1px solid var(--bad); }
+.paths { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+.bars { display: flex; align-items: flex-end; gap: 2px; height: 3.2rem; margin-top: .5rem; }
+.bars span { flex: 1; background: var(--bar); min-height: 2px; border-radius: 2px 2px 0 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; align-items: center; }
+.decide { margin-top: .5rem; display: grid; gap: .4rem; }
+#top { background: var(--card); }
+@media (prefers-reduced-motion: no-preference) { .bars span { transition: height .3s; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>jig · tablero del enjambre</h1>
+  <div class="row">
+    <span><label for="project">Proyecto</label> <select id="project" aria-label="Proyecto"></select></span>
+    <span id="updated" class="muted" role="status" aria-live="polite">Cargando…</span>
+  </div>
+</header>
+<div id="errorbar" role="alert" hidden></div>
+<main id="main" aria-busy="true">
+  <section class="wide" aria-labelledby="h-warn" id="s-warn" hidden><h2 id="h-warn">Avisos</h2><div id="warnings"></div></section>
+  <section aria-labelledby="h-trunk"><h2 id="h-trunk">Tronco</h2><div id="trunk">Cargando…</div></section>
+  <section aria-labelledby="h-appr"><h2 id="h-appr">Esperan una persona</h2><div id="approvals">Cargando…</div></section>
+  <section class="wide" aria-labelledby="h-card" id="s-card" hidden><h2 id="h-card">Ficha del cambio</h2><div id="card"></div></section>
+  <section class="wide" aria-labelledby="h-folders"><h2 id="h-folders">Carpetas y agentes</h2><div id="folders">Cargando…</div></section>
+  <section aria-labelledby="h-changes"><h2 id="h-changes">Cambios recientes</h2><div id="changes">Cargando…</div></section>
+  <section aria-labelledby="h-conf"><h2 id="h-conf">Choques recientes</h2><div id="conflicts">Cargando…</div></section>
+  <section aria-labelledby="h-hot"><h2 id="h-hot">Zonas calientes</h2><div id="hot">Cargando…</div></section>
+  <section aria-labelledby="h-batch"><h2 id="h-batch">Lotes y resolutor</h2><div id="batches">Cargando…</div></section>
+  <section aria-labelledby="h-health"><h2 id="h-health">Salud</h2><div id="health">Cargando…</div></section>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+(function () {
+  var POLL_MS = 4000;
+  var token = "";
+  function takeToken() {
+    try {
+      var m = /(?:^|[#&])token=([0-9a-f]+)/.exec(location.hash);
+      if (m) { sessionStorage.setItem("jig-token", m[1]); history.replaceState(null, "", location.pathname + location.search); }
+      token = sessionStorage.getItem("jig-token") || "";
+    } catch (e) { token = ""; }
+  }
+  takeToken();
+  var project = "";
+  try { project = sessionStorage.getItem("jig-project") || ""; } catch (e) { project = ""; }
+  var last = null;
+  var deciding = null;   // id of the approval whose decision form is open
+
+  function $(id) { return document.getElementById(id); }
+  // Bidirectional controls are shown, not obeyed: a name or a note must not reorder the line it is on.
+  function vis(s) {
+    return String(s).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, function (c) { return "\\u{" + c.charCodeAt(0).toString(16) + "}"; });
+  }
+  // The person behind what `agent` wrote, the verified issuer before the name.
+  function personLine(agent, p) {
+    if (!p) return null;
+    var byAgent = p.act != null || (p.id !== agent && p.name !== agent);
+    return (byAgent ? "en nombre de" : "persona") + " [emisor: " + (p.issuer || "local") + "]: " + p.name;
+  }
+  function h(tag, props, kids) {
+    var el = document.createElement(tag);
+    if (props) { for (var k in props) { if (k === "class") el.className = props[k]; else if (k === "text") el.textContent = vis(props[k]); else el.setAttribute(k, props[k]); } }
+    (kids || []).forEach(function (c) { if (c != null) el.appendChild(typeof c === "string" ? document.createTextNode(vis(c)) : c); });
+    return el;
+  }
+  var shown = {};
+  // Replaces a panel only when it changed, so a click or the keyboard focus is not lost to a redraw.
+  function put(id, node) {
+    var sig = node.outerHTML;
+    if (shown[id] === sig) return;
+    shown[id] = sig;
+    $(id).replaceChildren(node);
+  }
+  function empty(text) { return h("p", { class: "muted", text: text || "Todavía sin datos." }); }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function ago(ms, now) {
+    if (!ms) return "—";
+    var s = Math.max(0, Math.round((now - ms) / 1000));
+    if (s < 60) return "hace " + s + " s";
+    if (s < 5400) return "hace " + Math.round(s / 60) + " min";
+    if (s < 172800) return "hace " + Math.round(s / 3600) + " h";
+    return "hace " + Math.round(s / 86400) + " días";
+  }
+  function span(ms) {
+    if (ms == null) return "—";
+    if (ms < 1000) return ms + " ms";
+    if (ms < 90000) return (ms / 1000).toFixed(1) + " s";
+    return Math.round(ms / 60000) + " min";
+  }
+  function bytes(n) {
+    if (n == null) return "no medido";
+    var u = ["B", "KB", "MB", "GB", "TB"], i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i === 0 ? n : n.toFixed(1)) + " " + u[i];
+  }
+  function pathList(paths, more) {
+    var items = (paths || []).map(function (p) {
+      var name = typeof p === "string" ? p : p.path;
+      var secret = typeof p !== "string" && p.secret_like;
+      return name + (secret ? " (parece secreto: solo la ruta)" : "");
+    });
+    var t = items.join(" · ");
+    if (more) t += " … y " + more + " más";
+    return h("div", { class: "paths", text: t });
+  }
+
+  function renderWarnings(s) {
+    var list = s.warnings || [];
+    $("s-warn").hidden = list.length === 0;
+    var box = h("div");
+    list.forEach(function (w) { box.appendChild(h("p", { class: "banner warn", text: w.text }, w.person ? [h("div", { class: "muted", text: w.person })] : [])); });
+    put("warnings", box);
+  }
+
+  function renderTrunk(s) {
+    var t = s.trunk;
+    if (!t) { put("trunk", empty("Este servidor todavía no tiene proyectos.")); return; }
+    var box = h("div");
+    box.appendChild(h("div", { class: "row" }, [h("span", { class: "big", text: "@" + t.tip }), h("span", { class: "muted", text: "último cambio entrado" })]));
+    if (t.last) box.appendChild(h("p", { text: "«" + t.last.motive + "» · " + t.last.agent + " · " + ago(t.last.time, s.now_ms) }));
+    box.appendChild(h("p", { text: plural(t.today, "cambio", "cambios") + (t.today_capped ? " o más" : "") + " hoy · " + plural(t.last_hour, "cambio", "cambios") + " en la última hora" }));
+    var max = Math.max.apply(null, t.per_hour.concat([1]));
+    var bars = h("div", { class: "bars", role: "img", "aria-label": "Cambios por hora en las últimas 24 horas: " + t.per_hour.join(", ") });
+    t.per_hour.forEach(function (n) { var b = h("span"); b.style.height = Math.round((n / max) * 100) + "%"; b.title = n + ""; bars.appendChild(b); });
+    box.appendChild(bars);
+    box.appendChild(h("p", { class: "muted", text: "Ritmo por hora, de hace 24 h a ahora." }));
+    put("trunk", box);
+  }
+
+  function tagFor(state) {
+    var map = { pending: ["warn", "espera una persona"], approved: ["warn", "aprobado, entrando"], landed: ["ok", "entró"], rejected: ["bad", "rechazado"], blocked: ["bad", "aprobado pero no pudo entrar"] };
+    var m = map[state] || ["", state];
+    return h("span", { class: "tag " + m[0], text: m[1] });
+  }
+  function reasonText(r) {
+    if (r.kind === "zone") return "toca la zona «" + r.zone + "»";
+    if (r.kind === "command") return "cambia el comando " + r.what + (r.to ? ": «" + r.to + "»" : "");
+    if (r.kind === "policy") return "cambia las reglas de aprobación";
+    return r.kind;
+  }
+  function renderApprovals(s, force) {
+    var a = s.approvals;
+    if (!a) { put("approvals", empty()); return; }
+    if (deciding && !force) return;   // a decision form is open: keep what the person is typing
+    var box = h("div");
+    if (!a.pending.length) box.appendChild(h("p", { class: "muted", text: "Nada espera una decisión." }));
+    var ul = h("ul", { class: "list" });
+    a.pending.forEach(function (ap) { ul.appendChild(approvalItem(s, ap, true)); });
+    box.appendChild(ul);
+    if (a.recent.length) {
+      box.appendChild(h("h3", { text: "Decididos hace poco" }));
+      var rl = h("ul", { class: "list" });
+      a.recent.forEach(function (ap) { rl.appendChild(approvalItem(s, ap, false)); });
+      box.appendChild(rl);
+    }
+    put("approvals", box);
+  }
+  function approvalItem(s, ap, actionable) {
+    var li = h("li");
+    li.appendChild(h("div", { class: "row" }, [h("strong", { text: ap.id }), tagFor(ap.state), h("span", { class: "muted", text: ago(ap.created_unix_ms, s.now_ms) })]));
+    li.appendChild(h("div", { text: "«" + ap.motive + "» · " + (ap.agent || "agente") + " · " + plural(ap.files_total || 0, "archivo", "archivos") }));
+    (ap.reasons || []).forEach(function (r) { li.appendChild(h("div", { class: "muted", text: "Pide aprobación porque " + reasonText(r) + "." })); });
+    if (ap.paths && ap.paths.length) li.appendChild(pathList(ap.paths, Math.max(0, (ap.files_total || 0) - ap.paths.length)));
+    if (ap.decision) li.appendChild(h("div", { class: "muted", text: "Decidió " + ap.decision.by + " " + ago(ap.decision.time, s.now_ms) + (ap.decision.note ? ": " + ap.decision.note : "") }));
+    if (ap.state === "landed" && ap.tx) li.appendChild(h("div", { text: "Entró como @" + ap.tx + "." }));
+    if (actionable) li.appendChild(decisionBox(ap));
+    return li;
+  }
+  function decisionBox(ap) {
+    var box = h("div", { class: "actions" });
+    if (!token) { box.appendChild(h("span", { class: "muted", text: "Para decidir, abre el tablero con «jig dash»." })); return box; }
+    if (deciding && deciding.id === ap.id) {
+      var form = h("div", { class: "decide" });
+      var nameId = "n-" + ap.id, reasonId = "r-" + ap.id;
+      form.appendChild(h("label", { for: nameId, text: "Tu nombre (queda registrado)" }));
+      var name = h("input", { id: nameId, maxlength: "40", autocomplete: "off" });
+      try { name.value = localStorage.getItem("jig-name") || ""; } catch (e) { /* no storage */ }
+      form.appendChild(name);
+      var reason = null;
+      if (deciding.kind === "reject") {
+        form.appendChild(h("label", { for: reasonId, text: "Motivo (se lo leerá el agente)" }));
+        reason = h("textarea", { id: reasonId, rows: "3" });
+        form.appendChild(reason);
+      }
+      var msg = h("span", { class: "muted", role: "status", "aria-live": "polite" });
+      var go = h("button", { class: deciding.kind === "approve" ? "primary" : "danger", type: "button", text: deciding.kind === "approve" ? "Confirmar: aprobar " + ap.id : "Confirmar: rechazar " + ap.id });
+      var cancel = h("button", { type: "button", text: "Cancelar" });
+      cancel.addEventListener("click", function () { deciding = null; draw(true); });
+      go.addEventListener("click", function () {
+        if (reason && !reason.value.trim()) { msg.textContent = "Escribe el motivo."; reason.focus(); return; }
+        go.disabled = true; cancel.disabled = true; msg.textContent = "Enviando… (aprobar espera a que el cambio entre)";
+        try { localStorage.setItem("jig-name", name.value); } catch (e) { /* no storage */ }
+        decide(deciding.kind, ap.id, name.value, reason ? reason.value : "").then(function (r) {
+          if (r && r.ok) { deciding = null; poll(); }
+          else { go.disabled = false; cancel.disabled = false; msg.textContent = "No se pudo: " + ((r && r.error && r.error.message) || "error desconocido"); }
+        }, function () { go.disabled = false; cancel.disabled = false; msg.textContent = "No se pudo hablar con jigd."; });
+      });
+      var row = h("div", { class: "actions" }, [go, cancel, msg]);
+      form.appendChild(row);
+      box.appendChild(form);
+      return box;
+    }
+    var ok = h("button", { class: "primary", type: "button", text: "Aprobar", "data-key": "approve-" + ap.id });
+    var no = h("button", { class: "danger", type: "button", text: "Rechazar", "data-key": "reject-" + ap.id });
+    ok.setAttribute("aria-label", "Aprobar " + ap.id); no.setAttribute("aria-label", "Rechazar " + ap.id);
+    ok.addEventListener("click", function () { deciding = { id: ap.id, kind: "approve" }; draw(true); var f = $("n-" + ap.id); if (f) f.focus(); });
+    no.addEventListener("click", function () { deciding = { id: ap.id, kind: "reject" }; draw(true); var f = $("n-" + ap.id); if (f) f.focus(); });
+    box.appendChild(ok); box.appendChild(no);
+    return box;
+  }
+  function decide(kind, id, by, reason) {
+    return fetch("/api/" + kind, { method: "POST", headers: { "Content-Type": "application/json", "X-Jig-Token": token },
+      body: JSON.stringify({ project: (last && last.project) || project, id: id, by: by, reason: reason }) })
+      .then(function (r) { if (r.status === 401) return { ok: false, error: { message: "el token no vale: vuelve a abrir el tablero con «jig dash»" } }; return r.json(); });
+  }
+
+  function renderFolders(s) {
+    if (!s.project) { put("folders", empty()); return; }
+    var box = h("div");
+    box.appendChild(h("p", { class: "muted", text: plural(s.folders.length, "carpeta ocupada", "carpetas ocupadas") + " de " + s.folders_total + "; " + s.folders_free + " libres." }));
+    if (!s.folders.length) { box.appendChild(h("p", { text: "Ningún agente está trabajando ahora." })); }
+    var ul = h("ul", { class: "list" });
+    s.folders.forEach(function (f) {
+      var li = h("li");
+      li.appendChild(h("div", { class: "row" }, [h("strong", { text: f.folder }), h("span", { text: (f.agent || "agente sin nombre") + (f.model ? " (" + f.model + ")" : "") }), h("span", { class: "muted", text: "desde " + ago(f.since_ms, s.now_ms).replace("hace ", "hace ") })]));
+      li.appendChild(h("div", { text: "Tarea: " + f.task }));
+      li.appendChild(h("div", { class: "muted", text: plural(f.draft_total, "archivo", "archivos") + " sin entrar · última orden de jig " + ago(Date.now() - f.idle_s * 1000, Date.now()) }));
+      if (f.paths.length) li.appendChild(pathList(f.paths, Math.max(0, f.draft_total - f.paths.length)));
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    put("folders", box);
+  }
+
+  function renderChanges(s) {
+    if (!s.changes || !s.changes.length) { put("changes", empty("Todavía no ha entrado ningún cambio.")); return; }
+    var ul = h("ul", { class: "list" });
+    s.changes.forEach(function (c) {
+      var li = h("li");
+      li.appendChild(h("div", { class: "row" }, [h("strong", { text: "@" + c.tx }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), c.human ? h("span", { class: "tag ok", text: "aprobó " + c.human }) : null]));
+      li.appendChild(h("div", { text: "«" + c.motive + "»" }));
+      li.appendChild(h("div", { class: "muted", text: c.agent + " · " + plural(c.files, "archivo", "archivos") + " · tardó en entrar " + span(c.entry_ms) }));
+      var more = h("button", { type: "button", text: "Ver la ficha de @" + c.tx });
+      more.addEventListener("click", function () { openCard(c.tx); });
+      li.appendChild(more);
+      ul.appendChild(li);
+    });
+    put("changes", ul);
+  }
+
+  // The card of a change. Everything in it was written by agents: it only ever goes in as text nodes.
+  function openCard(tx) {
+    var url = "/api/tx/" + encodeURIComponent(tx) + "?project=" + encodeURIComponent(project || ((last && last.project) || ""));
+    fetch(url, { headers: { "Accept": "application/json", "X-Jig-Token": token } }).then(function (r) {
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).then(function (c) {
+      var box = h("div");
+      var says = c.agent_says || {};
+      box.appendChild(h("h3", { text: "@" + c.tx + " · " + (c.agent || "") }));
+      box.appendChild(h("p", { text: "Motivo (palabra del agente): " + (says.motive || "") }));
+      if (says.notes && says.notes.text) { box.appendChild(h("pre", { text: says.notes.text })); }
+      var ls = c.links || {};
+      (ls.out || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: l.kind + " → @" + l.tx + " «" + (l.motive || "") + "»" })); });
+      (ls["in"] || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: "@" + l.tx + " (" + l.kind + ") → este cambio" })); });
+      var saw = c.server_saw || {};
+      var facts = [];
+      if (saw.check) facts.push("check pasó (" + span(saw.check.duration_ms) + ")"); else facts.push("el servidor no corrió check para este cambio");
+      (saw.zones || []).forEach(function (z) { facts.push("zona " + z.command + " pasó"); });
+      if (saw.agent_test) facts.push("jig test del agente (reportado, no verificado): código " + saw.agent_test.exit_code);
+      if (saw.approved_by) facts.push("aprobó " + saw.approved_by);
+      facts.push(saw.verified ? "verificado hasta @" + saw.verified.green_tx : "todavía sin verificar");
+      if (saw.reverted_by) facts.push("revertido por @" + saw.reverted_by);
+      box.appendChild(h("h3", { text: "Lo que comprobó el servidor" }));
+      facts.forEach(function (f) { box.appendChild(h("div", { text: f })); });
+      var post = c.post_notes || [];
+      if (post.length) {
+        box.appendChild(h("h3", { text: "Notas posteriores" }));
+        post.forEach(function (n) {
+          box.appendChild(h("div", { text: n.id + " [" + n.kind + "] " + n.agent + (n.kind === "review-concern" ? (n.closed_by ? " (cerrada por " + n.closed_by + ")" : " (ABIERTA)") : "") }));
+          var by = personLine(n.agent, n.person);
+          if (by) box.appendChild(h("div", { class: "muted", text: by }));
+          var closing = n.closed_by ? personLine(n.closed_by, n.closed_by_person) : null;
+          if (closing) box.appendChild(h("div", { class: "muted", text: "cierre " + closing }));
+          box.appendChild(h("div", { text: "| " + n.text }));
+        });
+      }
+      var close = h("button", { type: "button", text: "Cerrar la ficha" });
+      close.addEventListener("click", function () { $("s-card").hidden = true; });
+      box.appendChild(close);
+      $("card").replaceChildren(box);
+      $("s-card").hidden = false;
+      $("s-card").scrollIntoView();
+    }).catch(function () {
+      $("card").replaceChildren(h("p", { class: "banner bad", text: "No se pudo leer la ficha." }));
+      $("s-card").hidden = false;
+    });
+  }
+
+  function renderConflicts(s) {
+    if (!s.conflicts || !s.conflicts.length) { put("conflicts", empty("Sin choques recientes.")); return; }
+    var ul = h("ul", { class: "list" });
+    s.conflicts.forEach(function (c) {
+      var ok = /^entró/.test(c.outcome);
+      ul.appendChild(h("li", null, [
+        h("div", { class: "row" }, [h("strong", { text: c.folder }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), h("span", { class: "tag " + (ok ? "ok" : "warn"), text: c.outcome })]),
+        h("div", { class: "muted", text: (c.agent || "agente") + " chocó con el tronco al entrar." })
+      ]));
+    });
+    put("conflicts", ul);
+  }
+
+  function renderHot(s) {
+    if (!s.hot || !s.hot.length) { put("hot", empty("Nadie pisa la misma zona ahora mismo.")); return; }
+    var ul = h("ul", { class: "list" });
+    s.hot.forEach(function (z) {
+      ul.appendChild(h("li", null, [h("strong", { text: z.zone }), h("div", { class: "muted", text: z.folders.join(", ") + " · " + plural(z.files, "archivo", "archivos") })]));
+    });
+    put("hot", ul);
+  }
+
+  function renderBatches(s) {
+    var box = h("div");
+    if (!s.batches) box.appendChild(h("p", { class: "muted", text: "Lotes: todavía sin datos." }));
+    else {
+      var b = s.batches;
+      box.appendChild(h("p", { text: "Lotes: " + plural(b.changes_in_groups, "cambio entró", "cambios entraron") + " en grupos y " + plural(b.single_changes, "entró", "entraron") + " solo" + (b.single_changes === 1 ? "" : "s") + "." }));
+      b.recent.forEach(function (g) { box.appendChild(h("div", { class: "muted", text: "@" + g.first_tx + " a @" + g.last_tx + ": " + g.size + " juntos, " + ago(g.time, s.now_ms) })); });
+    }
+    if (!s.resolver) box.appendChild(h("p", { class: "muted", text: "Agente resolutor: todavía sin datos." }));
+    else {
+      box.appendChild(h("p", { text: "Agente resolutor: " + plural(s.resolver.total, "evento", "eventos") + "." }));
+      s.resolver.recent.forEach(function (e) { box.appendChild(h("div", { class: "muted", text: ago(e.time, s.now_ms) + " · " + (e.outcome || e.result || e.kind || "evento") })); });
+    }
+    if (s.resolver && s.resolver.budget) {
+      var bd = s.resolver.budget;
+      box.appendChild(h("div", { class: "muted", text: "Resolutor hoy: " + bd.runs_today + " de " + bd.max_runs_per_day + " corridas; choques que ya no se reintentan: " + bd.clashes_spent + "; en enfriamiento: " + bd.clashes_cooling + (s.resolver.network ? "; con red" : "; sin red") }));
+    }
+    var v = s.verify;
+    if (!v) box.appendChild(h("p", { class: "muted", text: "Verificador: apagado o sin datos." }));
+    else {
+      box.appendChild(h("p", { text: "Verificador: @verde " + (v.green ? "@" + v.green.tx + " (" + (v.green.kind || v.green.scope) + ")" : "todavía ninguno") + (v.unverified ? ", " + plural(v.unverified, "cambio sin verificar", "cambios sin verificar") : "") + (v.running ? ", corriendo" : "") + "." }));
+      ((v.green && v.green.not_run) || []).forEach(function (n) { box.appendChild(h("div", { class: "muted", text: "No corrió " + n.what + ": " + n.why })); });
+      if (v.blocked) box.appendChild(h("div", { class: "warn", text: "Sin verde en @" + v.blocked.tip + ": " + v.blocked.why }));
+      if (v.incident) box.appendChild(h("div", { class: "warn", text: "Incidente " + v.incident.id + ": " + v.incident.reason + " (responsable @" + v.incident.responsible.tx + ")" }));
+      (v.held || []).forEach(function (x) { box.appendChild(h("div", { class: "warn", text: "@" + x.tx + " retenido" + (x.still_red ? ": las pruebas siguen rojas por @" + x.tx + "; una rotura nueva quedaría tapada" : "") + ". Para salir: jig revert @" + x.tx + ", o entra un arreglo." })); });
+      (v.reverts || []).slice(0, 5).forEach(function (r) { box.appendChild(h("div", { class: "muted", text: "Revertido @" + r.tx + " en @" + r.revert_tx + (r.test ? " (" + r.test + ")" : "") })); });
+    }
+    put("batches", box);
+  }
+
+  function renderHealth(s) {
+    var hl = s.health;
+    if (!hl) { put("health", empty()); return; }
+    var ul = h("ul", { class: "list" });
+    ul.appendChild(h("li", null, [h("strong", { text: "Servidor: " }), "en marcha desde hace " + span(s.server.uptime_s * 1000) + " (proceso " + s.server.pid + ")"]));
+    var d = hl.disk;
+    ul.appendChild(h("li", null, [h("strong", { text: "Disco: " }), d ? bytes(d.free_bytes) + " libres de " + bytes(d.total_bytes) + " (" + d.used_pct + " % en uso)" : "no medido"]));
+    ul.appendChild(h("li", null, [h("strong", { text: "Almacén de jig: " }), bytes(hl.store_bytes)]));
+    var b = hl.backup;
+    ul.appendChild(h("li", null, [h("strong", { text: "Último respaldo: " }), !b ? "no hay carpeta de respaldos" : (b.time_ms ? ago(b.time_ms, s.now_ms) + " (" + b.name + ")" : "la carpeta está vacía")]));
+    put("health", ul);
+  }
+
+  function renderProjects(s) {
+    var sel = $("project");
+    var names = s.projects || [];
+    var key = names.join("|");
+    if (sel.getAttribute("data-key") !== key) {
+      sel.replaceChildren();
+      names.forEach(function (n) { var o = h("option", { value: n, text: n }); sel.appendChild(o); });
+      sel.setAttribute("data-key", key);
+    }
+    if (s.project) sel.value = s.project;
+  }
+
+  function draw(force) {
+    var s = last;
+    if (!s) return;
+    var ae = document.activeElement;
+    var active = ae && ae.id;
+    var activeKey = ae && ae.getAttribute && ae.getAttribute("data-key");
+    if (!s.ok) { var eb = $("errorbar"); eb.hidden = false; eb.replaceChildren(h("p", { class: "banner bad", text: (s.error && s.error.message) || "Error" })); return; }
+    $("errorbar").hidden = true;
+    renderProjects(s); renderWarnings(s); renderTrunk(s); renderApprovals(s, force); renderFolders(s);
+    renderChanges(s); renderConflicts(s); renderHot(s); renderBatches(s); renderHealth(s);
+    $("main").setAttribute("aria-busy", "false");
+    var el = null;
+    if (active) el = $(active);
+    else if (activeKey) el = document.querySelector('[data-key="' + activeKey.replace(/[^A-Za-z0-9_-]/g, "") + '"]');
+    if (el && el !== document.activeElement) el.focus();
+  }
+
+  function typing() {
+    var a = document.activeElement;
+    return !!(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA") && deciding);
+  }
+
+  var failures = 0;
+  function poll() {
+    if (document.hidden) return Promise.resolve();
+    var url = "/api/state" + (project ? "?project=" + encodeURIComponent(project) : "");
+    return fetch(url, { headers: { "Accept": "application/json", "X-Jig-Token": token } }).then(function (r) {
+      if (r.status === 401) { $("updated").textContent = "Sin permiso: abre el tablero con «jig dash»."; throw new Error("sin token"); }
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).then(function (s) {
+      failures = 0;
+      last = s;
+      $("updated").textContent = "Actualizado " + new Date().toLocaleTimeString("es");
+      if (!typing()) draw();
+    }).catch(function () {
+      failures++;
+      $("updated").textContent = "No se pudo hablar con jigd; reintentando…";
+      var eb = $("errorbar"); eb.hidden = false;
+      eb.replaceChildren(h("p", { class: "banner bad", text: "No se pudo hablar con jigd; reintentando (" + failures + ")." }));
+    });
+  }
+
+  $("project").addEventListener("change", function (e) {
+    project = e.target.value;
+    try { sessionStorage.setItem("jig-project", project); } catch (err) { /* no storage */ }
+    deciding = null; poll();
+  });
+  window.addEventListener("hashchange", function () { takeToken(); draw(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) poll(); });
+  poll();
+  setInterval(poll, POLL_MS);
+})();
+</script>
+</body>
+</html>

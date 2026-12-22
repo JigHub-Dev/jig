@@ -1,0 +1,471 @@
+//! `GET /v1/events?all=1`: one stream of server-sent events for every project the token may read
+//! (`docs/PROTOCOLO.md`, «Un flujo para todos los proyectos»).
+//!
+//! Every event of every diary carries a stamp that orders them all (see `events::stamp`), and the
+//! stream sends them in that order. So the cursor is one number, `v3.<stamp in hex>`, whatever the
+//! number of projects: everything up to it has been sent. What cannot be replayed from it is said
+//! with a `reset` event.
+//!
+//! Nothing of a project the token may not read is looked at, named or counted; access is looked at
+//! again for every frame, and a revoked or expired token ends the stream.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use http_body_util::channel::Channel;
+use hyper::Response;
+use hyper::body::Frame;
+use hyper::header;
+use serde_json::{Value, json};
+
+use super::auth::Principal;
+use super::http::{Audit, Body, ConnState, Shared, refuse};
+use super::policy::{self, Refusal};
+use super::scope::{self, Class, Where};
+use crate::events::{DELETED_KEPT, Leave, stamp};
+use crate::project::Project;
+use crate::server::Server;
+use crate::util::lock;
+
+/// How often the diaries are looked at while there is nothing new.
+const POLL: Duration = Duration::from_millis(500);
+/// The most events of one diary in one round, so a busy project does not starve the others.
+const PER_DIARY: usize = 100;
+/// How often an identity that opens the stream is written down again in the diaries it follows.
+const FOLLOW_AGAIN_MS: u64 = 600_000;
+/// The most follows remembered.
+const FOLLOWS_MAX: usize = 50_000;
+
+/// One step of the stream.
+struct Item {
+    /// Its place in the order of all the diaries.
+    at: u64,
+    /// The diary it comes from; none for what is said about one that is not there.
+    source: Option<Arc<Project>>,
+    /// The event name and data; `None` only moves the cursor (left out by `types`).
+    frame: Option<(String, Value)>,
+}
+
+/// Reads a cursor; `None` when it is not one of these. `v3` alone is the oldest there is.
+fn parse_cursor(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text == "v3" {
+        return Some(0);
+    }
+    let hex = text.strip_prefix("v3.")?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn write_cursor(mark: u64) -> String {
+    format!("v3.{mark:x}")
+}
+
+/// The same check as `GET` on the events of the project `instance` belongs to.
+fn may_see(who: &Principal, instance: &str) -> bool {
+    let project = instance.split('~').next().unwrap_or(instance);
+    scope::permits(&who.scopes, Class::Read, "events", Where::Project(project))
+}
+
+/// The diaries the token may read now.
+fn readable(server: &Server, who: &Principal) -> Vec<Arc<Project>> {
+    server
+        .all_instances()
+        .into_iter()
+        .filter(|p| !p.is_retired() && may_see(who, &p.name))
+        .collect()
+}
+
+/// The cursor that means "from now".
+fn now_mark(server: &Server, who: &Principal) -> u64 {
+    for project in readable(server, who) {
+        project.events().head_for_reader();
+    }
+    stamp()
+}
+
+/// Writes in each diary that is about to be followed who follows it, so that its owners can tell.
+/// Not at every reconnection.
+fn record_follow(sh: &Shared, who: &Principal) {
+    let now = sh.now_ms();
+    for project in readable(&sh.server, who) {
+        // By person, so that the many agents of one are one follower.
+        // Written only for who may change the project: reading one is not enough to write there.
+        if !super::scope::writes_on(&who.scopes, project.base_name()) {
+            continue;
+        }
+        let key = format!("{}\n{}", super::http::person_of(who), project.name);
+        {
+            let mut follows = lock(&sh.follows);
+            if follows
+                .get(&key)
+                .is_some_and(|at| now.saturating_sub(*at) < FOLLOW_AGAIN_MS)
+            {
+                continue;
+            }
+            if follows.len() >= FOLLOWS_MAX {
+                follows.retain(|_, at| now.saturating_sub(*at) < FOLLOW_AGAIN_MS);
+            }
+            // All of them recent: the oldest one makes room.
+            if follows.len() >= FOLLOWS_MAX
+                && let Some(oldest) = follows
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(key, _)| key.clone())
+            {
+                follows.remove(&oldest);
+            }
+            follows.insert(key, now);
+        }
+        project.emit(
+            "access",
+            json!({
+                "sub": who.sub,
+                "human": who.human,
+                "op": "events",
+                "all": true,
+                "project": project.base_name(),
+                "tronco": null,
+                "result": "ok",
+                "act": who.act,
+                "time": now,
+            }),
+        );
+    }
+}
+
+fn reset(reason: &str) -> Value {
+    json!({"type": "reset", "reason": reason})
+}
+
+fn reset_of(reason: &str, project: &str, trunk: &str) -> Value {
+    let mut data = reset(reason);
+    data["project"] = json!(project);
+    data["trunk"] = json!(trunk);
+    data
+}
+
+/// What a test does between the listing of the projects and the reading of their diaries, once,
+/// for the server at that address.
+#[cfg(test)]
+pub(super) type Pause = (usize, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(super) static AFTER_LISTING: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn pause_after_listing(server: &Server) {
+    let here = std::ptr::from_ref(server) as usize;
+    let pause = {
+        let mut pauses = lock(&AFTER_LISTING);
+        let found = pauses.iter().position(|(server, _)| *server == here);
+        found.map(|i| pauses.swap_remove(i))
+    };
+    if let Some((_, run)) = pause {
+        run();
+    }
+}
+
+/// What waits past `mark`, in order, and the stamp up to which that is all there is.
+fn collect(
+    server: &Server,
+    who: &Principal,
+    mark: u64,
+    types: Option<&HashSet<String>>,
+) -> (Vec<Item>, u64) {
+    // Taken before the projects are listed: whatever a project made after the listing says has a
+    // later stamp, and waits for the next round instead of being passed over.
+    let mut below = stamp();
+    let projects = readable(server, who);
+    #[cfg(test)]
+    pause_after_listing(server);
+    let mut items = Vec::new();
+    let said = |at: u64, source: Option<Arc<Project>>, data: Value| Item {
+        at,
+        source,
+        frame: Some(("reset".to_string(), data)),
+    };
+    for project in &projects {
+        let page = project.events().since(mark, below, PER_DIARY);
+        if page.more
+            && let Some((last, _)) = page.events.last()
+        {
+            below = below.min(last + 1);
+        }
+        let lost = |at: u64, reason: &str| {
+            let mut data = reset_of(reason, project.base_name(), project.trunk());
+            data["head"] = json!(page.head);
+            said(at, Some(Arc::clone(project)), data)
+        };
+        // From the oldest there is (`mark` 0) there is nothing the reader had before.
+        if mark > 0 && page.born > mark && page.head > 0 {
+            items.push(lost(page.born, "diary_new"));
+        }
+        if mark > 0 && page.lost > mark {
+            items.push(lost(page.lost, "diary_replaced"));
+        }
+        if let Some(oldest) = page.dropped_before.filter(|oldest| *oldest > mark) {
+            items.push(lost(oldest.saturating_sub(1), "cursor_expired"));
+        }
+        for (at, mut event) in page.events {
+            policy::redact_event(&who.scopes, &mut event);
+            let kind = event
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("message")
+                .to_string();
+            let wanted = types.is_none_or(|set| set.contains(&kind));
+            items.push(Item {
+                at,
+                source: Some(Arc::clone(project)),
+                frame: wanted.then_some((kind, event)),
+            });
+        }
+    }
+    if mark > 0 {
+        let gone = server.deleted_diaries();
+        // More deletions than are remembered since the cursor: which ones cannot be said.
+        if gone.len() >= DELETED_KEPT && gone.first().is_some_and(|(at, _)| *at > mark) {
+            items.push(said(mark + 1, None, reset("cursor_expired")));
+        }
+        for (at, instance) in gone {
+            if at > mark && may_see(who, &instance) {
+                let (project, trunk) = instance.split_once('~').unwrap_or((&instance, "principal"));
+                let data = reset_of("project_gone", project, &trunk.replace('+', "/"));
+                items.push(said(at, None, data));
+            }
+        }
+    }
+    items.retain(|item| item.at < below);
+    // Stable: a reset stays before the event of its own stamp.
+    items.sort_by_key(|item| item.at);
+    (items, below - 1)
+}
+
+/// Why the token is no longer good, if it is not.
+pub(super) fn closed(sh: &Shared, who: &Principal) -> Option<&'static str> {
+    if sh.now_ms() / 1000 >= who.exp {
+        return Some("token_expired");
+    }
+    sh.auth.is_revoked(who).then_some("token_revoked")
+}
+
+pub(super) fn reauth(reason: &str) -> Bytes {
+    Bytes::from(format!(
+        "event: reauth\ndata: {}\n\n",
+        json!({"reason": reason})
+    ))
+}
+
+pub(super) async fn serve(
+    sh: Arc<Shared>,
+    conn: Arc<ConnState>,
+    who: Principal,
+    address: Option<String>,
+    last: Option<String>,
+    types: Option<HashSet<String>>,
+) -> Response<Body> {
+    let denied = |status: u16, code: &'static str, message: &str, details: Value| {
+        sh.audit(Audit {
+            who: Some(&who),
+            op: "events",
+            project: None,
+            folder: None,
+            result: code,
+            status,
+            reason: Some(message),
+            stream: true,
+            anonymous: false,
+        });
+        refuse(
+            &Refusal::new(status, code, message).with_details(details),
+            Value::Null,
+        )
+    };
+    // Any project will do: what each one shows is decided diary by diary.
+    if !scope::permits(&who.scopes, Class::Read, "events", Where::Any) {
+        let needed = "project:<nombre>:read";
+        return denied(
+            403,
+            "Forbidden",
+            &format!("el token no tiene el alcance {needed}"),
+            json!({"reason": "scope", "needed": needed}),
+        );
+    }
+    let cursor = match last.as_deref().map(parse_cursor) {
+        Some(None) => {
+            return denied(
+                400,
+                "InvalidArgument",
+                "el cursor no sirve: empieza sin Last-Event-ID y vuelve a leer el estado",
+                json!({"reason": "cursor_unusable"}),
+            );
+        }
+        Some(cursor) => cursor,
+        None => None,
+    };
+    let permit = match super::http::take_place(&sh, &who, "events", true, address) {
+        Ok(place) => place,
+        Err(response) => return response,
+    };
+    sh.audit(Audit {
+        who: Some(&who),
+        op: "events",
+        project: None,
+        folder: None,
+        result: "ok",
+        status: 200,
+        reason: None,
+        stream: true,
+        anonymous: false,
+    });
+    // One frame waiting at most, so that little is already on its way when access is lost.
+    let (mut tx, channel) = Channel::<Bytes>::new(1);
+    let keepalive = sh.cfg.sse_keepalive;
+    let guard = conn.guard();
+    // The stream is gone when its body is dropped: the task ends then and frees its place.
+    let leave = Leave::default();
+    let gone = leave.on_drop();
+    let sh = Arc::clone(&sh);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _permit = permit;
+        macro_rules! send {
+            ($bytes:expr) => {
+                if tx.send(Frame::data($bytes)).await.is_err() {
+                    return;
+                }
+            };
+        }
+        send!(Bytes::from_static(b"retry: 3000\n\n"));
+        let who = Arc::new(who);
+        let (shared, asking) = (Arc::clone(&sh), Arc::clone(&who));
+        // Written down before the start is taken, so that the stream does not tell itself.
+        let Ok(now) = tokio::task::spawn_blocking(move || {
+            record_follow(&shared, &asking);
+            now_mark(&shared.server, &asking)
+        })
+        .await
+        else {
+            return;
+        };
+        let mut mark = cursor.unwrap_or(now);
+        if mark > now {
+            // Ahead of this server: from here on, and said.
+            mark = now;
+            send!(Bytes::from(format!(
+                "id: {}\nevent: reset\ndata: {}\n\n",
+                write_cursor(mark),
+                reset("cursor_ahead")
+            )));
+        }
+        // So that a client that reconnects before any event keeps its place.
+        send!(Bytes::from(format!("id: {}\n\n", write_cursor(mark))));
+        let types = Arc::new(types);
+        let mut sent_at = Instant::now();
+        while !leave.left() {
+            if let Some(why) = closed(&sh, &who) {
+                send!(reauth(why));
+                return;
+            }
+            let server = Arc::clone(&sh.server);
+            let (wanted, asking) = (Arc::clone(&types), Arc::clone(&who));
+            let Ok((items, complete)) = tokio::task::spawn_blocking(move || {
+                collect(&server, &asking, mark, wanted.as_ref().as_ref())
+            })
+            .await
+            else {
+                return;
+            };
+            if items.is_empty() {
+                mark = mark.max(complete);
+                if sent_at.elapsed() >= keepalive {
+                    send!(Bytes::from_static(b": keepalive\n\n"));
+                    sent_at = Instant::now();
+                }
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            let mut unsent = false;
+            let mut items = items.into_iter().peekable();
+            while let Some(item) = items.next() {
+                if let Some(why) = closed(&sh, &who) {
+                    send!(reauth(why));
+                    return;
+                }
+                if item
+                    .source
+                    .as_ref()
+                    .is_some_and(|p| p.is_retired() || !may_see(&who, &p.name))
+                {
+                    continue;
+                }
+                // Among several of one stamp the cursor waits for the last: resuming repeats them
+                // rather than skip one.
+                if items.peek().is_none_or(|next| next.at != item.at) {
+                    mark = item.at;
+                }
+                match item.frame {
+                    Some((kind, data)) => {
+                        send!(Bytes::from(format!(
+                            "id: {}\nevent: {kind}\ndata: {data}\n\n",
+                            write_cursor(mark)
+                        )));
+                        sent_at = Instant::now();
+                        unsent = false;
+                    }
+                    None => unsent = true,
+                }
+            }
+            mark = mark.max(complete);
+            if unsent {
+                send!(Bytes::from(format!("id: {}\n\n", write_cursor(mark))));
+                sent_at = Instant::now();
+            }
+        }
+    });
+    Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-accel-buffering", "no")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(
+            channel
+                .map_frame(move |frame| {
+                    let _ = &gone;
+                    frame
+                })
+                .boxed_unsync(),
+        )
+        .expect("a valid response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_is_one_short_number_and_nothing_else_is_read() {
+        assert_eq!(write_cursor(255), "v3.ff");
+        assert_eq!(parse_cursor("v3.ff"), Some(255));
+        assert_eq!(parse_cursor("v3"), Some(0));
+        assert!(write_cursor(u64::MAX).len() <= 19);
+        for bad in [
+            "",
+            "12",
+            "v2,demo:a:1",
+            "v3.",
+            "v3.x",
+            "v3.+1",
+            "v3.1\nevent: x",
+            "v3.11111111111111111",
+        ] {
+            assert_eq!(parse_cursor(bad), None, "{bad:?}");
+        }
+    }
+}

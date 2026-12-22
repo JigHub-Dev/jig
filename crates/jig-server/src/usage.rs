@@ -1,0 +1,718 @@
+//! What a project takes on disk (`usage`) and the limit somebody outside puts on it
+//! (`project_quota`). jig does not charge or decide the number: it refuses a `land` over it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use jig_store::Trial;
+use jig_types::{Change, ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::gc::GcState;
+use crate::project::{FolderCtx, Project};
+use crate::server::Server;
+use crate::util::{Args, Result, lock};
+
+const MB: u64 = 1 << 20;
+
+/// `[intake]` of `jigd.toml`: the most new content one operation may bring in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Intake {
+    /// Megabytes of new content one `land` may bring.
+    pub land_max_mb: u64,
+    /// Megabytes of new content one `import`, `git_import` or `project_create` may bring.
+    pub import_max_mb: u64,
+    /// The only directories a caller without `admin` may import from (none: only `https`).
+    pub import_roots: Vec<std::path::PathBuf>,
+    /// Seconds a `git_import` may take to copy its source and read its history.
+    pub import_timeout_s: u64,
+    /// The quota a project starts with when it is imported or created without `quota_bytes` (0:
+    /// none). A caller without `admin` can ask for less, never for more.
+    /// Left out, only the projects made over the network start with one ([`NETWORK_QUOTA_MB`]). An
+    /// explicit 0 is no default quota for anybody; an identity with a cap in bytes
+    /// (`[net.limits] projects_quota_gb`) must then ask for one, or it is refused.
+    pub new_project_quota_mb: Option<u64>,
+    /// Entries (files, links, empty directories) the tree of one commit may hold in an import or a
+    /// `git_push`.
+    pub entries_per_commit: u64,
+    /// The entries all the commits of one import or `git_push` change together (added, modified or
+    /// deleted from the parent).
+    pub changes_per_import: u64,
+    /// Commits one `git_push` may bring.
+    pub push_commits: u64,
+}
+
+/// What bounds the trees and commits of an import or a push.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TreeCaps {
+    pub per_commit: u64,
+    pub total_changes: u64,
+    pub push_commits: u64,
+}
+
+impl TreeCaps {
+    /// The most changes of one commit read into memory: a whole tree deleted and another added.
+    pub(crate) fn max_changes(&self) -> usize {
+        usize::try_from(self.per_commit.saturating_mul(2).saturating_add(1000))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Refuses a commit whose tree holds `entries`.
+    pub(crate) fn check_commit(&self, entries: u64) -> Result<()> {
+        if entries <= self.per_commit {
+            return Ok(());
+        }
+        let max = self.per_commit;
+        Err(JigError::invalid(format!(
+            "el árbol pasa de {max} entradas por confirmación ([intake] entries_per_commit de jigd.toml)"
+        ))
+        .with_details(json!({"reason": "too_many_entries", "max": max})))
+    }
+
+    /// Refuses when the commits seen so far change `changes` entries.
+    pub(crate) fn check_total(&self, changes: u64) -> Result<()> {
+        if changes <= self.total_changes {
+            return Ok(());
+        }
+        let max = self.total_changes;
+        Err(JigError::invalid(format!(
+            "las confirmaciones cambian en total más de {max} entradas ([intake] changes_per_import de jigd.toml): trae menos confirmaciones a la vez, importa sin historia o sube el tope"
+        ))
+        .with_details(json!({"reason": "too_many_changes_total", "max": max})))
+    }
+}
+
+/// The quota of a project made over the network when `[intake]` does not say.
+pub(crate) const NETWORK_QUOTA_MB: u64 = 10 * 1024;
+
+impl Default for Intake {
+    fn default() -> Intake {
+        Intake {
+            land_max_mb: 256,
+            import_max_mb: 2048,
+            import_roots: Vec::new(),
+            import_timeout_s: 1800,
+            new_project_quota_mb: None,
+            entries_per_commit: 200_000,
+            changes_per_import: 5_000_000,
+            push_commits: 10_000,
+        }
+    }
+}
+
+impl Intake {
+    pub(crate) fn tree_caps(&self) -> TreeCaps {
+        TreeCaps {
+            per_commit: self.entries_per_commit,
+            total_changes: self.changes_per_import,
+            push_commits: self.push_commits,
+        }
+    }
+
+    pub(crate) fn land_max(&self) -> u64 {
+        self.land_max_mb.saturating_mul(MB)
+    }
+
+    pub(crate) fn import_max(&self) -> u64 {
+        self.import_max_mb.saturating_mul(MB)
+    }
+
+    pub(crate) fn new_project_quota(&self) -> Option<u64> {
+        self.new_project_quota_mb
+            .filter(|mb| *mb > 0)
+            .map(|mb| mb.saturating_mul(MB))
+    }
+}
+
+/// `[intake]` of `<home>/jigd.toml` (or `explicit`); the defaults when there is no file or table.
+pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
+    let path = explicit.map_or_else(|| home.join(crate::net::NET_CONFIG_FILE), Path::to_path_buf);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
+            return Ok(Intake::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        intake: Intake,
+    }
+    let file: File = toml::from_str(&text)
+        .map_err(|e| JigError::invalid(format!("jigd.toml [intake]: {}", e.message())))?;
+    Ok(file.intake)
+}
+
+/// Whether `e` says the content was not stored for lack of room.
+pub(crate) fn refused_for_room(e: &JigError) -> bool {
+    e.code == ErrorCode::QuotaExceeded || e.details["reason"] == "land_too_large"
+}
+
+impl Project {
+    /// Runs an operation that only looks at a folder (or brings the trunk into it) so that a full
+    /// project does not refuse it: what did not fit is stored while it runs and taken back after.
+    pub(crate) fn even_when_full<T>(
+        &self,
+        folder: &str,
+        f: impl Fn(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let first = Trial::new(false);
+        match first.run(|| self.with_folder(folder, &f)) {
+            Err(e) if e.code == ErrorCode::QuotaExceeded => {
+                let look = Trial::new(true);
+                let out = look.run(|| self.with_folder(folder, &f));
+                let mut stored = first.stored();
+                stored.extend(look.stored());
+                self.forget_refused(folder, stored, false);
+                out
+            }
+            other => other,
+        }
+    }
+
+    /// Takes back what a refused operation on `folder` stored: the photos that name it, the stat
+    /// cache and the contents. With `draft` (a refused `land`) the whole draft of the last photo goes
+    /// too; its files stay in the folder. Never fails the operation: what is left is for `gc`.
+    pub(crate) fn forget_refused(&self, folder: &str, stored: Vec<Hash>, draft: bool) {
+        let done = (|| -> Result<()> {
+            self.store.sync_blobs()?;
+            let mut gone: HashSet<Hash> = stored.into_iter().collect();
+            self.with_folder(folder, |ctx| {
+                if draft && let Some(last) = ctx.card.photos.last() {
+                    let photo = self.store.read_manifest(&last.manifest)?;
+                    gone.extend(photo.entries.values().map(|e| e.hash));
+                }
+                let (_, tip) = self.store.tip_manifest()?;
+                for entry in ctx.base()?.entries.values().chain(tip.entries.values()) {
+                    gone.remove(&entry.hash);
+                }
+                let mut photos = Vec::new();
+                ctx.card.photos.retain(|p| {
+                    let names = gone.contains(&p.manifest)
+                        || self
+                            .store
+                            .read_manifest(&p.manifest)
+                            .is_ok_and(|m| m.entries.values().any(|e| gone.contains(&e.hash)));
+                    if names {
+                        photos.push(p.manifest);
+                    }
+                    !names
+                });
+                gone.extend(photos);
+                ctx.forget_scan();
+                ctx.save()
+            })?;
+            self.sweep(&gone)
+        })();
+        if let Err(e) = done {
+            eprintln!(
+                "jig: no se pudo recoger lo rechazado en {folder}: {}",
+                e.message
+            );
+        }
+    }
+
+    /// Puts the limit of the project on its store, which refuses new content past it. What is known
+    /// to be garbage does not count against the project.
+    pub(crate) fn apply_quota(&self) {
+        // Read and applied under the lock of `server.json`, so an older limit never lands last.
+        let _write = lock(&self.settings.write);
+        let quota = self.quota_bytes().ok().flatten();
+        let garbage = GcState::read(self.store.root_dir()).unreferenced_bytes;
+        self.store
+            .blobs()
+            .set_ceiling(quota.map(|q| q.saturating_add(garbage)));
+    }
+
+    /// `InvalidArgument` (`land_too_large`) when what `changes` adds over `base` is more than one
+    /// `land` may bring.
+    pub(crate) fn check_land_size(&self, base: &Manifest, changes: &[Change]) -> Result<()> {
+        let known: HashSet<Hash> = base.entries.values().map(|e| e.hash).collect();
+        let new: BTreeMap<Hash, u64> = changes
+            .iter()
+            .filter_map(|c| match &c.op {
+                ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => Some(e),
+                ChangeOp::Delete(_) => None,
+            })
+            .filter(|e| !known.contains(&e.hash))
+            .map(|e| (e.hash, e.size))
+            .collect();
+        let bytes: u64 = new.values().sum();
+        let max = self.land_max.load(Ordering::Relaxed);
+        if bytes <= max {
+            return Ok(());
+        }
+        Err(JigError::invalid(format!(
+            "este land trae {bytes} bytes de contenido nuevo y el máximo por land es {max} ([intake] land_max_mb de jigd.toml); tu trabajo sigue en la carpeta: quita lo que no sea código o entra por partes (jig land --paths)"
+        ))
+        .with_details(json!({"reason": "land_too_large", "new_bytes": bytes, "max_bytes": max})))
+    }
+
+    /// Bytes on disk, and of them the ones a collection is known to be able to free.
+    fn disk(&self) -> (jig_store::BlobUsage, u64) {
+        let usage = self.store.blobs().usage();
+        let unreferenced = GcState::read(self.store.root_dir()).unreferenced_bytes;
+        (usage, unreferenced)
+    }
+
+    /// Bytes of the files of the tip; read once per tip.
+    fn tip_bytes(&self) -> Result<(u64, u64)> {
+        let tip = self.store.tip().0;
+        let mut cached = lock(&self.tip_size);
+        if let Some((at, bytes)) = *cached
+            && at == tip
+        {
+            return Ok((tip, bytes));
+        }
+        let (at, manifest) = self.store.tip_manifest()?;
+        let bytes = manifest
+            .entries
+            .values()
+            .filter(|e| e.kind != EntryKind::Dir)
+            .map(|e| e.size)
+            .sum();
+        *cached = Some((at.0, bytes));
+        Ok((at.0, bytes))
+    }
+
+    /// `usage`: what the project takes, without walking the disk on every call.
+    pub(crate) fn usage_view(&self) -> Result<Value> {
+        let (usage, unreferenced) = self.disk();
+        let (tip, tip_bytes) = self.tip_bytes()?;
+        Ok(json!({
+            "project": self.name,
+            "bytes": usage.loose_bytes + usage.pack_bytes,
+            "loose_bytes": usage.loose_bytes,
+            "loose_count": usage.loose_count,
+            "pack_bytes": usage.pack_bytes,
+            "packs": usage.packs,
+            "unreferenced_bytes": unreferenced,
+            "recoverable_bytes": usage.loose_bytes + unreferenced,
+            "upload_bytes": crate::uploads::waiting_bytes(&self.home, self),
+            "changes": tip,
+            "tip_bytes": tip_bytes,
+            "quota_bytes": self.quota_bytes()?,
+        }))
+    }
+
+    /// `QuotaExceeded` when the project takes more than its limit, not counting what is known to be
+    /// garbage.
+    pub(crate) fn check_quota(&self) -> Result<()> {
+        self.check_quota_with(0)
+    }
+
+    /// The bytes that still fit under the limit of the project (`u64::MAX`: no limit).
+    pub(crate) fn quota_left(&self) -> Result<u64> {
+        let Some(quota) = self.quota_bytes()? else {
+            return Ok(u64::MAX);
+        };
+        let (usage, unreferenced) = self.disk();
+        let used = (usage.loose_bytes + usage.pack_bytes)
+            .saturating_sub(unreferenced)
+            .saturating_add(crate::uploads::waiting_bytes(&self.home, self));
+        Ok(quota.saturating_sub(used))
+    }
+
+    /// Like [`Project::check_quota`] counting `extra` bytes about to be written. Uploads that wait
+    /// for their `land` count too: otherwise naming none of them would fill the disk.
+    pub(crate) fn check_quota_with(&self, extra: u64) -> Result<()> {
+        let Some(quota) = self.quota_bytes()? else {
+            return Ok(());
+        };
+        let (usage, unreferenced) = self.disk();
+        let used = (usage.loose_bytes + usage.pack_bytes)
+            .saturating_sub(unreferenced)
+            .saturating_add(crate::uploads::waiting_bytes(&self.home, self));
+        if used.saturating_add(extra) <= quota {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "el proyecto ocupa {used} bytes y su tope es {quota}: no admite contenido nuevo. Tu trabajo sigue en la carpeta; pide a quien administra el proyecto que suba el tope (project_quota) o libere espacio, y repite jig land"
+            ),
+        )
+        .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
+    }
+}
+
+impl Server {
+    /// `project_quota(project, quota_bytes?)`: sets the limit (`null` or 0 removes it); without the
+    /// argument it only says what it is.
+    pub(crate) fn project_quota(&self, args: &Args<'_>) -> Result<Value> {
+        let name = args.str("project")?;
+        let project = self.project(name)?;
+        if let Some(value) = args.0.get("quota_bytes") {
+            let quota = match value {
+                Value::Null => None,
+                v => Some(v.as_u64().ok_or_else(|| {
+                    JigError::invalid("'quota_bytes' debe ser un número de bytes o null")
+                })?)
+                .filter(|n| *n > 0),
+            };
+            project.set_quota(quota)?;
+        }
+        Ok(json!({"project": name, "quota_bytes": project.quota_bytes()?}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::server::Server;
+
+    fn call(server: &Server, id: &str, op: &str, args: Value) -> Value {
+        let line = json!({"id": id, "op": op, "args": args}).to_string();
+        server.handle_line(line.as_bytes())
+    }
+
+    #[test]
+    fn a_land_over_the_quota_is_refused_and_usage_says_what_it_takes() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let p = json!({"project": "demo", "dir": src.path()});
+        assert_eq!(call(&server, "1", "import", p)["ok"], true);
+        let demo = json!({"project": "demo"});
+        let before = call(&server, "2", "usage", demo.clone())["result"].clone();
+        assert_eq!(before["changes"], 1, "{before}");
+        assert_eq!(before["tip_bytes"], 4, "{before}");
+        assert!(before["bytes"].as_u64().unwrap() > 0, "{before}");
+
+        let set = call(
+            &server,
+            "3",
+            "project_quota",
+            json!({"project": "demo", "quota_bytes": 1}),
+        );
+        assert_eq!(set["result"]["quota_bytes"], 1, "{set}");
+        let started = call(
+            &server,
+            "4",
+            "start",
+            json!({"project": "demo", "task": "t", "agent": "ana"}),
+        )["result"]
+            .clone();
+        let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        std::fs::write(path.join("b.txt"), "dos\n").unwrap();
+        let land = json!({"folder": started["folder"], "agent": "ana", "motive": "m"});
+        let refused = call(&server, "5", "land", land.clone());
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(path.join("b.txt")).unwrap(),
+            "dos\n"
+        );
+        let lifted = json!({"project": "demo", "quota_bytes": null});
+        assert_eq!(call(&server, "6", "project_quota", lifted)["ok"], true);
+        assert_eq!(call(&server, "7", "land", land)["result"]["tx"], 2);
+        let after = call(&server, "8", "usage", demo)["result"].clone();
+        assert_eq!(after["changes"], 2, "{after}");
+        assert!(
+            after["bytes"].as_u64() > before["bytes"].as_u64(),
+            "{after}"
+        );
+    }
+
+    fn start(server: &Server, id: &str, agent: &str) -> (Value, std::path::PathBuf) {
+        let args = json!({"project": "demo", "task": agent, "agent": agent});
+        let started = call(server, id, "start", args)["result"].clone();
+        let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        let land = json!({"folder": started["folder"], "agent": agent, "motive": "m"});
+        (land, path)
+    }
+
+    fn reopen(home: &std::path::Path, work: &std::path::Path, intake: super::Intake) -> Server {
+        let policy = crate::policy::ServerPolicy {
+            intake,
+            ..Default::default()
+        };
+        Server::open_with(home, work, policy).unwrap()
+    }
+
+    fn demo() -> (Server, [tempfile::TempDir; 3]) {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let p = json!({"project": "demo", "dir": src.path()});
+        assert_eq!(call(&server, "import", "import", p)["ok"], true);
+        (server, [home, work, src])
+    }
+
+    fn bytes(server: &Server, id: &str) -> u64 {
+        call(server, id, "usage", json!({"project": "demo"}))["result"]["bytes"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn two_lands_at_once_cannot_pass_the_quota_together() {
+        let (server, _dirs) = demo();
+        let agents = [start(&server, "s1", "ana"), start(&server, "s2", "eva")];
+        for (i, (_, path)) in agents.iter().enumerate() {
+            std::fs::write(path.join(format!("{i}.txt")), vec![b'a' + i as u8; 100_000]).unwrap();
+        }
+        let quota = bytes(&server, "u1") + 150_000;
+        let args = json!({"project": "demo", "quota_bytes": quota});
+        assert_eq!(call(&server, "q", "project_quota", args)["ok"], true);
+        let replies: Vec<Value> = std::thread::scope(|scope| {
+            let lands: Vec<_> = agents
+                .iter()
+                .enumerate()
+                .map(|(i, (land, _))| {
+                    let server = &server;
+                    scope.spawn(move || call(server, &format!("l{i}"), "land", land.clone()))
+                })
+                .collect();
+            lands.into_iter().map(|l| l.join().unwrap()).collect()
+        });
+        let landed = replies.iter().filter(|r| r["ok"] == true).count();
+        assert_eq!(landed, 1, "{replies:?}");
+        assert!(
+            replies
+                .iter()
+                .any(|r| r["error"]["code"] == "QuotaExceeded"),
+            "{replies:?}"
+        );
+        assert!(bytes(&server, "u2") <= quota);
+
+        // Room held for an upload that is being staged counts like stored content.
+        let project = server.project("demo").unwrap();
+        let held = project.store.blobs().reserve(30_000).unwrap();
+        assert!(project.store.blobs().reserve(30_000).is_err());
+        drop(held);
+        assert!(project.store.blobs().reserve(30_000).is_ok());
+    }
+
+    #[test]
+    fn a_land_bigger_than_the_limit_stores_nothing() {
+        let (server, dirs) = demo();
+        drop(server);
+        let server = reopen(
+            dirs[0].path(),
+            dirs[1].path(),
+            super::Intake {
+                land_max_mb: 1,
+                import_max_mb: 1,
+                ..Default::default()
+            },
+        );
+        let (land, path) = start(&server, "s", "ana");
+        std::fs::write(path.join("datos.csv"), vec![b'x'; 2 << 20]).unwrap();
+        let before = bytes(&server, "u1");
+        let refused = call(&server, "l", "land", land);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "land_too_large",
+            "{refused}"
+        );
+        assert!(bytes(&server, "u2") < before + 100_000);
+    }
+
+    #[test]
+    fn a_readme_with_pictures_and_a_pdf_lands() {
+        let (server, _dirs) = demo();
+        let (land, path) = start(&server, "s", "ana");
+        std::fs::write(path.join("shot.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").unwrap();
+        std::fs::write(path.join("doc.pdf"), b"%PDF-1.7\n%\xe2\xe3\0\0 obj").unwrap();
+        let landed = call(&server, "l", "land", land);
+        assert_eq!(landed["result"]["tx"], 2, "{landed}");
+    }
+
+    #[test]
+    fn a_binary_is_refused_with_its_fix_and_an_import_leaves_it_out() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+        std::fs::write(src.path().join("tool"), b"\x7fELF\x02\x01\x01").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let p = json!({"project": "demo", "dir": src.path()});
+        let imported = call(&server, "1", "import", p)["result"].clone();
+        assert_eq!(imported["excluded_count"], 1, "{imported}");
+        assert_eq!(imported["excluded"][0]["path"], "tool", "{imported}");
+        let started = call(
+            &server,
+            "2",
+            "start",
+            json!({"project": "demo", "task": "t", "agent": "ana"}),
+        )["result"]
+            .clone();
+        let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        std::fs::write(path.join("out"), b"\x7fELF\x02\x01\x01").unwrap();
+        let land = json!({"folder": started["folder"], "agent": "ana", "motive": "m"});
+        let refused = call(&server, "3", "land", land.clone());
+        assert_eq!(
+            refused["error"]["details"]["reason"], "not_source",
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["details"]["files"][0]["path"], "out");
+        std::fs::remove_file(path.join("out")).unwrap();
+        std::fs::create_dir_all(path.join("web/dist")).unwrap();
+        std::fs::write(path.join("web/dist/app.js"), "x\n").unwrap();
+        let landed = call(&server, "4", "land", land);
+        assert_eq!(landed["result"]["tx"], 2, "{landed}");
+        let show = call(&server, "5", "show", json!({"project": "demo", "tx": 2}));
+        assert!(
+            show.to_string().contains("doubtful_file: web/dist/app.js"),
+            "{show}"
+        );
+    }
+
+    fn usage(server: &Server) -> Value {
+        call(server, "usage", "usage", json!({"project": "demo"}))["result"].clone()
+    }
+
+    fn set_quota(server: &Server, quota: u64) {
+        let args = json!({"project": "demo", "quota_bytes": quota});
+        assert_eq!(call(server, "quota", "project_quota", args)["ok"], true);
+    }
+
+    /// Bytes no compression or delta shrinks, `n` of them.
+    fn noise(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| b'a' + (i as u8).wrapping_mul(seed) % 26)
+            .collect()
+    }
+
+    #[test]
+    fn what_a_land_refuses_for_room_is_not_kept() {
+        let (server, _dirs) = demo();
+        let (land, path) = start(&server, "s", "ana");
+        let before = bytes(&server, "u1");
+        set_quota(&server, before + 150_000);
+        // The first fits alone and the second does not: neither may stay.
+        std::fs::write(path.join("a-cabe.txt"), noise(100_000, 3)).unwrap();
+        std::fs::write(path.join("b-no.txt"), noise(100_000, 7)).unwrap();
+        let folder = json!({"folder": land["folder"], "agent": "ana"});
+        assert_eq!(call(&server, "p", "photo", folder.clone())["ok"], false);
+        let refused = call(&server, "l", "land", land);
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert!(bytes(&server, "u2") < before + 20_000, "{}", usage(&server));
+        assert!(path.join("a-cabe.txt").is_file());
+
+        let inline = json!({"project": "demo", "motive": "m", "agent": "eva", "files": [
+            {"path": "c.txt", "content": "c".repeat(100_000)},
+            {"path": "d.txt", "content": "d".repeat(100_000)},
+        ]});
+        let refused = call(&server, "i", "land", inline);
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert!(bytes(&server, "u3") < before + 40_000, "{}", usage(&server));
+    }
+
+    #[test]
+    fn gc_frees_what_an_old_refusal_left_in_a_free_folder() {
+        let (server, _dirs) = demo();
+        let (land, path) = start(&server, "s", "ana");
+        let before = bytes(&server, "u1");
+        std::fs::write(path.join("viejo.txt"), noise(100_000, 3)).unwrap();
+        // As a server before this one left it: a `land` photo, the file gone, the folder free.
+        let project = server.project("demo").unwrap();
+        let folder = land["folder"].as_str().unwrap();
+        project
+            .with_folder(folder, |ctx| ctx.photo("land").map(drop))
+            .unwrap();
+        std::fs::remove_file(path.join("viejo.txt")).unwrap();
+        let release = json!({"folder": folder, "agent": "ana"});
+        assert_eq!(call(&server, "r", "release", release)["ok"], true);
+        set_quota(&server, before + 1_000_000);
+        let gc = json!({"project": "demo", "grace_s": 0});
+        assert_eq!(call(&server, "g", "gc", gc)["ok"], true);
+        assert!(bytes(&server, "u2") < before + 20_000, "{}", usage(&server));
+    }
+
+    #[test]
+    fn a_full_project_still_shows_syncs_releases_and_is_deleted() {
+        let (server, _dirs) = demo();
+        let (ana, ana_path) = start(&server, "s1", "ana");
+        let (eva, eva_path) = start(&server, "s2", "eva");
+        std::fs::write(eva_path.join("de-eva.txt"), "eva\n").unwrap();
+        assert_eq!(call(&server, "l", "land", eva.clone())["ok"], true);
+        let before = bytes(&server, "u1");
+        set_quota(&server, 1);
+        std::fs::write(ana_path.join("grande.txt"), noise(100_000, 3)).unwrap();
+        let folder = json!({"folder": ana["folder"], "agent": "ana"});
+        let status = call(&server, "st", "status", folder.clone());
+        assert_eq!(status["result"]["draft"]["total"], 1, "{status}");
+        let synced = call(&server, "sy", "sync", folder.clone());
+        assert_eq!(synced["ok"], true, "{synced}");
+        assert!(ana_path.join("de-eva.txt").is_file());
+        assert!(bytes(&server, "u2") < before + 20_000, "{}", usage(&server));
+        let released = call(&server, "r", "release", folder);
+        assert_eq!(released["result"]["draft_saved"], false, "{released}");
+        assert!(bytes(&server, "u3") < before + 20_000, "{}", usage(&server));
+        // The folder is handed out again, and the unsaved draft is set aside, not lost.
+        let (next, next_path) = start(&server, "s3", "leo");
+        assert!(!next_path.join("grande.txt").exists());
+        let aside = std::fs::read_dir(next_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".unsaved-"));
+        assert!(aside.is_some_and(|a| a.path().join("grande.txt").is_file()));
+        for (id, f) in [("r2", &next), ("r3", &eva)] {
+            let args = json!({"folder": f["folder"]});
+            assert_eq!(call(&server, id, "release", args)["ok"], true);
+        }
+        let delete = json!({"project": "demo", "confirm": "demo"});
+        let deleted = call(&server, "d", "project_delete", delete);
+        assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
+    }
+
+    #[test]
+    fn a_quota_given_at_creation_stops_the_import_and_leaves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), noise(100_000, 3)).unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let p = json!({"project": "demo", "dir": src.path(), "quota_bytes": 50_000});
+        let refused = call(&server, "1", "import", p);
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        let files = json!([{"path": "a.txt", "content": "a".repeat(100_000)}]);
+        let p = json!({"project": "demo", "files": files, "quota_bytes": 50_000});
+        let refused = call(&server, "2", "project_create", p);
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        let left = std::fs::read_dir(home.path().join("projects")).unwrap();
+        assert_eq!(left.count(), 0);
+        // The default of the server, when nothing is asked.
+        drop(server);
+        let server = reopen(
+            home.path(),
+            work.path(),
+            super::Intake {
+                new_project_quota_mb: Some(1),
+                ..Default::default()
+            },
+        );
+        let p = json!({"project": "demo", "dir": src.path()});
+        assert_eq!(call(&server, "3", "import", p)["ok"], true);
+        assert_eq!(usage(&server)["quota_bytes"], 1 << 20);
+    }
+}
+
+#[cfg(test)]
+mod tree_caps_tests {
+    use super::Intake;
+
+    #[test]
+    fn a_tree_over_its_entries_or_a_history_over_its_changes_is_refused() {
+        let caps = Intake::default().tree_caps();
+        assert_eq!(
+            (caps.per_commit, caps.total_changes, caps.push_commits),
+            (200_000, 5_000_000, 10_000)
+        );
+        caps.check_commit(200_000).unwrap();
+        caps.check_total(5_000_000).unwrap();
+        let e = caps.check_commit(200_001).unwrap_err();
+        assert_eq!(e.details["reason"], "too_many_entries");
+        let e = caps.check_total(5_000_001).unwrap_err();
+        assert_eq!(e.details["reason"], "too_many_changes_total");
+    }
+}

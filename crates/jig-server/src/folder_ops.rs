@@ -1,0 +1,1502 @@
+//! Folder operations: `start`, `photo`, `sync`, `resolve`, `undo`, `release`, `test_result`, `status`, `folders`.
+
+use jig_core::{FolderAction, Take, diff, draft, merge_files, resolve, sync_plan};
+use jig_scan::clone_tree;
+use jig_types::limits::{AGENT_PART_MAX, AGENT_PATH_MAX};
+use jig_types::{ErrorCode, JigError, Manifest, PhotoId, RelPath, TxId};
+use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+use crate::card::{FolderCard, FolderState};
+use crate::config::MAX_FOLDERS;
+use crate::ledger::{self, LedgerEntry};
+use crate::project::{FolderCtx, Project, TipState};
+use crate::rulemerge::{MergeKit, draft_config, joined_list, renumbered_list};
+use crate::usage::refused_for_room;
+use crate::util::{Result, busy, change_list, change_summary, lock, now_ms};
+
+/// How many times a `start` re-plans when the folder it chose disappears or changes under it.
+pub(crate) const START_ATTEMPTS: usize = 5;
+
+/// A root-level `nota*.md|txt` or `note*.md|txt`: the file agents write their `land` notes in.
+pub(crate) fn is_scratch_notes(path: &str) -> bool {
+    if path.contains('/') {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    (lower.starts_with("nota") || lower.starts_with("note"))
+        && (lower.ends_with(".md") || lower.ends_with(".txt"))
+}
+
+/// How many paths a response lists before it only counts.
+const LIST_CAP: usize = 50;
+
+/// The error of a `relocate` or `setup` command that failed or ran out of time.
+fn prepare_failure(
+    name: &str,
+    out: &crate::run::CommandOutcome,
+    limit: std::time::Duration,
+) -> JigError {
+    if out.timed_out {
+        JigError::internal(format!(
+            "el comando {name} superó el límite de {} s y se detuvo: {}",
+            limit.as_secs(),
+            out.output
+        ))
+    } else {
+        JigError::internal(format!(
+            "el comando {name} falló con código {}: {}",
+            out.exit_code, out.output
+        ))
+    }
+}
+
+/// How a `start` obtained its folder.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Existing,
+    Reused,
+    Created,
+}
+
+/// What a `start` is for.
+pub(crate) struct Assignee<'a> {
+    pub(crate) task: &'a str,
+    pub(crate) agent: &'a str,
+    pub(crate) explicit: bool,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) human: Option<&'a str>,
+    pub(crate) responsible: Option<&'a jig_types::Responsible>,
+}
+
+/// `tree` without what is under the second spelling of each pair.
+fn one_of_each(tree: &Manifest) -> Manifest {
+    let mut out = tree.clone();
+    for (_, second) in jig_types::same_key_pairs(tree.entries.keys()) {
+        out.entries.retain(|p, _| {
+            p.as_str()
+                .strip_prefix(second)
+                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        });
+    }
+    out
+}
+
+impl Assignee<'_> {
+    fn write_to(&self, card: &mut FolderCard) {
+        card.task = Some(self.task.to_string());
+        card.agent = Some(self.agent.to_string());
+        card.model = self.model.map(str::to_string);
+        card.human = self.human.map(str::to_string);
+        card.responsible = self.responsible.cloned();
+        card.agent_explicit = self.explicit;
+        card.task_started_ms = Some(now_ms());
+    }
+}
+
+/// The folder a `start` reserved.
+pub(crate) enum Reserved {
+    /// A folder already doing this task for this agent (any state but free).
+    Existing(String),
+    /// A free folder, now `assigning`.
+    Reused(String),
+    /// A new folder, `creating`, at this path.
+    Created(String, std::path::PathBuf),
+}
+
+impl Origin {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Origin::Existing => "existing",
+            Origin::Reused => "reused",
+            Origin::Created => "created",
+        }
+    }
+}
+
+impl FolderCtx<'_> {
+    pub(crate) fn require_busy(&self) -> Result<()> {
+        if self.card.state == FolderState::Busy {
+            Ok(())
+        } else {
+            Err(JigError::invalid(format!(
+                "la carpeta {} no tiene una tarea activa; usa jig start",
+                self.card.id
+            )))
+        }
+    }
+
+    /// Records the model and the person the caller declares (what is not given stays as it was).
+    pub(crate) fn declare(&mut self, model: Option<&str>, human: Option<&str>) -> Result<()> {
+        let (model, human) = (model.map(str::to_string), human.map(str::to_string));
+        if (model.is_some() && model != self.card.model)
+            || (human.is_some() && human != self.card.human)
+        {
+            if model.is_some() {
+                self.card.model = model;
+            }
+            if human.is_some() {
+                self.card.human = human;
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Records the party answerable for the agent (what is not given stays as it was, P13).
+    pub(crate) fn declare_responsible(
+        &mut self,
+        responsible: Option<jig_types::Responsible>,
+    ) -> Result<()> {
+        if let Some(r) = responsible
+            && self.card.responsible.as_ref() != Some(&r)
+        {
+            self.card.responsible = Some(r);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the folder already does this task for this agent.
+    fn is_for(&self, who: &Assignee<'_>) -> bool {
+        let c = &self.card;
+        c.state == FolderState::Busy
+            && c.agent_explicit
+            && c.task.as_deref() == Some(who.task)
+            && c.agent.as_deref() == Some(who.agent)
+    }
+
+    /// The report of a `start` repeated for the folder that already has this task and agent.
+    fn existing_report(&self, who: &Assignee<'_>) -> Result<Option<Value>> {
+        if self.is_for(who) {
+            self.start_report(Origin::Existing).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The stored response of an earlier `resolve` with this request id, when the folder still shows
+    /// that resolution (its base for the path is the trunk entry the resolution recorded).
+    fn replay_resolve(
+        &self,
+        request_id: &str,
+        path: &RelPath,
+        take_name: &str,
+    ) -> Result<Option<Value>> {
+        let Some(entry) = ledger::lookup(&self.p.home, request_id)? else {
+            return Ok(None);
+        };
+        let Some(check) = entry.check.as_ref().filter(|_| entry.op == "resolve") else {
+            return Ok(None);
+        };
+        let recorded: Option<jig_types::Entry> = check
+            .get("entry")
+            .filter(|e| !e.is_null())
+            .and_then(|e| serde_json::from_value(e.clone()).ok());
+        let wanted_take = take_name;
+        let same_request = check.get("path").and_then(Value::as_str) == Some(path.as_str())
+            && entry.response.get("take").and_then(Value::as_str) == Some(wanted_take)
+            && entry.response.get("folder").and_then(Value::as_str) == Some(self.card.id.as_str());
+        let applied = self.base()?.get(path).copied() == recorded;
+        Ok((same_request && applied).then_some(entry.response))
+    }
+
+    pub(crate) fn assign(&mut self) {
+        self.card.state = FolderState::Busy;
+    }
+
+    /// Safety photo, then brings the folder to the trunk tip; the task was reserved in the card.
+    pub(crate) fn reset_for(&mut self) -> Result<()> {
+        let path = self.path();
+        std::fs::create_dir_all(&path)?;
+        let photo = match self.photo("start") {
+            Ok(photo) => photo,
+            // A draft released without being saved: it does not fit, so it is moved aside.
+            Err(e) if refused_for_room(&e) => {
+                let aside = path.with_file_name(format!("{}.unsaved-{}", self.card.id, now_ms()));
+                std::fs::rename(&path, aside)?;
+                std::fs::create_dir_all(&path)?;
+                self.forget_scan();
+                self.photo("start")?
+            }
+            Err(e) => return Err(e),
+        };
+        let (tip, tip_manifest, cfg) = self.p.tip_state()?;
+        self.rebase_apply(&photo.manifest, &tip_manifest, &tip_manifest, tip)?;
+        self.catch_up_to_tip()?;
+        self.assign();
+        self.write_env_files(&cfg)?;
+        self.write_ignore(&cfg, &tip_manifest)?;
+        self.install_kit(&cfg, &tip_manifest);
+        self.save()
+    }
+
+    /// A change may enter the trunk while the folder is being prepared: the folder must leave `start`
+    /// at the tip, not one change behind it (a clean folder has nothing to merge, so this cannot clash).
+    pub(crate) fn catch_up_to_tip(&mut self) -> Result<()> {
+        for _ in 0..3 {
+            let (tip, tip_manifest, _) = self.p.tip_state()?;
+            if tip.0 == self.card.base_tx {
+                break;
+            }
+            let photo = self.photo("start")?;
+            self.rebase_apply(&photo.manifest, &tip_manifest, &tip_manifest, tip)?;
+        }
+        Ok(())
+    }
+
+    /// Fills a freshly allocated folder: template clone (or trunk materialization) up to the tip.
+    pub(crate) fn populate(&mut self) -> Result<()> {
+        let before = jig_fs::clone_totals();
+        let (tip, mut tip_manifest, cfg) = self.p.tip_state()?;
+        let path = self.path();
+        // The batch folder gets the tree to be checked written over it: from a trunk whose two
+        // spellings this disk merges it starts with one of each, so the change that removes the
+        // other can be checked. That tree is refused on the way in if it still holds both.
+        if self.card.id == crate::batch::BATCH_ID {
+            std::fs::create_dir_all(&path)?;
+            if jig_scan::check_writable(&path, &tip_manifest).is_err() {
+                tip_manifest = one_of_each(&tip_manifest);
+            }
+            // `clone_tree` wants to make it.
+            let _ = std::fs::remove_dir(&path);
+        }
+        let template = self.p.template()?.filter(|t| t.is_dir());
+        match template {
+            Some(template) => {
+                clone_tree(&template, &path, &cfg.template_exclude()?)?;
+                self.write_env_files(&cfg)?;
+                if let Some(cmd) = &cfg.commands.relocate
+                    && self.p.runs_commands()
+                {
+                    let out = self.run(cmd, &cfg, Some(cfg.relocate_timeout()))?;
+                    if !out.success() {
+                        return Err(prepare_failure("relocate", &out, cfg.relocate_timeout()));
+                    }
+                }
+                let photo = self.photo("start")?;
+                self.rebase_apply(&photo.manifest, &tip_manifest, &tip_manifest, tip)?;
+            }
+            None => {
+                std::fs::create_dir_all(&path)?;
+                self.write_env_files(&cfg)?;
+                self.rebase_apply(&Manifest::new(), &tip_manifest, &tip_manifest, tip)?;
+                if let Some(cmd) = &cfg.commands.setup
+                    && self.p.runs_commands()
+                {
+                    let out = self.run(cmd, &cfg, Some(cfg.setup_timeout()))?;
+                    if !out.success() {
+                        return Err(prepare_failure("setup", &out, cfg.setup_timeout()));
+                    }
+                }
+            }
+        }
+        self.catch_up_to_tip()?;
+        self.assign();
+        self.write_ignore(&cfg, &tip_manifest)?;
+        self.install_kit(&cfg, &tip_manifest);
+        // Totals are per process, so a start that runs beside another can count its files; the mode is
+        // a report, not a decision.
+        let made = jig_fs::clone_totals();
+        let mode = jig_fs::CloneStats {
+            cloned: made.cloned.saturating_sub(before.cloned),
+            copied: made.copied.saturating_sub(before.copied),
+        }
+        .mode();
+        self.card.clone_mode = (mode != "none").then(|| mode.to_string());
+        self.save()
+    }
+
+    pub(crate) fn start_report(&self, origin: Origin) -> Result<Value> {
+        let (tip, tip_manifest, cfg) = self.p.tip_state()?;
+        let behind = diff(&self.base()?, &tip_manifest).len();
+        Ok(json!({
+            "folder": self.card.id,
+            "path": self.card.path,
+            "project": self.card.project,
+            "task": self.card.task,
+            "status": origin.name(),
+            "base_tx": self.card.base_tx,
+            "tip": tip.0,
+            "behind": behind,
+            "slot": self.card.slot,
+            "port_base": cfg.port_base(self.card.slot),
+            "clone_mode": self.card.clone_mode,
+            "busy_zones": self.p.busy_zones(&self.card.id)?,
+            "occupied_zones": self.p.occupied_zones(&self.card.id, &cfg)?,
+            "approvals": self.p.approval_notices(self.card.agent.as_deref().filter(|_| self.card.agent_explicit)),
+        }))
+    }
+
+    /// Brings the folder up to date with the trunk; shared by `sync` and an empty `land`.
+    pub(crate) fn sync_inner(&mut self, reason: &str) -> Result<Value> {
+        let snap = self.p.tip_state()?;
+        self.sync_at(reason, &snap)
+    }
+
+    /// Like `sync_inner`, against the trunk photo `snap` (read once by the caller, who uses the same
+    /// photo to mark the conflicts this returns).
+    pub(crate) fn sync_at(&mut self, reason: &str, snap: &TipState) -> Result<Value> {
+        self.require_busy()?;
+        let photo = self.photo(reason)?;
+        let base = self.base()?;
+        let (tip, tip_manifest) = (snap.0, &snap.1);
+        self.check_respelling(&base, tip_manifest)?;
+        let cfg = &draft_config(&self.p.store, &base, &photo.manifest, tip_manifest, &snap.2)?;
+        let kit = MergeKit::new(&self.p.store, cfg)?;
+        // Files with conflict marks are planned as the folder's own lines; what the agent already
+        // edited by hand waits for `jig resolve` untouched.
+        let seen = self.plan_photo(&photo.manifest, tip_manifest)?;
+        // Where a respelled directory is one directory on disk, what the folder holds in it is
+        // merged under the trunk's spelling.
+        let folds = self.folds();
+        let held = |m: &Manifest| match folds {
+            true => jig_core::respell(m, &base, tip_manifest),
+            false => m.clone(),
+        };
+        let mut plan = sync_plan(
+            &held(&base),
+            &held(&seen.manifest),
+            tip_manifest,
+            &kit.merger(),
+        );
+        plan.incoming = jig_core::diff(&photo.manifest, &plan.to_apply_to);
+        plan.to_apply_from = photo.manifest.clone();
+        // Asked before the folder is touched: a refused regeneration must still be there to run.
+        if !plan.regenerate.is_empty() && self.p.runs_commands() {
+            self.p.require_trust(cfg)?;
+        }
+        for c in &plan.conflicts {
+            let held = seen.held.contains(&c.path);
+            if let Some(entry) = photo.manifest.get(&c.path).filter(|_| held) {
+                plan.to_apply_to.entries.insert(c.path.clone(), *entry);
+            }
+        }
+        let before = self.card.base_tx;
+        let landed_tx = if plan.conflicts.is_empty() {
+            tip
+        } else {
+            TxId(before)
+        };
+        let out = self.rebase_apply(
+            &plan.to_apply_from,
+            &plan.to_apply_to,
+            &plan.new_base,
+            landed_tx,
+        )?;
+        let mut regenerated: Vec<String> = Vec::new();
+        // Where the server runs no command the folder keeps the trunk's version, for someone to regenerate.
+        let by_hand: Vec<Value> = if !self.p.runs_commands() {
+            plan.regenerate
+                .iter()
+                .map(|r| json!({"path": r.path.as_str(), "command": r.command}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !plan.regenerate.is_empty() && by_hand.is_empty() {
+            let done = self.regenerate(cfg, &plan.regenerate)?;
+            regenerated.extend(done.iter().map(|(p, _)| p.as_str().to_string()));
+            self.photo("regenerate")?;
+        }
+        let new_base = self.base()?;
+        let my_draft: Vec<String> = diff(&new_base, &plan.to_apply_to)
+            .iter()
+            .map(|c| c.path.as_str().to_string())
+            .collect();
+        let skipped: Vec<&str> = out
+            .skipped_dirty
+            .iter()
+            .chain(&out.skipped_ignored)
+            .map(RelPath::as_str)
+            .collect();
+        // Where the two spellings are two files, deleting yours does not stop the trunk's new one.
+        let came_back = match folds {
+            true => Vec::new(),
+            false => came_back(&base, &seen.manifest, tip_manifest),
+        };
+        Ok(json!({
+            "folder": self.card.id,
+            "came_back": came_back,
+            "tip": tip.0,
+            "base_tx_before": before,
+            "base_tx": self.card.base_tx,
+            "photo": photo.id.0,
+            "manifest": photo.hash,
+            "entered": change_summary(&plan.incoming, LIST_CAP),
+            "conflicts": self.p.conflict_list(before, &plan.conflicts),
+            "joined": joined_list(&plan.joined),
+            "renumbered": renumbered_list(&plan.renumbered),
+            "regenerated": regenerated,
+            "regenerate_by_hand": by_hand,
+            "draft": my_draft.len(),
+            "overlaps": self.p.overlap_notices(&self.card.id, cfg, &my_draft)?,
+            "skipped": skipped,
+            "ignored_tracked": out.ignored_tracked.iter().map(RelPath::as_str).collect::<Vec<_>>(),
+            "commands": {"test": cfg.commands.test, "check": cfg.commands.check, "agent_test": cfg.commands.agent_test, "test_timeout_s": cfg.test_timeout_s(), "trust": self.p.trust_state(cfg)?.unwrap_or_else(|| json!({"trusted": true})), "agents_test": cfg.verify.agents_test()},
+        }))
+    }
+}
+
+/// The files the folder had deleted that the trunk now has under another spelling, so they are
+/// there again.
+fn came_back(base: &Manifest, seen: &Manifest, tip: &Manifest) -> Vec<Value> {
+    let added: std::collections::HashMap<String, &RelPath> = tip
+        .entries
+        .keys()
+        .filter(|p| !base.entries.contains_key(*p))
+        .map(|p| (jig_types::name_key(p.as_str()), p))
+        .collect();
+    base.entries
+        .iter()
+        .filter(|(p, e)| {
+            e.kind != jig_types::EntryKind::Dir
+                && !seen.entries.contains_key(*p)
+                && !tip.entries.contains_key(*p)
+        })
+        .filter_map(|(p, _)| {
+            let new = added.get(&jig_types::name_key(p.as_str()))?;
+            Some(json!({"deleted": p.as_str(), "path": new.as_str()}))
+        })
+        .take(LIST_CAP)
+        .collect()
+}
+
+impl Project {
+    /// Paths other busy folders are changing, according to their latest photo.
+    pub(crate) fn busy_zones(&self, except: &str) -> Result<Value> {
+        let mut zones = Vec::new();
+        for card in self.list_cards()? {
+            if card.id == except || card.state != FolderState::Busy {
+                continue;
+            }
+            let paths = self.card_draft(&card)?;
+            if paths.is_empty() {
+                continue;
+            }
+            let listed: Vec<&str> = paths
+                .iter()
+                .map(|c| c.path.as_str())
+                .take(LIST_CAP)
+                .collect();
+            zones.push(json!({
+                "folder": card.id,
+                "task": card.task,
+                "total": paths.len(),
+                "paths": listed,
+            }));
+        }
+        Ok(Value::Array(zones))
+    }
+
+    /// The draft of a folder according to its latest photo (without scanning it).
+    pub(crate) fn card_draft(&self, card: &FolderCard) -> Result<Vec<jig_types::Change>> {
+        let Some(last) = card.photos.last() else {
+            return Ok(Vec::new());
+        };
+        let base = self.store.read_manifest(&card.base)?;
+        let photo = self.store.read_manifest(&last.manifest)?;
+        // A scratch notes file (`nota.md`) is not work another agent could clash with: two agents
+        // that both keep one at the root must not be told they are changing the same file.
+        Ok(draft(&base, &photo)
+            .into_iter()
+            .filter(|c| !is_scratch_notes(c.path.as_str()))
+            .collect())
+    }
+
+    /// `start(project, task, agent)`: the folder of this task, a free one reset to the tip, or a new one.
+    ///
+    /// The allocation lock is held only to choose and reserve the folder (a card in state `assigning`
+    /// or `creating`); scanning, applying, cloning and running `relocate` happen outside it, so
+    /// starts of different folders run in parallel. A busy folder is returned again only when the
+    /// caller named its agent (`explicit`) and both task and agent match: without an agent id two
+    /// agents with the same task text would otherwise end up in one folder.
+    pub fn start(&self, task: &str, agent: Option<&str>, model: Option<&str>) -> Result<Value> {
+        self.start_as(task, agent, model, None, None)
+    }
+
+    /// A new agent name is `[A-Za-z0-9._-]`, 1 to 64 of them; `/` joins the names of an agent and its
+    /// sub-agent. A name a folder already carries stays.
+    fn check_new_agent(&self, name: &str) -> Result<()> {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        let part = |p: &str| (1..=AGENT_PART_MAX).contains(&p.len()) && p.chars().all(allowed);
+        if (name.len() <= AGENT_PATH_MAX && name.split('/').all(part))
+            || self
+                .list_cards()?
+                .iter()
+                .any(|c| c.agent.as_deref() == Some(name))
+        {
+            return Ok(());
+        }
+        let mut proposed: String = name
+            .nfkd()
+            .filter(|&c| !is_combining_mark(c))
+            .map(|c| if allowed(c) || c == '/' { c } else { '-' })
+            .take(AGENT_PART_MAX)
+            .collect();
+        if proposed.is_empty() {
+            proposed = "agente".into();
+        }
+        Err(JigError::invalid(format!(
+            "nombre de agente no válido: {name:?} (solo letras sin acento, números, «.», «_» y «-», hasta 64). Usa por ejemplo {proposed}"
+        )))
+    }
+
+    /// Like [`Project::start`], also declaring the person behind the agent (`human`). Both `model`
+    /// and `human` are what the caller says (P4.8): they go to the card and to the record of every
+    /// change the folder lands.
+    pub fn start_as(
+        &self,
+        task: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        human: Option<&str>,
+        responsible: Option<&jig_types::Responsible>,
+    ) -> Result<Value> {
+        self.ensure_open()?;
+        let identity = agent.map(str::trim).filter(|a| !a.is_empty());
+        if let Some(name) = identity {
+            self.check_new_agent(name)?;
+        }
+        let others = identity.map_or_else(Vec::new, |a| self.other_busy_of(a, task.trim()));
+        let same_task_exists = identity.is_some_and(|a| {
+            self.list_cards().unwrap_or_default().iter().any(|c| {
+                c.state != FolderState::Free
+                    && c.agent_explicit
+                    && c.agent.as_deref() == Some(a)
+                    && c.task.as_deref() == Some(task.trim())
+            })
+        });
+        let policy = self
+            .tip_config()
+            .map(|c| c.start.policy().to_string())
+            .unwrap_or_else(|_| "warn".into());
+        if !others.is_empty() && !same_task_exists && policy == "refuse" {
+            let first = others[0]["folder"].as_str().unwrap_or("");
+            return Err(JigError::invalid(format!(
+                "ya tienes la carpeta {first} ocupada con otra tarea: entra o suelta ese trabajo (jig land / jig release) antes de empezar «{}»",
+                task.trim()
+            ))
+            .with_details(json!({"reason": "identity_busy", "other_busy_folders": others, "next": "jig land \"por qué\" o jig release en esa carpeta"})));
+        }
+        let mut started = self.start_core(task, agent, model, human, responsible)?;
+        if !others.is_empty() && started["status"] != "existing" && policy != "off" {
+            started["other_busy_folders"] = Value::Array(others.clone());
+            started["warnings"] = json!([{
+                "code": "identity_busy",
+                "message": "esta identidad ya tiene otra carpeta ocupada con otra tarea; no se mezclan: cada tarea tiene su carpeta",
+                "next": "entra o suelta el trabajo de la otra carpeta cuando termines",
+            }]);
+        }
+        if started["status"] != "existing" {
+            self.emit(
+                "folder_started",
+                json!({
+                    "folder": started["folder"],
+                    "agent": agent,
+                    "model": model,
+                    "responsible": responsible.map(|r| &r.id),
+                    "task": started["task"],
+                    "base_tx": started["base_tx"],
+                }),
+            );
+        }
+        Ok(started)
+    }
+
+    /// Puts the responsible of the folder a `start` got into its report, with the warning a project
+    /// that requires one gives when there is none.
+    pub(crate) fn note_responsible(&self, started: &mut Value) -> Result<()> {
+        let Some(folder) = started["folder"].as_str().map(str::to_string) else {
+            return Ok(());
+        };
+        let current = self.with_folder(&folder, |ctx| Ok(ctx.card.responsible.clone()))?;
+        started["responsible"] = json!(current);
+        if current.is_none() && self.tip_config()?.project.require_responsible {
+            let mut warnings = started["warnings"].as_array().cloned().unwrap_or_default();
+            warnings.push(json!({
+                "code": "responsible_required",
+                "message": "este proyecto exige un responsable del agente y no declaraste ninguno: jig land fallará con Forbidden",
+                "next": "exporta JIG_RESPONSIBLE=<id> (o pasa --responsible <id>) y repite jig start",
+            }));
+            started["warnings"] = Value::Array(warnings);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_core(
+        &self,
+        task: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        human: Option<&str>,
+        responsible: Option<&jig_types::Responsible>,
+    ) -> Result<Value> {
+        let task = task.trim();
+        if task.is_empty() {
+            return Err(JigError::invalid("la tarea no puede estar vacía"));
+        }
+        let explicit = agent.map(str::trim).filter(|a| !a.is_empty());
+        let who = Assignee {
+            task,
+            agent: explicit.unwrap_or("agent"),
+            explicit: explicit.is_some(),
+            model: model.map(str::trim).filter(|m| !m.is_empty()),
+            human: human.map(str::trim).filter(|h| !h.is_empty()),
+            responsible,
+        };
+        for _ in 0..START_ATTEMPTS {
+            match self.reserve(&who)? {
+                Reserved::Existing(id) => {
+                    match self.with_folder(&id, |ctx| {
+                        // A folder deleted by hand is made again, not reported as if it were there.
+                        let gone = ctx.is_for(&who) && !ctx.path().is_dir();
+                        if gone {
+                            ctx.reset_for()?;
+                        }
+                        let mut report = ctx.existing_report(&who)?;
+                        if gone && let Some(report) = report.as_mut() {
+                            if !report["warnings"].is_array() {
+                                report["warnings"] = json!([]);
+                            }
+                            if let Some(warnings) = report["warnings"].as_array_mut() {
+                                warnings.push(json!({"code": "folder_recreated",
+                                    "message": "la carpeta se había borrado y se creó de nuevo con la última versión; lo que no había entrado no está en ella",
+                                    "next": ""}));
+                            }
+                        }
+                        if report.is_some() {
+                            ctx.declare(who.model, who.human)?;
+                            ctx.declare_responsible(who.responsible.cloned())?;
+                        }
+                        Ok(report)
+                    }) {
+                        Ok(Some(report)) => return Ok(report),
+                        Ok(None) => {}
+                        Err(e) if e.code == ErrorCode::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Reserved::Reused(id) => {
+                    let started = self.with_folder(&id, |ctx| {
+                        ctx.reset_for()?;
+                        ctx.start_report(Origin::Reused)
+                    });
+                    if started.is_err() {
+                        let _ = self.with_folder(&id, |ctx| {
+                            if ctx.card.state == FolderState::Assigning {
+                                ctx.card.free();
+                                ctx.save()?;
+                            }
+                            Ok(())
+                        });
+                    }
+                    return started;
+                }
+                Reserved::Created(id, path) => {
+                    let created = self.with_folder(&id, |ctx| {
+                        ctx.populate()?;
+                        ctx.start_report(Origin::Created)
+                    });
+                    if created.is_err() {
+                        let _ = std::fs::remove_dir_all(&path);
+                        let _ = std::fs::remove_file(self.cards_dir().join(format!("{id}.json")));
+                    }
+                    return created;
+                }
+            }
+        }
+        Err(busy(
+            "no se pudo reservar una carpeta para la tarea; vuelve a intentar jig start",
+        ))
+    }
+
+    /// Chooses the folder for a `start` and records the choice in its card, under the allocation lock.
+    pub(crate) fn reserve(&self, who: &Assignee<'_>) -> Result<Reserved> {
+        let _family = lock(&self.family.alloc);
+        let _alloc = lock(&self.alloc);
+        if self.is_retired() {
+            return Err(JigError::not_found(format!(
+                "el proyecto {} no existe",
+                self.name
+            )));
+        }
+        let cards = self.list_cards()?;
+        if who.explicit
+            && let Some(card) = cards.iter().find(|c| {
+                c.state != FolderState::Free
+                    && c.agent_explicit
+                    && c.task.as_deref() == Some(who.task)
+                    && c.agent.as_deref() == Some(who.agent)
+            })
+        {
+            return Ok(Reserved::Existing(card.id.clone()));
+        }
+        for card in cards.iter().filter(|c| c.state == FolderState::Free) {
+            // A folder another operation holds is skipped: the lock is never waited for here.
+            let reserved = self.try_with_folder(&card.id, |ctx| {
+                if ctx.card.state != FolderState::Free {
+                    return Ok(false);
+                }
+                ctx.card.state = FolderState::Assigning;
+                who.write_to(&mut ctx.card);
+                ctx.save()?;
+                Ok(true)
+            });
+            match reserved {
+                Some(Ok(true)) => return Ok(Reserved::Reused(card.id.clone())),
+                Some(Err(e)) => return Err(e),
+                Some(Ok(false)) | None => {}
+            }
+        }
+        // Slots are numbered across the trunks of the project: the ports of a folder come from its slot.
+        let sibling_max = self
+            .family
+            .names()
+            .into_iter()
+            .filter(|n| n != self.trunk())
+            .filter_map(|n| self.family.get(&n))
+            .flat_map(|p| p.list_cards().unwrap_or_default())
+            .map(|c| c.slot)
+            .max()
+            .unwrap_or(0);
+        let slot = cards
+            .iter()
+            .map(|c| c.slot)
+            .max()
+            .unwrap_or(0)
+            .max(sibling_max)
+            + 1;
+        if slot > MAX_FOLDERS {
+            return Err(busy(format!(
+                "el proyecto ya tiene {MAX_FOLDERS} carpetas y todas están ocupadas"
+            )));
+        }
+        let id = format!("{}-{slot:02}", self.name);
+        let path = self.work_default.join(&self.name).join(&id);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(JigError::new(
+                ErrorCode::Conflict,
+                format!("{} ya existe y no es una carpeta de jig", path.display()),
+            ));
+        }
+        let mut card = FolderCard {
+            id: id.clone(),
+            project: self.base_name().to_string(),
+            path: path.to_string_lossy().into_owned(),
+            state: FolderState::Creating,
+            task: None,
+            agent: None,
+            model: None,
+            human: None,
+            responsible: None,
+            graft: None,
+            agent_explicit: false,
+            base: self.store.put_manifest(&Manifest::new())?,
+            base_tx: 0,
+            slot,
+            photos: Vec::new(),
+            next_photo: 1,
+            created_unix_ms: now_ms(),
+            pending: None,
+            task_started_ms: None,
+            clone_mode: None,
+            marked: Vec::new(),
+            lineage: Default::default(),
+        };
+        who.write_to(&mut card);
+        self.store.sync_blobs()?;
+        card.save(&self.cards_dir(), true)?;
+        Ok(Reserved::Created(id, path))
+    }
+
+    /// `photo(folder, reason)`: records the folder's current state.
+    pub fn photo(&self, folder: &str, caller: Option<&str>, reason: &str) -> Result<Value> {
+        let trial = jig_store::Trial::new(false);
+        let taken = trial.run(|| {
+            self.with_folder(folder, |ctx| {
+                ctx.check_owner(caller)?;
+                let photo = ctx.photo(reason)?;
+                self.store.sync_blobs()?;
+                let draft = draft(&ctx.base()?, &photo.manifest);
+                Ok(json!({
+                    "folder": ctx.card.id,
+                    "photo": photo.id.0,
+                    "manifest": photo.hash,
+                    "files": photo.manifest.len(),
+                    "new_blobs": photo.new_blobs,
+                    "draft": change_summary(&draft, LIST_CAP),
+                }))
+            })
+        });
+        // A photo refused for room keeps nothing of what fitted before the file that did not.
+        if matches!(&taken, Err(e) if e.code == jig_types::ErrorCode::QuotaExceeded) {
+            self.forget_refused(folder, trial.stored(), false);
+        }
+        taken
+    }
+
+    /// `sync(folder)`: brings the folder up to date with the trunk.
+    pub fn sync(&self, folder: &str, caller: Option<&str>, resolve: bool) -> Result<Value> {
+        self.ensure_open()?;
+        self.even_when_full(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            // One photo of the trunk for the join, the conflict list and the marks: a change that
+            // lands meanwhile shows up in the next `sync`, never half in this one.
+            let (mut result, snap) = if resolve {
+                ctx.require_busy()?;
+                ctx.sync_with_resolver()?
+            } else {
+                let snap = self.tip_state()?;
+                (ctx.sync_at("sync", &snap)?, snap)
+            };
+            #[cfg(test)]
+            tests::between_sync_and_marks(self);
+            ctx.mark_conflicts(&mut result, &snap)?;
+            Ok(result)
+        })
+    }
+
+    /// `resolve(folder, path, take)`: closes one file conflict.
+    ///
+    /// Idempotent by request id like `land`: the response is stored before the folder is touched, and
+    /// a retry (the server died between the write and the answer) is answered from the store as long
+    /// as the folder's base for the path is still the trunk entry the resolution recorded.
+    pub fn resolve(
+        &self,
+        request_id: &str,
+        folder: &str,
+        caller: Option<&str>,
+        path: &str,
+        take: &str,
+    ) -> Result<Value> {
+        // `edited`: the agent fixed the marked stretches by hand and closes the path as the file stands.
+        let take_name = take;
+        let (take, edited) = match take {
+            "mine" => (Take::Mine, false),
+            "theirs" => (Take::Theirs, false),
+            "edited" => (Take::Mine, true),
+            other => {
+                return Err(JigError::invalid(format!(
+                    "take debe ser 'mine', 'theirs' o 'edited', no '{other}'"
+                )));
+            }
+        };
+        let path = RelPath::new(path)?;
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            if let Some(replayed) = ctx.replay_resolve(request_id, &path, take_name)? {
+                return Ok(replayed);
+            }
+            ctx.require_busy()?;
+            let photo = ctx.photo("resolve")?;
+            let base = ctx.base()?;
+            let (tip, tip_manifest, cfg) = self.tip_state()?;
+            let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
+            let kit = MergeKit::new(&self.store, &cfg)?;
+            let seen = ctx.plan_photo(&photo.manifest, &tip_manifest)?;
+            let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
+            let was_marked = ctx.card.marked.iter().any(|m| m.path == path.as_str());
+            if !merged.conflicts.iter().any(|c| c.path == path) && !was_marked {
+                return Err(JigError::invalid(format!(
+                    "{path} no tiene un conflicto abierto en la carpeta {}",
+                    ctx.card.id
+                )));
+            }
+            if edited && !was_marked {
+                return Err(JigError::invalid(format!(
+                    "{path} no tiene marcas de choque: elige jig resolve {path} --theirs (te quedas con el tronco) o --mine (con lo tuyo)"
+                ))
+                .with_details(json!({"reason": "not_marked", "path": path.as_str()})));
+            }
+            if edited && seen.stale.contains(&path) {
+                return Err(JigError::invalid(format!(
+                    "el tronco volvió a cambiar {path} después de marcarlo: jig sync lo marca de nuevo contra lo último (tu edición queda dentro de las marcas)"
+                ))
+                .with_details(json!({"reason": "stale_marks", "path": path.as_str()})));
+            }
+            if edited && seen.marked.contains(&path) {
+                return Err(JigError::invalid(format!(
+                    "{path} todavía tiene marcas de choque (líneas <<<<<<< mine, ||||||| base, =======, >>>>>>> theirs): edita cada tramo, deja solo el código final sin ninguna de esas líneas y repite jig resolve {path}"
+                ))
+                .with_details(json!({"reason": "marks_left", "path": path.as_str()})));
+            }
+            // What the choice throws away, counted before anything is written.
+            let content = |e: Option<&jig_types::Entry>| e.and_then(|e| self.store.read(&e.hash).ok());
+            let discarded = {
+                let (b, m, t) = (
+                    content(base.get(&path)).unwrap_or_default(),
+                    content(seen.manifest.get(&path)),
+                    content(tip_manifest.get(&path)),
+                );
+                let side = match (take, edited) {
+                    (_, true) => None,
+                    (Take::Theirs, _) => Some("mine"),
+                    (Take::Mine, _) => Some("theirs"),
+                };
+                let from = if side == Some("mine") { m.clone() } else { t.clone() };
+                let against = if side == Some("mine") { t } else { m };
+                let counted = from
+                    .zip(against)
+                    .and_then(|(f, o)| crate::conflict_marks::lost(&b, &f, &o));
+                match (side, counted) {
+                    (Some(side), Some(d)) => json!({"side": side, "hunks": d.hunks, "added": d.added, "removed": d.removed}),
+                    (Some(side), None) => json!({"side": side, "hunks": null}),
+                    _ => Value::Null,
+                }
+            };
+            let resolution = resolve(&base, &tip_manifest, &path, take);
+            if let Err(e) = resolution.new_base.validate() {
+                // The trunk made a file a directory (or the reverse) and the other paths of that
+                // clash are still conflicts: closing this one first would give an impossible base.
+                let other = e
+                    .details
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .zip(e.details.get("child").and_then(Value::as_str))
+                    .map(|(file, child)| if path.as_str() == file { child } else { file })
+                    .unwrap_or("el otro archivo")
+                    .to_string();
+                return Err(JigError::invalid(format!(
+                    "{path} no se puede resolver todavía: choca como archivo y directorio con {other}; resuelve primero {other}"
+                ))
+                .with_details(json!({"reason": "resolve_order", "path": path.as_str(), "first": other})));
+            }
+            let mut after = photo.manifest.clone();
+            match resolution.folder {
+                FolderAction::Keep => {
+                    // `--mine` over a file that still has marks: back to the folder's own lines.
+                    if !edited
+                        && seen.marked.contains(&path)
+                        && let Some(entry) = seen.manifest.get(&path)
+                    {
+                        after.entries.insert(path.clone(), *entry);
+                    }
+                }
+                FolderAction::Write(entry) => {
+                    after.entries.insert(path.clone(), entry);
+                }
+                FolderAction::Remove => {
+                    after.entries.remove(&path);
+                }
+            }
+            ctx.card.marked.retain(|m| m.path != path.as_str());
+            let remaining =
+                merge_files(&resolution.new_base, &after, &tip_manifest, &kit.merger());
+            let response = json!({
+                "folder": ctx.card.id,
+                "path": path.as_str(),
+                "take": take_name,
+                "discarded": discarded,
+                "tip": tip.0,
+                "conflicts": self.conflict_list(ctx.card.base_tx, &remaining.conflicts),
+            });
+            ledger::store(
+                &self.home,
+                request_id,
+                &LedgerEntry {
+                    op: "resolve".into(),
+                    response: response.clone(),
+                    check: Some(json!({"path": path.as_str(), "entry": tip_manifest.get(&path)})),
+                },
+                true,
+            )?;
+            let base_tx = TxId(ctx.card.base_tx);
+            let out = ctx.rebase_apply(&photo.manifest, &after, &resolution.new_base, base_tx)?;
+            if !out.skipped_dirty.is_empty() || !out.skipped_ignored.is_empty() {
+                ledger::forget(&self.home, request_id);
+                return Err(JigError::new(
+                    ErrorCode::Busy,
+                    format!("no se pudo escribir {path} en la carpeta; vuelve a intentarlo"),
+                ));
+            }
+            Ok(response)
+        })
+    }
+
+    /// `diff(folder, path)`: the folder's draft against its base, as unified diffs.
+    pub fn diff_draft(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        only: Option<&str>,
+        opts: crate::diffs::DiffOpts,
+        snapshot: Option<&str>,
+    ) -> Result<Value> {
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            ctx.diff_draft(only, opts, snapshot)
+        })
+    }
+
+    /// `undo(folder, photo)`: safety photo, then back to the requested photo.
+    pub fn undo(&self, folder: &str, caller: Option<&str>, photo_id: u64) -> Result<Value> {
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            let target = ctx
+                .card
+                .photos
+                .iter()
+                .find(|p| p.id == PhotoId(photo_id))
+                .cloned()
+                .ok_or_else(|| {
+                    JigError::not_found(format!(
+                        "la carpeta {} no tiene la foto {photo_id}",
+                        ctx.card.id
+                    ))
+                })?;
+            let wanted = self.store.read_manifest(&target.manifest)?;
+            let safety = ctx.photo("undo")?;
+            self.store.sync_blobs()?;
+            let out = ctx.apply(&safety.manifest, &wanted)?;
+            ctx.save()?;
+            let skipped: Vec<&str> = out
+                .skipped_dirty
+                .iter()
+                .chain(&out.skipped_ignored)
+                .map(RelPath::as_str)
+                .collect();
+            Ok(json!({
+                "folder": ctx.card.id,
+                "restored": photo_id,
+                "safety_photo": safety.id.0,
+                "written": out.written.len(),
+                "deleted": out.deleted.len(),
+                "skipped": skipped,
+            }))
+        })
+    }
+
+    /// `release(folder)`: photo, then the folder becomes free.
+    ///
+    /// A release by an agent that no longer holds the folder (its first answer was lost, the folder
+    /// was released and given to another agent, and the request came again) changes nothing and
+    /// answers that the caller's hold is over.
+    pub fn release(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+        self.release_as(folder, caller, false)
+    }
+
+    /// `release` of a folder the server took for a request's own files (`land` with files, git
+    /// push): nothing in it is anybody's work, so nothing keeps it busy.
+    pub(crate) fn release_scratch(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+        self.release_as(folder, caller, true)
+    }
+
+    fn release_as(&self, folder: &str, caller: Option<&str>, scratch: bool) -> Result<Value> {
+        let trial = jig_store::Trial::new(false);
+        let mut unsaved = false;
+        let released = trial.run(|| self.with_folder_letting_go(folder, scratch, |ctx| {
+            if ctx.check_owner(caller).is_err() {
+                return Ok(json!({"folder": ctx.card.id, "released": true, "already": true}));
+            }
+            // Letting go of a folder never needs its draft to be stored.
+            let photo = match ctx.photo("release") {
+                Ok(photo) => Some(photo),
+                Err(e) if refused_for_room(&e) => {
+                    unsaved = true;
+                    None
+                }
+                Err(e) if scratch => {
+                    ctx.stuck = Some((ctx.card.base_tx, e));
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            self.store.sync_blobs()?;
+            let pending = match &photo {
+                Some(photo) => draft(&ctx.base()?, &photo.manifest),
+                None => Vec::new(),
+            };
+            let (agent, task) = (ctx.card.agent.clone(), ctx.card.task.clone());
+            let parent_folder = ctx.card.lineage.parent.clone();
+            // A sub-agent's folder says goodbye with what it did: the card forgets it right after.
+            let finished = parent_folder
+                .is_some()
+                .then(|| self.child_finished_event(&ctx.card, pending.len()));
+            ctx.authorship_forget(None);
+            // An unanswered `land` of a replica goes with the task: the next one must not send it.
+            ctx.forget_pending();
+            ctx.card.free();
+            ctx.save()?;
+            ctx.drop_memory();
+            self.emit(
+                "folder_released",
+                json!({
+                    "folder": ctx.card.id, "agent": agent, "task": task,
+                    "parent_folder": parent_folder,
+                    "unlanded": pending.len(),
+                }),
+            );
+            if let Some(data) = finished {
+                self.emit("child_finished", data);
+            }
+            let warnings: Vec<Value> = ctx
+                .stuck
+                .take()
+                .map(|(tx, e)| {
+                    json!({
+                        "code": "folder_not_updated",
+                        "message": format!("la carpeta no se pudo poner al día con @{tx} (lo que ya entró sigue en el tronco) y se suelta igual: {}", e.message),
+                    })
+                })
+                .into_iter()
+                .collect();
+            let Some(photo) = photo else {
+                if !unsaved {
+                    return Ok(json!({"folder": ctx.card.id, "photo": null, "warnings": warnings}));
+                }
+                return Ok(json!({
+                    "folder": ctx.card.id,
+                    "photo": null,
+                    "unlanded": null,
+                    "draft_saved": false,
+                    "warning": "el borrador no se guardó: no cabe en el proyecto. Sus archivos siguen en la carpeta hasta que se vuelva a usar; entonces se apartan junto a ella",
+                }));
+            };
+            let mut released = json!({
+                "folder": ctx.card.id,
+                "photo": photo.id.0,
+                "unlanded": change_summary(&pending, LIST_CAP),
+            });
+            if !warnings.is_empty() {
+                released["warnings"] = Value::Array(warnings);
+            }
+            Ok(released)
+        }));
+        if unsaved {
+            self.forget_refused(folder, trial.stored(), false);
+        }
+        released
+    }
+
+    /// `test_result(...)`: stores the raw receipt only when the folder did not change during the run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_result(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        command: &str,
+        exit_code: i64,
+        duration_ms: u64,
+        before: &str,
+        after: &str,
+    ) -> Result<Value> {
+        let hash_before = jig_types::Hash::from_hex(before)?;
+        let hash_after = jig_types::Hash::from_hex(after)?;
+        for hash in [&hash_before, &hash_after] {
+            if !self.store.contains(hash) {
+                return Err(JigError::invalid(format!(
+                    "el manifiesto {hash} no existe en el almacén del proyecto"
+                )));
+            }
+        }
+        if hash_before != hash_after {
+            return Ok(json!({"stored": false, "reason": "folder_changed"}));
+        }
+        self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            // The server looks at the folder itself: what the client declares must be what is there.
+            if ctx.scan()?.hash != hash_before {
+                return Ok(json!({"stored": false, "reason": "folder_changed"}));
+            }
+            let dir = self.receipts_dir().join(hash_before.to_hex());
+            std::fs::create_dir_all(&dir)?;
+            let receipt = json!({
+                // What an agent reports is advisory: it never marks a change `@verde` (review RB2).
+                "source": "agent",
+                "folder": ctx.card.id,
+                "task": ctx.card.task,
+                "agent": ctx.card.agent,
+                "base_tx": ctx.card.base_tx,
+                "command": command,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "manifest": hash_before,
+                "time": now_ms(),
+            });
+            let name = format!("{}-{}.json", now_ms(), ctx.card.id);
+            jig_fs::write_atomic(
+                &dir.join(name),
+                &serde_json::to_vec_pretty(&receipt)?,
+                jig_fs::WriteOptions::default(),
+            )?;
+            Ok(json!({"stored": true, "manifest": hash_before}))
+        })
+    }
+
+    /// `status(folder)`: the folder's draft, conflicts and distance from the trunk.
+    pub fn status(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+        self.even_when_full(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            // The scan is recorded as a photo (an unchanged folder reuses the last one): `folders`,
+            // `board` and the dashboard read the latest photo and must agree with what `status` just
+            // counted (contract F7 §2.5).
+            let photo = ctx.photo("status")?;
+            let base = ctx.base()?;
+            let (tip, tip_manifest, cfg) = self.tip_state()?;
+            let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
+            let kit = MergeKit::new(&self.store, &cfg)?;
+            let seen = ctx.plan_photo(&photo.manifest, &tip_manifest)?;
+            let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
+            let mut conflicts = self.conflict_list(ctx.card.base_tx, &merged.conflicts);
+            ctx.annotate_marks(&mut conflicts, &seen);
+            let c = &ctx.card;
+            Ok(json!({
+                "folder": c.id,
+                "path": c.path,
+                "project": c.project,
+                "state": c.state,
+                "task": c.task,
+                "agent": c.agent,
+                "model": c.model,
+                "human": c.human,
+                "responsible": c.responsible,
+                "identity": {"model": "declared", "human": "declared", "responsible": c.responsible.as_ref().map(|r| if r.verified { "verified" } else { "declared" })},
+                "slot": c.slot,
+                "port_base": cfg.port_base(c.slot),
+                "base_tx": c.base_tx,
+                "tip": tip.0,
+                "lineage": c.lineage,
+                "children": self.children_of(&c.id),
+                "draft": change_summary(&draft(&base, &photo.manifest), LIST_CAP),
+                "overlaps": self.overlap_notices(
+                    &c.id,
+                    &cfg,
+                    &draft(&base, &photo.manifest)
+                        .iter()
+                        .map(|d| d.path.as_str().to_string())
+                        .collect::<Vec<_>>(),
+                )?,
+                "behind": change_list(&diff(&photo.manifest, &merged.merged), LIST_CAP),
+                "behind_total": merged.taken_from_theirs.len(),
+                "conflicts": conflicts,
+                "joined": joined_list(&merged.joined),
+                "photos": c.photos.len(),
+                "last_photo": c.photos.last().map(|p| p.id.0),
+                "commands": {"test": cfg.commands.test, "check": cfg.commands.check, "agent_test": cfg.commands.agent_test, "test_timeout_s": cfg.test_timeout_s(), "agents_test": cfg.verify.agents_test()},
+                "notices": cfg
+                    .notices()
+                    .into_iter()
+                    .chain(self.ignored_unconfined(&cfg))
+                    .collect::<Vec<_>>(),
+                "approvals": self.approval_notices(c.agent.as_deref().filter(|_| c.agent_explicit)),
+            }))
+        })
+    }
+
+    /// `folders(project)`: every folder with its state and draft size.
+    pub fn folders(&self) -> Result<Value> {
+        let mut list = Vec::new();
+        for card in self.list_cards()? {
+            let draft = self.card_draft(&card)?;
+            let start = card
+                .photos
+                .iter()
+                .rev()
+                .find(|p| p.reason == "start")
+                .map_or(card.created_unix_ms, |p| p.time);
+            let last_photo = card.photos.last().map(|p| p.time);
+            list.push(json!({
+                "id": card.id,
+                "parent": card.lineage.parent,
+                "base": card.base_tx,
+                "omitted_paths": draft.len().saturating_sub(40),
+                "since_ms": start,
+                "seen_ms": last_photo,
+                "expires_ms": Value::Null,
+                "folder": card.id,
+                "path": card.path,
+                "state": card.state,
+                "task": card.task,
+                "agent": card.agent,
+                "parent_folder": card.lineage.parent,
+                "agent_parent": card.lineage.agent_parent,
+                "session": card.lineage.session,
+                "subtask": card.lineage.subtask,
+                "slot": card.slot,
+                "base_tx": card.base_tx,
+                "draft_total": draft.len(),
+                "photos": card.photos.len(),
+                "paths": draft.iter().take(40).map(|c| c.path.as_str()).collect::<Vec<_>>(),
+                "model": card.model,
+                "human": card.human,
+                "responsible": card.responsible,
+                "busy_since_ms": start,
+                "last_photo_ms": last_photo,
+            }));
+        }
+        list.extend(self.presence_rows().iter().map(|r| json!(r)));
+        Ok(json!({"project": self.name, "tip": self.store.tip().0, "folders": list}))
+    }
+
+    /// `photos(folder)`: the photos of a folder, newest last.
+    pub fn photos(&self, folder: &str) -> Result<Value> {
+        let card = FolderCard::load(&self.cards_dir(), folder)?;
+        let photos: Vec<Value> = card
+            .photos
+            .iter()
+            .map(|p| {
+                let files = self.store.read_manifest(&p.manifest).map(|m| m.len()).ok();
+                json!({"photo": p.id.0, "time": p.time, "reason": p.reason, "files": files})
+            })
+            .collect();
+        Ok(json!({"folder": card.id, "photos": photos}))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use jig_types::{Author, Entry, EntryKind, TxKind, TxRecord};
+
+    type Hook = Box<dyn FnOnce(&Project)>;
+    // Runs once in `sync`, after the join is computed and before conflict marks are written: the
+    // moment another agent's `land` could slip in between the two steps. Per thread: a global hook
+    // would be taken by any other test's `sync`.
+    thread_local! {
+        static BETWEEN: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn between_sync_and_marks(p: &Project) {
+        if let Some(hook) = BETWEEN.take() {
+            hook(p);
+        }
+    }
+
+    const NINE: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+
+    fn tree(store: &jig_store::Store, files: &[(&str, &str)]) -> Manifest {
+        let mut m = Manifest::new();
+        for (p, t) in files {
+            let entry = Entry {
+                mode: None,
+                kind: EntryKind::File { executable: false },
+                hash: store.put_bytes(t.as_bytes()).unwrap(),
+                size: t.len() as u64,
+            };
+            m.entries.insert(RelPath::new(p).unwrap(), entry);
+        }
+        m
+    }
+
+    /// Appends the trunk record `id` that leaves exactly `files`.
+    fn trunk_goes_to(p: &Project, id: u64, files: &[(&str, &str)]) {
+        let (_, from) = p.store.tip_manifest().unwrap();
+        let to = tree(&p.store, files);
+        p.store.sync_blobs().unwrap();
+        let record = TxRecord {
+            by_verifier: false,
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest: p.store.put_manifest(&to).unwrap(),
+            changes: diff(&from, &to),
+            kind: if id == 1 {
+                jig_types::TxKind::Import
+            } else {
+                TxKind::Land
+            },
+            motive: "otro".into(),
+            task: String::new(),
+            author: Author {
+                agent: "otro".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 0,
+            dossier: Default::default(),
+        };
+        p.store.append(&record).unwrap();
+    }
+
+    struct Setup {
+        _home: tempfile::TempDir,
+        _work: tempfile::TempDir,
+        project: Project,
+        folder: String,
+        dir: std::path::PathBuf,
+    }
+
+    /// A trunk @1 with `doc.txt` (nine lines) and a folder at @1 where the agent changed line 5.
+    fn setup() -> Setup {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = jig_store::Store::create(home.path(), "p").unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        trunk_goes_to(&project, 1, &[("doc.txt", NINE)]);
+        let started = project.start("tarea", Some("a1"), None).unwrap();
+        let folder = started["folder"].as_str().unwrap().to_string();
+        let dir = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        std::fs::write(dir.join("doc.txt"), NINE.replace("l5", "MIO")).unwrap();
+        Setup {
+            _home: home,
+            _work: work,
+            project,
+            folder,
+            dir,
+        }
+    }
+
+    fn paths(result: &Value) -> Vec<String> {
+        result["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_land_between_the_join_and_the_marks_does_not_leave_marks_outside_the_conflict_list() {
+        let s = setup();
+        // @2 does not touch doc.txt: at that tip the join has no conflict.
+        trunk_goes_to(&s.project, 2, &[("doc.txt", NINE), ("otro.txt", "x\n")]);
+        // Another agent lands @3 (line 5 changed) after `sync` read @2 and before it marks files.
+        BETWEEN.set(Some(Box::new(|p: &Project| {
+            let theirs = NINE.replace("l5", "SUYO");
+            trunk_goes_to(p, 3, &[("doc.txt", &theirs), ("otro.txt", "x\n")]);
+        })));
+        let result = s.project.sync(&s.folder, Some("a1"), false).unwrap();
+        assert_eq!(result["tip"], 2, "the join is of the tip it read");
+        let text = std::fs::read_to_string(s.dir.join("doc.txt")).unwrap();
+        let marked = crate::conflict_marks::has_marks(text.as_bytes());
+        assert_eq!(
+            marked,
+            paths(&result).contains(&"doc.txt".to_string()),
+            "a file has marks exactly when the answer lists it as a conflict: {text}"
+        );
+        assert!(!marked, "no conflict at @2, so no marks: {text}");
+        assert_eq!(
+            result["base_tx"], 2,
+            "the folder's base is the tip it joined"
+        );
+        assert_eq!(text, NINE.replace("l5", "MIO"));
+        // The next sync sees @3 and marks it, now listed.
+        let again = s.project.sync(&s.folder, Some("a1"), false).unwrap();
+        assert_eq!(again["tip"], 3);
+        assert_eq!(paths(&again), vec!["doc.txt".to_string()]);
+        assert_eq!(again["conflicts"][0]["marks"], "marked");
+        let text = std::fs::read_to_string(s.dir.join("doc.txt")).unwrap();
+        assert!(crate::conflict_marks::has_marks(text.as_bytes()));
+    }
+
+    #[test]
+    fn land_refuses_a_file_that_still_has_the_marks_jig_wrote() {
+        let s = setup();
+        trunk_goes_to(&s.project, 2, &[("doc.txt", &NINE.replace("l5", "SUYO"))]);
+        let result = s.project.sync(&s.folder, Some("a1"), false).unwrap();
+        assert_eq!(result["conflicts"][0]["marks"], "marked");
+        // The trunk goes back to the base text: the file no longer clashes by itself, but it
+        // still carries the marks, and `land` must not take them in.
+        trunk_goes_to(&s.project, 3, &[("doc.txt", NINE)]);
+        let err = s
+            .project
+            .land("r1", &s.folder, Some("a1"), "con marcas", false, false)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(err.details["reason"], "marks_left");
+        assert_eq!(s.project.store.tip(), TxId(3), "nothing entered");
+    }
+}

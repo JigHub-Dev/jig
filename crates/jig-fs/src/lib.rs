@@ -1,0 +1,43 @@
+//! Safe wrappers over the macOS filesystem calls jig relies on.
+//!
+//! This is the only crate in the workspace that contains `unsafe`. Each block has a SAFETY comment.
+//! On other platforms the same API compiles with portable fallbacks (copy, `fsync`).
+
+mod atomic;
+mod clone;
+#[cfg(target_os = "linux")]
+mod confine;
+mod limits;
+#[cfg(target_os = "linux")]
+mod linux;
+mod load;
+mod meta;
+mod names;
+mod origin;
+mod peer;
+mod procs;
+mod socket;
+mod sys;
+
+pub use atomic::{WriteOptions, write_atomic};
+pub use clone::{CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals};
+#[cfg(target_os = "linux")]
+pub use confine::{Confine, confine_command, landlock_abi};
+pub use limits::{NofileLimit, nofile_soft, open_files, raise_nofile_limit};
+pub use load::{load_average, load_averages, lower_thread_priority};
+pub use meta::{FileKind, Stat, lstat, set_mtime_ns};
+pub use names::{Names, folds_names, merged_by_disk, verify_names};
+pub use origin::{
+    MARK_RULE, PeerOrigin, is_root, mark_command, mark_wrapper, peer_origin, self_marked,
+};
+pub use peer::{has_ancestor, parent_pid, peer_pid, peer_user};
+pub use procs::{Sweeper, pid_record, pid_record_matches, process_identity};
+pub use socket::{
+    BIND_DIR, SOCKET_PATH_MAX, check_socket_len, connect_socket, create_short_socket_dir,
+    is_short_socket, prepare_short_dir, remove_on_termination, short_socket_dir, socket_path,
+    trusted_socket,
+};
+pub use sys::{
+    drive_flushes, fsync_submit, full_fsync, full_fsync_path, kill_process_group,
+    lock_exclusive_within, swap, sync_dir, thread_cpu_time, try_lock_exclusive,
+};

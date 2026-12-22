@@ -1,0 +1,1667 @@
+//! Batch entry (contract F2 §B): the `land`s that wait together are joined onto the tip in a
+//! folder of their own, one `check` covers them all, and they enter with consecutive numbers.
+//!
+//! There is no worker thread. The first `land` that finds no batch running becomes the leader: it
+//! waits at most `window_ms` for company, runs the batch and then hands the lead to the oldest
+//! `land` still waiting (a message on its channel), so every thread answers its own request as
+//! soon as its batch is done and nothing but this queue is shared between agents.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use jig_core::{
+    BatchInput, BatchOps, FileConflict, PlannedMember, RegenRequest, Rejection, diff, plan_batch,
+    settle,
+};
+use jig_types::{
+    Author, Change, Dossier, Entry, ErrorCode, FolderId, Hash, JigError, Manifest, RelPath, TxId,
+    TxKind, TxRecord,
+};
+use serde_json::{Value, json};
+
+use crate::batchdir;
+use crate::card::{FolderCard, FolderState};
+use crate::config::{ProjectConfig, Zone};
+use crate::land::validate_config_change;
+use crate::ledger::{self, LedgerEntry};
+use crate::project::{FolderCtx, Project};
+use crate::rulemerge::{MergeKit, draft_config, joined_list, renumbered_list};
+use crate::run::CommandOutcome;
+use crate::util::{Result, busy, change_summary, lock, now_ms};
+
+/// Identifier of the batch folder's card. It starts with `_`, which no listing shows.
+pub(crate) const BATCH_ID: &str = "_batch";
+/// Name of the batch folder inside the project's folders root.
+/// What an agent does after `land`: the folder stays busy until it says it is done (F9).
+const NEXT_STEP: &str = "¿Terminaste la tarea? Ejecuta jig release (jig land no libera tu carpeta). ¿Sigues? Sigue editando y entra con jig land.";
+
+pub(crate) const BATCH_DIR: &str = ".batch";
+/// How many paths or entries a report lists.
+const LIST_CAP: usize = 30;
+/// How many other changes of the batch a response names.
+const WITH_CAP: usize = 32;
+/// How many paths one overlap entry lists.
+const OVERLAP_PATHS: usize = 12;
+
+/// A `land` waiting to enter: everything the batch needs from the folder, taken while its thread
+/// holds the folder lock.
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub request_id: String,
+    pub folder: String,
+    /// Hash of the folder's photo (kept in the ledger so a retry can finish writing the folder).
+    pub photo_hash: Hash,
+    pub base: Manifest,
+    pub photo: Manifest,
+    pub base_tx: u64,
+    /// The paths of the folder's draft.
+    pub mine: BTreeSet<RelPath>,
+    /// Paths that must not have changed after the `@N` each is paired with (`if_unchanged_since`).
+    pub expect: Vec<(RelPath, u64)>,
+    pub motive: String,
+    pub task: String,
+    pub author: Author,
+    /// The person who approved the change (a decision of an approver), when it was held for one.
+    /// `author.human` is only what the agent declared and never stands for an approval.
+    pub approved_by: Option<String>,
+    /// What the agent declared for the card: notes, links, its own `jig test` receipt.
+    pub dossier: Dossier,
+    /// Jobs of one group enter together, as consecutive changes of one batch of their own, or none
+    /// does (a `graft` of a range).
+    pub group: Option<u64>,
+    /// A `graft` without folder: whether what entered is exactly the change of the origin is judged
+    /// against the tree it entered on, and written in its card.
+    pub judge_exact: bool,
+    pub enqueued: Instant,
+    pub reply: Sender<Msg>,
+}
+
+impl Job {
+    /// The contents the batch reads or commits for this job.
+    fn contents(&self) -> impl Iterator<Item = Hash> + '_ {
+        (self.base.entries.values())
+            .chain(self.photo.entries.values())
+            .map(|e| e.hash)
+            .chain([self.photo_hash])
+            .chain(self.dossier.notes)
+    }
+}
+
+/// What a waiting thread receives.
+#[derive(Debug)]
+pub(crate) enum Msg {
+    /// The verdict on its change.
+    Done(Result<Outcome>),
+    /// It is next: run the batch that holds its change.
+    Lead,
+}
+
+/// The verdict on a change that was not refused.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    /// Nothing to enter: the trunk already holds the folder's change.
+    Empty,
+    /// It entered.
+    Landed(Landed),
+}
+
+/// A change that is now in the trunk.
+#[derive(Debug)]
+pub(crate) struct Landed {
+    pub tx: u64,
+    /// What the folder must hold now: the trunk as of its own `@N`.
+    pub after: Manifest,
+    pub response: Value,
+}
+
+/// The queue of the `land`s of one project.
+#[derive(Debug, Default)]
+pub(crate) struct Batcher {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+    /// What `queue` shows: the batch being entered and the last ones (petition P4.3).
+    pub(crate) view: Mutex<crate::queue::QueueView>,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    queue: VecDeque<Job>,
+    running: bool,
+}
+
+impl Batcher {
+    /// Whether a `land` is being entered or waits to be (the quiet-machine test of `mode = "idle"`).
+    pub(crate) fn busy(&self) -> bool {
+        let st = lock(&self.state);
+        st.running || !st.queue.is_empty()
+    }
+
+    /// Who waits, oldest first: `(folder, agent, model, task, files, paths, ms waited)`.
+    pub(crate) fn waiting(&self) -> Vec<crate::queue::Waiting> {
+        lock(&self.state)
+            .queue
+            .iter()
+            .map(|j| crate::queue::Waiting {
+                folder: j.folder.clone(),
+                agent: j.author.agent.clone(),
+                model: j.author.model.clone(),
+                task: j.task.clone(),
+                paths: j.mine.iter().map(|p| p.as_str().to_string()).collect(),
+                since_ms: j.enqueued.elapsed().as_millis() as u64,
+                responsible: j.author.responsible.clone(),
+            })
+            .collect()
+    }
+
+    /// `(waiting, running, longest wait in ms)`: how many `land`s wait, whether a batch is being
+    /// entered, and how long the oldest waiting one has been there (for `jig health`).
+    pub(crate) fn depth(&self) -> (usize, bool, u64) {
+        let st = lock(&self.state);
+        let oldest = st
+            .queue
+            .iter()
+            .map(|j| j.enqueued.elapsed().as_millis() as u64)
+            .max()
+            .unwrap_or(0);
+        (st.queue.len(), st.running, oldest)
+    }
+}
+
+/// Empties the queue when the leader panics, so nobody waits for a lead that never comes.
+struct LeadGuard<'a>(&'a Batcher);
+
+impl Drop for LeadGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut st = lock(&self.0.state);
+            st.queue.clear();
+            st.running = false;
+        }
+    }
+}
+
+/// How one pass over a batch ended.
+enum Pass {
+    Done,
+    /// The trunk moved under the batch: join the undecided changes again.
+    TipMoved,
+}
+
+/// The jobs of one batch and which of them already got their answer.
+struct Batch<'a> {
+    jobs: &'a [Job],
+    answered: Vec<bool>,
+    /// When the batch started to run.
+    opened: Instant,
+    /// The id of this batch (`queue`, `show`, `log`).
+    id: u64,
+    /// How each job ended, for `queue.recent`.
+    outcomes: Vec<Option<crate::queue::MemberOutcome>>,
+}
+
+impl Batch<'_> {
+    fn answer(&mut self, i: usize, verdict: Result<Outcome>) {
+        if !self.answered[i] {
+            self.answered[i] = true;
+            self.outcomes[i] = Some(crate::queue::MemberOutcome::of(&verdict));
+            let _ = self.jobs[i].reply.send(Msg::Done(verdict));
+        }
+    }
+
+    fn undecided(&self) -> Vec<usize> {
+        (0..self.jobs.len())
+            .filter(|i| !self.answered[*i])
+            .collect()
+    }
+}
+
+/// What the regeneration commands left in the paths they declared (`None`: the path is gone).
+type Regenerated = Vec<(RelPath, Option<Entry>)>;
+
+/// A change that joined the batch.
+struct Member {
+    job: usize,
+    planned: PlannedMember,
+}
+
+fn check_failure(command: &str, out: &CommandOutcome, limit: Duration) -> JigError {
+    let message = if out.timed_out {
+        format!(
+            "el comando check superó el límite de {} s y se detuvo",
+            limit.as_secs()
+        )
+    } else {
+        format!("el comando check falló con código {}", out.exit_code)
+    };
+    JigError::new(ErrorCode::CheckFailed, message).with_details(json!({
+        "gate": "check",
+        "timed_out": out.timed_out,
+        "command": command,
+        "exit_code": out.exit_code,
+        "output": out.output,
+    }))
+}
+
+fn zone_failure(zone: &Zone, command: &str, out: &CommandOutcome) -> JigError {
+    let message = if out.timed_out {
+        format!(
+            "el comando de la zona «{}» superó el límite de {} s y se detuvo",
+            zone.name,
+            zone.timeout.as_secs()
+        )
+    } else {
+        format!(
+            "el comando de la zona «{}» falló con código {}",
+            zone.name, out.exit_code
+        )
+    };
+    JigError::new(ErrorCode::CheckFailed, message).with_details(json!({
+        "gate": "zone",
+        "zone": zone.name,
+        "timed_out": out.timed_out,
+        "command": command,
+        "exit_code": out.exit_code,
+        "output": out.output,
+    }))
+}
+
+/// Why a change entered without `[commands] check` having run; `None` when it did run.
+fn check_skipped(gate: &crate::dossier::GateEvidence) -> Option<&'static str> {
+    gate.check
+        .is_none()
+        .then(|| gate.exec_off.unwrap_or("no_check_declared"))
+}
+
+/// Copies onto `answer`, which sums up the changes that entered with the answers `landed`, whether
+/// all of them were checked and, if not, why not. Answers of nothing that entered say nothing.
+pub(crate) fn carry_check(answer: &mut Value, landed: &[Value]) {
+    let mut said = landed
+        .iter()
+        .filter(|r| r["checked"].is_boolean())
+        .peekable();
+    if said.peek().is_none() {
+        return;
+    }
+    let skipped = said.find(|r| r["checked"] == false);
+    answer["checked"] = json!(skipped.is_none());
+    if let Some(why) = skipped.map(|r| &r["check_skipped"]) {
+        answer["check_skipped"] = why.clone();
+    }
+}
+
+/// Whether any of `changes` touches a path of `zone`.
+fn zone_touched(zone: &Zone, changes: &[Change]) -> bool {
+    changes
+        .iter()
+        .any(|c| zone.globs.iter().any(|g| g.matches(c.path.as_str())))
+}
+
+/// The culprit search over the members of a batch: the real gate, run in the batch folder.
+struct Gate<'a, 'b, 'j> {
+    p: &'a Project,
+    batch: &'b mut Batch<'j>,
+    tip_manifest: &'a Manifest,
+    cfg: &'a ProjectConfig,
+    zones: &'a [Zone],
+    kit: &'a MergeKit<'a>,
+    members: Vec<Member>,
+    /// For a passing prefix, what the regeneration commands left in the paths they declared.
+    passed: BTreeMap<usize, Regenerated>,
+    /// For a failing prefix, the error of the command that failed.
+    failed: BTreeMap<usize, JigError>,
+    /// What the passing runs of each prefix observed (`check` and zone commands with their time).
+    observed: BTreeMap<usize, crate::dossier::GateEvidence>,
+    /// Gate runs spent (what the budget counts).
+    runs: usize,
+    /// `check` commands actually executed.
+    checks: usize,
+    /// How many changes the batch had when the search began.
+    size: usize,
+    /// An error that is not any member's fault (I/O, the batch folder): nothing enters.
+    fatal: Option<JigError>,
+}
+
+impl Gate<'_, '_, '_> {
+    /// Brings the batch folder to the tree of the first `n` members and runs the gate on it.
+    /// `Ok(Err(e))` is a failing gate, `Err(e)` a problem of the server itself.
+    fn try_run(&mut self, n: usize) -> Result<std::result::Result<Regenerated, JigError>> {
+        let target = if n == 0 {
+            self.tip_manifest
+        } else {
+            &self.members[n - 1].planned.after
+        };
+        let cfg = self.cfg;
+        let requests: Vec<RegenRequest> = self.members[..n]
+            .iter()
+            .flat_map(|m| m.planned.regenerate.iter().cloned())
+            .collect();
+        let zones = self.zones;
+        let touched: Vec<&Zone> = zones
+            .iter()
+            .filter(|z| {
+                z.command.is_some()
+                    && self.members[..n]
+                        .iter()
+                        .any(|m| zone_touched(z, &m.planned.changes))
+            })
+            .collect();
+        let check = cfg.commands.check.clone();
+        if requests.is_empty() && check.is_none() && touched.is_empty() {
+            return Ok(Ok(Vec::new()));
+        }
+        let keep_paths = cfg.batch_keep()?;
+        let mut ran_check = false;
+        let mut seen = crate::dossier::GateEvidence::default();
+        self.p.ensure_batch_dir()?;
+        let verdict = self.p.with_folder(BATCH_ID, |ctx| {
+            // The gate must run on exactly the tree that enters (review RA2, RA8).
+            let keep = batchdir::Keep::open(&ctx.path(), target, &keep_paths)?;
+            let mut from = ctx.scan()?.manifest;
+            from.entries
+                .retain(|p, _| target.get(p).is_some() || !keep.covers(p.as_str()));
+            ctx.apply(&from, target)?;
+            ctx.make_exact(target, &keep)?;
+            ctx.drop_stale_outputs(cfg, &requests, target)?;
+            let regenerated = if requests.is_empty() {
+                Vec::new()
+            } else {
+                match ctx.regenerate(cfg, &requests) {
+                    Ok(done) => done,
+                    // Its author gets the error; the rest of the batch goes on.
+                    Err(e) if matches!(e.code, ErrorCode::CheckFailed | ErrorCode::Unsupported) => {
+                        return Ok(Err(e));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            // When nothing of the project runs here, the change enters untested.
+            if check.is_some() || !touched.is_empty() {
+                seen.exec_off = ctx.p.exec_off();
+            }
+            if let Some(command) = &check
+                && ctx.p.runs_commands()
+            {
+                ran_check = true;
+                let limit = cfg.check_timeout();
+                let out = ctx.run(command, cfg, Some(limit))?;
+                if !out.success() {
+                    return Ok(Err(check_failure(command, &out, limit)));
+                }
+                seen.check = Some(jig_types::RanCommand {
+                    command: command.clone(),
+                    duration_ms: out.duration_ms,
+                });
+            }
+            for zone in touched {
+                if let Some(command) = &zone.command
+                    && ctx.p.runs_commands()
+                {
+                    let out = ctx.run(command, cfg, Some(zone.timeout))?;
+                    if !out.success() {
+                        return Ok(Err(zone_failure(zone, command, &out)));
+                    }
+                    seen.zones.push(jig_types::RanCommand {
+                        command: zone.name.clone(),
+                        duration_ms: out.duration_ms,
+                    });
+                }
+            }
+            Ok(Ok(regenerated))
+        });
+        if ran_check {
+            self.checks += 1;
+        }
+        if matches!(verdict, Ok(Ok(_))) {
+            self.observed.insert(n, seen);
+        }
+        verdict
+    }
+
+    /// Joins the members after `pos` again onto the list without the culprit; the ones that no
+    /// longer join leave the batch and are asked to try again.
+    fn replan_tail(&mut self, pos: usize) {
+        let tail = self.members.split_off(pos);
+        if tail.is_empty() {
+            return;
+        }
+        let prev = match pos.checked_sub(1) {
+            Some(i) => self.members[i].planned.after.clone(),
+            None => self.tip_manifest.clone(),
+        };
+        let jobs = self.batch.jobs;
+        let inputs: Vec<BatchInput<'_>> = tail
+            .iter()
+            .map(|m| BatchInput {
+                base: &jobs[m.job].base,
+                photo: &jobs[m.job].photo,
+            })
+            .collect();
+        let store = &self.p.store;
+        let plan = plan_batch(&prev, &inputs, &self.kit.merger(), &mut |_, acc, merged| {
+            validate_config_change(store, merged, acc)
+        });
+        for (i, _) in plan.rejected {
+            self.batch.answer(
+                tail[i].job,
+                Err(busy(
+                    "el lote cambió al salir el cambio de otra carpeta; vuelve a intentar jig land",
+                )),
+            );
+        }
+        for planned in plan.members {
+            self.members.push(Member {
+                job: tail[planned.index].job,
+                planned,
+            });
+        }
+    }
+
+    /// The error a culprit gets: the failing command's, with the batch it was found in.
+    fn culprit_error(&self, mut error: JigError) -> JigError {
+        let gate = error.details["gate"].as_str().map(str::to_string);
+        if let Value::Object(map) = &mut error.details {
+            if self.size > 1 && map.get("reason").is_none() {
+                let reason = if gate.as_deref() == Some("zone") {
+                    "zone_failed"
+                } else {
+                    "batch_culprit"
+                };
+                map.insert("reason".into(), json!(reason));
+            }
+            map.insert(
+                "batch".into(),
+                json!({"size": self.size, "checks": self.checks, "culprit_search": self.runs > 1}),
+            );
+        }
+        error
+    }
+}
+
+impl BatchOps for Gate<'_, '_, '_> {
+    fn members(&self) -> usize {
+        self.members.len()
+    }
+
+    fn run(&mut self, n: usize) -> bool {
+        if self.fatal.is_some() {
+            return false;
+        }
+        self.runs += 1;
+        match self.try_run(n) {
+            Ok(Ok(regenerated)) => {
+                self.passed.insert(n, regenerated);
+                true
+            }
+            Ok(Err(failure)) => {
+                self.failed.insert(n, failure);
+                false
+            }
+            Err(e) => {
+                self.fatal = Some(e);
+                false
+            }
+        }
+    }
+
+    fn remove(&mut self, pos: usize) {
+        let culprit = self.members.remove(pos);
+        if self.fatal.is_none() {
+            let failure = self.failed.remove(&(pos + 1)).unwrap_or_else(|| {
+                JigError::internal("el lote señaló un culpable sin una corrida que fallara")
+            });
+            let error = self.culprit_error(failure);
+            self.batch.answer(culprit.job, Err(error));
+        }
+        self.passed.retain(|n, _| *n <= pos);
+        self.failed.retain(|n, _| *n <= pos);
+        self.replan_tail(pos);
+    }
+}
+
+impl FolderCtx<'_> {
+    /// Leaves the batch folder holding exactly `target`: removes what the tree does not hold
+    /// (outside the environment kept between runs) and checks, with a new scan, that the folder
+    /// now reads as `target`. A path `apply` skipped (the folder's ignore rules hide it, something
+    /// is in its way) or any other difference means the gate would run on another tree than the one
+    /// that enters, so nothing enters (review RA2).
+    fn make_exact(&mut self, target: &Manifest, keep: &batchdir::Keep) -> Result<()> {
+        let root = self.path();
+        batchdir::purge(&root, target, keep)?;
+        let mut now = self.scan()?.manifest;
+        now.entries
+            .retain(|p, _| target.get(p).is_some() || !keep.covers(p.as_str()));
+        if now == *target {
+            return Ok(());
+        }
+        let mut paths: BTreeSet<&RelPath> = BTreeSet::new();
+        for (p, e) in &now.entries {
+            if target.get(p) != Some(e) {
+                paths.insert(p);
+            }
+        }
+        for (p, e) in &target.entries {
+            if now.get(p) != Some(e) {
+                paths.insert(p);
+            }
+        }
+        let total = paths.len();
+        let shown: Vec<&str> = paths
+            .into_iter()
+            .take(LIST_CAP)
+            .map(RelPath::as_str)
+            .collect();
+        Err(JigError::internal(format!(
+            "la carpeta del lote no quedó igual al árbol que entra ({total} ruta(s) distintas, por ejemplo {}); no entra nada. Si las reglas de ignorado de la carpeta ocultan archivos que el tronco sí tiene, corrige esas reglas",
+            shown.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+        ))
+        .with_details(json!({
+            "reason": "batch_tree_mismatch",
+            "paths": shown,
+            "paths_more": total.saturating_sub(shown.len()),
+        })))
+    }
+}
+
+impl Project {
+    /// Queues a `land` and waits for its verdict, leading the batch when it is its turn.
+    pub(crate) fn submit(&self, job: Job, rx: &Receiver<Msg>) -> Result<Outcome> {
+        if self.replica().is_some() {
+            return Err(JigError::new(
+                ErrorCode::Unsupported,
+                "este proyecto es una copia: su tronco solo lo escribe el servidor",
+            ));
+        }
+        let _pinned = self.pin(job.contents());
+        let who = json!({
+            "folder": job.folder,
+            "agent": job.author.agent,
+            "model": job.author.model,
+            "task": job.task,
+        });
+        let queued = {
+            let mut e = who.clone();
+            e["files"] = json!(job.mine.len());
+            e["motive"] = json!(crate::dossier::brief(&job.motive));
+            e
+        };
+        let first = {
+            let mut st = lock(&self.batcher.state);
+            st.queue.push_back(job);
+            !std::mem::replace(&mut st.running, true)
+        };
+        self.emit("land_queued", queued);
+        self.batcher.wake.notify_all();
+        if first {
+            self.lead(true);
+        }
+        self.await_verdict(rx, who)
+    }
+
+    /// Queues the jobs of one group together and waits for the verdict of each, in order. They share
+    /// a `group`, so the batch that takes them holds nothing else.
+    pub(crate) fn submit_group(&self, jobs: Vec<(Job, Receiver<Msg>)>) -> Vec<Result<Outcome>> {
+        let _pinned = self.pin(jobs.iter().flat_map(|(job, _)| job.contents()));
+        let mut waiting = Vec::with_capacity(jobs.len());
+        let first = {
+            let mut st = lock(&self.batcher.state);
+            for (job, rx) in jobs {
+                let who = json!({
+                    "folder": job.folder,
+                    "agent": job.author.agent,
+                    "model": job.author.model,
+                    "task": job.task,
+                });
+                waiting.push((rx, who));
+                st.queue.push_back(job);
+            }
+            !std::mem::replace(&mut st.running, true)
+        };
+        self.batcher.wake.notify_all();
+        if first {
+            self.lead(true);
+        }
+        waiting
+            .into_iter()
+            .map(|(rx, who)| self.await_verdict(&rx, who))
+            .collect()
+    }
+
+    /// Waits for the verdict of one queued job, leading a batch when asked to.
+    fn await_verdict(&self, rx: &Receiver<Msg>, who: Value) -> Result<Outcome> {
+        loop {
+            match rx.recv() {
+                Ok(Msg::Done(verdict)) => {
+                    if let Err(e) = &verdict {
+                        let mut refused = who.clone();
+                        refused["code"] = json!(e.code);
+                        refused["reason"] = e.details.get("reason").cloned().unwrap_or(Value::Null);
+                        refused["message"] = json!(crate::dossier::brief(&e.message));
+                        self.emit("land_rejected", refused);
+                        if e.code == ErrorCode::Conflict {
+                            let paths: Vec<Value> = e.details["conflicts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|c| c.get("path").cloned())
+                                .take(20)
+                                .collect();
+                            let mut c = who.clone();
+                            c["paths"] = Value::Array(paths);
+                            self.emit("conflict", c);
+                        }
+                    }
+                    return verdict;
+                }
+                Ok(Msg::Lead) => self.lead(false),
+                Err(_) => {
+                    return Err(JigError::internal(
+                        "el lote se interrumpió antes de contestar; repite jig land",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Runs the next batch: waits for company first when `window` (nobody was running before),
+    /// then hands the lead to the oldest `land` still waiting.
+    fn lead(&self, window: bool) {
+        let _guard = LeadGuard(&self.batcher);
+        let cfg = self.tip_config().unwrap_or_default();
+        let max = cfg.batch_max_size();
+        let batch_id = self.batcher.next_batch_id();
+        let jobs: Vec<Job> = {
+            let mut st = lock(&self.batcher.state);
+            if window {
+                let opened = st.queue.front().map_or_else(Instant::now, |j| j.enqueued);
+                let deadline = opened + cfg.batch_window();
+                while st.queue.len() < max {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    st = self
+                        .batcher
+                        .wake
+                        .wait_timeout(st, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+            // A group is a batch of its own, whole, whatever the size limit says.
+            let group = st.queue.front().and_then(|j| j.group);
+            let n = match group {
+                Some(g) => st.queue.iter().take_while(|j| j.group == Some(g)).count(),
+                None => st
+                    .queue
+                    .iter()
+                    .take(max)
+                    .take_while(|j| j.group.is_none())
+                    .count(),
+            };
+            st.queue.drain(..n).collect()
+        };
+        self.process_batch(&jobs, batch_id);
+        let mut st = lock(&self.batcher.state);
+        while let Some(next) = st.queue.front() {
+            if next.reply.send(Msg::Lead).is_ok() {
+                return;
+            }
+            // Its thread is gone; nobody will read an answer.
+            st.queue.pop_front();
+        }
+        st.running = false;
+    }
+
+    /// Gives every job its verdict.
+    fn process_batch(&self, jobs: &[Job], batch_id: u64) {
+        let _gate = self.ext.gate.enter();
+        self.batcher.view_start(batch_id, jobs);
+        self.emit(
+            "land_batch_started",
+            json!({
+                "batch_id": batch_id,
+                "size": jobs.len(),
+                "members": jobs.iter().map(|j| json!({
+                    "folder": j.folder, "agent": j.author.agent, "task": j.task,
+                })).collect::<Vec<_>>(),
+            }),
+        );
+        let mut batch = Batch {
+            jobs,
+            answered: vec![false; jobs.len()],
+            opened: Instant::now(),
+            id: batch_id,
+            outcomes: (0..jobs.len()).map(|_| None).collect(),
+        };
+        let limit = self.replan_limit.load(std::sync::atomic::Ordering::Relaxed);
+        let mut failure = busy(
+            "el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentar jig land",
+        );
+        for attempt in 0..limit {
+            match self.batch_pass(&mut batch, attempt, attempt + 1 < limit) {
+                Ok(Pass::Done) => {
+                    self.batcher.view_finish(&batch.outcomes);
+                    return;
+                }
+                Ok(Pass::TipMoved) => {}
+                Err(e) => {
+                    failure = e;
+                    break;
+                }
+            }
+        }
+        for i in batch.undecided() {
+            batch.answer(i, Err(failure.clone()));
+        }
+        self.batcher.view_finish(&batch.outcomes);
+    }
+
+    /// One try at a batch: join, gate, settle, confirm. A change that clashed with an earlier member of
+    /// the same batch is not answered yet (contract F7 §1): if that member then leaves by the gate the
+    /// clash was false, so the change joins again against the real trunk in the next pass. `may_defer`
+    /// is false on the last allowed pass: then the clash is answered as it stands.
+    fn batch_pass(&self, batch: &mut Batch<'_>, attempt: usize, may_defer: bool) -> Result<Pass> {
+        let mut deferred = false;
+        let pass = self.batch_pass_inner(batch, attempt, may_defer, &mut deferred)?;
+        Ok(if deferred && matches!(pass, Pass::Done) {
+            Pass::TipMoved
+        } else {
+            pass
+        })
+    }
+
+    fn batch_pass_inner(
+        &self,
+        batch: &mut Batch<'_>,
+        attempt: usize,
+        may_defer: bool,
+        deferred: &mut bool,
+    ) -> Result<Pass> {
+        let undecided = batch.undecided();
+        if undecided.is_empty() {
+            return Ok(Pass::Done);
+        }
+        let (tip, tip_manifest, mut cfg) = self.tip_state()?;
+        // A member that drops a `regenerate` rule merges without it (see `draft_config`).
+        for job in batch.jobs {
+            cfg = draft_config(&self.store, &job.base, &job.photo, &tip_manifest, &cfg)?;
+        }
+        let kit = MergeKit::new(&self.store, &cfg)?;
+        let zones = cfg.zone_list()?;
+        let jobs = batch.jobs;
+        // A conditional change is judged against the tip this pass joins onto (the commit only
+        // happens if the tip is still that one). If an earlier member of the batch touches one of
+        // its paths it waits for the next pass, to be judged once that member is in the trunk.
+        let mut earlier: BTreeSet<&RelPath> = BTreeSet::new();
+        let mut admitted = Vec::with_capacity(undecided.len());
+        for i in undecided {
+            let job = &jobs[i];
+            if let Err(e) = crate::land::check_unchanged(&self.store, &job.expect, tip) {
+                batch.answer(i, Err(e));
+                continue;
+            }
+            if job.expect.iter().any(|(p, _)| earlier.contains(p)) {
+                if may_defer {
+                    *deferred = true;
+                } else {
+                    batch.answer(
+                        i,
+                        Err(busy(
+                            "el lote cambió mientras tanto; vuelve a intentar jig land",
+                        )),
+                    );
+                }
+                continue;
+            }
+            earlier.extend(job.mine.iter());
+            admitted.push(i);
+        }
+        let undecided = admitted;
+        if undecided.is_empty() {
+            return Ok(Pass::Done);
+        }
+        let inputs: Vec<BatchInput<'_>> = undecided
+            .iter()
+            .map(|&i| BatchInput {
+                base: &jobs[i].base,
+                photo: &jobs[i].photo,
+            })
+            .collect();
+        let store = &self.store;
+        let plan = plan_batch(
+            &tip_manifest,
+            &inputs,
+            &kit.merger(),
+            &mut |_, acc, merged| validate_config_change(store, merged, acc),
+        );
+        // All or nothing: one step of a group that does not join keeps every one out.
+        let atomic = jobs.first().is_some_and(|j| j.group.is_some());
+        if atomic
+            && let Some(at) = plan
+                .rejected
+                .iter()
+                .position(|(_, r)| !matches!(r, Rejection::Empty))
+        {
+            let mut rejected = plan.rejected;
+            let (pos, rejection) = rejected.swap_remove(at);
+            let verdict = self.refusal(tip, jobs, &undecided, undecided[pos], rejection);
+            let error = verdict.err().unwrap_or_else(|| {
+                JigError::internal("un paso del grupo no entró y no dijo por qué")
+            });
+            for i in undecided {
+                batch.answer(i, Err(error.clone()));
+            }
+            return Ok(Pass::Done);
+        }
+        // A change the tree already holds is told so only once what holds it is in the trunk.
+        let mut contained = Vec::new();
+        for (pos, rejection) in plan.rejected {
+            if matches!(rejection, Rejection::Empty) {
+                contained.push(undecided[pos]);
+                continue;
+            }
+            if may_defer
+                && matches!(&rejection, Rejection::Conflict { blocking, .. } if !blocking.is_empty())
+            {
+                *deferred = true;
+                continue;
+            }
+            let verdict = self.refusal(tip, jobs, &undecided, undecided[pos], rejection);
+            batch.answer(undecided[pos], verdict);
+        }
+        let members: Vec<Member> = plan
+            .members
+            .into_iter()
+            .map(|planned| Member {
+                job: undecided[planned.index],
+                planned,
+            })
+            .collect();
+        if members.is_empty() {
+            for i in contained {
+                batch.answer(i, Ok(Outcome::Empty));
+            }
+            return Ok(Pass::Done);
+        }
+        // When no command of the project runs here, no working copy is needed: what joined enters as
+        // it is. A member that needs a file regenerated cannot.
+        if let Some(off) = self.exec_off() {
+            if members.iter().any(|m| !m.planned.regenerate.is_empty()) {
+                let again = || busy("el lote cambió mientras tanto; vuelve a intentar jig land");
+                for m in members {
+                    let error = if m.planned.regenerate.is_empty() {
+                        again()
+                    } else {
+                        crate::rulemerge::no_regeneration(off, &m.planned.regenerate)
+                    };
+                    batch.answer(m.job, Err(error));
+                }
+                for i in contained {
+                    batch.answer(i, Err(again()));
+                }
+                return Ok(Pass::Done);
+            }
+            let declared = cfg.commands.check.is_some()
+                || zones.iter().any(|z| {
+                    z.command.is_some()
+                        && members.iter().any(|m| zone_touched(z, &m.planned.changes))
+                });
+            let pass = self.confirm(
+                batch,
+                Confirm {
+                    tip,
+                    tip_manifest: &tip_manifest,
+                    zones: &zones,
+                    members,
+                    regenerated: Default::default(),
+                    runs: 0,
+                    checks: 0,
+                    attempt,
+                    gate_evidence: crate::dossier::GateEvidence {
+                        exec_off: declared.then_some(off),
+                        ..Default::default()
+                    },
+                },
+            )?;
+            if matches!(pass, Pass::Done) {
+                for i in contained {
+                    batch.answer(i, Ok(Outcome::Empty));
+                }
+            }
+            return Ok(pass);
+        }
+        let size = members.len();
+        let mut gate = Gate {
+            p: self,
+            batch: &mut *batch,
+            tip_manifest: &tip_manifest,
+            cfg: &cfg,
+            zones: &zones,
+            kit: &kit,
+            members,
+            passed: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            runs: 0,
+            checks: 0,
+            size,
+            fatal: None,
+        };
+        gate.p.batcher.view_phase("check");
+        let settled = settle(&mut gate, cfg.bisect_max_checks());
+        if let Some(e) = gate.fatal.take() {
+            return Err(e);
+        }
+        let mut members = std::mem::take(&mut gate.members);
+        let unverified = members.split_off(settled.commit);
+        for m in unverified {
+            gate.batch.answer(
+                m.job,
+                Err(busy(
+                    "lote demasiado roto: se agotaron las corridas de check sin dar un veredicto; vuelve a intentar jig land",
+                )),
+            );
+        }
+        if atomic && members.len() < size {
+            // The culprit already has its error; the rest of the group stays out with it.
+            for m in members {
+                gate.batch.answer(
+                    m.job,
+                    Err(busy(
+                        "otro paso del mismo grupo no pasó la comprobación: no entra ninguno",
+                    )),
+                );
+            }
+            return Ok(Pass::Done);
+        }
+        let regenerated = gate.passed.remove(&settled.commit).unwrap_or_default();
+        let gate_evidence = gate.observed.remove(&settled.commit).unwrap_or_default();
+        let (runs, checks) = (gate.runs, gate.checks);
+        drop(gate);
+        let whole = members.len() == size;
+        // A change the tree already held may have been held only by a member that left: it is joined
+        // again against the real trunk in the next pass, not sent back to its author. `Busy` is left
+        // for the last pass allowed.
+        let finish = |batch: &mut Batch<'_>, entered: bool, deferred: &mut bool| {
+            for &i in &contained {
+                if entered && whole {
+                    batch.answer(i, Ok(Outcome::Empty));
+                } else if may_defer {
+                    *deferred = true;
+                } else {
+                    batch.answer(
+                        i,
+                        Err(busy(
+                            "el lote cambió mientras tanto; vuelve a intentar jig land",
+                        )),
+                    );
+                }
+            }
+        };
+        if members.is_empty() {
+            finish(batch, false, deferred);
+            return Ok(Pass::Done);
+        }
+        let pass = self.confirm(
+            batch,
+            Confirm {
+                tip,
+                tip_manifest: &tip_manifest,
+                zones: &zones,
+                members,
+                regenerated,
+                runs,
+                checks,
+                attempt,
+                gate_evidence,
+            },
+        )?;
+        if matches!(pass, Pass::Done) {
+            finish(batch, true, deferred);
+        }
+        Ok(pass)
+    }
+
+    /// The error of a change that did not join the batch (or `Empty`).
+    fn refusal(
+        &self,
+        tip: TxId,
+        jobs: &[Job],
+        undecided: &[usize],
+        refused: usize,
+        rejection: Rejection<JigError>,
+    ) -> Result<Outcome> {
+        match rejection {
+            Rejection::Empty => Ok(Outcome::Empty),
+            Rejection::Vetoed(e) => Err(e),
+            Rejection::Conflict {
+                conflicts,
+                blocking,
+            } => Err(self.batch_conflict(tip, jobs, undecided, refused, &conflicts, &blocking)),
+        }
+    }
+
+    fn batch_conflict(
+        &self,
+        tip: TxId,
+        jobs: &[Job],
+        undecided: &[usize],
+        refused: usize,
+        conflicts: &[FileConflict],
+        blocking: &BTreeMap<RelPath, usize>,
+    ) -> JigError {
+        let mut list = self.conflict_list(jobs[refused].base_tx, conflicts);
+        if let Some(items) = list.as_array_mut() {
+            for item in items {
+                let blocker = item["path"]
+                    .as_str()
+                    .and_then(|p| RelPath::new(p).ok())
+                    .and_then(|p| blocking.get(&p).copied());
+                if let Some(pos) = blocker {
+                    let other = &jobs[undecided[pos]];
+                    item["theirs_change"] = json!({
+                        "tx": null,
+                        "in_batch": true,
+                        "folder": other.folder,
+                        "motive": crate::dossier::brief(&other.motive),
+                        "agent": other.author.agent,
+                        "task": other.task,
+                        "note": self.brief_of(&other.dossier),
+                    });
+                }
+            }
+        }
+        let with_batch = !blocking.is_empty();
+        let what = if with_batch {
+            "chocan con el tronco o con otro cambio del mismo lote"
+        } else {
+            "chocan con el tronco"
+        };
+        JigError::new(
+            ErrorCode::Conflict,
+            format!("{} archivo(s) {what}", conflicts.len()),
+        )
+        .with_details(json!({
+            "reason": "file_conflict",
+            "tip": tip.0,
+            "conflicts": list,
+            "batch": with_batch,
+        }))
+    }
+}
+
+/// What confirming a batch needs.
+struct Confirm<'a> {
+    tip: TxId,
+    tip_manifest: &'a Manifest,
+    zones: &'a [Zone],
+    members: Vec<Member>,
+    regenerated: Regenerated,
+    runs: usize,
+    checks: usize,
+    attempt: usize,
+    gate_evidence: crate::dossier::GateEvidence,
+}
+
+impl Project {
+    /// Writes the members as consecutive records, durably and one at a time, then tells each
+    /// waiting thread what it must write into its folder.
+    fn confirm(&self, batch: &mut Batch<'_>, c: Confirm<'_>) -> Result<Pass> {
+        let size = c.members.len();
+        let jobs = batch.jobs;
+        // The tree each member leaves: the planned one, with the regenerated paths on the last.
+        let mut trees: Vec<Manifest> = c.members.iter().map(|m| m.planned.after.clone()).collect();
+        if let Some(last) = trees.last_mut() {
+            for (path, entry) in &c.regenerated {
+                match entry {
+                    Some(e) => last.entries.insert(path.clone(), *e),
+                    None => last.entries.remove(path),
+                };
+            }
+            last.prune_dirs();
+            last.validate()?;
+            // The regeneration may have written a new name.
+            last.check_new_names(c.tip_manifest)?;
+        }
+        let mut hashes = Vec::with_capacity(size);
+        let mut changes: Vec<Vec<Change>> = Vec::with_capacity(size);
+        let mut previous = c.tip_manifest;
+        for tree in &trees {
+            changes.push(diff(previous, tree));
+            hashes.push(self.store.put_manifest(tree)?);
+            previous = tree;
+        }
+        self.store.sync_blobs()?;
+        let mut records = Vec::with_capacity(size);
+        let mut responses = Vec::with_capacity(size);
+        let overlaps = overlaps(jobs, &c.members, c.zones);
+        // The regeneration ran once over the tree of the whole batch and its result went into the
+        // last member's tree (contract B.4.3): only that one regenerated; the others asked for it
+        // and hold the trunk's version of the generated paths until their next `sync` (review RA9).
+        let last_tx = c.tip.0 + size as u64;
+        let regenerated_paths: Vec<&str> = c.regenerated.iter().map(|(p, _)| p.as_str()).collect();
+        for (i, member) in c.members.iter().enumerate() {
+            let job = &jobs[member.job];
+            let tx = TxId(c.tip.0 + 1 + i as u64);
+            let mut dossier = crate::dossier::final_dossier(
+                &job.dossier,
+                &c.gate_evidence,
+                job.approved_by.as_deref(),
+                &(0..size as u64)
+                    .map(|j| c.tip.0 + 1 + j)
+                    .collect::<Vec<_>>(),
+                batch.id,
+                tx.0,
+            );
+            if job.judge_exact
+                && let Some(graft) = &mut dossier.graft
+            {
+                let before = if i == 0 {
+                    c.tip_manifest
+                } else {
+                    &trees[i - 1]
+                };
+                graft.exact = member.planned.joined.is_empty()
+                    && crate::graft::exactly_the_change(&job.base, &job.photo, before, &trees[i]);
+            }
+            let graft = dossier.graft.clone();
+            // The record says it through its kind; the card only carried it here.
+            let kind = dossier
+                .reverts
+                .take()
+                .map_or(TxKind::Land, |of| TxKind::Revert { of });
+            records.push(TxRecord {
+                by_verifier: false,
+                id: tx,
+                parent: TxId(tx.0 - 1),
+                manifest: hashes[i],
+                changes: changes[i].clone(),
+                kind,
+                motive: job.motive.clone(),
+                task: job.task.clone(),
+                author: recorded_author(&job.author),
+                folder: (!job.folder.is_empty()).then(|| FolderId(job.folder.clone())),
+                time_unix_ms: now_ms(),
+                dossier,
+            });
+            let waited = batch.opened.saturating_duration_since(job.enqueued);
+            let others: Vec<Value> = c
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .take(WITH_CAP)
+                .map(|(j, other)| {
+                    let o = &jobs[other.job];
+                    json!({
+                        "tx": c.tip.0 + 1 + j as u64,
+                        "folder": o.folder,
+                        "agent": o.author.agent,
+                        "motive": crate::dossier::brief(&o.motive),
+                    })
+                })
+                .collect();
+            let overlapping: Vec<Value> = overlaps[i]
+                .iter()
+                .map(|ov| {
+                    let o = &jobs[c.members[ov.with].job];
+                    json!({
+                        "tx": c.tip.0 + 1 + ov.with as u64,
+                        "folder": o.folder,
+                        "agent": o.author.agent,
+                        "motive": crate::dossier::brief(&o.motive),
+                        "paths": ov.paths.iter().take(OVERLAP_PATHS).map(RelPath::as_str).collect::<Vec<_>>(),
+                        "paths_more": ov.paths.len().saturating_sub(OVERLAP_PATHS),
+                        "zones": ov.zones,
+                    })
+                })
+                .collect();
+            let mut response = json!({
+                "landed": true,
+                "tx": tx.0,
+                "parent": tx.0 - 1,
+                "folder": job.folder,
+                "manifest": hashes[i],
+                "changes": change_summary(&changes[i], LIST_CAP),
+                "entered": change_summary(&diff(&job.photo, &trees[i]), LIST_CAP),
+                "joined": joined_list(&member.planned.joined),
+                "renumbered": renumbered_list(&member.planned.renumbered),
+                "regenerated": if i + 1 == size { regenerated_paths.clone() } else { Vec::new() },
+                "regenerate_pending": if i + 1 == size {
+                    Vec::new()
+                } else {
+                    member.planned.regenerate.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+                },
+                "regenerated_in": if i + 1 == size || member.planned.regenerate.is_empty() {
+                    Value::Null
+                } else {
+                    json!(last_tx)
+                },
+                // Only what really ran: the permission may change between the check and this answer.
+                "checked": c.gate_evidence.check.is_some(),
+                "check": c.gate_evidence.check.as_ref().map(|r| json!({"command": r.command, "duration_ms": r.duration_ms})),
+                "rechecks": 0,
+                "replans": c.attempt,
+                "next_step": format!("{} Ficha: jig show @{}.", NEXT_STEP, tx.0),
+                "batch": {
+                    "id": batch.id,
+                    "size": size,
+                    "position": i + 1,
+                    "checks": c.checks,
+                    "runs": c.runs,
+                    "window_ms_waited": waited.as_millis() as u64,
+                    "culprit_search": c.runs > 1,
+                    "with": others,
+                    "overlaps": overlapping,
+                },
+            });
+            if let Some(why) = check_skipped(&c.gate_evidence) {
+                response["check_skipped"] = json!(why);
+            }
+            if let Some(graft) = graft {
+                response["graft"] = json!(graft);
+            }
+            responses.push(response);
+        }
+        // Durable, in parallel (the drive flush is shared): after a power cut the records may be
+        // there with their ledger entry lost, and the retry would renumber a migration twice or
+        // enter the change again (review RA10).
+        let stored: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = c
+                .members
+                .iter()
+                .zip(&responses)
+                .map(|(member, response)| {
+                    let home = &self.home;
+                    let job = &jobs[member.job];
+                    scope.spawn(move || {
+                        ledger::store(
+                            home,
+                            &job.request_id,
+                            &LedgerEntry {
+                                op: "land".into(),
+                                response: response.clone(),
+                                check: Some(json!({"photo": job.photo_hash})),
+                            },
+                            true,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(JigError::internal("no se pudo guardar el libro")))
+                })
+                .collect()
+        });
+        stored.into_iter().collect::<Result<Vec<()>>>()?;
+        let mut appended = 0usize;
+        let mut failure = None;
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_COMMIT.take() {
+            hook(self);
+        }
+        {
+            let _critical = lock(&self.commit);
+            if self.store.tip() != c.tip {
+                // The entries written for this attempt describe a `@N` that will not exist.
+                for member in &c.members {
+                    ledger::forget(&self.home, &jobs[member.job].request_id);
+                }
+                return Ok(Pass::TipMoved);
+            }
+            for record in &records {
+                match self.store.append(record) {
+                    Ok(()) => appended += 1,
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if appended > 0 {
+            self.ext.event(json!({
+                "event": "batch",
+                "project": self.name,
+                "size": appended,
+                "first_tx": c.tip.0 + 1,
+                "last_tx": c.tip.0 + appended as u64,
+                "checks": c.checks,
+                "runs": c.runs,
+                "culprit_search": c.runs > 1,
+                "ms": batch.opened.elapsed().as_millis() as u64,
+            }));
+            for (member, record) in c.members.iter().zip(&records).take(appended) {
+                let job = &jobs[member.job];
+                let mut entered = json!({
+                    "tx": record.id.0,
+                    "folder": job.folder,
+                    "agent": job.author.agent,
+                    "model": job.author.model,
+                    "task": job.task,
+                    "batch_id": batch.id,
+                    "batch_size": appended,
+                    "first_tx": c.tip.0 + 1,
+                    "checked": c.gate_evidence.check.is_some(),
+                });
+                if let Some(why) = check_skipped(&c.gate_evidence) {
+                    entered["check_skipped"] = json!(why);
+                }
+                self.emit("land_entered", entered);
+            }
+            self.verify_notify();
+            self.search_notify();
+        }
+        let mut trees = trees.into_iter();
+        for (i, (member, response)) in c.members.iter().zip(responses).enumerate() {
+            let after = trees.next().expect("one tree per member");
+            let verdict = if i < appended {
+                Ok(Outcome::Landed(Landed {
+                    tx: records[i].id.0,
+                    after,
+                    response,
+                }))
+            } else {
+                Err(failure
+                    .clone()
+                    .unwrap_or_else(|| JigError::internal("el registro no se escribió")))
+            };
+            batch.answer(member.job, verdict);
+        }
+        Ok(Pass::Done)
+    }
+
+    /// Makes sure the batch folder exists and is a working copy of the project (cloned from the
+    /// template like any folder, kept between batches so its build caches stay warm).
+    pub(crate) fn ensure_batch_dir(&self) -> Result<()> {
+        let ready = match FolderCard::load(&self.cards_dir(), BATCH_ID) {
+            Ok(card) => card.state == FolderState::Busy && Path::new(&card.path).is_dir(),
+            Err(e) if e.code == ErrorCode::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if ready {
+            return Ok(());
+        }
+        let path = self.work_default.join(&self.name).join(BATCH_DIR);
+        // Whatever an interrupted creation left is ours to remove.
+        let _ = std::fs::remove_dir_all(&path);
+        let card = FolderCard {
+            id: BATCH_ID.into(),
+            project: self.base_name().to_string(),
+            path: path.to_string_lossy().into_owned(),
+            state: FolderState::Creating,
+            task: Some("lotes".into()),
+            agent: Some("lotes".into()),
+            model: None,
+            human: None,
+            responsible: None,
+            graft: None,
+            agent_explicit: true,
+            base: self.store.put_manifest(&Manifest::new())?,
+            base_tx: 0,
+            slot: 0,
+            photos: Vec::new(),
+            next_photo: 1,
+            created_unix_ms: now_ms(),
+            pending: None,
+            task_started_ms: None,
+            clone_mode: None,
+            marked: Vec::new(),
+            lineage: Default::default(),
+        };
+        self.store.sync_blobs()?;
+        card.save(&self.cards_dir(), true)?;
+        let made = self.with_folder(BATCH_ID, |ctx| ctx.populate());
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(self.cards_dir().join(format!("{BATCH_ID}.json")));
+        }
+        made
+    }
+
+    /// The path of the batch folder.
+    pub(crate) fn batch_dir(&self) -> std::path::PathBuf {
+        self.work_default.join(&self.name).join(BATCH_DIR)
+    }
+}
+
+/// Another member whose own change touched paths or zones a member touched too.
+struct Overlap {
+    /// Position of the other member in the batch.
+    with: usize,
+    paths: Vec<RelPath>,
+    zones: Vec<String>,
+}
+
+/// For each member, the overlaps with the others.
+fn overlaps(jobs: &[Job], members: &[Member], zones: &[Zone]) -> Vec<Vec<Overlap>> {
+    let zone_names = |paths: &BTreeSet<RelPath>| -> BTreeSet<String> {
+        zones
+            .iter()
+            .filter(|z| {
+                paths
+                    .iter()
+                    .any(|p| z.globs.iter().any(|g| g.matches(p.as_str())))
+            })
+            .map(|z| z.name.clone())
+            .collect()
+    };
+    let zoned: Vec<BTreeSet<String>> = members
+        .iter()
+        .map(|m| zone_names(&jobs[m.job].mine))
+        .collect();
+    (0..members.len())
+        .map(|i| {
+            let mine = &jobs[members[i].job].mine;
+            (0..members.len())
+                .filter(|j| *j != i)
+                .filter_map(|j| {
+                    let paths: Vec<RelPath> = mine
+                        .intersection(&jobs[members[j].job].mine)
+                        .cloned()
+                        .collect();
+                    let shared: Vec<String> = zoned[i].intersection(&zoned[j]).cloned().collect();
+                    (!paths.is_empty() || !shared.is_empty()).then_some(Overlap {
+                        with: j,
+                        paths,
+                        zones: shared,
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The author as the record keeps it. A folder card or a held change saved before the daemon's name
+/// was reserved may still carry it.
+fn recorded_author(author: &Author) -> Author {
+    let mut author = author.clone();
+    if crate::caller::names_the_daemon(&author.agent) {
+        author.agent = "agent".into();
+    }
+    author
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jig_types::{EntryKind, TxRecord};
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    /// Runs once, between the ledger entries and the commit of the next batch (the moment the
+    /// trunk can move under a batch: no other way in is reachable from outside).
+    type Hook = Box<dyn FnOnce(&Project)>;
+    // Per thread: the batch is led by the thread that submits. A global hook would be taken by
+    // whichever test of the binary lands next, on its own project.
+    thread_local! {
+        pub(super) static BEFORE_COMMIT: Cell<Option<Hook>> = const { Cell::new(None) };
+    }
+
+    fn file(store: &jig_store::Store, text: &str) -> Entry {
+        Entry {
+            mode: None,
+            kind: EntryKind::File { executable: false },
+            hash: store.put_bytes(text.as_bytes()).unwrap(),
+            size: text.len() as u64,
+        }
+    }
+
+    fn tree(store: &jig_store::Store, files: &[(&str, &str)]) -> Manifest {
+        let mut m = Manifest::new();
+        for (p, t) in files {
+            m.entries.insert(RelPath::new(p).unwrap(), file(store, t));
+        }
+        m
+    }
+
+    fn record(store: &jig_store::Store, id: u64, from: &Manifest, to: &Manifest) -> TxRecord {
+        TxRecord {
+            by_verifier: false,
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest: store.put_manifest(to).unwrap(),
+            changes: diff(from, to),
+            kind: if id == 1 {
+                TxKind::Import
+            } else {
+                TxKind::Land
+            },
+            motive: "otro".into(),
+            task: String::new(),
+            author: Author {
+                agent: "otro".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 0,
+            dossier: Default::default(),
+        }
+    }
+
+    struct Setup {
+        _home: tempfile::TempDir,
+        _work: tempfile::TempDir,
+        project: Project,
+        tip: Manifest,
+    }
+
+    fn setup() -> Setup {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = jig_store::Store::create(home.path(), "p").unwrap();
+        let tip = tree(&store, &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        store
+            .append(&record(&store, 1, &Manifest::new(), &tip))
+            .unwrap();
+        store.sync_blobs().unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        Setup {
+            _home: home,
+            _work: work,
+            project,
+            tip,
+        }
+    }
+
+    fn job(s: &Setup, request_id: &str, files: &[(&str, &str)]) -> (Job, mpsc::Receiver<Msg>) {
+        let store = &s.project.store;
+        let mut photo = s.tip.clone();
+        for (p, t) in files {
+            photo
+                .entries
+                .insert(RelPath::new(p).unwrap(), file(store, t));
+        }
+        let photo_hash = store.put_manifest(&photo).unwrap();
+        store.sync_blobs().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let job = Job {
+            request_id: request_id.into(),
+            folder: "p-01".into(),
+            photo_hash,
+            base: s.tip.clone(),
+            mine: files
+                .iter()
+                .map(|(p, _)| RelPath::new(p).unwrap())
+                .collect(),
+            photo,
+            base_tx: 1,
+            expect: Vec::new(),
+            motive: "mío".into(),
+            task: "t".into(),
+            author: Author {
+                agent: "yo".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            approved_by: None,
+            dossier: Dossier::default(),
+            group: None,
+            judge_exact: false,
+            enqueued: Instant::now(),
+            reply: tx,
+        };
+        (job, rx)
+    }
+
+    /// Makes the trunk advance by one record that adds `files`, just before the next commit.
+    fn advance_trunk_once(tip: &Manifest, files: &[(&'static str, &'static str)]) {
+        let tip = tip.clone();
+        let files = files.to_vec();
+        BEFORE_COMMIT.set(Some(Box::new(move |p: &Project| {
+            let mut next = tip.clone();
+            for (path, text) in &files {
+                next.entries
+                    .insert(RelPath::new(path).unwrap(), file(&p.store, text));
+            }
+            p.store.append(&record(&p.store, 2, &tip, &next)).unwrap();
+        })));
+    }
+
+    #[test]
+    fn a_trunk_that_moves_under_the_batch_makes_it_join_again_and_the_entry_names_the_new_number() {
+        let s = setup();
+        advance_trunk_once(&s.tip, &[("other.txt", "otro\n")]);
+        let (job, rx) = job(&s, "r-moved", &[("new.txt", "nuevo\n")]);
+        let outcome = s.project.submit(job, &rx).unwrap();
+        let Outcome::Landed(landed) = outcome else {
+            panic!("it must enter");
+        };
+        assert_eq!(landed.tx, 3, "after the trunk's own @2");
+        assert!(
+            landed
+                .after
+                .get(&RelPath::new("other.txt").unwrap())
+                .is_some()
+        );
+        let entry = ledger::lookup(&s.project.home, "r-moved").unwrap().unwrap();
+        assert_eq!(entry.response["tx"], 3);
+        assert_eq!(s.project.store.tip(), TxId(3));
+    }
+
+    #[test]
+    fn an_attempt_the_trunk_overtook_leaves_no_ledger_entry_when_the_change_then_clashes() {
+        let s = setup();
+        // The trunk gets `new.txt` with other content: the second attempt clashes.
+        advance_trunk_once(&s.tip, &[("new.txt", "del tronco\n")]);
+        let (job, rx) = job(&s, "r-clash", &[("new.txt", "mío\n")]);
+        let err = s.project.submit(job, &rx).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            ledger::lookup(&s.project.home, "r-clash")
+                .unwrap()
+                .is_none(),
+            "the entry of the attempt that never landed must be gone"
+        );
+        assert_eq!(s.project.store.tip(), TxId(2));
+    }
+}

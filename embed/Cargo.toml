@@ -1,0 +1,23 @@
+# The helper process that runs the embedding model (contract F10 §4). It is NOT a member of the jig
+# workspace: its dependencies (candle, tokenizers) are heavy and must never enter the build of `jig` or
+# `jigd`. It has its own Cargo.lock and its own target directory.
+[package]
+name = "jig-embed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+candle-transformers = "=0.11.1"
+tokenizers = "0.21"
+serde_json = "1"
+
+[features]
+# GPU through Metal (macOS). Without it the model runs on the CPU.
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+
+[workspace]

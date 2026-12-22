@@ -1,0 +1,634 @@
+#![forbid(unsafe_code)]
+//! Content store, manifests and the append-only trunk log of one jig project.
+//!
+//! Commit protocol (the server's critical section): write blobs and the manifest
+//! ([`Store::put_file`], [`Store::put_manifest`]), make them durable with [`Store::sync_blobs`]
+//! outside the lock, then [`Store::append`], which only appends the record and flushes the log: the
+//! slow flush of other threads' blobs never happens inside the critical section.
+
+mod backup;
+mod blobs;
+mod copy;
+mod delta;
+mod log;
+mod origin;
+mod pack;
+mod runners;
+mod server_exec;
+mod trunks;
+
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use jig_types::{ErrorCode, Hash, JigError, Manifest, TxId, TxRecord};
+
+pub use backup::{
+    BACKUP_PREFIX, BackupManifest, BackupOptions, BackupReport, MANIFEST_NAME, ProjectBackup,
+    RestoreOptions, RestoreReport, RestoredRevocations, VerifyReport, backup, list_backups,
+    restore, verify_backup,
+};
+pub use blobs::{BlobCounters, BlobStore};
+pub use blobs::{BlobUsage, Reservation, Trial};
+pub use copy::{CopyOptions, CopyReport};
+pub use log::Recovery;
+pub use origin::{
+    DEFAULT_TRUNK, ORIGIN_FILE, ORIGIN_FORMAT, OriginInfo, ShareMode, TxMap, ancestry, derivatives,
+    read_origin, shares_store_with, write_origin,
+};
+pub use pack::{
+    DEFAULT_MAX_DEPTH, PackCheck, PackStats, PreparedRepack, RepackOptions, RepackReport,
+};
+pub use runners::{read_revoked, revoked_file, seen_file, write_revoked};
+pub use server_exec::{
+    SERVER_EXEC_FILE, ServerExecMigration, allow_server_exec_where_unset,
+    mark_server_exec_migrated, migrate_server_exec, read_server_exec, server_exec_needs_review,
+    write_server_exec,
+};
+pub use trunks::{META_FILE, TRUNKS_DIR, TrunkMeta, trunk_dir};
+
+type Result<T> = std::result::Result<T, JigError>;
+
+/// The on-disk format version written to `project.json` when a project is created.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The version a project gets when its first pack is written (`gc --repack`): an older `jigd`, which
+/// does not know packs, refuses to open it instead of reporting the packed blobs as missing.
+pub const FORMAT_VERSION_PACKS: u32 = 2;
+
+/// The version a project gets when its first extra trunk is created (P1): an older `jigd`, which
+/// does not know trunks, refuses to open it instead of serving only the first one. It also allows packs.
+pub const FORMAT_VERSION_TRUNKS: u32 = 3;
+
+/// Contents of `project.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// Project name (also its directory name).
+    pub name: String,
+    /// Creation time, milliseconds since the Unix epoch.
+    pub created_unix_ms: u64,
+    /// On-disk format version.
+    pub format_version: u32,
+    /// UUID (v4) of this project: one created again under the same name gets another. A project
+    /// made before it existed gets one the first time it is opened.
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// 128 random bits from the kernel, as 32 lowercase hex digits.
+pub fn random_id() -> Result<String> {
+    Ok(format!("{:032x}", u128::from_ne_bytes(random_bytes()?)))
+}
+
+/// A new UUID, version 4.
+pub fn random_uuid() -> Result<String> {
+    let mut bytes = random_bytes()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
+}
+
+fn random_bytes() -> Result<[u8; 16]> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The jig home directory: `$JIG_HOME`, or `~/.jig` when unset.
+pub fn default_home() -> Result<PathBuf> {
+    if let Some(h) = std::env::var_os("JIG_HOME").filter(|h| !h.is_empty()) {
+        return Ok(PathBuf::from(h));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    home.map(|h| PathBuf::from(h).join(".jig"))
+        .ok_or_else(|| JigError::invalid("neither JIG_HOME nor HOME is set"))
+}
+
+/// Removes what an unfinished creation or deletion of a project or trunk left behind: the staging
+/// directories and the projects already backed up and moved aside by `project_delete`. Nothing else
+/// is touched, also when dot-prefixed (`projects/.runners` is kept). Call it with the home lock held,
+/// before opening projects.
+pub fn clean_staging(home: &Path) -> Result<usize> {
+    let dir = home.join("projects");
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0;
+    for entry in rd {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| is_staging(n) || is_deleted_project(n))
+        {
+            std::fs::remove_dir_all(entry.path())?;
+            removed += 1;
+        } else {
+            removed += trunks::clean_trunk_staging(&entry.path())?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether `name` is a staging directory: `.<name>.<pid>-<n>.stage`.
+pub(crate) fn is_staging(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".stage"))
+        .and_then(|n| n.rsplit_once('.'))
+        .and_then(|(of, seq)| Some((of, seq.split_once('-')?)))
+        .is_some_and(|(of, (pid, n))| !of.is_empty() && is_number(pid) && is_number(n))
+}
+
+/// Whether `name` is a project `project_delete` moved aside: `.deleted-<name>-<ms>`.
+fn is_deleted_project(name: &str) -> bool {
+    name.strip_prefix(".deleted-")
+        .and_then(|n| n.rsplit_once('-'))
+        .is_some_and(|(of, ms)| !of.is_empty() && is_number(ms))
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Directory of project `name` under `home`.
+pub fn project_dir(home: &Path, name: &str) -> PathBuf {
+    home.join("projects").join(name)
+}
+
+/// Names of the projects under `home`, sorted.
+pub fn list_projects(home: &Path) -> Result<Vec<String>> {
+    let dir = home.join("projects");
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str().filter(|n| !n.starts_with('.'))
+            && entry.path().join("project.json").is_file()
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Whether `name` can be a project's: 1-128 letters, digits, `-`, `_` or `.`, not starting with `.`.
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(JigError::invalid(format!(
+            "invalid project name {name:?}: use 1-128 letters, digits, '-', '_' or '.', not starting with '.'"
+        )))
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One open project: blobs, manifests and the trunk log. Safe to share between threads.
+#[derive(Debug)]
+pub struct Store {
+    /// The directory of this trunk: the project directory for the first trunk, `trunks/<slug>` for
+    /// the others. Everything a trunk keeps of its own (log, cards, verifier state) lives here.
+    dir: PathBuf,
+    /// The project directory: blobs, packs and `project.json`, shared by every trunk.
+    root: PathBuf,
+    /// The name of this trunk.
+    trunk: String,
+    info: ProjectInfo,
+    blobs: std::sync::Arc<BlobStore>,
+    log: log::TrunkLog,
+}
+
+impl Store {
+    /// Creates a new empty project `name` under `home`; `Conflict` if it already exists.
+    pub fn create(home: &Path, name: &str) -> Result<Store> {
+        Store::stage(home, name)?.publish()
+    }
+
+    /// Creates an empty project in a private staging directory that nothing lists or opens by name.
+    ///
+    /// Fill it (an import writes its first record here), then [`Store::publish`] it: the project
+    /// appears under its name only complete. A crash leaves a staging directory that
+    /// [`clean_staging`] removes. Two stagings of the same name never share a directory.
+    pub fn stage(home: &Path, name: &str) -> Result<Store> {
+        static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        validate_name(name)?;
+        if project_dir(home, name).exists() {
+            return Err(JigError::new(
+                ErrorCode::Conflict,
+                format!("project {name} already exists"),
+            ));
+        }
+        let projects = home.join("projects");
+        std::fs::create_dir_all(&projects)?;
+        let staging = projects.join(format!(
+            ".{name}.{}-{}.stage",
+            std::process::id(),
+            STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match std::fs::remove_dir_all(&staging) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for sub in ["blobs", "log", "folders"] {
+            std::fs::create_dir_all(staging.join(sub))?;
+        }
+        log::create(&staging.join("log").join("trunk.log"))?;
+        let info = ProjectInfo {
+            name: name.to_string(),
+            created_unix_ms: now_ms(),
+            format_version: FORMAT_VERSION,
+            project_id: Some(random_uuid()?),
+        };
+        let json = serde_json::to_vec_pretty(&info)?;
+        jig_fs::write_atomic(
+            &staging.join("project.json"),
+            &json,
+            jig_fs::WriteOptions {
+                mode: 0o644,
+                durable: true,
+            },
+        )?;
+        for sub in ["blobs", "log", "folders"] {
+            jig_fs::sync_dir(&staging.join(sub))?;
+        }
+        jig_fs::sync_dir(&staging)?;
+        Store::open_dir(staging, name)
+    }
+
+    /// Moves a staged project to its final name and opens it; `Conflict` if the name is taken.
+    /// The staging directory is removed when this fails.
+    pub fn publish(self) -> Result<Store> {
+        let name = self.info.name.clone();
+        let staging = self.dir.clone();
+        drop(self);
+        let projects = staging
+            .parent()
+            .ok_or_else(|| JigError::internal("a staged project has no parent directory"))?
+            .to_path_buf();
+        let dest = projects.join(&name);
+        let moved = jig_fs::sync_dir(&staging)
+            .and_then(|()| std::fs::rename(&staging, &dest))
+            .and_then(|()| jig_fs::sync_dir(&projects));
+        match moved {
+            Ok(()) => Store::open_dir(dest, &name),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                let taken = dest.exists();
+                Err(if taken {
+                    JigError::new(
+                        ErrorCode::Conflict,
+                        format!("project {name} already exists"),
+                    )
+                } else {
+                    e.into()
+                })
+            }
+        }
+    }
+
+    /// Opens project `name`, running recovery on its trunk log.
+    ///
+    /// `NotFound` if it does not exist, `Corrupt` if the log is damaged beyond a torn tail, `Busy`
+    /// if another process has it open.
+    pub fn open(home: &Path, name: &str) -> Result<Store> {
+        validate_name(name)?;
+        Store::open_dir(project_dir(home, name), name)
+    }
+
+    fn open_dir(dir: PathBuf, name: &str) -> Result<Store> {
+        let raw = std::fs::read(dir.join("project.json")).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                JigError::not_found(format!("project {name} does not exist"))
+            }
+            _ => e.into(),
+        })?;
+        let info: ProjectInfo = serde_json::from_slice(&raw)
+            .map_err(|e| JigError::corrupt(format!("project.json of {name}: {e}")))?;
+        if !matches!(
+            info.format_version,
+            FORMAT_VERSION | FORMAT_VERSION_PACKS | FORMAT_VERSION_TRUNKS
+        ) {
+            return Err(JigError::corrupt(format!(
+                "project {name} has format version {}, expected {FORMAT_VERSION}, {FORMAT_VERSION_PACKS} or {FORMAT_VERSION_TRUNKS}",
+                info.format_version
+            )));
+        }
+        let blobs = BlobStore::open(&dir.join("blobs"))?;
+        let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h| blobs.contains(h))?;
+        blobs.reset_tmp()?;
+        let store = Store {
+            root: dir.clone(),
+            dir,
+            trunk: jig_types::trunk::PRINCIPAL.to_string(),
+            info,
+            blobs: std::sync::Arc::new(blobs),
+            log,
+        };
+        store.verify_tip()?;
+        let mut store = store;
+        if store.info.project_id.is_none() {
+            store.info.project_id = Some(random_uuid()?);
+            let file = store.dir.join("project.json");
+            // Keeps the permissions the server may have tightened.
+            let mode =
+                std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file)?.permissions());
+            jig_fs::write_atomic(
+                &file,
+                &serde_json::to_vec_pretty(&store.info)?,
+                jig_fs::WriteOptions {
+                    mode: mode & 0o777,
+                    durable: true,
+                },
+            )?;
+        }
+        Ok(store)
+    }
+
+    /// The directory of this trunk (the project directory for the first one).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The project directory, where blobs and packs live whichever trunk this is.
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// The name of this trunk (`principal` for the first one).
+    pub fn trunk(&self) -> &str {
+        &self.trunk
+    }
+
+    /// Records in `project.json` that this project may hold packs (version 2), durably. Call it before
+    /// the first pack is written; a no-op when already recorded.
+    pub fn mark_packs_allowed(&self) -> Result<()> {
+        let raw = std::fs::read(self.root.join("project.json"))?;
+        let mut info: ProjectInfo = serde_json::from_slice(&raw)
+            .map_err(|e| JigError::corrupt(format!("project.json: {e}")))?;
+        if info.format_version >= FORMAT_VERSION_PACKS {
+            return Ok(());
+        }
+        info.format_version = FORMAT_VERSION_PACKS;
+        jig_fs::write_atomic(
+            &self.root.join("project.json"),
+            &serde_json::to_vec_pretty(&info)?,
+            jig_fs::WriteOptions {
+                mode: 0o644,
+                durable: true,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The directory holding folder cards (`folders/<id>.json`).
+    pub fn folders_dir(&self) -> PathBuf {
+        self.dir.join("folders")
+    }
+
+    /// The contents of `project.json`.
+    pub fn info(&self) -> &ProjectInfo {
+        &self.info
+    }
+
+    /// What recovery did when the project was opened.
+    pub fn recovery(&self) -> Recovery {
+        self.log.recovery()
+    }
+
+    /// The blob store.
+    pub fn blobs(&self) -> &BlobStore {
+        &self.blobs
+    }
+
+    /// The blob store as a shared handle (a trunk of the same project holds the same one).
+    pub fn blobs_shared(&self) -> std::sync::Arc<BlobStore> {
+        std::sync::Arc::clone(&self.blobs)
+    }
+
+    // ---- blobs and manifests ----
+
+    /// Stores a regular file as a blob (clone-based) and returns its hash.
+    pub fn put_file(&self, path: &Path) -> Result<Hash> {
+        self.blobs.put_file(path)
+    }
+
+    /// Like [`Store::put_file`], also reporting whether the blob was new to the store.
+    pub fn put_file_flagged(&self, path: &Path) -> Result<(Hash, bool)> {
+        self.blobs.put_file_flagged(path)
+    }
+
+    /// Stores bytes as a blob and returns their hash.
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<Hash> {
+        self.blobs.put_bytes(bytes)
+    }
+
+    /// Validates a manifest and stores its canonical bytes as a blob; the result equals `manifest.hash()`.
+    pub fn put_manifest(&self, manifest: &Manifest) -> Result<Hash> {
+        manifest.validate()?;
+        self.blobs.put_metadata(&manifest.canonical_bytes())
+    }
+
+    /// Like [`Store::put_manifest`], counted against the ceiling like content: for what brings in a
+    /// whole history or tree, where the manifests can weigh more than the files.
+    pub fn put_manifest_charged(&self, manifest: &Manifest) -> Result<Hash> {
+        manifest.validate()?;
+        self.blobs.put_bytes(&manifest.canonical_bytes())
+    }
+
+    /// Like [`Store::put_manifest`] for a manifest the caller just built through a validating
+    /// constructor (a scan does): it does not validate again.
+    pub fn put_manifest_valid(&self, manifest: &Manifest) -> Result<Hash> {
+        self.blobs.put_metadata(&manifest.canonical_bytes())
+    }
+
+    /// Whether a blob exists.
+    pub fn contains(&self, hash: &Hash) -> bool {
+        self.blobs.contains(hash)
+    }
+
+    /// The path of a blob (may not exist); read-only, never write to it.
+    pub fn get_path(&self, hash: &Hash) -> PathBuf {
+        self.blobs.get_path(hash)
+    }
+
+    /// Writes a blob to a new file `dest`, returning the blob's modification time in nanoseconds.
+    pub fn copy_blob_to(&self, hash: &Hash, dest: &Path) -> Result<i64> {
+        self.blobs.copy_to(hash, dest)
+    }
+
+    /// A path from which the blob can be read as a file (see [`BlobStore::readable_path`]).
+    pub fn readable_path(&self, hash: &Hash) -> Result<PathBuf> {
+        self.blobs.readable_path(hash)
+    }
+
+    /// Reads a blob; `NotFound` if absent.
+    pub fn read(&self, hash: &Hash) -> Result<Vec<u8>> {
+        self.blobs.read(hash)
+    }
+
+    /// Reads and verifies a manifest blob.
+    pub fn read_manifest(&self, hash: &Hash) -> Result<Manifest> {
+        Manifest::from_bytes(&self.blobs.read_verified(hash)?)
+    }
+
+    /// Whether the blob exists and has `size` bytes (see [`BlobStore::has_content`]).
+    pub fn has_content(&self, hash: &Hash, size: u64) -> bool {
+        self.blobs.has_content(hash, size)
+    }
+
+    /// Makes every blob published before the call durable. Whoever stores the blobs a record or a
+    /// card refers to must call it before writing that record or card: [`Store::append`] does not.
+    pub fn sync_blobs(&self) -> Result<()> {
+        self.blobs.sync()
+    }
+
+    /// Recovery check of the tip: its manifest must hash to its name and every content it lists must
+    /// be stored with the right length (`Corrupt` otherwise). Older manifests are verified when read.
+    fn verify_tip(&self) -> Result<()> {
+        let tip = self.tip();
+        if tip.0 == 0 {
+            return Ok(());
+        }
+        let record = self.record(tip)?;
+        let manifest = self.read_manifest(&record.manifest).map_err(|e| {
+            JigError::corrupt(format!(
+                "the manifest of {tip} cannot be read: {}",
+                e.message
+            ))
+        })?;
+        for (path, entry) in &manifest.entries {
+            if !self.blobs.has_content(&entry.hash, entry.size) {
+                return Err(JigError::corrupt(format!(
+                    "the content of {path} in {tip} is missing or truncated"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- trunk ----
+
+    /// The id of the last record (`@0` for an empty project).
+    pub fn tip(&self) -> TxId {
+        self.log.tip()
+    }
+
+    /// Appends the next record durably: write it and `F_FULLFSYNC` the log.
+    ///
+    /// The caller must have made the record's blobs durable with [`Store::sync_blobs`] first; this
+    /// does not flush them (it would flush other threads' blobs inside the critical section).
+    /// Requires `record.id == tip + 1`, `record.parent == tip` (else `Conflict`) and that the manifest
+    /// blob exists (else `NotFound`). When it returns `Ok`, the transaction survives a power cut.
+    pub fn append(&self, record: &TxRecord) -> Result<()> {
+        if !self.blobs.contains(&record.manifest) {
+            return Err(JigError::not_found(format!(
+                "manifest blob {} does not exist",
+                record.manifest
+            )));
+        }
+        // Every change enters here; what only copies history uses `append_unsynced`.
+        if record.id.0 == self.tip().0 + 1 {
+            let next = self.read_manifest(&record.manifest)?;
+            self.check_new_names(&next, self.tip())?;
+        }
+        self.log.append(record)
+    }
+
+    /// Refuses a tree to enter after `before` that adds a second spelling of a name, or a path too
+    /// long for a disk.
+    pub fn check_new_names(&self, next: &Manifest, before: TxId) -> Result<()> {
+        if !next.has_questionable_names() {
+            return Ok(());
+        }
+        next.check_new_names(&self.manifest(before)?)
+    }
+
+    /// Like [`Store::append`] but without flushing the log: for building a project nobody can open yet
+    /// (an import in staging), which then calls [`Store::sync_log`] once before publishing. A crash in
+    /// between loses only the staging directory.
+    pub fn append_unsynced(&self, record: &TxRecord) -> Result<()> {
+        if !self.blobs.contains(&record.manifest) {
+            return Err(JigError::not_found(format!(
+                "manifest blob {} does not exist",
+                record.manifest
+            )));
+        }
+        self.log.append_with(record, false)
+    }
+
+    /// Flushes the records written with [`Store::append_unsynced`].
+    pub fn sync_log(&self) -> Result<()> {
+        self.log.sync()
+    }
+
+    /// The record with this id; `NotFound` outside `1..=tip`.
+    pub fn record(&self, id: TxId) -> Result<TxRecord> {
+        self.log.record(id)
+    }
+
+    /// Records whose ids fall in `range`, clamped to `1..=tip`, in order.
+    pub fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
+        self.log.records(range)
+    }
+
+    /// The manifest after transaction `id`; the empty manifest for `@0`.
+    pub fn manifest(&self, id: TxId) -> Result<Manifest> {
+        if id.0 == 0 {
+            return Ok(Manifest::new());
+        }
+        self.read_manifest(&self.record(id)?.manifest)
+    }
+
+    /// The manifest at the current tip, together with the tip it belongs to.
+    pub fn tip_manifest(&self) -> Result<(TxId, Manifest)> {
+        let tip = self.tip();
+        Ok((tip, self.manifest(tip)?))
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod tests_support {
+    pub(crate) use crate::tests::{append_n, log_path, record_for, setup};
+}
+
+#[cfg(test)]
+mod trunk_tests;
+
+#[cfg(test)]
+mod copy_tests;
+
+#[cfg(test)]
+mod pack_tests;

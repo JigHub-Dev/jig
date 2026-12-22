@@ -1,0 +1,641 @@
+//! Claude Code hooks, in the format of the current documentation (https://code.claude.com/docs/en/hooks):
+//! `PreToolUse` input has `tool_name`, `tool_input.command`, `cwd`; output is
+//! `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`;
+//! `SessionStart` output is `hookSpecificOutput.additionalContext`; `Stop` warns with `systemMessage`.
+
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use crate::gitcmd::{Verdict, git_uses, matched_test_patterns, verdict};
+use crate::settings::Lang;
+
+/// The hook events jig installs, with the subcommand each runs.
+/// The last field marks the events only the sub-agent isolation of P14 installs.
+pub const EVENTS: [(&str, &str, Option<&str>, bool); 6] = [
+    ("PreToolUse", "pre-tool-use", Some("Bash"), false),
+    ("SessionStart", "session-start", None, false),
+    ("Stop", "stop", None, false),
+    ("SubagentStart", "subagent-start", None, true),
+    ("SubagentStop", "subagent-stop", None, true),
+    (
+        "PostToolUse",
+        "post-tool-use",
+        Some("Edit|Write|NotebookEdit"),
+        true,
+    ),
+];
+/// The tools `PreToolUse` watches when sub-agent isolation is on.
+pub const EXTENDED_PRE_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Agent";
+/// Seconds Claude Code waits for a jig hook before giving up.
+pub const HOOK_TIMEOUT_S: u64 = 5;
+
+fn quote(bin: &str) -> String {
+    if bin
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+@:".contains(c))
+    {
+        bin.to_string()
+    } else {
+        format!("'{}'", bin.replace('\'', "'\\''"))
+    }
+}
+
+fn is_ours(command: &str) -> bool {
+    EVENTS
+        .iter()
+        .any(|(_, sub, _, _)| command.ends_with(&format!(" hook {sub}")))
+        && command.contains("jig")
+}
+
+/// The settings text with jig's hooks installed (or removed), keeping everything that is not jig's.
+/// `Ok(None)` means the result is empty and the file can go. `Err` when `existing` is not a JSON object:
+/// a file jig cannot read is never overwritten.
+pub fn merge_settings(
+    existing: Option<&str>,
+    jig_bin: &str,
+    install: bool,
+) -> Result<Option<String>, String> {
+    merge_settings_with(existing, jig_bin, install, false)
+}
+
+/// Like [`merge_settings`]; with `extended` it also installs the hooks of sub-agent isolation (P14).
+pub fn merge_settings_with(
+    existing: Option<&str>,
+    jig_bin: &str,
+    install: bool,
+    extended: bool,
+) -> Result<Option<String>, String> {
+    let mut root: Value = match existing {
+        Some(t) if !t.trim().is_empty() => serde_json::from_str(t).map_err(|e| {
+            format!("el archivo de ajustes local no es JSON válido ({e}); no se toca")
+        })?,
+        _ => json!({}),
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Err("el archivo de ajustes local no es un objeto JSON; no se toca".into());
+    };
+    let mut hooks = match obj.remove("hooks") {
+        Some(Value::Object(h)) => h,
+        Some(_) => {
+            return Err("«hooks» del archivo de ajustes local no es un objeto; no se toca".into());
+        }
+        None => Map::new(),
+    };
+    for (event, sub, matcher, only_extended) in EVENTS {
+        let mut groups = match hooks.remove(event) {
+            Some(Value::Array(g)) => g,
+            Some(_) => return Err(format!("«hooks.{event}» no es una lista; no se toca")),
+            None => Vec::new(),
+        };
+        for g in &mut groups {
+            if let Some(list) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                list.retain(|h| !h["command"].as_str().is_some_and(is_ours));
+            }
+        }
+        groups.retain(|g| g["hooks"].as_array().is_none_or(|l| !l.is_empty()));
+        if install && (extended || !only_extended) {
+            let matcher = if extended && sub == "pre-tool-use" {
+                Some(EXTENDED_PRE_MATCHER)
+            } else {
+                matcher
+            };
+            let mut group = Map::new();
+            if let Some(m) = matcher {
+                group.insert("matcher".into(), json!(m));
+            }
+            group.insert(
+                "hooks".into(),
+                json!([{"type": "command", "command": format!("{} hook {sub}", quote(jig_bin)), "timeout": HOOK_TIMEOUT_S}]),
+            );
+            groups.push(Value::Object(group));
+        }
+        if !groups.is_empty() {
+            hooks.insert(event.into(), Value::Array(groups));
+        }
+    }
+    if !hooks.is_empty() {
+        obj.insert("hooks".into(), Value::Object(hooks));
+    }
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    let mut text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    text.push('\n');
+    Ok(Some(text))
+}
+
+/// `path` made absolute against `cwd`, with `.` and `..` resolved by text (no disk access).
+pub fn resolve_dir(cwd: &Path, dir: &str, home: Option<&Path>) -> PathBuf {
+    let raw = if let Some(rest) = dir.strip_prefix("~/") {
+        home.map_or_else(|| PathBuf::from(dir), |h| h.join(rest))
+    } else if dir == "~" {
+        home.map_or_else(|| PathBuf::from(dir), Path::to_path_buf)
+    } else {
+        PathBuf::from(dir)
+    };
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// What the `PreToolUse` hook needs to know.
+pub struct PreCtx<'a> {
+    /// Language of the message.
+    pub lang: Lang,
+    /// `[agent_kit] block_test_commands` of the folder.
+    pub test_patterns: &'a [String],
+    /// Whether a directory is (inside) a jig working folder.
+    pub is_jig_dir: &'a dyn Fn(&Path) -> bool,
+    /// The user's home, for `~`.
+    pub home: Option<&'a Path>,
+}
+
+/// The reason to deny `command`, when it must be denied.
+pub fn pre_reason(command: &str, cwd: &Path, ctx: &PreCtx<'_>) -> Option<String> {
+    for g in git_uses(command) {
+        if g.explicit_repo {
+            continue;
+        }
+        let dir = g
+            .dir
+            .as_deref()
+            .map_or_else(|| cwd.to_path_buf(), |d| resolve_dir(cwd, d, ctx.home));
+        if !(ctx.is_jig_dir)(&dir) {
+            continue;
+        }
+        if let Verdict::Deny(text) = verdict(&g) {
+            return Some(match ctx.lang {
+                Lang::Es => format!("Bloqueado por jig (git {}): {text} Más: jig help.", g.sub),
+                Lang::En => format!(
+                    "Blocked by jig (git {}): this folder has no Git repository. Use jig: `jig status`, `jig log`, `jig why <path>[:line]`, `jig land \"why\"`, `jig sync`, `jig undo <photo>`. More: jig help.",
+                    g.sub
+                ),
+            });
+        }
+    }
+    if !ctx.test_patterns.is_empty() && (ctx.is_jig_dir)(cwd) {
+        let hit = matched_test_patterns(command, ctx.test_patterns);
+        if let Some(p) = hit.first() {
+            return Some(match ctx.lang {
+                Lang::Es => format!(
+                    "Bloqueado por el proyecto ({p}): los agentes no corren la batería completa. Entra con jig land \"por qué\"."
+                ),
+                Lang::En => format!(
+                    "Blocked by the project ({p}): agents do not run the full battery. Run only the specific test of what you write and enter with jig land \"why\"."
+                ),
+            });
+        }
+    }
+    None
+}
+
+/// The stdout of a `PreToolUse` hook that denies.
+pub fn deny_output(reason: &str) -> String {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+    .to_string()
+}
+
+/// The stdout of a `SessionStart` hook.
+pub fn context_output(text: &str) -> String {
+    json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+        .to_string()
+}
+
+/// The stdout of a `Stop` hook that only warns (it never blocks).
+pub fn warn_output(text: &str) -> String {
+    json!({"systemMessage": text}).to_string()
+}
+
+fn n(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
+}
+
+/// The facts the `SessionStart` hook gives the agent, from the `status` answer (contract F6 §1.3).
+pub fn session_context(status: &Value, lang: Lang) -> String {
+    let es = lang == Lang::Es;
+    let mut out = Vec::new();
+    let task = status["task"].as_str().unwrap_or("");
+    out.push(if es {
+        format!(
+            "Estás en la carpeta de jig {} (proyecto {}). Tarea asignada: \"{}\". Base @{}, tronco @{}. Aquí no hay Git: el ciclo es jig start / editar / jig land \"por qué\".{}",
+            s(status, "folder"),
+            s(status, "project"),
+            one_line(task, 200),
+            n(status, "base_tx"),
+            n(status, "tip"),
+            match status["will_verify"].as_bool() {
+                Some(true) => " El servidor prueba después, según el modo del proyecto.",
+                Some(false) => " Este proyecto no tiene pruebas automáticas.",
+                None => "",
+            },
+        )
+    } else {
+        format!(
+            "You are in jig folder {} (project {}). Assigned task: \"{}\". Base @{}, trunk @{}. There is no Git here: the cycle is jig start / edit / jig land \"why\".{}",
+            s(status, "folder"),
+            s(status, "project"),
+            one_line(task, 200),
+            n(status, "base_tx"),
+            n(status, "tip"),
+            match status["will_verify"].as_bool() {
+                Some(true) => " The server tests afterwards, according to the project's mode.",
+                Some(false) => " This project has no automatic tests.",
+                None => "",
+            },
+        )
+    });
+    let draft = n(&status["draft"], "total");
+    out.push(if es {
+        format!("Borrador: {draft} archivos sin entrar.")
+    } else {
+        format!("Draft: {draft} files not entered yet.")
+    });
+    let behind = n(status, "behind_total");
+    if behind > 0 {
+        out.push(if es {
+            format!(
+                "El tronco tiene {behind} archivos que tu carpeta no tiene (jig sync los trae)."
+            )
+        } else {
+            format!("The trunk has {behind} files your folder lacks (jig sync brings them).")
+        });
+    }
+    if let Some(c) = status["conflicts"].as_array().filter(|c| !c.is_empty()) {
+        let paths: Vec<&str> = c
+            .iter()
+            .filter_map(|x| x["path"].as_str())
+            .take(8)
+            .collect();
+        out.push(if es {
+            format!(
+                "Choques con el tronco: {} (jig sync, luego jig resolve <ruta> --mine|--theirs).",
+                paths.join(", ")
+            )
+        } else {
+            format!(
+                "Conflicts with the trunk: {} (jig sync, then jig resolve <path> --mine|--theirs).",
+                paths.join(", ")
+            )
+        });
+    }
+    let trunk = &status["trunk"];
+    if let Some(inc) = trunk.get("incident").filter(|i| i.is_object()) {
+        let mine = trunk["you_are_responsible"] == true;
+        out.push(if es {
+            format!(
+                "El tronco tiene un incidente abierto (#{}): {}. {}",
+                n(inc, "id"),
+                one_line(s(inc, "summary"), 200),
+                if mine {
+                    "Lo causó un cambio tuyo."
+                } else {
+                    "No es tuyo."
+                }
+            )
+        } else {
+            format!(
+                "The trunk has an open incident (#{}): {}. {}",
+                n(inc, "id"),
+                one_line(s(inc, "summary"), 200),
+                if mine {
+                    "One of your changes caused it."
+                } else {
+                    "It is not yours."
+                }
+            )
+        });
+    }
+    for r in status["reverted"].as_array().into_iter().flatten().take(5) {
+        out.push(if es {
+            format!(
+                "Tu cambio @{} fue revertido en @{}: {}. Para recuperarlo: {}.",
+                n(r, "tx"),
+                n(r, "revert_tx"),
+                one_line(s(r, "summary"), 200),
+                s(r, "recover")
+            )
+        } else {
+            format!(
+                "Your change @{} was reverted in @{}: {}. To recover it: {}.",
+                n(r, "tx"),
+                n(r, "revert_tx"),
+                one_line(s(r, "summary"), 200),
+                s(r, "recover")
+            )
+        });
+    }
+    for a in status["approvals"].as_array().into_iter().flatten().take(5) {
+        out.push(if es {
+            format!(
+                "Aprobación {}: {} («{}»).",
+                s(a, "id"),
+                s(a, "state"),
+                one_line(s(a, "motive"), 120)
+            )
+        } else {
+            format!(
+                "Approval {}: {} (\"{}\").",
+                s(a, "id"),
+                s(a, "state"),
+                one_line(s(a, "motive"), 120)
+            )
+        });
+    }
+    for c in status["concerns"].as_array().into_iter().flatten().take(5) {
+        out.push(if es {
+            format!(
+                "Nota de revisión abierta {} sobre tu cambio @{}: «{}». Se cierra con jig note @{} --resolve {}.",
+                s(c, "id"),
+                n(c, "tx"),
+                one_line(s(c, "text"), 200),
+                n(c, "tx"),
+                s(c, "id")
+            )
+        } else {
+            format!(
+                "Open review note {} on your change @{}: \"{}\". Close it with jig note @{} --resolve {}.",
+                s(c, "id"),
+                n(c, "tx"),
+                one_line(s(c, "text"), 200),
+                n(c, "tx"),
+                s(c, "id")
+            )
+        });
+    }
+    let zones: Vec<String> = status["overlaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| {
+            let zone = s(o, "zone").to_string();
+            o["others"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |w| format!("{zone}: {}", s(w, "agent")))
+                .collect::<Vec<_>>()
+        })
+        .take(6)
+        .collect();
+    if !zones.is_empty() {
+        out.push(if es {
+            format!(
+                "Otras carpetas ocupan zonas donde editas: {}.",
+                zones.join("; ")
+            )
+        } else {
+            format!("Other folders occupy zones you edit: {}.", zones.join("; "))
+        });
+    }
+    out.join("\n")
+}
+
+/// The `Stop` warning, when the folder holds changes that never entered.
+pub fn stop_message(status: &Value, lang: Lang) -> Option<String> {
+    let draft = n(&status["draft"], "total");
+    if draft == 0 || status["state"].as_str() == Some("free") {
+        return None;
+    }
+    Some(match lang {
+        Lang::Es => format!(
+            "jig: quedan {draft} archivos sin entrar en {}. Cuando el trabajo esté listo: jig land \"por qué\".",
+            s(status, "folder")
+        ),
+        Lang::En => format!(
+            "jig: {draft} files are not entered in {}. When the work is ready: jig land \"why\".",
+            s(status, "folder")
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_subagent_hooks_are_installed_only_when_asked_and_removed_cleanly() {
+        let base = merge_settings(None, "/b/jig", true).unwrap().unwrap();
+        assert!(base.contains("hook pre-tool-use") && !base.contains("subagent-start"));
+        assert!(base.contains("\"Bash\"") && !base.contains("NotebookEdit"));
+        let ext = merge_settings_with(Some(&base), "/b/jig", true, true)
+            .unwrap()
+            .unwrap();
+        for sub in [
+            "subagent-start",
+            "subagent-stop",
+            "pre-tool-use",
+            "session-start",
+            "stop",
+        ] {
+            assert_eq!(
+                ext.matches(&format!("hook {sub}")).count(),
+                1,
+                "{sub}: {ext}"
+            );
+        }
+        assert!(ext.contains(EXTENDED_PRE_MATCHER));
+        // Turning the option off again goes back to the base set; removing leaves nothing of jig's.
+        let back = merge_settings_with(Some(&ext), "/b/jig", true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(back, base);
+        assert!(
+            merge_settings_with(Some(&ext), "/b/jig", false, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn ctx<'a>(patterns: &'a [String], jig: &'a dyn Fn(&Path) -> bool) -> PreCtx<'a> {
+        PreCtx {
+            lang: Lang::Es,
+            test_patterns: patterns,
+            is_jig_dir: jig,
+            home: Some(Path::new("/home/u")),
+        }
+    }
+
+    fn in_folder(p: &Path) -> bool {
+        p.starts_with("/work/jig-01")
+    }
+
+    #[test]
+    fn git_is_denied_inside_a_folder_and_left_alone_outside() {
+        let c = ctx(&[], &in_folder);
+        let cwd = Path::new("/work/jig-01/crates");
+        assert!(
+            pre_reason("git commit -m x", cwd, &c)
+                .unwrap()
+                .contains("jig land")
+        );
+        assert!(
+            pre_reason("cd /tmp && git commit", cwd, &c).is_none(),
+            "cd leaves the folder"
+        );
+        assert!(pre_reason("git -C /other/repo push", cwd, &c).is_none());
+        assert!(
+            pre_reason("git -C .. add .", cwd, &c).is_some(),
+            "..: still the folder"
+        );
+        assert!(pre_reason("git -C ../../.. add .", cwd, &c).is_none());
+        assert!(pre_reason("git commit", Path::new("/other"), &c).is_none());
+        assert!(pre_reason("echo git commit", cwd, &c).is_none());
+        assert!(pre_reason("rg 'git push' .", cwd, &c).is_none());
+        assert!(pre_reason("git --version", cwd, &c).is_none());
+        assert!(pre_reason("cd ~/x && git add .", Path::new("/other"), &c).is_none());
+        assert!(pre_reason("cd /work/jig-01 && git add .", Path::new("/other"), &c).is_some());
+    }
+
+    #[test]
+    fn test_batteries_are_blocked_only_when_the_project_asks() {
+        let cwd = Path::new("/work/jig-01");
+        let none: Vec<String> = vec![];
+        assert!(pre_reason("make test", cwd, &ctx(&none, &in_folder)).is_none());
+        let p = vec![
+            "make test".to_string(),
+            "cargo test --workspace".to_string(),
+        ];
+        let c = ctx(&p, &in_folder);
+        assert!(
+            pre_reason("make test", cwd, &c)
+                .unwrap()
+                .contains("batería completa")
+        );
+        assert!(pre_reason("cargo test --workspace -j 4", cwd, &c).is_some());
+        assert!(pre_reason("cargo test -p jig-core parses", cwd, &c).is_none());
+        assert!(pre_reason("make test", Path::new("/other"), &c).is_none());
+    }
+
+    #[test]
+    fn output_shapes_follow_the_documented_format() {
+        let v: Value = serde_json::from_str(&deny_output("no")).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecisionReason"], "no");
+        let v: Value = serde_json::from_str(&context_output("hechos")).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "hechos");
+        let v: Value = serde_json::from_str(&warn_output("ojo")).unwrap();
+        assert_eq!(v["systemMessage"], "ojo");
+        assert!(v.get("decision").is_none(), "the Stop hook never blocks");
+    }
+
+    #[test]
+    fn settings_merge_keeps_foreign_hooks_and_is_idempotent() {
+        let theirs = r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./mine.sh"}]}]}}"#;
+        let once = merge_settings(Some(theirs), "/h/.jig/bin/jig", true)
+            .unwrap()
+            .unwrap();
+        let twice = merge_settings(Some(&once), "/h/.jig/bin/jig", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(once, twice);
+        let v: Value = serde_json::from_str(&once).unwrap();
+        assert_eq!(v["permissions"]["allow"][0], "Bash(ls)");
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert!(pre.iter().any(|g| g["hooks"][0]["command"] == "./mine.sh"));
+        assert!(
+            pre.iter()
+                .any(|g| g["hooks"][0]["command"] == "/h/.jig/bin/jig hook pre-tool-use")
+        );
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], HOOK_TIMEOUT_S);
+        // Removing leaves exactly what was not jig's.
+        let back = merge_settings(Some(&once), "/h/.jig/bin/jig", false)
+            .unwrap()
+            .unwrap();
+        let b: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(b["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert!(b["hooks"].get("Stop").is_none() && b["hooks"].get("SessionStart").is_none());
+        // Only jig's: the file can go.
+        let fresh = merge_settings(None, "jig", true).unwrap().unwrap();
+        assert_eq!(merge_settings(Some(&fresh), "jig", false).unwrap(), None);
+        // A path with spaces is quoted.
+        assert!(
+            merge_settings(None, "/a b/jig", true)
+                .unwrap()
+                .unwrap()
+                .contains("'/a b/jig' hook stop")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_never_overwritten() {
+        assert!(merge_settings(Some("{not json"), "jig", true).is_err());
+        assert!(merge_settings(Some("[1]"), "jig", true).is_err());
+        assert!(merge_settings(Some(r#"{"hooks":[]}"#), "jig", true).is_err());
+    }
+
+    #[test]
+    fn session_context_states_facts() {
+        let status = json!({
+            "folder": "jig-02", "project": "jig", "task": "arreglar\nlo que sea", "base_tx": 30, "tip": 33,
+            "draft": {"total": 2}, "behind_total": 3,
+            "conflicts": [{"path": "a.rs"}],
+            "trunk": {"incident": {"id": 4, "summary": "falla x"}, "you_are_responsible": false},
+            "reverted": [{"tx": 29, "revert_tx": 31, "summary": "roto", "recover": "jig reapply @29"}],
+            "approvals": [{"id": "A3", "state": "pending", "motive": "m"}],
+            "concerns": [{"id": "N2", "tx": 28, "text": "falta una prueba"}],
+            "overlaps": [{"zone": "backend", "others": [{"agent": "otro"}]}],
+        });
+        let t = session_context(&status, Lang::Es);
+        for needle in [
+            "jig-02",
+            "arreglar lo que sea",
+            "@30",
+            "@33",
+            "2 archivos",
+            "a.rs",
+            "incidente",
+            "No es tuyo",
+            "jig reapply @29",
+            "A3",
+            "N2",
+            "backend: otro",
+        ] {
+            assert!(t.contains(needle), "{needle}\n{t}");
+        }
+        assert!(!t.contains('\n') || t.lines().count() > 3);
+        assert!(
+            stop_message(&status, Lang::Es)
+                .unwrap()
+                .contains("jig land")
+        );
+        assert!(stop_message(&json!({"draft": {"total": 0}}), Lang::Es).is_none());
+    }
+}

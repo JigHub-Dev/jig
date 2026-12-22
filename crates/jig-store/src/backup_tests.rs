@@ -1,0 +1,538 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use jig_types::{
+    Author, Change, ChangeOp, Entry, EntryKind, Hash, Manifest, RelPath, TxId, TxKind,
+};
+
+use super::*;
+
+fn rel(s: &str) -> RelPath {
+    RelPath::new(s).unwrap()
+}
+
+/// Appends record `id` to `store`: a manifest with three files, one of them new in every record, all
+/// stored with their real hash and size.
+fn add_record(store: &Store, id: u64) {
+    let mut manifest = Manifest::new();
+    let mut changes = Vec::new();
+    for (path, body) in [
+        ("README.md".to_string(), format!("readme {}", id / 2)),
+        (
+            format!("src/f{id}.rs"),
+            format!("fn f{id}() {{}} // {}", "x".repeat(id as usize * 40)),
+        ),
+        ("data/big.bin".to_string(), "b".repeat(5000 + id as usize)),
+    ] {
+        let hash = store.put_bytes(body.as_bytes()).unwrap();
+        let entry = Entry {
+            kind: EntryKind::File { executable: false },
+            hash,
+            size: body.len() as u64,
+            mode: None,
+        };
+        manifest.insert(rel(&path), entry);
+        changes.push(Change {
+            path: rel(&path),
+            op: ChangeOp::Add(entry),
+        });
+    }
+    let hash = store.put_manifest(&manifest).unwrap();
+    store.sync_blobs().unwrap();
+    store
+        .append(&TxRecord {
+            by_verifier: false,
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest: hash,
+            changes,
+            kind: TxKind::Land,
+            motive: format!("motive {id}"),
+            task: "task".into(),
+            author: Author {
+                agent: "a".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 1_700_000_000_000 + id,
+            dossier: Default::default(),
+        })
+        .unwrap();
+}
+
+fn make_home(records: u64) -> (tempfile::TempDir, Store) {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::create(home.path(), "demo").unwrap();
+    for id in 1..=records {
+        add_record(&store, id);
+    }
+    let dir = project_dir(home.path(), "demo");
+    fs::write(dir.join("server.json"), br#"{"template":"/x"}"#).unwrap();
+    fs::create_dir_all(dir.join("receipts/abc")).unwrap();
+    fs::write(dir.join("receipts/abc/run.json"), b"{}").unwrap();
+    fs::create_dir_all(dir.join("verify")).unwrap();
+    fs::write(dir.join("verify/state.json"), b"{\"green\":null}").unwrap();
+    fs::write(dir.join("folders/demo-01.json"), b"{\"id\":\"demo-01\"}").unwrap();
+    fs::write(dir.join("verify/.state.json.tmp.1"), b"half").unwrap();
+    (home, store)
+}
+
+fn all_manifests(store: &Store) -> Vec<Manifest> {
+    (1..=store.tip().0)
+        .map(|i| store.manifest(TxId(i)).unwrap())
+        .collect()
+}
+
+fn blob_files(project: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for dir in fs::read_dir(project.join("blobs")).unwrap().flatten() {
+        if dir.file_name().to_string_lossy().len() != 2 {
+            continue;
+        }
+        for f in fs::read_dir(dir.path()).unwrap().flatten() {
+            out.push((
+                format!(
+                    "{}{}",
+                    dir.file_name().to_string_lossy(),
+                    f.file_name().to_string_lossy()
+                ),
+                f.metadata().unwrap().len(),
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn first_blob_of(backup: &Path) -> PathBuf {
+    let blobs = backup.join("projects/demo/blobs");
+    for dir in fs::read_dir(&blobs).unwrap().flatten() {
+        if dir.file_name().to_string_lossy().len() == 2
+            && let Some(f) = fs::read_dir(dir.path()).unwrap().flatten().next()
+        {
+            return f.path();
+        }
+    }
+    panic!("no blobs");
+}
+
+fn flip_byte(path: &Path, offset: u64) {
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+    fs::set_permissions(path, perms).unwrap();
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, offset).unwrap();
+    b[0] ^= 0x55;
+    f.write_all_at(&b, offset).unwrap();
+}
+
+#[test]
+fn utc_stamp_formats_known_instants() {
+    assert_eq!(utc_stamp(0), "19700101T000000Z");
+    assert_eq!(utc_stamp(1_797_700_000_000), "20261219T170640Z");
+    assert_eq!(utc_stamp(951_782_400_000), "20000229T000000Z");
+}
+
+#[test]
+fn backup_then_restore_gives_the_same_trunk() {
+    let (home, store) = make_home(12);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    assert_eq!(report.manifest.projects[0].tip, 12);
+    assert!(report.dir.join(MANIFEST_NAME).is_file());
+    assert!(report.hashed > 0);
+    // The dot-prefixed temporary of the state directory stayed out.
+    assert!(
+        !report
+            .dir
+            .join("projects/demo/verify/.state.json.tmp.1")
+            .exists()
+    );
+    assert!(report.dir.join("projects/demo/verify/state.json").is_file());
+
+    let target = tempfile::tempdir().unwrap();
+    let new_home = target.path().join("home");
+    let restored = restore(&report.dir, &new_home, &RestoreOptions::default()).unwrap();
+    assert_eq!(restored.projects[0].tip, 12);
+
+    let again = Store::open(&new_home, "demo").unwrap();
+    assert_eq!(again.tip(), store.tip());
+    assert_eq!(all_manifests(&again), all_manifests(&store));
+    for id in 1..=12 {
+        assert_eq!(
+            again.record(TxId(id)).unwrap(),
+            store.record(TxId(id)).unwrap()
+        );
+    }
+    // Every blob of the original is there, byte for byte (same names, same sizes).
+    assert_eq!(
+        blob_files(&project_dir(&new_home, "demo")),
+        blob_files(&project_dir(home.path(), "demo"))
+    );
+    let new_dir = project_dir(&new_home, "demo");
+    assert!(new_dir.join("receipts/abc/run.json").is_file());
+    assert!(new_dir.join("server.json").is_file());
+    assert!(new_dir.join("folders/demo-01.json").is_file());
+}
+
+#[test]
+fn restore_without_folders_leaves_the_cards_out() {
+    let (home, _store) = make_home(2);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let new_home = target.path().join("h");
+    let options = RestoreOptions {
+        folders: false,
+        ..RestoreOptions::default()
+    };
+    restore(&report.dir, &new_home, &options).unwrap();
+    let dir = project_dir(&new_home, "demo");
+    assert!(dir.join("folders").is_dir());
+    assert!(!dir.join("folders/demo-01.json").exists());
+    assert_eq!(Store::open(&new_home, "demo").unwrap().tip(), TxId(2));
+}
+
+#[test]
+fn a_backup_taken_while_the_server_appends_is_consistent() {
+    let (home, store) = make_home(3);
+    let store = std::sync::Arc::new(store);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (store, stop) = (store.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut id = 4;
+            while !stop.load(Ordering::SeqCst) && id < 400 {
+                add_record(&store, id);
+                id += 1;
+            }
+        })
+    };
+    let dest = tempfile::tempdir().unwrap();
+    let mut tips = Vec::new();
+    for _ in 0..4 {
+        let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+        tips.push(report.manifest.projects[0].tip);
+        assert!(verify_backup(&report.dir, false, &[]).unwrap().ok());
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let final_tip = store.tip().0;
+    assert!(
+        tips.iter().all(|&t| (3..=final_tip).contains(&t)),
+        "{tips:?} {final_tip}"
+    );
+    // The last backup restores to a store whose manifests equal the live ones up to its tip.
+    let (name, manifest) = list_backups(dest.path()).unwrap().pop().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let new_home = target.path().join("h");
+    restore(
+        &dest.path().join(name),
+        &new_home,
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    let again = Store::open(&new_home, "demo").unwrap();
+    assert_eq!(again.tip().0, manifest.projects[0].tip);
+    for id in 1..=again.tip().0 {
+        assert_eq!(
+            again.manifest(TxId(id)).unwrap(),
+            store.manifest(TxId(id)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_torn_tail_of_the_live_log_is_left_out_of_the_backup() {
+    let (home, store) = make_home(4);
+    let log_path = project_dir(home.path(), "demo").join("log/trunk.log");
+    let before = fs::metadata(&log_path).unwrap().len();
+    let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(&[200, 0, 0, 0, 1, 2, 3, 4, b'{', b'"'])
+        .unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    assert_eq!(report.manifest.projects[0].tip, 4);
+    assert_eq!(report.manifest.projects[0].log_len, before);
+    drop(store);
+}
+
+#[test]
+fn a_flipped_byte_in_a_blob_is_detected_and_restores_nothing() {
+    let (home, _store) = make_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    flip_byte(&first_blob_of(&report.dir), 0);
+
+    let verified = verify_backup(&report.dir, false, &[]).unwrap();
+    assert!(!verified.ok());
+    assert!(
+        verified.problems.iter().any(|p| p.contains("no coincide")),
+        "{:?}",
+        verified.problems
+    );
+
+    let target = tempfile::tempdir().unwrap();
+    let new_home = target.path().join("h");
+    let err = restore(&report.dir, &new_home, &RestoreOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Corrupt, "{err}");
+    assert!(!new_home.exists());
+    assert_eq!(
+        fs::read_dir(target.path()).unwrap().count(),
+        0,
+        "no staging left"
+    );
+}
+
+#[test]
+fn a_damaged_log_a_cut_log_and_a_missing_blob_are_detected() {
+    let (home, _store) = make_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    let log_path = report.dir.join("projects/demo/log/trunk.log");
+    let original = fs::read(&log_path).unwrap();
+
+    // A bit flipped inside the third record: its CRC fails and later records are still valid.
+    flip_byte(&log_path, 12 + 2 * 400);
+    let v = verify_backup(&report.dir, true, &[]).unwrap();
+    assert!(!v.ok(), "damage in the middle");
+    fs::write(&log_path, &original).unwrap();
+    assert!(verify_backup(&report.dir, true, &[]).unwrap().ok());
+
+    // Cut in the middle of the last record.
+    fs::write(&log_path, &original[..original.len() - 30]).unwrap();
+    let v = verify_backup(&report.dir, true, &[]).unwrap();
+    assert!(!v.ok(), "cut log");
+    assert!(
+        v.problems
+            .iter()
+            .any(|p| p.contains("sobrantes") || p.contains("anotó")),
+        "{:?}",
+        v.problems
+    );
+    fs::write(&log_path, &original).unwrap();
+
+    // A blob the trunk needs is gone.
+    let blob = first_blob_of(&report.dir);
+    fs::remove_file(&blob).unwrap();
+    let v = verify_backup(&report.dir, true, &[]).unwrap();
+    assert!(!v.ok(), "missing blob");
+}
+
+#[test]
+fn a_backup_without_its_manifest_is_not_a_backup() {
+    let (home, _store) = make_home(2);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    fs::remove_file(report.dir.join(MANIFEST_NAME)).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let err = restore(
+        &report.dir,
+        &target.path().join("h"),
+        &RestoreOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert!(list_backups(dest.path()).unwrap().is_empty());
+}
+
+#[test]
+fn restore_never_writes_over_an_existing_home() {
+    let (home, _store) = make_home(2);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    // The home it came from, and any folder with something in it.
+    let err = restore(&report.dir, home.path(), &RestoreOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let busy = tempfile::tempdir().unwrap();
+    fs::write(busy.path().join("keep.txt"), b"mine").unwrap();
+    let err = restore(&report.dir, busy.path(), &RestoreOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(fs::read(busy.path().join("keep.txt")).unwrap(), b"mine");
+    // An empty directory is fine.
+    let empty = tempfile::tempdir().unwrap();
+    restore(&report.dir, empty.path(), &RestoreOptions::default()).unwrap();
+    assert_eq!(Store::open(empty.path(), "demo").unwrap().tip(), TxId(2));
+}
+
+#[test]
+fn retention_keeps_the_newest_backups_only() {
+    let (home, _store) = make_home(2);
+    let dest = tempfile::tempdir().unwrap();
+    let mut names = Vec::new();
+    for _ in 0..4 {
+        let options = BackupOptions {
+            keep: Some(2),
+            ..BackupOptions::default()
+        };
+        let r = backup(home.path(), dest.path(), &options).unwrap();
+        names.push(r.dir.file_name().unwrap().to_string_lossy().into_owned());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let left: Vec<String> = list_backups(dest.path())
+        .unwrap()
+        .into_iter()
+        .map(|b| b.0)
+        .collect();
+    assert_eq!(left, names[2..].to_vec());
+}
+
+#[test]
+fn a_project_subset_and_an_unknown_name() {
+    let (home, _store) = make_home(2);
+    Store::create(home.path(), "other").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let options = BackupOptions {
+        projects: vec!["other".into()],
+        ..BackupOptions::default()
+    };
+    let r = backup(home.path(), dest.path(), &options).unwrap();
+    assert_eq!(r.manifest.projects.len(), 1);
+    assert_eq!(r.manifest.projects[0].tip, 0);
+    let options = BackupOptions {
+        projects: vec!["nope".into()],
+        ..BackupOptions::default()
+    };
+    assert_eq!(
+        backup(home.path(), dest.path(), &options).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    // An empty project restores as an empty project.
+    let target = tempfile::tempdir().unwrap();
+    restore(&r.dir, &target.path().join("h"), &RestoreOptions::default()).unwrap();
+    assert_eq!(
+        Store::open(&target.path().join("h"), "other")
+            .unwrap()
+            .tip(),
+        TxId(0)
+    );
+}
+
+/// Moves every loose blob of project `demo` into a pack, the way `jig gc --repack` does.
+fn repack(store: &Store) {
+    store.mark_packs_allowed().unwrap();
+    let hints = std::collections::HashMap::new();
+    let live = |_: &Hash| true;
+    let report = store
+        .blobs()
+        .repack(&crate::RepackOptions {
+            grace: Duration::ZERO,
+            max_depth: 50,
+            is_live: &live,
+            hints: &hints,
+            dry_run: false,
+            max_loose_bytes: None,
+            keep_old_packs: false,
+            cache_bytes: usize::MAX,
+        })
+        .unwrap();
+    assert!(report.loose_packed > 0, "{report:?}");
+}
+
+#[test]
+fn packs_are_copied_verified_and_restored() {
+    let (home, store) = make_home(8);
+    repack(&store);
+    let loose = blob_files(&project_dir(home.path(), "demo"));
+    assert!(loose.is_empty(), "everything is in a pack now: {loose:?}");
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    assert!(report.manifest.projects[0].blobs > 0);
+    let packs = report.dir.join("projects/demo/blobs/packs");
+    let names: Vec<String> = fs::read_dir(&packs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.ends_with(".pack")) && names.iter().any(|n| n.ends_with(".idx")),
+        "{names:?}"
+    );
+
+    let v = verify_backup(&report.dir, false, &[]).unwrap();
+    assert!(v.ok(), "{:?}", v.problems);
+    assert!(
+        v.hashed >= 20,
+        "the objects of the pack were rebuilt and checked: {}",
+        v.hashed
+    );
+
+    let target = tempfile::tempdir().unwrap();
+    let new_home = target.path().join("h");
+    restore(&report.dir, &new_home, &RestoreOptions::default()).unwrap();
+    let again = Store::open(&new_home, "demo").unwrap();
+    assert_eq!(again.info().format_version, crate::FORMAT_VERSION_PACKS);
+    for id in 1..=8 {
+        assert_eq!(
+            again.manifest(TxId(id)).unwrap(),
+            store.manifest(TxId(id)).unwrap()
+        );
+    }
+
+    // A flipped byte inside the pack is found by the deep check, and nothing is restored.
+    let pack = fs::read_dir(&packs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "pack"))
+        .unwrap();
+    flip_byte(&pack, 40);
+    let v = verify_backup(&report.dir, false, &[]).unwrap();
+    assert!(!v.ok(), "damage in a pack");
+    let other = target.path().join("h2");
+    assert!(restore(&report.dir, &other, &RestoreOptions::default()).is_err());
+    assert!(!other.exists());
+}
+
+#[test]
+fn a_backup_taken_while_a_repack_moves_blobs_is_complete() {
+    let (home, store) = make_home(10);
+    let store = std::sync::Arc::new(store);
+    let repacker = {
+        let store = store.clone();
+        std::thread::spawn(move || repack(&store))
+    };
+    let dest = tempfile::tempdir().unwrap();
+    for _ in 0..3 {
+        let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+        assert!(verify_backup(&report.dir, false, &[]).unwrap().ok());
+    }
+    repacker.join().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    restore(
+        &report.dir,
+        &target.path().join("h"),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_backup_that_names_a_path_is_not_restored() {
+    let (home, _store) = make_home(2);
+    let dest = tempfile::tempdir().unwrap();
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    let file = report.dir.join(MANIFEST_NAME);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    for (pointer, value) in [
+        ("/home_dirs", serde_json::json!(["../../fuera"])),
+        ("/home_dirs", serde_json::json!(["/tmp"])),
+        ("/projects/0/name", serde_json::json!("../../fuera")),
+    ] {
+        let mut bad = original.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let new_home = target.path().join("home");
+        assert!(restore(&report.dir, &new_home, &RestoreOptions::default()).is_err());
+        assert!(!new_home.exists());
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "jig-runner"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jig-types.workspace = true
+jig-fs.workspace = true
+jig-heal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+bytes.workspace = true
+tempfile.workspace = true
+ring.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }

@@ -1,0 +1,197 @@
+//! Someone else's `jigd`, over HTTPS (P16 §4.6): the session `jig login` saved and the requests made with
+//! it. The same operations and the same JSON as the local socket; only the transport differs. `jig` uses it
+//! for `--server`, and the local `jigd` for the projects cloned from a server.
+//!
+//! A machine keeps `<home>/remotes/<host>/`: `dpop.key`, `session.json`, `refresh` and `token`, readable
+//! only by their owner. That directory is also the jig home of the server's clones: their replicas,
+//! working folders and `jigd`, apart from this machine's own projects. `JIG_TOKEN_FILE` uses a token issued some other way (bound to `dpop.key`) and
+//! `JIG_CA_FILE` trusts a private certificate authority.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use jig_types::{ErrorCode, JigError, Result};
+use serde_json::Value;
+
+use crate::client::{Client, Endpoint, Key};
+use crate::login::Session;
+use crate::tips::SseEvent;
+
+/// How many times a request is sent before giving up.
+const ATTEMPTS: u32 = 6;
+
+/// `https://host[:port]` out of what a person typed.
+pub fn server_url(text: &str) -> Result<String> {
+    let url = text.trim().trim_end_matches('/');
+    let authority = url.strip_prefix("https://").unwrap_or_default();
+    if authority.is_empty()
+        || authority.starts_with('.')
+        || authority.contains(['/', '@', '?', '#'])
+    {
+        let hint = if url.is_empty() || url.contains("://") {
+            String::new()
+        } else {
+            format!(" (¿querías decir https://{url}?)")
+        };
+        return Err(JigError::invalid(format!(
+            "{text}: la URL del servidor es https://servidor[:puerto], sin ruta{hint}"
+        )));
+    }
+    Ok(url.to_string())
+}
+
+/// Removes from the `details` of another machine's error the reasons only this machine may give: what
+/// is decided here (asking to trust commands, working offline, keeping a request) never follows from
+/// what a server says they are.
+pub fn forget_local_reasons(details: &mut Value) {
+    if matches!(
+        details["reason"].as_str(),
+        Some("access" | "offline" | "login_revoked" | "untrusted_commands")
+    ) && let Some(map) = details.as_object_mut()
+    {
+        map.remove("reason");
+    }
+}
+
+/// Where the session with the server of `url` (as [`server_url`] gives it) is kept.
+pub fn session_dir(home: &Path, url: &str) -> PathBuf {
+    home.join("remotes")
+        .join(url.trim_start_matches("https://"))
+}
+
+/// The key of this machine for that server.
+pub fn key_file(dir: &Path) -> PathBuf {
+    dir.join("dpop.key")
+}
+
+/// A server this machine can talk to.
+pub struct Remote {
+    client: Client,
+    url: String,
+    dir: PathBuf,
+}
+
+fn set(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+impl Remote {
+    /// The server of `url` with the session saved in `dir` (see [`session_dir`]).
+    pub fn open(dir: &Path, url: &str) -> Result<Remote> {
+        let url = server_url(url)?;
+        let given = set("JIG_TOKEN_FILE");
+        let session = match given {
+            Some(_) => None,
+            None => Some(Session::open(dir)?.ok_or_else(|| {
+                JigError::new(
+                    ErrorCode::Forbidden,
+                    format!("esta máquina no ha entrado en {url}: jig login {url}"),
+                )
+            })?),
+        };
+        let ca_file =
+            set("JIG_CA_FILE").or_else(|| session.as_ref().and_then(|s| s.login().ca_file.clone()));
+        let token_file = given.unwrap_or_else(|| Session::token_file(dir));
+        let mut client = Client::new(
+            Endpoint {
+                url: url.clone(),
+                connect: None,
+                ca_file,
+                token_file,
+            },
+            Key::load_or_create(&key_file(dir))?,
+        )?
+        .keeping_tips(dir);
+        if let Some(session) = session {
+            client = client.with_session(session);
+        }
+        Ok(Remote {
+            client,
+            url,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// The session's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A conditional `GET` (see [`Client::get_if`]).
+    pub fn get_if(
+        &self,
+        path: &str,
+        etag: Option<&str>,
+        limit: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        self.client.get_if(path, etag, limit)
+    }
+
+    /// Server-sent events (see [`Client::stream`]).
+    pub fn stream(
+        &self,
+        path: &str,
+        last_event_id: Option<&str>,
+        idle: Duration,
+        on_event: &mut dyn FnMut(SseEvent) -> bool,
+    ) -> Result<u16> {
+        self.client.stream(path, last_event_id, idle, on_event)
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// An authenticated `GET` of `path` on this server: the HTTP status and the body.
+    pub fn get(&self, path: &str) -> Result<(u16, Vec<u8>)> {
+        self.client.get(path)
+    }
+
+    /// The whole answer to one request, repeated with the same `id` while there is none or the server is
+    /// busy: whatever entered the first time is answered again, not done again.
+    pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self.client.request(id, op, args.clone()) {
+                Ok((status, reply)) if status != 429 => return Ok(reply),
+                Ok((_, reply)) if attempt == ATTEMPTS => return Ok(reply),
+                Ok(_) => {}
+                Err(e) if attempt == ATTEMPTS || e.details["reason"] == "login_revoked" => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_url_is_https_and_has_no_path() {
+        assert_eq!(
+            server_url("https://jigd.local/").unwrap(),
+            "https://jigd.local"
+        );
+        for bad in [
+            "http://jigd.local",
+            "jigd.local",
+            "https://",
+            "https://..",
+            "https://a.dev/p",
+            "https://u@a.dev",
+        ] {
+            assert!(server_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            session_dir(Path::new("/h"), "https://a.dev:7443"),
+            Path::new("/h/remotes/a.dev:7443")
+        );
+    }
+}

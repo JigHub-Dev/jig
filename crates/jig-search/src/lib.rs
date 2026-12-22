@@ -1,0 +1,43 @@
+#![forbid(unsafe_code)]
+//! Search by meaning (contract F10): text chunks and change cards become vectors, kept in an index on
+//! disk that is updated by content hash, and queries are answered by brute force over one contiguous
+//! matrix.
+//!
+//! The vectors come from an [`Embedder`]. Two exist: [`HashEmbedder`] (deterministic, no model: hashed
+//! words, sub-words and character trigrams; it is also the lexical fallback) and [`ProcessEmbedder`]
+//! (a helper process that runs a real model, installed separately). Nothing here knows about the server,
+//! the store or Git: the caller hands over file paths, content hashes and card texts.
+
+mod chunk;
+mod embed;
+mod index;
+mod process;
+
+pub use chunk::{Chunk, chunk_text, is_indexable_path};
+pub use embed::{Embedder, HashEmbedder, Role};
+pub use index::{
+    Card, Hit, Index, Item, ItemKind, Loaded, Progress, SourceFile, UpdateStats, load, remove,
+    update,
+};
+pub use process::ProcessEmbedder;
+
+/// Why a search operation failed; the message is Spanish and ready to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchError(pub String);
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+impl From<std::io::Error> for SearchError {
+    fn from(e: std::io::Error) -> Self {
+        SearchError(format!("error de disco en el índice de búsqueda: {e}"))
+    }
+}
+
+/// Result alias of this crate.
+pub type Result<T> = std::result::Result<T, SearchError>;

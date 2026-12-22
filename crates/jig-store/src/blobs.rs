@@ -1,0 +1,590 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+
+use crate::pack::{Cache, PackSet};
+
+/// How many queues the blobs waiting for a flush are spread over (by the first byte of the hash),
+/// so concurrent publishers rarely wait for each other's `rename`.
+const STRIPES: usize = 16;
+
+/// How many blobs were published and how many of them a [`BlobStore::sync`] made durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobCounters {
+    /// Blobs that became visible under their final name.
+    pub published: u64,
+    /// Blobs that a sync flushed. After a final sync this equals `published`.
+    pub flushed: u64,
+}
+
+use jig_fs::FileKind;
+use jig_types::{ErrorCode, Hash, JigError};
+
+type Result<T> = std::result::Result<T, JigError>;
+
+/// Immutable content-addressed storage: `blobs/ab/<rest of the hex hash>`, mode 0444.
+///
+/// Writes are not durable on their own: new blobs are remembered and flushed by [`BlobStore::sync`],
+/// which the caller runs before it appends (or saves) a record that refers to them. When `sync`
+/// returns, every blob that was published before the call is durable, whoever published it.
+#[derive(Debug)]
+pub struct BlobStore {
+    pub(crate) root: PathBuf,
+    tmp: PathBuf,
+    /// The packs (see `pack.rs`); blobs not found loose are looked up here.
+    pub(crate) packs: RwLock<Arc<PackSet>>,
+    /// Reconstructed contents of packed blobs read recently (bases of delta chains).
+    pub(crate) cache: Mutex<Cache>,
+    pending: Vec<Mutex<Vec<PathBuf>>>,
+    sync_state: Mutex<SyncState>,
+    synced: Condvar,
+    pub(crate) counter: AtomicU64,
+    /// Count and bytes of the loose blobs; `None` until somebody asks (one walk), then kept by writes.
+    loose_usage: Mutex<Option<(u64, u64)>>,
+    /// The write barrier of a collection: the contents somebody stored or found present while it ran.
+    barrier_on: AtomicBool,
+    barrier: Mutex<HashSet<Hash>>,
+    /// The most bytes the store may take (`u64::MAX`: no limit).
+    ceiling: AtomicU64,
+    /// Room held by [`Reservation`]s.
+    reserved: AtomicU64,
+    published: AtomicU64,
+    flushed: AtomicU64,
+}
+
+thread_local! {
+    static TRIAL: std::cell::RefCell<Option<Trial>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Notes what an operation publishes, so that it can be taken back if it is refused. It follows the
+/// thread that runs it; whoever hands work to other threads enters it there too ([`Trial::current`]).
+#[derive(Debug, Clone, Default)]
+pub struct Trial(Arc<TrialState>);
+
+#[derive(Debug, Default)]
+struct TrialState {
+    /// The ceiling does not refuse: for looking at a folder of a full project (taken back after).
+    lifted: bool,
+    stored: Mutex<Vec<Hash>>,
+}
+
+impl Trial {
+    pub fn new(lifted: bool) -> Trial {
+        Trial(Arc::new(TrialState {
+            lifted,
+            stored: Mutex::default(),
+        }))
+    }
+
+    /// The one this thread runs under.
+    pub fn current() -> Option<Trial> {
+        TRIAL.with_borrow(Clone::clone)
+    }
+
+    /// Runs `f` under this trial; what it publishes is also noted by the one around it.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Trial>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TRIAL.set(self.0.take());
+            }
+        }
+        let outer = Restore(TRIAL.replace(Some(self.clone())));
+        let out = f();
+        if let Some(around) = outer.0.as_ref().filter(|a| !Arc::ptr_eq(&a.0, &self.0)) {
+            locked(&around.0.stored).extend(locked(&self.0.stored).iter().copied());
+        }
+        out
+    }
+
+    /// The contents published under it that the store did not hold.
+    pub fn stored(&self) -> Vec<Hash> {
+        locked(&self.0.stored).clone()
+    }
+}
+
+/// What a store takes on disk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlobUsage {
+    pub loose_count: u64,
+    pub loose_bytes: u64,
+    pub packs: u64,
+    pub pack_bytes: u64,
+}
+
+/// Room held for content on its way in (an upload being staged): it counts against the ceiling until
+/// it is dropped.
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    store: &'a BlobStore,
+    bytes: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.store.reserved.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// The flushes in progress: each `sync` takes a batch number and the blobs queued so far.
+#[derive(Debug, Default)]
+struct SyncState {
+    next_batch: u64,
+    inflight: BTreeSet<u64>,
+    /// How many batches have failed since the store was opened.
+    failures: u64,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl BlobStore {
+    /// Opens (creating if needed) the store at `root`. Leftover temporary files are not touched: call
+    /// [`BlobStore::reset_tmp`] once the project's log lock is held, so a second process that merely
+    /// tried to open the project cannot delete the temporaries of the one that owns it.
+    pub fn open(root: &Path) -> Result<BlobStore> {
+        let tmp = root.join(".tmp");
+        fs::create_dir_all(root)?;
+        fs::create_dir_all(&tmp)?;
+        let packs = PackSet::load(&root.join("packs"), None);
+        Ok(BlobStore {
+            root: root.to_path_buf(),
+            tmp,
+            packs: RwLock::new(Arc::new(packs)),
+            cache: Mutex::new(Cache::new(192 << 20)),
+            pending: (0..STRIPES).map(|_| Mutex::new(Vec::new())).collect(),
+            sync_state: Mutex::new(SyncState::default()),
+            synced: Condvar::new(),
+            counter: AtomicU64::new(0),
+            loose_usage: Mutex::new(None),
+            barrier_on: AtomicBool::new(false),
+            barrier: Mutex::new(HashSet::new()),
+            ceiling: AtomicU64::new(u64::MAX),
+            reserved: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
+        })
+    }
+
+    /// What the store takes on disk. The loose figures are measured once and then kept up to date by
+    /// every write; [`BlobStore::forget_usage`] makes the next call measure again.
+    pub fn usage(&self) -> BlobUsage {
+        let (loose_count, loose_bytes) = {
+            let mut cached = locked(&self.loose_usage);
+            *cached.get_or_insert_with(|| self.measure_loose())
+        };
+        let packs = self.pack_stats();
+        BlobUsage {
+            loose_count,
+            loose_bytes,
+            packs: packs.packs,
+            pack_bytes: packs.pack_bytes,
+        }
+    }
+
+    /// The most bytes the store may take: from now on new content that would pass it is refused with
+    /// `QuotaExceeded` before it is stored. Manifests are not refused, so deletions always fit.
+    pub fn set_ceiling(&self, ceiling: Option<u64>) {
+        self.ceiling
+            .store(ceiling.unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// The ceiling in bytes (`u64::MAX`: none).
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling.load(Ordering::SeqCst)
+    }
+
+    /// Holds room for `bytes` that are kept outside the store for now (a staging area of uploads), so
+    /// that nothing else takes it: checked and counted in one step, `QuotaExceeded` if it does not fit.
+    pub fn reserve(&self, bytes: u64) -> Result<Reservation<'_>> {
+        let mut cached = locked(&self.loose_usage);
+        self.room(&mut cached, bytes)?;
+        self.reserved.fetch_add(bytes, Ordering::SeqCst);
+        Ok(Reservation { store: self, bytes })
+    }
+
+    /// Whether `bytes` more fit under the ceiling; the caller holds the usage lock.
+    fn room(&self, cached: &mut Option<(u64, u64)>, bytes: u64) -> Result<()> {
+        let ceiling = self.ceiling.load(Ordering::SeqCst);
+        if ceiling == u64::MAX || bytes == 0 {
+            return Ok(());
+        }
+        let (_, loose) = *cached.get_or_insert_with(|| self.measure_loose());
+        let used = loose
+            .saturating_add(self.pack_stats().pack_bytes)
+            .saturating_add(self.reserved.load(Ordering::SeqCst));
+        if used.saturating_add(bytes) <= ceiling {
+            return Ok(());
+        }
+        let left = ceiling.saturating_sub(used);
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "no cabe: quedan {left} bytes del espacio del proyecto y este contenido pesa {bytes}; no se guardó y tu trabajo sigue en la carpeta. Quita o ignora lo que no sea código, o pide más espacio"
+            ),
+        )
+        .with_details(
+            serde_json::json!({"used_bytes": used, "quota_bytes": ceiling, "incoming_bytes": bytes}),
+        ))
+    }
+
+    fn measure_loose(&self) -> (u64, u64) {
+        self.list_loose(Duration::ZERO)
+            .iter()
+            .fold((0, 0), |(n, bytes), (_, _, size, _)| (n + 1, bytes + size))
+    }
+
+    /// Whether the store already holds the content of the file at `path`; stores nothing.
+    pub fn holds_file(&self, path: &Path) -> Result<bool> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(fs::File::open(path)?)?;
+        let size = fs::metadata(path)?.len();
+        Ok(self.has_content(&Hash(*hasher.finalize().as_bytes()), size))
+    }
+
+    /// Call after loose blobs were removed.
+    pub fn forget_usage(&self) {
+        *locked(&self.loose_usage) = None;
+    }
+
+    /// Starts recording every content that is stored or found present. A collector that marks while
+    /// writers run must not delete what it records.
+    pub fn start_barrier(&self) {
+        locked(&self.barrier).clear();
+        self.barrier_on.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the recording of [`BlobStore::start_barrier`].
+    pub fn stop_barrier(&self) {
+        self.barrier_on.store(false, Ordering::SeqCst);
+        *locked(&self.barrier) = HashSet::new();
+    }
+
+    /// Whether `hash` was stored or found present since [`BlobStore::start_barrier`].
+    pub fn barrier_holds(&self, hash: &Hash) -> bool {
+        locked(&self.barrier).contains(hash)
+    }
+
+    fn touched(&self, hash: &Hash) {
+        if self.barrier_on.load(Ordering::SeqCst) {
+            locked(&self.barrier).insert(*hash);
+        }
+    }
+
+    /// Removes the temporary files a crashed process left behind.
+    pub fn reset_tmp(&self) -> Result<()> {
+        match fs::remove_dir_all(&self.tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        fs::create_dir_all(&self.tmp)?;
+        self.clean_packs();
+        Ok(())
+    }
+
+    /// How many blobs were published and flushed since the store was opened.
+    pub fn counters(&self) -> BlobCounters {
+        BlobCounters {
+            published: self.published.load(Ordering::SeqCst),
+            flushed: self.flushed.load(Ordering::SeqCst),
+        }
+    }
+
+    /// How many published blobs are waiting for the next [`BlobStore::sync`].
+    pub fn pending_count(&self) -> usize {
+        self.pending.iter().map(|q| locked(q).len()).sum()
+    }
+
+    /// The path where the blob with this hash lives (it may not exist).
+    pub fn get_path(&self, hash: &Hash) -> PathBuf {
+        let hex = hash.to_hex();
+        self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Whether the blob exists.
+    pub fn contains(&self, hash: &Hash) -> bool {
+        let found = fs::symlink_metadata(self.get_path(hash)).is_ok() || self.packed_contains(hash);
+        if found {
+            self.touched(hash);
+        }
+        found
+    }
+
+    /// Whether the blob exists and has `size` bytes. A blob of the wrong length (a torn write) is
+    /// not content that may be shared: storing the same content again replaces it.
+    pub fn has_content(&self, hash: &Hash, size: u64) -> bool {
+        let found = match fs::symlink_metadata(self.get_path(hash)) {
+            Ok(m) => m.is_file() && m.len() == size,
+            Err(_) => self.packed_size(hash) == Some(size),
+        };
+        if found {
+            self.touched(hash);
+        }
+        found
+    }
+
+    /// The content length of the blob, loose or packed; `None` if absent.
+    pub fn size_of(&self, hash: &Hash) -> Option<u64> {
+        match fs::symlink_metadata(self.get_path(hash)) {
+            Ok(m) if m.is_file() => Some(m.len()),
+            Ok(_) => None,
+            Err(_) => self.packed_size(hash),
+        }
+    }
+
+    /// Reads the whole blob (loose, or rebuilt from its pack and checked against its hash); `NotFound`
+    /// if absent.
+    pub fn read(&self, hash: &Hash) -> Result<Vec<u8>> {
+        match fs::read(self.get_path(hash)) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self
+                .read_packed(hash)?
+                .ok_or_else(|| JigError::not_found(format!("blob {hash} does not exist"))),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stores the regular file at `src` and returns its hash.
+    ///
+    /// The file is cloned (copied if cloning is impossible) into a private temporary first, and the
+    /// hash is computed from that snapshot, so a source that changes meanwhile cannot corrupt the store.
+    pub fn put_file(&self, src: &Path) -> Result<Hash> {
+        self.put_file_flagged(src).map(|(hash, _)| hash)
+    }
+
+    /// Like [`BlobStore::put_file`], also reporting whether the blob was new to the store.
+    pub fn put_file_flagged(&self, src: &Path) -> Result<(Hash, bool)> {
+        let st = jig_fs::lstat(src)?;
+        if st.kind != FileKind::File {
+            return Err(JigError::invalid(format!(
+                "{} is not a regular file",
+                src.display()
+            )));
+        }
+        let tmp = self.tmp_path();
+        jig_fs::clone_or_copy_file(src, &tmp)?;
+        let finish = || -> Result<(Hash, bool)> {
+            if jig_fs::lstat(&tmp)?.kind != FileKind::File {
+                return Err(JigError::invalid(format!(
+                    "{} is not a regular file",
+                    src.display()
+                )));
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(fs::File::open(&tmp)?)?;
+            let hash = Hash(*hasher.finalize().as_bytes());
+            if self.has_content(&hash, jig_fs::lstat(&tmp)?.size) {
+                return Ok((hash, false));
+            }
+            fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
+            self.publish(&tmp, &hash, true)?;
+            Ok((hash, true))
+        };
+        let result = finish();
+        let _ = fs::remove_file(&tmp);
+        result
+    }
+
+    /// Stores `bytes` and returns their hash.
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<Hash> {
+        self.put(bytes, true)
+    }
+
+    /// Like [`BlobStore::put_bytes`] for the project's own bookkeeping (manifests), which the
+    /// ceiling never refuses.
+    pub(crate) fn put_metadata(&self, bytes: &[u8]) -> Result<Hash> {
+        self.put(bytes, false)
+    }
+
+    fn put(&self, bytes: &[u8], charged: bool) -> Result<Hash> {
+        let hash = Hash::of(bytes);
+        if self.has_content(&hash, bytes.len() as u64) {
+            return Ok(hash);
+        }
+        let tmp = self.tmp_path();
+        let finish = || -> Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o444)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            drop(f);
+            self.publish(&tmp, &hash, charged)
+        };
+        let result = finish();
+        let _ = fs::remove_file(&tmp);
+        result.map(|()| hash)
+    }
+
+    /// Makes every blob published before the call durable, whoever published it.
+    ///
+    /// Callers do not queue behind one another: each takes the blobs queued so far as a numbered
+    /// batch and submits them in parallel with the others (the drive flush itself is shared, see
+    /// `jig_fs::full_fsync`); it then waits only for the earlier batches still in flight, which may
+    /// hold blobs it depends on. A call that finds nothing unflushed returns at once.
+    pub fn sync(&self) -> Result<()> {
+        // Everything published so far is already flushed (the count of published blobs is raised
+        // before a rename and the flushed one after the flush, so an unfinished flush never passes).
+        if self.flushed.load(Ordering::SeqCst) >= self.published.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (id, paths, failures_before) = {
+            let mut queues: Vec<_> = self.pending.iter().map(locked).collect();
+            let mut state = locked(&self.sync_state);
+            let id = state.next_batch;
+            state.next_batch += 1;
+            state.inflight.insert(id);
+            let paths: Vec<PathBuf> = queues
+                .iter_mut()
+                .flat_map(|queue| std::mem::take(&mut **queue))
+                .collect();
+            (id, paths, state.failures)
+        };
+        let result = self.sync_paths(&paths);
+        if result.is_err() {
+            // A blob that no longer exists is reported once and not retried forever.
+            let mut gone = 0;
+            for path in &paths {
+                if fs::symlink_metadata(path).is_ok() {
+                    locked(&self.pending[stripe_of(path)]).push(path.clone());
+                } else {
+                    gone += 1;
+                }
+            }
+            self.flushed.fetch_add(gone, Ordering::SeqCst);
+        }
+        let mut state = locked(&self.sync_state);
+        state.inflight.remove(&id);
+        if result.is_ok() {
+            self.flushed.fetch_add(paths.len() as u64, Ordering::SeqCst);
+        } else {
+            state.failures += 1;
+        }
+        self.synced.notify_all();
+        while state.inflight.range(..id).next().is_some() {
+            state = self.synced.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        result?;
+        if state.failures != failures_before {
+            return Err(JigError::new(
+                ErrorCode::Io,
+                "another flush of blobs failed while this one waited for it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes `paths` durable with one drive flush: every file and directory is submitted with a
+    /// plain `fsync`, then a single `F_FULLFSYNC` empties the drive cache for all of them.
+    fn sync_paths(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut dirs: Vec<&Path> = Vec::new();
+        let mut missing: Vec<&Path> = Vec::new();
+        for p in paths {
+            match fs::File::open(p) {
+                Ok(f) => jig_fs::fsync_submit(&f)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(p);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if let Some(d) = p.parent()
+                && !dirs.contains(&d)
+            {
+                dirs.push(d);
+            }
+        }
+        for d in dirs {
+            jig_fs::fsync_submit(&fs::File::open(d)?)?;
+        }
+        jig_fs::full_fsync_path(&self.root)?;
+        if let Some(first) = missing.first() {
+            return Err(JigError::not_found(format!(
+                "{} blob(s) disappeared before they were flushed, for example {}",
+                missing.len(),
+                first.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Moves a finished temporary file to its final name and queues it for the next [`BlobStore::sync`].
+    fn publish(&self, tmp: &Path, hash: &Hash, charged: bool) -> Result<()> {
+        // The room is checked and taken in one step, so that writers at once cannot pass the ceiling.
+        let size = fs::symlink_metadata(tmp)?.len();
+        let trial = Trial::current();
+        let charged = charged && !trial.as_ref().is_some_and(|t| t.0.lifted);
+        {
+            let mut cached = locked(&self.loose_usage);
+            if charged {
+                self.room(&mut cached, size)?;
+            }
+            if let Some((count, bytes)) = cached.as_mut() {
+                *count += 1;
+                *bytes += size;
+            }
+        }
+        let dest = self.get_path(hash);
+        if let Some(dir) = dest.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // The queue lock is held across the rename and the push, so a concurrent `sync` (which takes
+        // every queue) either runs before the rename (the blob is not visible yet and is queued for
+        // the next one) or after the push (it flushes the blob). A visible blob that is not queued
+        // cannot exist. `published` is raised first, so no `sync` can take the quick way out while the
+        // blob is visible and not yet flushed.
+        let mut queue = locked(&self.pending[stripe_of(&dest)]);
+        self.published.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = fs::rename(tmp, &dest) {
+            self.published.fetch_sub(1, Ordering::SeqCst);
+            self.forget_usage();
+            return Err(e.into());
+        }
+        self.touched(hash);
+        queue.push(dest);
+        if let Some(trial) = trial {
+            locked(&trial.0.stored).push(*hash);
+        }
+        Ok(())
+    }
+
+    fn tmp_path(&self) -> PathBuf {
+        self.tmp.join(format!(
+            "{}-{}",
+            std::process::id(),
+            self.counter.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// Reads and checks a blob against its hash; `Corrupt` if the content does not match.
+    pub fn read_verified(&self, hash: &Hash) -> Result<Vec<u8>> {
+        let bytes = self.read(hash)?;
+        if Hash::of(&bytes) != *hash {
+            return Err(JigError::new(
+                ErrorCode::Corrupt,
+                format!("blob {hash} does not match its hash"),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+/// The queue a blob belongs to: its parent directory is named after the first byte of its hash.
+fn stripe_of(blob: &Path) -> usize {
+    blob.parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .and_then(|name| usize::from_str_radix(name, 16).ok())
+        .map_or(0, |byte| byte % STRIPES)
+}

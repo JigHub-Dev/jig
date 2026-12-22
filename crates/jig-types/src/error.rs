@@ -1,0 +1,212 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Stable machine-readable error category shared by the protocol and the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ErrorCode {
+    /// The requested object does not exist.
+    NotFound,
+    /// A request argument is malformed or out of range.
+    InvalidArgument,
+    /// Two changes to the same path cannot be joined.
+    Conflict,
+    /// The project's `check` command failed or timed out, so the land was rejected.
+    CheckFailed,
+    /// The path matches a security block rule.
+    BlockedPath,
+    /// Two paths differ only in letter case.
+    CaseCollision,
+    /// The resource is busy; retrying later may succeed.
+    Busy,
+    /// The operation cannot answer for this object (a binary file, a file over the limit); the
+    /// message says why.
+    Unsupported,
+    /// A cursor or reference points at something that is no longer kept; the details say where to
+    /// resynchronise from.
+    Gone,
+    /// The caller's identity may not do this (an `act_as`, `trunk` or approval permission it lacks);
+    /// the details say which permission and what to do next.
+    Forbidden,
+    /// The trunk is closed (P1): it only answers reads.
+    Closed,
+    /// The project already has as many open trunks as `[trunks] max` allows.
+    TrunkLimit,
+    /// The project takes more disk than its quota: no new content enters.
+    QuotaExceeded,
+    /// The project behind the name is not the one the request expects (`expect_project_id`).
+    ProjectMismatch,
+    /// Stored data failed an integrity check.
+    Corrupt,
+    /// An operating-system I/O error.
+    Io,
+    /// A bug or an unexpected state.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The stable name of the code, as it appears on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::NotFound => "NotFound",
+            ErrorCode::InvalidArgument => "InvalidArgument",
+            ErrorCode::Conflict => "Conflict",
+            ErrorCode::CheckFailed => "CheckFailed",
+            ErrorCode::BlockedPath => "BlockedPath",
+            ErrorCode::CaseCollision => "CaseCollision",
+            ErrorCode::Busy => "Busy",
+            ErrorCode::Unsupported => "Unsupported",
+            ErrorCode::Gone => "Gone",
+            ErrorCode::Forbidden => "Forbidden",
+            ErrorCode::Closed => "Closed",
+            ErrorCode::TrunkLimit => "TrunkLimit",
+            ErrorCode::QuotaExceeded => "QuotaExceeded",
+            ErrorCode::ProjectMismatch => "ProjectMismatch",
+            ErrorCode::Corrupt => "Corrupt",
+            ErrorCode::Io => "Io",
+            ErrorCode::Internal => "Internal",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error type of every jig operation: a code, a message and structured details.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JigError {
+    /// Stable category.
+    pub code: ErrorCode,
+    /// Human-readable description.
+    pub message: String,
+    /// Structured context (`null` when there is none).
+    #[serde(default)]
+    pub details: serde_json::Value,
+}
+
+impl JigError {
+    /// Builds an error with no details.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        JigError {
+            code,
+            message: message.into(),
+            details: serde_json::Value::Null,
+        }
+    }
+
+    /// Returns the error with `details` attached.
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// Shortcut for [`ErrorCode::InvalidArgument`].
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidArgument, message)
+    }
+
+    /// Shortcut for [`ErrorCode::NotFound`].
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    /// Shortcut for [`ErrorCode::Forbidden`]; `needed` names the permission the caller lacks and
+    /// `next` what it can do about it.
+    pub fn forbidden(message: impl Into<String>, needed: &str, next: &str) -> Self {
+        Self::new(ErrorCode::Forbidden, message)
+            .with_details(serde_json::json!({"needed": needed, "next": next}))
+    }
+
+    /// Shortcut for [`ErrorCode::Corrupt`].
+    pub fn corrupt(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Corrupt, message)
+    }
+
+    /// Shortcut for [`ErrorCode::Internal`].
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+}
+
+impl fmt::Display for JigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for JigError {}
+
+impl From<std::io::Error> for JigError {
+    fn from(e: std::io::Error) -> Self {
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            _ => ErrorCode::Io,
+        };
+        JigError::new(code, e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for JigError {
+    fn from(e: serde_json::Error) -> Self {
+        JigError::new(ErrorCode::Internal, format!("json: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trip_and_display() {
+        let e = JigError::new(ErrorCode::Conflict, "two edits")
+            .with_details(serde_json::json!({"paths": ["a.txt"]}));
+        let s = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<JigError>(&s).unwrap(), e);
+        assert_eq!(e.to_string(), "Conflict: two edits");
+    }
+
+    #[test]
+    fn details_default_to_null() {
+        let e: JigError = serde_json::from_str(r#"{"code":"Busy","message":"x"}"#).unwrap();
+        assert_eq!(e.details, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn codes_serialize_as_their_stable_names() {
+        for c in [
+            ErrorCode::NotFound,
+            ErrorCode::InvalidArgument,
+            ErrorCode::Conflict,
+            ErrorCode::CheckFailed,
+            ErrorCode::BlockedPath,
+            ErrorCode::CaseCollision,
+            ErrorCode::Busy,
+            ErrorCode::Unsupported,
+            ErrorCode::Gone,
+            ErrorCode::Forbidden,
+            ErrorCode::Closed,
+            ErrorCode::TrunkLimit,
+            ErrorCode::QuotaExceeded,
+            ErrorCode::ProjectMismatch,
+            ErrorCode::Corrupt,
+            ErrorCode::Io,
+            ErrorCode::Internal,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&c).unwrap(),
+                format!("\"{}\"", c.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn io_errors_map_to_codes() {
+        let nf: JigError = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+        assert_eq!(nf.code, ErrorCode::NotFound);
+        let other: JigError = std::io::Error::from(std::io::ErrorKind::PermissionDenied).into();
+        assert_eq!(other.code, ErrorCode::Io);
+    }
+}

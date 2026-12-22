@@ -1,0 +1,1282 @@
+//! One open project and the context of one locked working folder.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak};
+use std::time::Duration;
+
+use jig_fs::{WriteOptions, write_atomic};
+use jig_scan::{
+    ApplyOptions, ApplyOutcome, StatCache, TreeRules, apply_with, ignored_among, scan,
+    write_ignored,
+};
+use jig_store::Store;
+use jig_types::{ErrorCode, Hash, JigError, Manifest, PhotoId, RelPath, TxId};
+use serde::{Deserialize, Serialize};
+
+use crate::batch::{BATCH_ID, Batcher};
+use crate::card::{FolderCard, FolderState, PendingApply};
+use crate::config::ProjectConfig;
+use crate::run::{CommandOutcome, ExecPermit, PID_DIR, RunSpec, reap_leftovers};
+use crate::util::{Result, lock, valid_folder_id};
+
+/// Server-side settings of a project that are not part of the trunk (`server.json`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProjectSettings {
+    #[serde(default)]
+    template: Option<String>,
+    /// Anyone may read the project over the network without a token (P11). Private when absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    public: bool,
+    /// The most bytes the project may take; no limit when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_bytes: Option<u64>,
+    /// The identity that created or imported the project, as its transport verified it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    /// The verified organization of that identity: whose runners work for the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organization: Option<String>,
+    /// How many times the organization changed: runners start empty after each.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    org_generation: u64,
+    /// The `iss` of the token that vouched for `owner` (never the configuration's label); absent in
+    /// projects from before it was recorded and in those made on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_issuer: Option<String>,
+    /// The `client_id` of that token (empty if it had none). It only picks which
+    /// `[[net.limits.identity]]` applies: it is not part of who the owner is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_client: Option<String>,
+    /// The verified organization of the owner when it made the project, for `[net.limits]` only:
+    /// unlike `organization` it gives nobody's runners anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_org: Option<String>,
+}
+
+/// Who made a project. Two issuers may both know a `sub`: they are different identities.
+#[derive(Debug, Clone)]
+pub(crate) struct Owner {
+    pub sub: String,
+    pub issuer: Option<String>,
+    /// With which client it was made.
+    pub client: Option<String>,
+    /// Its verified organization then.
+    pub org: Option<String>,
+}
+
+impl Owner {
+    /// The same identity, whatever client it used.
+    pub(crate) fn is(&self, other: &Owner) -> bool {
+        self.sub == other.sub && self.issuer == other.issuer
+    }
+
+    /// Who a request comes from, as its transport said it.
+    pub(crate) fn of(args: &crate::util::Args<'_>) -> Option<Owner> {
+        Some(Owner {
+            sub: args.0["caller"]["id"].as_str()?.to_string(),
+            issuer: args.0["owner_issuer"].as_str().map(str::to_string),
+            client: args.0["owner_client"].as_str().map(str::to_string),
+            org: crate::runner_access::creator_organization(&args.0["caller"]),
+        })
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Records who made a project that is not published yet, and the quota it starts with.
+pub(crate) fn init_settings(
+    store_dir: &Path,
+    owner: Option<Owner>,
+    organization: Option<String>,
+    quota_bytes: Option<u64>,
+) -> Result<()> {
+    if owner.is_none() && organization.is_none() && quota_bytes.is_none() {
+        return Ok(());
+    }
+    update_settings(store_dir, |settings| {
+        (settings.owner, settings.owner_issuer) = (None, None);
+        (settings.owner_client, settings.owner_org) = (None, None);
+        if let Some(o) = owner {
+            (settings.owner, settings.owner_issuer) = (Some(o.sub), o.issuer);
+            (settings.owner_client, settings.owner_org) = (o.client, o.org);
+        }
+        // Only when there is one: what says whose the project is never erases the other.
+        if organization.is_some() {
+            settings.organization = organization;
+        }
+        settings.quota_bytes = quota_bytes;
+    })
+}
+
+/// Sets, or removes, the organization of the project stored in `store_dir`.
+pub(crate) fn set_organization(store_dir: &Path, organization: Option<String>) -> Result<()> {
+    update_settings(store_dir, |settings| {
+        if settings.organization != organization {
+            settings.organization = organization;
+            settings.org_generation += 1;
+        }
+    })
+}
+
+/// How many times the organization of the project stored in `store_dir` changed.
+pub(crate) fn org_generation(store_dir: &Path) -> Result<u64> {
+    Ok(read_settings(store_dir)?.org_generation)
+}
+
+/// The organization recorded for the project stored in `store_dir`.
+pub(crate) fn organization_of(store_dir: &Path) -> Result<Option<String>> {
+    Ok(read_settings(store_dir)?.organization)
+}
+
+/// The owner recorded for the project stored in `store_dir`.
+pub(crate) fn owner_of(store_dir: &Path) -> Result<Option<Owner>> {
+    let settings = read_settings(store_dir)?;
+    let (issuer, client) = (settings.owner_issuer, settings.owner_client);
+    let org = settings.owner_org;
+    Ok(settings.owner.map(|sub| Owner {
+        sub,
+        issuer,
+        client,
+        org,
+    }))
+}
+
+/// `server.json` of the project stored in `store_dir`; the default settings when there is none.
+fn read_settings(store_dir: &Path) -> Result<ProjectSettings> {
+    match std::fs::read(store_dir.join("server.json")) {
+        Ok(raw) => {
+            serde_json::from_slice(&raw).map_err(|e| JigError::corrupt(format!("server.json: {e}")))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProjectSettings::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_settings(store_dir: &Path, settings: &ProjectSettings) -> Result<()> {
+    write_atomic(
+        &store_dir.join("server.json"),
+        &serde_json::to_vec_pretty(settings)?,
+        WriteOptions {
+            mode: 0o600,
+            durable: true,
+        },
+    )?;
+    Ok(())
+}
+
+/// What every [`Project`] of one store shares about `server.json`.
+#[derive(Debug, Default)]
+pub(crate) struct SettingsCell {
+    /// Held over every write of the file, with the read that precedes it.
+    pub(crate) write: Mutex<()>,
+    /// `public` as the file has it.
+    public: AtomicBool,
+}
+
+/// The cell of the project stored in `store_dir`. One per directory in this process, which is enough:
+/// `jigd.lock` keeps a second server out of the home.
+fn settings_cell(store_dir: &Path) -> Arc<SettingsCell> {
+    static CELLS: LazyLock<Mutex<HashMap<PathBuf, Weak<SettingsCell>>>> =
+        LazyLock::new(Mutex::default);
+    let key = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    let mut cells = lock(&CELLS);
+    if let Some(cell) = cells.get(&key).and_then(Weak::upgrade) {
+        return cell;
+    }
+    cells.retain(|_, cell| cell.strong_count() > 0);
+    let cell = Arc::new(SettingsCell::default());
+    cells.insert(key, Arc::downgrade(&cell));
+    cell
+}
+
+/// The only way to change `server.json`: reads it, lets `change` edit it and writes it durably, all
+/// under the store's lock. Memory follows the file before the lock is released.
+fn update_settings(store_dir: &Path, change: impl FnOnce(&mut ProjectSettings)) -> Result<()> {
+    let cell = settings_cell(store_dir);
+    let _write = lock(&cell.write);
+    let mut settings = read_settings(store_dir)?;
+    change(&mut settings);
+    let written = write_settings(store_dir, &settings);
+    // A failed write may or may not have replaced the file: ask it.
+    let public = match written {
+        Ok(()) => settings.public,
+        Err(_) => read_settings(store_dir).is_ok_and(|s| s.public),
+    };
+    cell.public.store(public, Ordering::Release);
+    written
+}
+
+/// Registers `dir` as the template for new folders of the project stored in `store_dir`.
+pub(crate) fn write_template(store_dir: &Path, dir: &Path) -> Result<()> {
+    update_settings(store_dir, |settings| {
+        settings.template = Some(dir.to_string_lossy().into_owned());
+    })
+}
+
+/// In-memory state of one folder, guarded by the folder lock.
+#[derive(Debug, Default)]
+pub struct FolderRuntime {
+    cache: Option<StatCache>,
+    /// The folder's parsed base manifest (content-addressed, so it never goes stale).
+    base: std::cell::RefCell<Option<(Hash, Manifest)>>,
+    /// When the stat cache was last written to disk.
+    last_cache_save: Option<std::time::Instant>,
+}
+
+/// The stat cache on disk only helps after a restart (the server keeps it in memory), so a changed
+/// cache is written at most this often, and always when the folder is released.
+const CACHE_SAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// One photo of the trunk: its tip, the tip's manifest and the configuration it holds.
+pub type TipState = (TxId, Manifest, ProjectConfig);
+
+/// An open project: its store, its locks and its folders.
+#[derive(Debug)]
+pub struct Project {
+    /// Project name.
+    pub name: String,
+    /// The jig home directory.
+    pub home: PathBuf,
+    /// Default parent of the folders roots.
+    pub work_default: PathBuf,
+    /// Blobs, manifests and the trunk log.
+    pub store: Store,
+    /// The short critical section that appends to the trunk.
+    pub(crate) commit: Mutex<()>,
+    /// Serializes the choice of a folder in `start` (reservations only; the slow work runs outside).
+    pub(crate) alloc: Mutex<()>,
+    /// How many times a `land` is planned before it gives up with `Busy` because the trunk kept moving.
+    pub(crate) replan_limit: AtomicUsize,
+    /// The `land`s waiting to enter together (contract F2 §B).
+    pub(crate) batcher: Batcher,
+    /// The conflict resolvers running now (contract F3 §A.10).
+    pub(crate) resolver: crate::resolve::ResolverRuntime,
+    /// What F4 adds: the gate `gc` closes and the verifier's state.
+    pub(crate) ext: crate::verify::Ext,
+    /// The rich cards of changes (contract F6).
+    pub(crate) dossier: crate::dossier::DossierState,
+    /// Search by meaning (contract F10).
+    pub(crate) search: crate::search::SearchState,
+    /// `(tip, bytes of its files)`, for `usage`.
+    pub(crate) tip_size: Mutex<Option<(u64, u64)>>,
+    /// The most new content one `land` may bring (`[intake]` of `jigd.toml`).
+    pub(crate) land_max: AtomicU64,
+    /// The bounds of the trees and commits a `git_push` may bring (`[intake]` of `jigd.toml`).
+    pub(crate) tree_caps: crate::usage::TreeCaps,
+    /// The lock of `server.json` and whether anyone may read the project without a token (P11),
+    /// shared with every other instance of the same store.
+    pub(crate) settings: Arc<SettingsCell>,
+    /// The trunks of the project this one belongs to (P1), and whether this one still takes changes.
+    pub(crate) family: Arc<crate::trunks::Family>,
+    pub(crate) closed: AtomicBool,
+    /// Set by `project_delete`: no folder is handed out and the background threads end.
+    pub(crate) retired: AtomicBool,
+    /// Held by the verifier while it looks at the tip, so that `project_delete` never pulls the
+    /// store from under a round.
+    pub(crate) tick: Mutex<()>,
+    /// The grafts read from this trunk's log so far (records never change).
+    pub(crate) grafts: Mutex<crate::graft::GraftIndex>,
+    /// Who works on this trunk now (P16 R3).
+    pub(crate) presence: Mutex<crate::presence::Registry>,
+    /// Held while the notices of this trunk are read and written (P16 R4).
+    pub(crate) inbox: Mutex<()>,
+    runtimes: Mutex<HashMap<String, Arc<Mutex<FolderRuntime>>>>,
+}
+
+/// Default of [`Project::replan_limit`].
+pub const DEFAULT_REPLAN_LIMIT: usize = 50;
+
+/// What one photo produced.
+#[derive(Debug, Clone)]
+pub struct Photo {
+    /// The folder's manifest.
+    pub manifest: Manifest,
+    /// Hash of the stored manifest blob.
+    pub hash: Hash,
+    /// The id recorded in the card.
+    pub id: PhotoId,
+    /// Contents that were new to the store.
+    pub new_blobs: usize,
+}
+
+impl Project {
+    /// `[server] host_only`: this server runs no project command.
+    pub(crate) fn host_only(&self) -> bool {
+        self.ext.host_only
+    }
+
+    /// Whether the project's `[land]` may widen the server's filter: never with `host_only`.
+    pub(crate) fn widens_filter(&self) -> bool {
+        !self.host_only() && !self.ext.strict_filter
+    }
+
+    /// The permission every project command asks for: `Unsupported` (`host_only` or
+    /// `server_exec_off`) when there is none.
+    pub(crate) fn exec_permit(&self) -> Result<ExecPermit> {
+        let Some(reason) = self.exec_off() else {
+            return Ok(ExecPermit::grant());
+        };
+        let message = if reason == "host_only" {
+            "este jigd solo aloja (host_only): no ejecuta comandos de ningún proyecto; los corre un runner o tu máquina".to_string()
+        } else {
+            format!(
+                "este jigd no ejecuta comandos del proyecto {name}: quien administra el servidor lo permite con `jig project server-exec {name} on`; mientras, los corre un runner o tu máquina",
+                name = self.base_name()
+            )
+        };
+        Err(JigError::new(ErrorCode::Unsupported, message)
+            .with_details(serde_json::json!({"reason": reason})))
+    }
+}
+
+impl Project {
+    /// Opens project `name` (running trunk recovery).
+    pub fn open(home: &Path, work_default: &Path, name: &str) -> Result<Project> {
+        let store = Store::open(home, name)?;
+        Ok(Project::build(
+            name.to_string(),
+            home,
+            work_default,
+            store,
+            Arc::new(crate::trunks::Family::new(name)),
+            false,
+        ))
+    }
+
+    /// Wraps a store that was just created.
+    pub fn from_store(home: &Path, work_default: &Path, store: Store) -> Project {
+        let name = store.info().name.clone();
+        let family = Arc::new(crate::trunks::Family::new(&name));
+        Project::build(name, home, work_default, store, family, false)
+    }
+
+    pub(crate) fn build(
+        name: String,
+        home: &Path,
+        work_default: &Path,
+        store: Store,
+        family: Arc<crate::trunks::Family>,
+        closed: bool,
+    ) -> Project {
+        let settings = settings_cell(store.root_dir());
+        {
+            let _write = lock(&settings.write);
+            let public = read_settings(store.root_dir()).is_ok_and(|s| s.public);
+            settings.public.store(public, Ordering::Release);
+        }
+        let project = Project {
+            name,
+            home: home.to_path_buf(),
+            work_default: work_default.to_path_buf(),
+            store,
+            commit: Mutex::new(()),
+            alloc: Mutex::new(()),
+            replan_limit: AtomicUsize::new(DEFAULT_REPLAN_LIMIT),
+            batcher: Batcher::default(),
+            resolver: Default::default(),
+            ext: Default::default(),
+            dossier: Default::default(),
+            search: Default::default(),
+            tip_size: Mutex::new(None),
+            land_max: AtomicU64::new(crate::usage::Intake::default().land_max()),
+            tree_caps: crate::usage::Intake::default().tree_caps(),
+            settings,
+            family,
+            closed: AtomicBool::new(closed),
+            retired: AtomicBool::new(false),
+            tick: Mutex::new(()),
+            grafts: Mutex::default(),
+            presence: Mutex::default(),
+            inbox: Mutex::default(),
+            runtimes: Mutex::new(HashMap::new()),
+        };
+        project.apply_quota();
+        project
+    }
+
+    /// Whether the project is being, or has been, deleted.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Whether anyone may read this project without a token. Private unless an administrator said otherwise.
+    pub fn is_public(&self) -> bool {
+        self.settings.public.load(Ordering::Acquire)
+    }
+
+    /// Makes the project readable without a token, or private again; durable before it returns.
+    pub fn set_public(&self, public: bool) -> Result<()> {
+        update_settings(self.store.root_dir(), |settings| settings.public = public)
+    }
+
+    /// Sets `server_exec` in its own file, under the store's settings lock; durable before it
+    /// returns. It is read from disk each time, so every trunk of the project sees it at once. It also
+    /// settles a review left by the migration.
+    pub(crate) fn set_server_exec(&self, allow: bool) -> Result<()> {
+        let _write = lock(&self.settings.write);
+        jig_store::write_server_exec(self.store.root_dir(), allow, false)
+    }
+
+    /// The limit of what the project may take on disk, when somebody set one.
+    pub fn quota_bytes(&self) -> Result<Option<u64>> {
+        Ok(read_settings(self.store.root_dir())?.quota_bytes)
+    }
+
+    /// Sets or removes that limit; durable before it returns.
+    pub(crate) fn set_quota(&self, quota_bytes: Option<u64>) -> Result<()> {
+        update_settings(self.store.root_dir(), |settings| {
+            settings.quota_bytes = quota_bytes;
+        })?;
+        self.apply_quota();
+        Ok(())
+    }
+
+    /// Directory of the folder cards.
+    pub fn cards_dir(&self) -> PathBuf {
+        self.store.folders_dir()
+    }
+
+    /// Directory of the persisted stat caches.
+    fn cache_dir(&self) -> PathBuf {
+        self.store.dir().join("cache")
+    }
+
+    /// Directory of the stored test receipts.
+    pub fn receipts_dir(&self) -> PathBuf {
+        self.store.dir().join("receipts")
+    }
+
+    /// Path of the server socket.
+    pub fn socket_path(&self) -> PathBuf {
+        jig_fs::socket_path(&self.home)
+    }
+
+    /// Every card, ordered by slot.
+    pub fn list_cards(&self) -> Result<Vec<FolderCard>> {
+        let mut cards = Vec::new();
+        for entry in std::fs::read_dir(self.cards_dir())? {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            if valid_folder_id(id) && id != BATCH_ID && id != crate::verify::VERIFY_ID {
+                cards.push(FolderCard::load(&self.cards_dir(), id)?);
+            }
+        }
+        cards.sort_by_key(|c| c.slot);
+        Ok(cards)
+    }
+
+    /// The registered template directory, if any.
+    pub fn template(&self) -> Result<Option<PathBuf>> {
+        Ok(read_settings(self.store.root_dir())?
+            .template
+            .map(PathBuf::from))
+    }
+
+    /// The tip's configuration (reads and parses the tip manifest).
+    pub fn tip_config(&self) -> Result<ProjectConfig> {
+        Ok(self.tip_state()?.2)
+    }
+
+    /// The tip, its manifest and the configuration it holds.
+    pub fn tip_state(&self) -> Result<TipState> {
+        let (tip, manifest) = self.store.tip_manifest()?;
+        let cfg = ProjectConfig::from_manifest(&self.store, &manifest)?;
+        Ok((tip, manifest, cfg))
+    }
+
+    /// Undoes what a crash left half-done in `start`, before the server accepts requests: a folder
+    /// whose creation never finished is removed, a free folder that was being reset to a new task
+    /// is free again (an interrupted write into it is finished when it is next opened). Returns
+    /// `(abandoned creations, reservations released)`.
+    pub fn recover_reservations(&self) -> Result<(usize, usize)> {
+        let (mut removed, mut released) = (0, 0);
+        for mut card in self.list_cards()? {
+            match card.state {
+                FolderState::Creating => {
+                    let _ = std::fs::remove_dir_all(&card.path);
+                    std::fs::remove_file(self.cards_dir().join(format!("{}.json", card.id)))?;
+                    removed += 1;
+                }
+                FolderState::Assigning => {
+                    card.free();
+                    card.save(&self.cards_dir(), true)?;
+                    released += 1;
+                }
+                FolderState::Free | FolderState::Busy => {}
+            }
+        }
+        Ok((removed, released))
+    }
+
+    /// Kills the process groups of commands a previous server left running in this project's
+    /// folders; returns how many.
+    pub fn reap_leftover_commands(&self) -> Result<usize> {
+        let in_folders: usize = self
+            .list_cards()?
+            .iter()
+            .map(|card| reap_leftovers(Path::new(&card.path)))
+            .sum();
+        Ok(in_folders
+            + reap_leftovers(&self.batch_dir())
+            + reap_leftovers(&self.verify_dir())
+            + self.reap_resolver_packages())
+    }
+
+    fn runtime_slot(&self, id: &str) -> Arc<Mutex<FolderRuntime>> {
+        let mut map = lock(&self.runtimes);
+        map.entry(id.to_string()).or_default().clone()
+    }
+
+    /// Like [`Project::with_folder`], but `None` when another operation holds the folder.
+    pub fn try_with_folder<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Option<Result<T>> {
+        let slot = self.runtime_slot(id);
+        let guard = match slot.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(self.with_guard(id, guard, f))
+    }
+
+    /// Runs `f` with the folder lock held and the card loaded; the card is not saved automatically.
+    pub fn with_folder<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.runtime_slot(id);
+        let guard = lock(&slot);
+        self.with_guard(id, guard, f)
+    }
+
+    /// Like [`Project::with_folder`], to let a folder go: a write that cannot be finished is dropped
+    /// (and left in [`FolderCtx::stuck`]) instead of standing in the way. With `scratch` the folder
+    /// is one the server took for a request's own files.
+    pub(crate) fn with_folder_letting_go<T>(
+        &self,
+        id: &str,
+        scratch: bool,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.runtime_slot(id);
+        let guard = lock(&slot);
+        self.with_guard_as(id, guard, Some(scratch), f)
+    }
+
+    fn with_guard<'a, T>(
+        &'a self,
+        id: &str,
+        guard: MutexGuard<'a, FolderRuntime>,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_guard_as(id, guard, None, f)
+    }
+
+    fn with_guard_as<'a, T>(
+        &'a self,
+        id: &str,
+        guard: MutexGuard<'a, FolderRuntime>,
+        let_go: Option<bool>,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        // Every operation on a folder passes the gate `gc` closes (reentrant for nested operations).
+        // The verifier's folder is the exception: its runs last as long as a battery, so the verifier
+        // enters the gate itself only for the steps that make references (review RB11).
+        let _gate = (id != crate::verify::VERIFY_ID).then(|| self.ext.gate.enter());
+        let card = FolderCard::load(&self.cards_dir(), id)?;
+        let mut ctx = FolderCtx {
+            p: self,
+            card,
+            preapproved: None,
+            scratch: let_go == Some(true),
+            stuck: None,
+            rt: guard,
+        };
+        if let Some(pending) = ctx.card.pending.clone()
+            && let Err(e) = ctx.finish_pending(&pending)
+        {
+            if let_go.is_none() {
+                return Err(e);
+            }
+            ctx.card.pending = None;
+            ctx.stuck = Some((pending.base_tx, e));
+        }
+        f(&mut ctx)
+    }
+}
+
+/// A working folder with its lock held: every operation on a folder goes through this.
+pub struct FolderCtx<'a> {
+    /// The project.
+    pub p: &'a Project,
+    /// The folder's card (call [`FolderCtx::save`] to persist changes).
+    pub card: FolderCard,
+    /// Set while the change this folder holds was already approved by a person (who): it is not
+    /// held for approval again and its record names the approver.
+    pub(crate) preapproved: Option<String>,
+    /// Set while the server writes a request's own files into the folder it took for them: what is
+    /// ignored there was left by someone else.
+    pub(crate) scratch: bool,
+    /// The write (the trunk transaction it was bringing, and why it failed) that was dropped to let
+    /// the folder go.
+    pub(crate) stuck: Option<(u64, JigError)>,
+    rt: MutexGuard<'a, FolderRuntime>,
+}
+
+impl FolderCtx<'_> {
+    /// Refuses a request from an agent that named itself when the folder now belongs to another one.
+    ///
+    /// The folder id alone identifies nobody: a request retried after a crash, or a late one, can
+    /// arrive when the folder has already been released and given to someone else. A caller that
+    /// gave no agent id (or a folder assigned without one) is not checked.
+    pub fn check_owner(&self, caller: Option<&str>) -> Result<()> {
+        match caller {
+            Some(agent)
+                if self.card.agent_explicit
+                    && self.card.agent.as_deref() != Some(agent)
+                    && !self
+                        .card
+                        .agent
+                        .as_deref()
+                        .is_some_and(|owner| crate::subagent::is_ancestor(agent, owner)) =>
+            {
+                let owner = self.card.agent.as_deref().unwrap_or("");
+                Err(JigError::invalid(format!(
+                    "la carpeta {} ya no es tuya: es de {owner} (tarea: {}) y tú eres {agent}. Usa jig start para tener la tuya",
+                    self.card.id,
+                    self.card.task.as_deref().unwrap_or("-")
+                ))
+                .with_details(serde_json::json!({
+                    "reason": "not_owner",
+                    "owner": owner,
+                    "task": self.card.task,
+                    "you": agent,
+                    "next": "jig start \"tarea\"  (o trabaja en la carpeta que corresponde a tu identidad)",
+                })))
+            }
+            None if self.card.agent_explicit
+                && self
+                    .p
+                    .tip_config()
+                    .is_ok_and(|cfg| cfg.agent_kit.requires_identity()) =>
+            {
+                Err(JigError::invalid(format!(
+                    "la carpeta {} es de {}: este proyecto exige decir quién eres (JIG_AGENT o --agent)",
+                    self.card.id,
+                    self.card.agent.as_deref().unwrap_or("-")
+                ))
+                .with_details(serde_json::json!({"reason": "identity_required", "owner": self.card.agent})))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The folder's path.
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(&self.card.path)
+    }
+
+    /// Persists the card, after making durable the contents it refers to.
+    pub fn save(&self) -> Result<()> {
+        self.p.store.sync_blobs()?;
+        self.card.save(&self.p.cards_dir(), false)
+    }
+
+    /// Persists the card so that it survives a power cut: for the intent of a write into the folder.
+    pub fn save_durable(&self) -> Result<()> {
+        self.p.store.sync_blobs()?;
+        self.card.save(&self.p.cards_dir(), true)
+    }
+
+    /// Drops what the last scans remember, on disk too: they name contents by hash.
+    pub(crate) fn forget_scan(&mut self) {
+        self.rt.cache = None;
+        self.rt.last_cache_save = None;
+        let _ = std::fs::remove_file(self.p.cache_dir().join(format!("{}.json", self.card.id)));
+    }
+
+    /// Scans the folder and stores its manifest, without recording a photo.
+    pub fn scan(&mut self) -> Result<Photo> {
+        let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
+        let folder = self.path();
+        // A rename that was cut is ended first: half done, its files would read as deleted.
+        let record = self.rename_record();
+        if record.exists() && self.folds() {
+            let base = self.base().unwrap_or_default();
+            jig_scan::finish_renames(&folder, &record, &base, self.holds_nobodys_work())?;
+        }
+        let rt = &mut *self.rt;
+        let cache = rt
+            .cache
+            .get_or_insert_with(|| StatCache::load(&cache_path).unwrap_or_default());
+        cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
+        let out = scan(&folder, &self.p.store, cache)?;
+        // Nothing changed since a scan whose manifest is already stored: no need to store it again.
+        let hash = match out.manifest_hash {
+            Some(hash) => hash,
+            None => {
+                let hash = self.p.store.put_manifest_valid(&out.manifest)?;
+                cache.note_manifest_hash(hash);
+                hash
+            }
+        };
+        // The cache names contents by hash: they must be durable before it can be.
+        self.p.store.sync_blobs()?;
+        if cache.is_dirty()
+            && rt
+                .last_cache_save
+                .is_none_or(|t| t.elapsed() >= CACHE_SAVE_EVERY)
+        {
+            cache.save_if_changed(&cache_path)?;
+            rt.last_cache_save = Some(std::time::Instant::now());
+        }
+        Ok(Photo {
+            manifest: out.manifest,
+            hash,
+            id: PhotoId(0),
+            new_blobs: out.new_blobs.len(),
+        })
+    }
+
+    /// Scans the folder and records the result as a photo (an unchanged folder reuses the last one).
+    pub fn photo(&mut self, reason: &str) -> Result<Photo> {
+        let mut photo = self.scan()?;
+        photo.id = self.card.add_photo(photo.hash, reason);
+        self.save()?;
+        self.p.events().emit_photo(
+            &self.card.id,
+            serde_json::json!({
+                "folder": self.card.id,
+                "agent": self.card.agent,
+                "photo": photo.id.0,
+                "reason": reason,
+                "files": photo.manifest.len(),
+            }),
+        );
+        Ok(photo)
+    }
+
+    /// The folder's per-path base manifest.
+    pub fn base(&self) -> Result<Manifest> {
+        let mut slot = self.rt.base.borrow_mut();
+        if let Some((hash, manifest)) = slot.as_ref()
+            && *hash == self.card.base
+        {
+            return Ok(manifest.clone());
+        }
+        let manifest = self.p.store.read_manifest(&self.card.base)?;
+        *slot = Some((self.card.base, manifest.clone()));
+        Ok(manifest)
+    }
+
+    /// Frees what the server keeps in memory about this folder (the folder was released).
+    pub fn drop_memory(&mut self) {
+        let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
+        if let Some(cache) = self.rt.cache.as_mut() {
+            let _ = cache.save_if_changed(&cache_path);
+            cache.drop_warm();
+        }
+        self.rt.last_cache_save = None;
+        *self.rt.base.borrow_mut() = None;
+    }
+
+    /// Makes `manifest` the folder's base, recorded as brought to trunk transaction `tx`.
+    pub fn set_base(&mut self, manifest: &Manifest, tx: TxId) -> Result<()> {
+        self.card.base = self.p.store.put_manifest(manifest)?;
+        self.card.base_tx = tx.0;
+        Ok(())
+    }
+
+    /// Writes into the folder only what differs between `from` and `to`.
+    pub fn apply(&self, from: &Manifest, to: &Manifest) -> Result<ApplyOutcome> {
+        let options = ApplyOptions {
+            preserve_mtime: self
+                .p
+                .tip_config()
+                .map(|cfg| cfg.preserve_mtime())
+                .unwrap_or(false),
+        };
+        let path = self.path();
+        let mut from = std::borrow::Cow::Borrowed(from);
+        if self.folds() {
+            // Refused before the first rename, not after it.
+            jig_scan::check_writable(&path, to)?;
+            // Where the folder is nobody's work all it holds counts as held, and the rest (ignored
+            // or untracked output) goes with the old spelling.
+            let servers = self.holds_nobodys_work();
+            let base = if servers {
+                from.clone().into_owned()
+            } else {
+                self.base()?
+            };
+            let mut names = jig_scan::Respelling::between(&base, to);
+            if servers {
+                names.discard = jig_scan::Discard::All;
+            }
+            names.record = Some(self.rename_record());
+            jig_scan::finish_renames(&path, &self.rename_record(), &base, servers)?;
+            jig_scan::respell(&path, names, false)?;
+            from = std::borrow::Cow::Owned(jig_core::respell(&from, &base, to));
+        }
+        apply_with(&path, &from, to, &self.p.store, options)
+    }
+
+    /// Where a directory rename of this folder is written down while it is made: beside its card.
+    pub(crate) fn rename_record(&self) -> std::path::PathBuf {
+        self.p.cards_dir().join(format!("{}.rename", self.card.id))
+    }
+
+    /// Whether the folder's disk folds names, tried each time: a folder can move to another disk.
+    pub(crate) fn folds(&self) -> bool {
+        jig_fs::folds_names(&self.path()).unwrap_or(false)
+    }
+
+    /// The check and verification folders are the server's, and a folder with no task (free or being
+    /// given to one) has had its draft photographed, and a folder taken for a request's own files is
+    /// `scratch`: what is in them is nobody's work.
+    fn holds_nobodys_work(&self) -> bool {
+        self.scratch
+            || self.card.id == crate::batch::BATCH_ID
+            || self.card.id == crate::verify::VERIFY_ID
+            || self.card.state != FolderState::Busy
+    }
+
+    /// Fails, before anything is written or recorded as to be written, when a directory the trunk
+    /// respelled holds what is not the trunk's.
+    pub(crate) fn check_respelling(&self, base: &Manifest, to: &Manifest) -> Result<()> {
+        if !self.holds_nobodys_work() && self.folds() {
+            let wanted = jig_scan::Respelling::between(base, to);
+            jig_scan::respell(&self.path(), wanted, true)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `to` over `from` into the folder and makes `new_base` (at `base_tx`) the folder's base.
+    ///
+    /// The intent is saved before the first file is touched, so a crash cannot leave files from the
+    /// trunk in the folder under the old base (they would read as the agent's own draft). A card found
+    /// with an intent finishes it before anything else (`apply` skips what is already in place).
+    /// The base never claims content the disk does not have: a path `apply` skipped because the
+    /// agent changed it keeps its old base entry, and a path the folder's rules ignore leaves the
+    /// base (the photo cannot see it, so a base entry would read as a deletion in the draft).
+    pub fn rebase_apply(
+        &mut self,
+        from: &Manifest,
+        to: &Manifest,
+        new_base: &Manifest,
+        base_tx: TxId,
+    ) -> Result<ApplyOutcome> {
+        // Refused before the intent is saved: a saved one is retried until it succeeds.
+        jig_scan::check_writable(&self.path(), to)?;
+        self.check_respelling(&self.base()?, to)?;
+        let pending = PendingApply {
+            from: self.p.store.put_manifest(from)?,
+            to: self.p.store.put_manifest(to)?,
+            base: self.p.store.put_manifest(new_base)?,
+            base_tx: base_tx.0,
+        };
+        self.card.pending = Some(pending.clone());
+        self.save_durable()?;
+        let out = self.finish_pending(&pending)?;
+        // The latest photo must describe the folder as it is now: `folders` computes the draft
+        // from it against the new base, and a photo older than this write would count what the
+        // trunk just brought in as the agent's own work. An unchanged folder reuses the last photo.
+        self.photo("rebase")?;
+        Ok(out)
+    }
+
+    /// Completes the write described by `pending` and records its base in the card.
+    fn finish_pending(&mut self, pending: &PendingApply) -> Result<ApplyOutcome> {
+        let from = self.p.store.read_manifest(&pending.from)?;
+        let to = self.p.store.read_manifest(&pending.to)?;
+        let mut new_base = self.p.store.read_manifest(&pending.base)?;
+        let old_base = self.base()?;
+        let mut out = self.apply(&from, &to)?;
+        for path in &out.skipped_dirty {
+            match old_base.get(path) {
+                Some(entry) => new_base.entries.insert(path.clone(), *entry),
+                None => new_base.entries.remove(path),
+            };
+        }
+        // A file of the trunk that only the draft's own rules ignore is still the trunk's: it is written
+        // and stays in the base, so the draft shows it as deleted (it can be landed as such, or kept by
+        // dropping the rule). One the trunk's own rules ignore leaves the base, as the photo cannot see it.
+        out.ignored_tracked = self.write_draft_ignored(&new_base, &from, &out.skipped_ignored)?;
+        out.skipped_ignored
+            .retain(|p| !out.ignored_tracked.contains(p));
+        for path in &out.skipped_ignored {
+            new_base.entries.remove(path);
+        }
+        self.set_base(&new_base, TxId(pending.base_tx))?;
+        self.card.pending = None;
+        self.save()?;
+        Ok(out)
+    }
+
+    /// The ignore rules the rule files of a tree declare.
+    fn tree_rules(&self, tree: &Manifest) -> Result<TreeRules> {
+        TreeRules::of_tree(tree, |entry| self.p.store.read(&entry.hash))
+    }
+
+    /// Among `skipped` (paths `apply` left out as ignored), the files of `trunk` that the rule files of
+    /// `draft` ignore and the trunk's own do not, written where the disk has nothing. Rules that are not
+    /// part of the draft (the generated `.ignore`) do not count: the folder never claims those paths.
+    fn write_draft_ignored(
+        &self,
+        trunk: &Manifest,
+        draft: &Manifest,
+        skipped: &[RelPath],
+    ) -> Result<Vec<RelPath>> {
+        if skipped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (mut theirs, mut mine) = (self.tree_rules(trunk)?, self.tree_rules(draft)?);
+        let ours: Vec<&RelPath> = skipped
+            .iter()
+            .filter(|p| mine.is_ignored(p) && !theirs.is_ignored(p))
+            .collect();
+        write_ignored(
+            &self.path(),
+            trunk,
+            ours,
+            &self.p.store,
+            ApplyOptions::default(),
+        )
+    }
+
+    /// The variables the folder's commands run with.
+    pub fn env(&self, cfg: &ProjectConfig) -> Vec<(String, String)> {
+        let c = &self.card;
+        vec![
+            ("JIG_PROJECT".into(), c.project.clone()),
+            ("JIG_FOLDER".into(), c.id.clone()),
+            ("JIG_SLOT".into(), c.slot.to_string()),
+            ("JIG_PORT_BASE".into(), cfg.port_base(c.slot).to_string()),
+            (
+                "JIG_HOME".into(),
+                self.p.home.to_string_lossy().into_owned(),
+            ),
+            ("GOFLAGS".into(), "-trimpath".into()),
+        ]
+    }
+
+    /// The variables a project command runs with: the folder's, without `JIG_HOME` (the commands
+    /// run code of a candidate version, which must not know where the trunk's store and registry
+    /// live: review RA7), and with `HOME` inside the folder when the project asks for it.
+    pub fn command_env(&self, cfg: &ProjectConfig) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = self
+            .env(cfg)
+            .into_iter()
+            .filter(|(name, _)| name != "JIG_HOME")
+            .collect();
+        if cfg.commands.isolated_home == Some(true) {
+            let home = self.path().join(".jig").join("home");
+            let _ = std::fs::create_dir_all(&home);
+            env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        }
+        env
+    }
+
+    /// Runs a project command in the folder with the folder's environment (and nothing else of the
+    /// server's but the allow-list and the names the configuration passes through).
+    pub fn run(
+        &self,
+        command: &str,
+        cfg: &ProjectConfig,
+        timeout: Option<Duration>,
+    ) -> Result<CommandOutcome> {
+        // Where the project runs nothing, `exec_permit` says so: there is nothing to approve.
+        if self.p.runs_commands() {
+            self.p.require_trust(cfg)?;
+        }
+        let dir = self.path();
+        self.p.run_project_shell(&RunSpec {
+            permit: self.p.exec_permit()?,
+            command,
+            dir: &dir,
+            env: &self.command_env(cfg),
+            passthrough: &cfg.commands.env_passthrough,
+            timeout,
+            pid_dir: Some(dir.join(".jig").join(PID_DIR)),
+            cancel: (self.card.id == crate::verify::VERIFY_ID).then_some(&self.p.ext.verify.cancel),
+        })
+    }
+
+    /// The paths of `manifest` the folder's rules ignore, among those that differ from `against`.
+    pub fn ignored_differences(
+        &self,
+        manifest: &Manifest,
+        against: &Manifest,
+    ) -> Result<Vec<RelPath>> {
+        let differing: Vec<&RelPath> = manifest
+            .entries
+            .iter()
+            .filter(|(p, e)| against.get(p) != Some(*e))
+            .map(|(p, _)| p)
+            .collect();
+        ignored_among(&self.path(), differing)
+    }
+
+    /// Writes `.jig/env` and `.jig/folder.json`.
+    pub fn write_env_files(&self, cfg: &ProjectConfig) -> Result<()> {
+        let dir = self.path().join(".jig");
+        std::fs::create_dir_all(&dir)?;
+        let env: String = self
+            .env(cfg)
+            .iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
+        write_atomic(&dir.join("env"), env.as_bytes(), WriteOptions::default())?;
+        let mut info = serde_json::json!({
+            "folder": self.card.id,
+            "project": self.card.project,
+            "trunk": self.p.trunk(),
+            "slot": self.card.slot,
+            "home": self.p.home.to_string_lossy(),
+            "socket": self.p.socket_path().to_string_lossy(),
+        });
+        // A sub-agent's folder names its agent: the folder is the identity when the environment is not (P14).
+        if self.card.lineage.parent.is_some()
+            && let Some(agent) = &self.card.agent
+        {
+            info["agent"] = serde_json::json!(agent);
+            info["parent_folder"] = serde_json::json!(self.card.lineage.parent);
+        }
+        write_atomic(
+            &dir.join("folder.json"),
+            &serde_json::to_vec_pretty(&info)?,
+            WriteOptions::default(),
+        )?;
+        Ok(())
+    }
+
+    /// Writes a generated `.ignore` (which ignores itself) when the folder has none and the trunk does not track one.
+    pub fn write_ignore(&self, cfg: &ProjectConfig, tip: &Manifest) -> Result<()> {
+        let path = self.path().join(".ignore");
+        let ignore_name = RelPath::new(".ignore")?;
+        if std::fs::symlink_metadata(&path).is_ok() || tip.get(&ignore_name).is_some() {
+            return Ok(());
+        }
+        let mut text = String::from("# Generado por jig; no entra al tronco.\n/.ignore\n");
+        for excluded in cfg.template_exclude()? {
+            let tracked = tip.entries.keys().any(|p| p.starts_with(&excluded));
+            if !tracked {
+                text.push_str(&format!("/{}\n", excluded.as_str()));
+            }
+        }
+        write_atomic(&path, text.as_bytes(), WriteOptions::default())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project with one free folder card, in a temporary home.
+    fn project_with_folder() -> (tempfile::TempDir, tempfile::TempDir, Project, String) {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::create(home.path(), "p").unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        let path = work.path().join("p-01");
+        std::fs::create_dir_all(&path).unwrap();
+        let card = FolderCard {
+            id: "p-01".into(),
+            project: "p".into(),
+            path: path.to_string_lossy().into_owned(),
+            state: FolderState::Free,
+            task: None,
+            agent: None,
+            model: None,
+            human: None,
+            responsible: None,
+            graft: None,
+            agent_explicit: false,
+            base: project.store.put_manifest(&Manifest::new()).unwrap(),
+            base_tx: 0,
+            slot: 1,
+            photos: Vec::new(),
+            next_photo: 1,
+            created_unix_ms: 0,
+            pending: None,
+            task_started_ms: None,
+            clone_mode: None,
+            marked: Vec::new(),
+            lineage: Default::default(),
+        };
+        project.store.sync_blobs().unwrap();
+        card.save(&project.cards_dir(), true).unwrap();
+        (home, work, project, "p-01".into())
+    }
+
+    #[test]
+    fn saving_a_card_first_makes_durable_every_content_it_refers_to() {
+        let (_h, _w, project, id) = project_with_folder();
+        project
+            .with_folder(&id, |ctx| {
+                std::fs::write(ctx.path().join("a.txt"), "first").unwrap();
+                ctx.scan()?;
+                assert!(
+                    project.store.blobs().pending_count() == 0,
+                    "a scan leaves nothing unflushed behind its cache"
+                );
+                std::fs::write(ctx.path().join("b.txt"), "second").unwrap();
+                // A bare blob nobody flushed yet: saving the card must flush it first.
+                project
+                    .store
+                    .put_bytes(b"pending until the card is saved")?;
+                assert_eq!(project.store.blobs().pending_count(), 1);
+                ctx.save()?;
+                assert_eq!(project.store.blobs().pending_count(), 0);
+                Ok(())
+            })
+            .unwrap();
+        let counters = project.store.blobs().counters();
+        assert_eq!(counters.published, counters.flushed);
+    }
+
+    #[test]
+    fn start_up_recovery_removes_abandoned_creations_and_frees_reserved_folders() {
+        let (_h, work, project, id) = project_with_folder();
+        let mut reserved = FolderCard::load(&project.cards_dir(), &id).unwrap();
+        reserved.state = FolderState::Assigning;
+        reserved.task = Some("a medias".into());
+        reserved.agent = Some("a1".into());
+        reserved.agent_explicit = true;
+        reserved.save(&project.cards_dir(), true).unwrap();
+
+        let mut half = reserved.clone();
+        half.id = "p-02".into();
+        half.slot = 2;
+        half.state = FolderState::Creating;
+        half.path = work.path().join("p-02").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&half.path).unwrap();
+        half.save(&project.cards_dir(), true).unwrap();
+
+        assert_eq!(project.recover_reservations().unwrap(), (1, 1));
+        let back = FolderCard::load(&project.cards_dir(), &id).unwrap();
+        assert_eq!(back.state, FolderState::Free);
+        assert_eq!(
+            (back.task, back.agent, back.agent_explicit),
+            (None, None, false)
+        );
+        assert!(!Path::new(&half.path).exists());
+        assert!(FolderCard::load(&project.cards_dir(), "p-02").is_err());
+        assert_eq!(project.recover_reservations().unwrap(), (0, 0));
+    }
+
+    /// Adds the empty trunk `otro`.
+    fn second_trunk(store: &Store) {
+        let meta = jig_store::TrunkMeta {
+            name: "otro".into(),
+            purpose: "prueba".into(),
+            origin_trunk: jig_types::trunk::PRINCIPAL.into(),
+            origin_tx: 0,
+            created_by: None,
+            created_unix_ms: 0,
+            keep: false,
+            closed_unix_ms: None,
+            closed_reason: None,
+            grafted_to: None,
+            warned_unix_ms: None,
+        };
+        let first = jig_types::TxRecord {
+            by_verifier: false,
+            id: TxId(1),
+            parent: TxId(0),
+            manifest: store.put_manifest(&Manifest::new()).unwrap(),
+            changes: Vec::new(),
+            kind: jig_types::TxKind::Import,
+            motive: "prueba".into(),
+            task: String::new(),
+            author: jig_types::Author {
+                agent: "prueba".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 0,
+            dossier: Default::default(),
+        };
+        store.sync_blobs().unwrap();
+        store.create_trunk(&meta, &first).unwrap();
+    }
+
+    /// `writers` threads per field change `public` and the quota at once, through two instances of
+    /// one store (its two trunks). Every writer ends on the same value, so the final state is known.
+    fn settings_race(writers: usize) {
+        const ROUNDS: usize = 200;
+        const LAST_QUOTA: u64 = 1 << 40;
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        second_trunk(&Store::create(home.path(), "p").unwrap());
+        let open = || {
+            let a = Project::open(home.path(), work.path(), "p").unwrap();
+            let b = a.open_trunk_instance("otro").unwrap();
+            (a, b)
+        };
+        let (a, b) = open();
+        let file = a.store.root_dir().join("server.json");
+        let on_disk = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        std::thread::scope(|scope| {
+            for n in 0..writers {
+                let (mine, other) = if n % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                scope.spawn(move || {
+                    for i in 0..ROUNDS {
+                        let value = i % 2 == 1;
+                        mine.set_public(value).unwrap();
+                        // Alone on its field, a writer must find what it just wrote.
+                        if writers == 1 {
+                            assert_eq!(on_disk()["public"].as_bool().unwrap_or(false), value);
+                            assert_eq!(mine.is_public(), value);
+                        }
+                    }
+                });
+                scope.spawn(move || {
+                    for i in 0..ROUNDS {
+                        let value = (i % 2 == 1).then_some(LAST_QUOTA);
+                        other.set_quota(value).unwrap();
+                        if writers == 1 {
+                            assert_eq!(on_disk()["quota_bytes"].as_u64(), value);
+                        }
+                    }
+                });
+            }
+        });
+        let in_memory = |p: &Project| (p.is_public(), p.quota_bytes().unwrap());
+        let last = (true, Some(LAST_QUOTA));
+        assert_eq!(on_disk()["public"].as_bool(), Some(true));
+        assert_eq!(on_disk()["quota_bytes"].as_u64(), Some(LAST_QUOTA));
+        assert_eq!(in_memory(&a), last);
+        assert_eq!(in_memory(&b), last);
+        // Closed and opened again from disk, as after a restart.
+        drop((a, b));
+        let (a, b) = open();
+        assert_eq!(in_memory(&a), last);
+        assert_eq!(in_memory(&b), last);
+    }
+
+    #[test]
+    fn concurrent_settings_writers_never_undo_each_other() {
+        settings_race(1);
+    }
+
+    #[test]
+    fn many_concurrent_settings_writers_end_on_what_they_wrote() {
+        settings_race(4);
+    }
+}

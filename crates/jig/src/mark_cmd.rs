@@ -1,0 +1,357 @@
+//! `jig mark`: names for a change of the trunk (petition P2). `jig mark create|move|delete|list|show`.
+
+use serde_json::{Value, json};
+
+use crate::{App, err};
+
+/// Usage of the command.
+pub const USAGE: &str = "uso: jig mark create <nombre> @N (--fixed | --moving) \"motivo\"\n     jig mark move <nombre> @N \"motivo\" [--allow-protected]\n     jig mark delete <nombre> \"motivo\" [--allow-protected]\n     jig mark list\n     jig mark show <nombre>";
+
+/// What the user asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MarkCmd {
+    /// `jig mark create <name> @N --fixed|--moving "reason"`.
+    Create {
+        name: String,
+        tx: String,
+        fixed: bool,
+        reason: String,
+    },
+    /// `jig mark move <name> @N "reason"`.
+    Move {
+        name: String,
+        tx: String,
+        reason: String,
+        allow_protected: bool,
+    },
+    /// `jig mark delete <name> "reason"`.
+    Delete {
+        name: String,
+        reason: String,
+        allow_protected: bool,
+    },
+    /// `jig mark list`.
+    List,
+    /// `jig mark show <name>`.
+    Show { name: String },
+}
+
+/// The flags only `jig mark` uses.
+#[derive(Debug, Default)]
+pub struct Flags {
+    pub fixed: bool,
+    pub moving: bool,
+    pub allow_protected: bool,
+}
+
+/// Whether `s` is a reference to a change: `@N` or `@name`.
+fn reference(s: &str) -> bool {
+    s.strip_prefix('@')
+        .is_some_and(|t| !t.is_empty() && !t.contains(".."))
+}
+
+/// Parses `jig mark <sub> ...`.
+pub fn parse(rest: &[String], flags: &Flags) -> Result<MarkCmd, String> {
+    let usage = || USAGE.to_string();
+    let name = |n: &String| n.trim_start_matches('@').to_string();
+    match rest {
+        [sub, n, tx, reason @ ..] if sub == "create" && reference(tx) && !reason.is_empty() => {
+            match (flags.fixed, flags.moving) {
+                (true, false) | (false, true) => Ok(MarkCmd::Create {
+                    name: name(n),
+                    tx: tx.clone(),
+                    fixed: flags.fixed,
+                    reason: reason.join(" "),
+                }),
+                _ => Err(format!(
+                    "jig mark create pide --fixed (una versión que no se mueve) o --moving (un puntero que se mueve): elige uno\n{}",
+                    usage()
+                )),
+            }
+        }
+        [sub, n, tx, reason @ ..] if sub == "move" && reference(tx) && !reason.is_empty() => {
+            Ok(MarkCmd::Move {
+                name: name(n),
+                tx: tx.clone(),
+                reason: reason.join(" "),
+                allow_protected: flags.allow_protected,
+            })
+        }
+        [sub, n, reason @ ..] if sub == "delete" && !reason.is_empty() => Ok(MarkCmd::Delete {
+            name: name(n),
+            reason: reason.join(" "),
+            allow_protected: flags.allow_protected,
+        }),
+        [sub] if sub == "list" => Ok(MarkCmd::List),
+        [sub, n] if sub == "show" => Ok(MarkCmd::Show { name: name(n) }),
+        _ => Err(usage()),
+    }
+}
+
+impl App {
+    /// Runs `jig mark`.
+    pub(crate) fn mark(&self, cmd: &MarkCmd) -> u8 {
+        let project = match self.project() {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let agent = self.agent_id();
+        let Some(agent) = agent.or_else(|| std::env::var("USER").ok()) else {
+            err("jig mark necesita saber quién eres: define JIG_AGENT o usa --agent.\n");
+            return crate::EXIT_USAGE;
+        };
+        match cmd {
+            MarkCmd::Create {
+                name,
+                tx,
+                fixed,
+                reason,
+            } => {
+                let r = self.request(
+                    "mark_create",
+                    json!({"project": project, "name": name, "tx": tx, "kind": if *fixed { "fixed" } else { "moving" }, "reason": reason, "agent": agent}),
+                );
+                self.finish(r, created)
+            }
+            MarkCmd::Move {
+                name,
+                tx,
+                reason,
+                allow_protected,
+            } => {
+                let r = self.request(
+                    "mark_move",
+                    json!({"project": project, "name": name, "tx": tx, "reason": reason, "agent": agent, "permit_protected": allow_protected}),
+                );
+                self.finish(r, moved)
+            }
+            MarkCmd::Delete {
+                name,
+                reason,
+                allow_protected,
+            } => {
+                let r = self.request(
+                    "mark_delete",
+                    json!({"project": project, "name": name, "reason": reason, "agent": agent, "permit_protected": allow_protected}),
+                );
+                self.finish(r, deleted)
+            }
+            MarkCmd::List => {
+                let r = self.request("markers", json!({"project": project}));
+                self.finish(r, list)
+            }
+            MarkCmd::Show { name } => {
+                let r = self.request("markers", json!({"project": project, "name": name}));
+                self.finish(r, show)
+            }
+        }
+    }
+}
+
+fn tx(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+
+fn created(r: &Value) -> String {
+    let m = &r["marker"];
+    format!(
+        "Marcador @{} ({}) creado en @{}.\nSiguiente paso: jig show @{} · jig export @{} <carpeta> · jig mark list.\n",
+        m["name"].as_str().unwrap_or(""),
+        if m["kind"] == "fixed" {
+            "fijo"
+        } else {
+            "móvil"
+        },
+        tx(m, "tx"),
+        m["name"].as_str().unwrap_or(""),
+        m["name"].as_str().unwrap_or(""),
+    )
+}
+
+fn moved(r: &Value) -> String {
+    let m = &r["marker"];
+    let name = m["name"].as_str().unwrap_or("");
+    let history = m["history"].as_array();
+    let last = history.and_then(|h| h.last());
+    match last.and_then(|l| l["from"].as_u64()) {
+        Some(from) if last.is_some_and(|l| l["op"] == "move") => format!(
+            "@{name}: de @{from} a @{}.\nSiguiente paso: jig mark show {name} (la historia de movimientos).\n",
+            tx(m, "tx")
+        ),
+        _ => format!(
+            "@{name} ya apunta a @{}: no hay nada que mover.\n",
+            tx(m, "tx")
+        ),
+    }
+}
+
+fn deleted(r: &Value) -> String {
+    format!(
+        "Marcador @{} borrado (apuntaba a @{}). Queda en la historia y el nombre no se reutiliza.\n",
+        r["deleted"].as_str().unwrap_or(""),
+        tx(r, "tx")
+    )
+}
+
+fn list(r: &Value) -> String {
+    let mut out = String::new();
+    for m in r["reserved"].as_array().into_iter().flatten() {
+        let at = m["tx"]
+            .as_u64()
+            .map_or("todavía no existe".to_string(), |t| format!("@{t}"));
+        out.push_str(&format!(
+            "@{}\t(del servidor)\t{at}\n",
+            m["name"].as_str().unwrap_or("")
+        ));
+    }
+    let markers = r["markers"].as_array().cloned().unwrap_or_default();
+    for m in &markers {
+        let mut line = format!(
+            "@{}\t{}{}\t@{}\t{}",
+            m["name"].as_str().unwrap_or(""),
+            if m["kind"] == "fixed" {
+                "fijo"
+            } else {
+                "móvil"
+            },
+            if m["protected"] == true {
+                ", protegido"
+            } else {
+                ""
+            },
+            tx(m, "tx"),
+            m["reason"].as_str().unwrap_or("")
+        );
+        if let Some(rule) = m["rule"].as_object() {
+            line.push_str(&format!(
+                "  [sigue a @{}{}]",
+                rule.get("follow").and_then(Value::as_str).unwrap_or(""),
+                rule.get("min_age")
+                    .and_then(Value::as_str)
+                    .map(|a| format!(", al menos {a}"))
+                    .unwrap_or_default()
+            ));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        if let Some(w) = m["warning"].as_str() {
+            out.push_str(&format!("  ATENCIÓN: {w}\n"));
+        }
+    }
+    if markers.is_empty() {
+        out.push_str("Sin marcadores propios. Crea uno: jig mark create <nombre> @N (--fixed | --moving) \"motivo\".\n");
+    } else {
+        out.push_str("Siguiente paso: jig mark show <nombre> (historia); se usan donde va un @N: jig show @nombre, jig diff @a..@b, jig export @nombre <carpeta>.\n");
+    }
+    out
+}
+
+fn show(r: &Value) -> String {
+    let m = &r["marker"];
+    let name = m["name"].as_str().unwrap_or("");
+    let mut out = format!(
+        "@{name}\t{}\t{}\n",
+        match m["kind"].as_str() {
+            Some("fixed") => "fijo",
+            Some("reserved") => "del servidor",
+            _ => "móvil",
+        },
+        m["tx"]
+            .as_u64()
+            .map_or("todavía no existe".into(), |t| format!("@{t}"))
+    );
+    if let Some(reason) = m["reason"].as_str() {
+        out.push_str(&format!("{reason}\n"));
+    }
+    if let Some(w) = m["warning"].as_str() {
+        out.push_str(&format!("ATENCIÓN: {w}\n"));
+    }
+    for h in m["history"].as_array().into_iter().flatten() {
+        let by = h["by"].as_str().unwrap_or("");
+        let why = h["reason"].as_str().unwrap_or("");
+        let what = match h["op"].as_str() {
+            Some("create") => format!("creado en @{}", tx(h, "tx")),
+            Some("move") => format!("de @{} a @{}", tx(h, "from"), tx(h, "tx")),
+            Some(other) => format!("{other} @{}", tx(h, "tx")),
+            None => format!("@{}", tx(h, "tx")),
+        };
+        out.push_str(&format!(
+            "  {} {what}{}{}\n",
+            h["time_ms"].as_u64().unwrap_or(0),
+            if by.is_empty() {
+                String::new()
+            } else {
+                format!(" por {by}")
+            },
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            },
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str], fixed: bool, moving: bool) -> Result<MarkCmd, String> {
+        let rest: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse(
+            &rest,
+            &Flags {
+                fixed,
+                moving,
+                allow_protected: false,
+            },
+        )
+    }
+
+    #[test]
+    fn the_subcommands_parse() {
+        assert_eq!(
+            p(
+                &["create", "v1.4", "@50", "primera", "versión"],
+                true,
+                false
+            )
+            .unwrap(),
+            MarkCmd::Create {
+                name: "v1.4".into(),
+                tx: "@50".into(),
+                fixed: true,
+                reason: "primera versión".into()
+            }
+        );
+        assert!(
+            p(&["create", "v1.4", "@50", "x"], false, false).is_err(),
+            "falta --fixed o --moving"
+        );
+        assert!(p(&["create", "v1.4", "@50", "x"], true, true).is_err());
+        assert!(
+            p(&["create", "v1.4", "@50"], true, false).is_err(),
+            "el motivo es obligatorio"
+        );
+        assert!(
+            p(&["create", "v1.4", "50", "x"], true, false).is_err(),
+            "el cambio va como @N"
+        );
+        assert!(matches!(
+            p(
+                &["move", "produccion", "@verde-completo", "sube"],
+                false,
+                false
+            ),
+            Ok(MarkCmd::Move { .. })
+        ));
+        assert!(matches!(
+            p(&["delete", "viejo", "ya no"], false, false),
+            Ok(MarkCmd::Delete { .. })
+        ));
+        assert_eq!(p(&["list"], false, false).unwrap(), MarkCmd::List);
+        assert!(p(&["show", "@v1.4"], false, false).is_ok());
+        assert!(p(&[], false, false).is_err());
+    }
+}

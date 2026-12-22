@@ -1,0 +1,892 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use jig_types::{
+    Author, Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, Manifest, RelPath, TxId, TxKind,
+    TxRecord,
+};
+
+use super::*;
+
+pub(crate) fn setup() -> (tempfile::TempDir, Store) {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::create(home.path(), "demo").unwrap();
+    (home, store)
+}
+
+pub(crate) fn log_path(home: &Path) -> PathBuf {
+    project_dir(home, "demo").join("log").join("trunk.log")
+}
+
+fn p(s: &str) -> RelPath {
+    RelPath::new(s).unwrap()
+}
+
+fn entry(n: u8) -> Entry {
+    Entry {
+        mode: None,
+        kind: EntryKind::File { executable: false },
+        hash: Hash::of(&[n]),
+        size: 1,
+    }
+}
+
+fn manifest_with(n: usize) -> Manifest {
+    let mut m = Manifest::new();
+    for i in 0..n {
+        m.insert(p(&format!("dir/file{i}.txt")), entry(i as u8));
+    }
+    m
+}
+
+/// A record with a distinct manifest per id.
+pub(crate) fn record_for(store: &Store, id: u64) -> TxRecord {
+    let m = manifest_with(id as usize % 7 + 1);
+    let mut m = m;
+    m.insert(
+        p("id.txt"),
+        Entry {
+            mode: None,
+            kind: EntryKind::File { executable: false },
+            hash: Hash::of(&id.to_le_bytes()),
+            size: 8,
+        },
+    );
+    for i in 0..(id as usize % 7 + 1) {
+        store.put_bytes(&[i as u8]).unwrap();
+    }
+    store.put_bytes(&id.to_le_bytes()).unwrap();
+    let hash = store.put_manifest(&m).unwrap();
+    TxRecord {
+        by_verifier: false,
+        id: TxId(id),
+        parent: TxId(id - 1),
+        manifest: hash,
+        changes: vec![Change {
+            path: p("id.txt"),
+            op: ChangeOp::Add(entry(id as u8)),
+        }],
+        kind: TxKind::Land,
+        motive: format!("motive {id}"),
+        task: "task".into(),
+        author: Author {
+            agent: "a".into(),
+            model: Some("m".into()),
+            human: None,
+            responsible: None,
+        },
+        folder: None,
+        time_unix_ms: 1_700_000_000_000 + id,
+        dossier: Default::default(),
+    }
+}
+
+pub(crate) fn append_n(store: &Store, n: u64) {
+    for id in store.tip().0 + 1..=store.tip().0 + n {
+        store.append(&record_for(store, id)).unwrap();
+    }
+}
+
+#[test]
+fn round_trip_through_reopen() {
+    let (home, store) = setup();
+    assert_eq!(store.tip(), TxId(0));
+    assert_eq!(store.manifest(TxId(0)).unwrap(), Manifest::new());
+    append_n(&store, 5);
+    let expected: Vec<TxRecord> = (1..=5).map(|i| store.record(TxId(i)).unwrap()).collect();
+    drop(store);
+
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(store.tip(), TxId(5));
+    assert_eq!(store.recovery(), Recovery::default());
+    assert_eq!(store.info().name, "demo");
+    for (i, r) in expected.iter().enumerate() {
+        let got = store.record(TxId(i as u64 + 1)).unwrap();
+        assert_eq!(&got, r);
+        assert_eq!(got.motive, format!("motive {}", i + 1));
+        let m = store.manifest(got.id).unwrap();
+        assert_eq!(m.hash(), got.manifest);
+        assert!(m.get(&p("id.txt")).is_some());
+    }
+    assert_eq!(store.records(..).unwrap(), expected);
+    let (tip, m) = store.tip_manifest().unwrap();
+    assert_eq!(tip, TxId(5));
+    assert_eq!(m.hash(), expected[4].manifest);
+}
+
+#[test]
+fn range_reads_are_clamped() {
+    let (_h, store) = setup();
+    append_n(&store, 6);
+    let ids = |r: Vec<TxRecord>| r.into_iter().map(|r| r.id.0).collect::<Vec<_>>();
+    assert_eq!(ids(store.records(2..=4).unwrap()), [2, 3, 4]);
+    assert_eq!(ids(store.records(2..4).unwrap()), [2, 3]);
+    assert_eq!(ids(store.records(5..).unwrap()), [5, 6]);
+    assert_eq!(ids(store.records(..=2).unwrap()), [1, 2]);
+    assert_eq!(ids(store.records(0..=100).unwrap()), [1, 2, 3, 4, 5, 6]);
+    assert!(store.records(7..).unwrap().is_empty());
+    assert_eq!(store.record(TxId(0)).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(store.record(TxId(7)).unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[test]
+fn tail_truncated_at_every_byte_of_the_last_record() {
+    let (home, store) = setup();
+    append_n(&store, 4);
+    let path = log_path(home.path());
+    let before_last = std::fs::metadata(&path).unwrap().len();
+    append_n(&store, 1);
+    drop(store);
+    let full = std::fs::read(&path).unwrap();
+    assert!(full.len() as u64 > before_last + 8);
+
+    for cut in before_last as usize..=full.len() {
+        std::fs::write(&path, &full[..cut]).unwrap();
+        let store =
+            Store::open(home.path(), "demo").unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+        if cut == full.len() {
+            assert_eq!(store.tip(), TxId(5), "cut at {cut}");
+            assert_eq!(store.recovery().truncated_bytes, 0);
+        } else {
+            assert_eq!(store.tip(), TxId(4), "cut at {cut}");
+            assert_eq!(
+                store.recovery().truncated_bytes,
+                cut as u64 - before_last,
+                "cut at {cut}"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                before_last,
+                "cut at {cut}"
+            );
+        }
+        // The recovered log accepts the next record and keeps it across a reopen.
+        let next = store.tip().0 + 1;
+        store.append(&record_for(&store, next)).unwrap();
+        drop(store);
+        let store = Store::open(home.path(), "demo").unwrap();
+        assert_eq!(store.tip(), TxId(next));
+        assert_eq!(store.recovery(), Recovery::default());
+    }
+}
+
+#[test]
+fn log_cut_inside_the_header_is_rewritten() {
+    let (home, store) = setup();
+    drop(store);
+    let path = log_path(home.path());
+    let full = std::fs::read(&path).unwrap();
+    assert_eq!(full.len(), 12);
+    for cut in 0..12 {
+        std::fs::write(&path, &full[..cut]).unwrap();
+        let store = Store::open(home.path(), "demo").unwrap();
+        assert_eq!(store.tip(), TxId(0));
+        append_n(&store, 1);
+        drop(store);
+    }
+}
+
+#[test]
+fn zero_filled_tail_is_truncated() {
+    let (home, store) = setup();
+    append_n(&store, 2);
+    drop(store);
+    let path = log_path(home.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let good = bytes.len() as u64;
+    bytes.extend_from_slice(&[0u8; 4096]);
+    std::fs::write(&path, &bytes).unwrap();
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(store.tip(), TxId(2));
+    assert_eq!(store.recovery().truncated_bytes, 4096);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), good);
+}
+
+#[test]
+fn bit_flip_in_the_last_record_is_a_torn_tail() {
+    let (home, store) = setup();
+    append_n(&store, 3);
+    let path = log_path(home.path());
+    let before_last = {
+        drop(store);
+        let s = Store::open(home.path(), "demo").unwrap();
+        drop(s);
+        std::fs::metadata(&path).unwrap().len()
+    };
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 10;
+    bytes[last] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(store.tip(), TxId(2));
+    assert!(store.recovery().truncated_bytes > 0 && store.recovery().truncated_bytes < before_last);
+}
+
+#[test]
+fn interior_corruption_is_corrupt_wherever_it_hits() {
+    let (home, store) = setup();
+    append_n(&store, 4);
+    let r2_start = {
+        let r = store.records(..=1).unwrap();
+        assert_eq!(r.len(), 1);
+        12 + 8 + serde_json::to_vec(&r[0]).unwrap().len()
+    };
+    let r2_len = serde_json::to_vec(&store.record(TxId(2)).unwrap())
+        .unwrap()
+        .len();
+    drop(store);
+    let path = log_path(home.path());
+    let original = std::fs::read(&path).unwrap();
+
+    // Flip one bit in every byte of record 2: its length, its CRC and its payload.
+    for off in r2_start..r2_start + 8 + r2_len {
+        let mut bytes = original.clone();
+        bytes[off] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = Store::open(home.path(), "demo").unwrap_err();
+        assert_eq!(err.code, ErrorCode::Corrupt, "flip at {off}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "a corrupt log must not be modified (flip at {off})"
+        );
+    }
+    std::fs::write(&path, &original).unwrap();
+    assert_eq!(Store::open(home.path(), "demo").unwrap().tip(), TxId(4));
+}
+
+#[test]
+fn garbage_overwriting_a_middle_record_is_corrupt() {
+    let (home, store) = setup();
+    append_n(&store, 3);
+    drop(store);
+    let path = log_path(home.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let first_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let second = 12 + 8 + first_len;
+    for b in &mut bytes[second..second + 40] {
+        *b = 0xEE;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+#[test]
+fn header_damage_is_corrupt() {
+    let (home, store) = setup();
+    append_n(&store, 1);
+    drop(store);
+    let path = log_path(home.path());
+    let original = std::fs::read(&path).unwrap();
+    let mut bad_magic = original.clone();
+    bad_magic[0] = b'X';
+    std::fs::write(&path, &bad_magic).unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+    let mut bad_version = original.clone();
+    bad_version[8] = 9;
+    std::fs::write(&path, &bad_version).unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+    std::fs::write(&path, b"nonsense").unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+fn write_raw_log(home: &Path, records: &[TxRecord]) {
+    let path = log_path(home);
+    let mut bytes = std::fs::read(&path).unwrap()[..12].to_vec();
+    for r in records {
+        bytes.extend(crate::log::frame(&serde_json::to_vec(r).unwrap()));
+    }
+    std::fs::write(&path, bytes).unwrap();
+}
+
+#[test]
+fn id_gaps_and_wrong_parents_are_corrupt() {
+    let (home, store) = setup();
+    let r1 = record_for(&store, 1);
+    let r2 = record_for(&store, 2);
+    let r3 = record_for(&store, 3);
+    drop(store);
+
+    write_raw_log(home.path(), &[r1.clone(), r3.clone()]);
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+
+    write_raw_log(home.path(), std::slice::from_ref(&r2));
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+
+    let mut wrong_parent = r2.clone();
+    wrong_parent.parent = TxId(0);
+    write_raw_log(home.path(), &[r1.clone(), wrong_parent]);
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+
+    write_raw_log(home.path(), &[r1.clone(), r1.clone()]);
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+
+    write_raw_log(home.path(), &[r1, r2, r3]);
+    assert_eq!(Store::open(home.path(), "demo").unwrap().tip(), TxId(3));
+}
+
+#[test]
+fn valid_checksum_with_invalid_json_is_corrupt() {
+    let (home, store) = setup();
+    drop(store);
+    let path = log_path(home.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend(crate::log::frame(b"{\"not\":\"a record\"}"));
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+#[test]
+fn missing_manifest_blob_is_corrupt() {
+    let (home, store) = setup();
+    append_n(&store, 3);
+    let hash = store.record(TxId(2)).unwrap().manifest;
+    let blob = store.get_path(&hash);
+    drop(store);
+    std::fs::remove_file(blob).unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+#[test]
+fn corrupted_manifest_blob_is_detected_on_read() {
+    let (_h, store) = setup();
+    append_n(&store, 1);
+    let hash = store.record(TxId(1)).unwrap().manifest;
+    let blob = store.get_path(&hash);
+    std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&blob, b"{\"entries\":{}}").unwrap();
+    assert_eq!(
+        store.manifest(TxId(1)).unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+fn blob_files(store: &Store) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for shard in std::fs::read_dir(store.dir().join("blobs")).unwrap() {
+        let shard = shard.unwrap();
+        if shard.file_name().to_str().unwrap().starts_with('.') {
+            continue;
+        }
+        for f in std::fs::read_dir(shard.path()).unwrap() {
+            out.push(f.unwrap().path());
+        }
+    }
+    out
+}
+
+#[test]
+fn identical_content_is_one_blob() {
+    let (home, store) = setup();
+    let a = home.path().join("a.txt");
+    let b = home.path().join("b.txt");
+    std::fs::write(&a, "same content").unwrap();
+    std::fs::write(&b, "same content").unwrap();
+    let h1 = store.put_file(&a).unwrap();
+    let h2 = store.put_file(&b).unwrap();
+    let h3 = store.put_bytes(b"same content").unwrap();
+    let h4 = store.put_file(&a).unwrap();
+    assert!(h1 == h2 && h2 == h3 && h3 == h4);
+    assert_eq!(h1, Hash::of(b"same content"));
+    assert_eq!(blob_files(&store).len(), 1);
+    assert_eq!(store.read(&h1).unwrap(), b"same content");
+    assert!(store.contains(&h1));
+    let blob = store.get_path(&h1);
+    assert_eq!(
+        std::fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert!(blob.to_str().unwrap().ends_with(&format!(
+        "{}/{}",
+        &h1.to_hex()[..2],
+        &h1.to_hex()[2..]
+    )));
+    let tmp_entries = std::fs::read_dir(store.dir().join("blobs").join(".tmp"))
+        .unwrap()
+        .count();
+    assert_eq!(tmp_entries, 0);
+}
+
+#[test]
+fn put_file_keeps_executable_sources_readonly_and_handles_big_files() {
+    let (home, store) = setup();
+    let big = home.path().join("big.bin");
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big, &data).unwrap();
+    std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = store.put_file(&big).unwrap();
+    assert_eq!(h, Hash::of(&data));
+    assert_eq!(
+        std::fs::metadata(store.get_path(&h))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    // Changing the source afterwards leaves the stored blob alone.
+    std::fs::write(&big, b"changed").unwrap();
+    assert_eq!(store.read(&h).unwrap(), data);
+    // Empty files are fine.
+    let empty = home.path().join("empty");
+    std::fs::write(&empty, b"").unwrap();
+    assert_eq!(store.put_file(&empty).unwrap(), Hash::of(b""));
+}
+
+#[test]
+fn put_file_rejects_non_regular_files() {
+    let (home, store) = setup();
+    assert_eq!(
+        store.put_file(home.path()).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    let target = home.path().join("t");
+    std::fs::write(&target, "x").unwrap();
+    let link = home.path().join("l");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(
+        store.put_file(&link).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        store.put_file(&home.path().join("none")).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert!(blob_files(&store).is_empty());
+}
+
+#[test]
+fn read_missing_blob_is_not_found() {
+    let (_h, store) = setup();
+    let e = store.read(&Hash::of(b"nope")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(!store.contains(&Hash::of(b"nope")));
+}
+
+#[test]
+fn manifest_blob_hash_equals_manifest_hash() {
+    let (_h, store) = setup();
+    let m = manifest_with(10);
+    let h = store.put_manifest(&m).unwrap();
+    assert_eq!(h, m.hash());
+    assert_eq!(store.read_manifest(&h).unwrap(), m);
+    let mut clash = Manifest::new();
+    clash.insert(p("A"), entry(1));
+    clash.insert(p("a"), entry(2));
+    // Stored (an old tree, a folder's photo); entering the trunk is what is refused.
+    let h = store.put_manifest(&clash).unwrap();
+    assert_eq!(store.read_manifest(&h).unwrap(), clash);
+}
+
+#[test]
+fn append_checks_its_preconditions() {
+    let (_h, store) = setup();
+    let r1 = record_for(&store, 1);
+    let mut skip = record_for(&store, 2);
+    skip.parent = TxId(0);
+    assert_eq!(store.append(&skip).unwrap_err().code, ErrorCode::Conflict);
+    let mut bad_parent = r1.clone();
+    bad_parent.parent = TxId(5);
+    assert_eq!(
+        store.append(&bad_parent).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let mut no_blob = r1.clone();
+    no_blob.manifest = Hash::of(b"never stored");
+    assert_eq!(
+        store.append(&no_blob).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(store.tip(), TxId(0));
+    store.append(&r1).unwrap();
+    assert_eq!(store.append(&r1).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(store.tip(), TxId(1));
+}
+
+#[test]
+fn concurrent_appends_for_the_same_id_admit_exactly_one() {
+    let (_h, store) = setup();
+    append_n(&store, 1);
+    let candidates: Vec<TxRecord> = (0..8)
+        .map(|i| {
+            let mut r = record_for(&store, 2);
+            r.motive = format!("writer {i}");
+            r
+        })
+        .collect();
+    let wins = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for r in &candidates {
+            let (store, wins) = (&store, &wins);
+            s.spawn(move || match store.append(r) {
+                Ok(()) => {
+                    wins.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) => assert_eq!(e.code, ErrorCode::Conflict),
+            });
+        }
+    });
+    assert_eq!(wins.load(Ordering::SeqCst), 1);
+    assert_eq!(store.tip(), TxId(2));
+    assert!(candidates.contains(&store.record(TxId(2)).unwrap()));
+}
+
+#[test]
+fn readers_run_while_appending() {
+    let (_h, store) = setup();
+    append_n(&store, 1);
+    std::thread::scope(|s| {
+        s.spawn(|| append_n(&store, 30));
+        s.spawn(|| {
+            for _ in 0..300 {
+                let tip = store.tip();
+                let r = store.record(tip).unwrap();
+                assert_eq!(r.id, tip);
+                store.manifest(tip).unwrap();
+            }
+        });
+    });
+    assert_eq!(store.tip(), TxId(31));
+}
+
+#[test]
+fn second_open_of_a_live_project_is_busy() {
+    let (home, store) = setup();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Busy
+    );
+    drop(store);
+    Store::open(home.path(), "demo").unwrap();
+}
+
+#[test]
+fn opens_thousands_of_records() {
+    let (home, store) = setup();
+    let template = record_for(&store, 1);
+    drop(store);
+    let n = 20_000u64;
+    let records: Vec<TxRecord> = (1..=n)
+        .map(|id| {
+            let mut r = template.clone();
+            r.id = TxId(id);
+            r.parent = TxId(id - 1);
+            r.motive = format!("record {id}");
+            r
+        })
+        .collect();
+    write_raw_log(home.path(), &records);
+    // The work of opening, not the time it waited for a core: with the whole battery and other builds
+    // running, the wall clock of this measured the machine (6.3 s for what takes about 1 s alone).
+    let started = jig_fs::thread_cpu_time();
+    let store = Store::open(home.path(), "demo").unwrap();
+    let elapsed = jig_fs::thread_cpu_time() - started;
+    assert_eq!(store.tip(), TxId(n));
+    assert!(
+        elapsed.as_secs() < 5,
+        "opening {n} records took {elapsed:?}"
+    );
+    for id in [1, 2, 777, 10_000, n] {
+        assert_eq!(
+            store.record(TxId(id)).unwrap().motive,
+            format!("record {id}")
+        );
+    }
+    assert_eq!(store.records(100..=199).unwrap().len(), 100);
+    // The log keeps growing normally after a big recovery.
+    let mut next = template.clone();
+    next.id = TxId(n + 1);
+    next.parent = TxId(n);
+    store.append(&next).unwrap();
+    assert_eq!(store.tip(), TxId(n + 1));
+}
+
+#[test]
+fn many_durable_appends_survive_reopen() {
+    let (home, store) = setup();
+    append_n(&store, 150);
+    drop(store);
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(store.tip(), TxId(150));
+    for (i, r) in store.records(..).unwrap().iter().enumerate() {
+        assert_eq!(r.id, TxId(i as u64 + 1));
+    }
+}
+
+#[test]
+fn blob_sync_is_idempotent() {
+    let (_h, store) = setup();
+    let h = store.put_bytes(b"x").unwrap();
+    store.sync_blobs().unwrap();
+    store.sync_blobs().unwrap();
+    assert!(store.contains(&h));
+    assert_eq!(store.blobs().counters().flushed, 1);
+}
+
+#[test]
+fn a_blob_that_vanishes_before_its_sync_is_an_error() {
+    let (_h, store) = setup();
+    let h = store.put_bytes(b"y").unwrap();
+    std::fs::remove_file(store.get_path(&h)).unwrap();
+    assert_eq!(store.sync_blobs().unwrap_err().code, ErrorCode::NotFound);
+    // Reported once: the missing blob is not retried forever.
+    store.sync_blobs().unwrap();
+}
+
+#[test]
+fn publishing_and_syncing_concurrently_never_leaves_a_blob_unflushed() {
+    let (_h, store) = setup();
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..6u32 {
+            let (store, done) = (&store, &done);
+            s.spawn(move || {
+                for i in 0..400u32 {
+                    store.put_bytes(format!("blob {t} {i}").as_bytes()).unwrap();
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        s.spawn(|| {
+            while done.load(Ordering::SeqCst) < 6 {
+                store.sync_blobs().unwrap();
+            }
+        });
+    });
+    store.sync_blobs().unwrap();
+    let counters = store.blobs().counters();
+    assert_eq!(counters.published, 2400);
+    assert_eq!(counters.flushed, counters.published);
+    assert_eq!(store.blobs().pending_count(), 0);
+}
+
+#[test]
+fn append_does_not_flush_blobs_stored_by_others() {
+    let (_h, store) = setup();
+    let record = record_for(&store, 1);
+    store.sync_blobs().unwrap();
+    store.put_bytes(b"somebody else's photo").unwrap();
+    assert_eq!(store.blobs().pending_count(), 1);
+    store.append(&record).unwrap();
+    assert_eq!(
+        store.blobs().pending_count(),
+        1,
+        "the critical section must not pay for other threads' blobs"
+    );
+}
+
+#[test]
+fn a_truncated_blob_is_replaced_instead_of_shared() {
+    let (_h, store) = setup();
+    let h = store.put_bytes(b"precious content").unwrap();
+    let path = store.get_path(&h);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    assert!(!store.has_content(&h, 16));
+    assert_eq!(store.put_bytes(b"precious content").unwrap(), h);
+    assert_eq!(store.read(&h).unwrap(), b"precious content");
+    assert!(store.has_content(&h, 16));
+}
+
+#[test]
+fn reopening_rejects_a_tip_whose_manifest_blob_is_wrong() {
+    let (home, store) = setup();
+    append_n(&store, 2);
+    let tip_manifest = store.record(TxId(2)).unwrap().manifest;
+    let path = store.get_path(&tip_manifest);
+    drop(store);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+}
+
+#[test]
+fn an_older_manifest_with_wrong_content_is_corrupt_when_read() {
+    let (home, store) = setup();
+    append_n(&store, 2);
+    let old = store.record(TxId(1)).unwrap().manifest;
+    let path = store.get_path(&old);
+    drop(store);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(
+        store.manifest(TxId(1)).unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+    assert!(store.manifest(TxId(2)).is_ok());
+}
+
+#[test]
+fn project_lifecycle_and_names() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(list_projects(home.path()).unwrap().is_empty());
+    assert_eq!(
+        Store::open(home.path(), "none").unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    for bad in ["", ".hidden", "a/b", "a b", "..", &"x".repeat(129)] {
+        assert_eq!(
+            Store::create(home.path(), bad).unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "{bad:?}"
+        );
+    }
+    let s = Store::create(home.path(), "beta").unwrap();
+    drop(s);
+    Store::create(home.path(), "alpha-1.x_y").unwrap();
+    assert_eq!(
+        Store::create(home.path(), "beta").unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(list_projects(home.path()).unwrap(), ["alpha-1.x_y", "beta"]);
+    let dir = project_dir(home.path(), "beta");
+    for sub in ["blobs", "log/trunk.log", "folders", "project.json"] {
+        assert!(dir.join(sub).exists(), "{sub}");
+    }
+    let info: ProjectInfo =
+        serde_json::from_slice(&std::fs::read(dir.join("project.json")).unwrap()).unwrap();
+    assert_eq!(info.format_version, 1);
+}
+
+#[test]
+fn a_staged_project_is_invisible_until_published_and_stagings_never_share_a_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let a = Store::stage(home.path(), "demo").unwrap();
+    let b = Store::stage(home.path(), "demo").unwrap();
+    assert_ne!(a.dir(), b.dir());
+    assert!(list_projects(home.path()).unwrap().is_empty());
+    assert_eq!(
+        Store::open(home.path(), "demo").unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    let first = a.publish().unwrap();
+    assert_eq!(first.dir(), project_dir(home.path(), "demo"));
+    assert_eq!(list_projects(home.path()).unwrap(), ["demo"]);
+    let staging_of_b = b.dir().to_path_buf();
+    assert_eq!(b.publish().unwrap_err().code, ErrorCode::Conflict);
+    assert!(
+        !staging_of_b.exists(),
+        "a refused publish removes its staging"
+    );
+}
+
+#[test]
+fn clean_staging_removes_what_a_crash_left_and_nothing_else() {
+    let home = tempfile::tempdir().unwrap();
+    let kept = Store::create(home.path(), "kept").unwrap();
+    let staged = Store::stage(home.path(), "half").unwrap();
+    let leftover = staged.dir().to_path_buf();
+    drop(staged);
+    drop(kept);
+    assert_eq!(clean_staging(home.path()).unwrap(), 1);
+    assert!(!leftover.exists());
+    assert_eq!(list_projects(home.path()).unwrap(), ["kept"]);
+    assert!(Store::open(home.path(), "kept").is_ok());
+}
+
+#[test]
+fn clean_staging_removes_only_stagings_and_moved_aside_projects() {
+    let home = tempfile::tempdir().unwrap();
+    drop(Store::create(home.path(), "kept").unwrap());
+    let projects = home.path().join("projects");
+    let gone = [
+        ".half.41-0.stage",
+        ".a.b.41-12.stage",
+        ".deleted-kept-1700000000000",
+        "kept/trunks/.v2.41-1.stage",
+    ];
+    let stay = [
+        ".runners",
+        ".other",
+        ".half.stage",
+        ".half.x-0.stage",
+        ".deleted-kept",
+        "kept/trunks/.other",
+    ];
+    for dir in gone.iter().chain(&stay) {
+        std::fs::create_dir_all(projects.join(dir)).unwrap();
+    }
+    std::fs::write(projects.join(".runners/seen.json"), "{}").unwrap();
+    std::fs::write(projects.join(".DS_Store"), "").unwrap();
+    assert_eq!(clean_staging(home.path()).unwrap(), gone.len());
+    for dir in gone {
+        assert!(!projects.join(dir).exists(), "{dir}");
+    }
+    for dir in stay {
+        assert!(projects.join(dir).is_dir(), "{dir}");
+    }
+    assert!(projects.join(".runners/seen.json").is_file());
+    assert!(projects.join(".DS_Store").is_file());
+}
+
+#[test]
+fn opening_waits_for_a_lock_that_a_dying_process_is_about_to_release() {
+    let (home, store) = setup();
+    append_n(&store, 2);
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(store);
+    });
+    let reopened = Store::open(home.path(), "demo").expect("the lock was released within the wait");
+    assert_eq!(reopened.tip(), TxId(2));
+    holder.join().unwrap();
+}
+
+#[test]
+fn unsynced_appends_are_ordinary_records_once_the_log_is_flushed() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::stage(home.path(), "demo").unwrap();
+    for id in 1..=5u64 {
+        let record = record_for(&store, id);
+        store.append_unsynced(&record).unwrap();
+    }
+    assert_eq!(store.tip(), TxId(5));
+    // The same ordering rules as `append`.
+    let out_of_order = record_for(&store, 9);
+    assert_eq!(
+        store.append_unsynced(&out_of_order).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    store.sync_blobs().unwrap();
+    store.sync_log().unwrap();
+    let store = store.publish().unwrap();
+    drop(store);
+    let reopened = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(reopened.tip(), TxId(5));
+    assert_eq!(reopened.record(TxId(3)).unwrap().id, TxId(3));
+}

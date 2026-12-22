@@ -1,0 +1,492 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use jig_fs::{FileKind, Names, Stat, lstat, set_mtime_ns, verify_names};
+use jig_store::Store;
+use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, RelPath, Result};
+
+use crate::rules::RuleSet;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How [`apply_with`] writes files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApplyOptions {
+    /// Give a written file the modification time stored with its content (false: the time of the
+    /// write, which is what build tools expect when a source changes).
+    pub preserve_mtime: bool,
+}
+
+/// What [`apply`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// Files and symlinks written (created or replaced).
+    pub written: Vec<RelPath>,
+    /// Files and symlinks removed.
+    pub deleted: Vec<RelPath>,
+    /// Directories removed because they were left empty.
+    pub removed_dirs: Vec<RelPath>,
+    /// Paths left alone because the disk did not match what `from` says (someone changed them).
+    pub skipped_dirty: Vec<RelPath>,
+    /// Paths left alone because the folder's ignore rules ignore them.
+    pub skipped_ignored: Vec<RelPath>,
+    /// Paths of the project that the folder's rules ignore and that stay in its base anyway (see
+    /// [`write_ignored`]).
+    pub ignored_tracked: Vec<RelPath>,
+}
+
+/// State of an ancestor chain on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chain {
+    /// Every ancestor exists and is a real directory.
+    Dirs,
+    /// Some ancestor does not exist (so nothing is below it).
+    Missing,
+    /// Some ancestor is a file or a symlink: nothing may be written through it.
+    Blocked,
+}
+
+/// [`apply_with`] with the default options (written files get the time of the write).
+pub fn apply(folder: &Path, from: &Manifest, to: &Manifest, store: &Store) -> Result<ApplyOutcome> {
+    apply_with(folder, from, to, store, ApplyOptions::default())
+}
+
+/// The paths among `paths` that the folder's own rules (rule files and built-in names) ignore.
+pub fn ignored_among<'a>(
+    folder: &Path,
+    paths: impl IntoIterator<Item = &'a RelPath>,
+) -> Result<Vec<RelPath>> {
+    let mut rules = RuleSet::new(folder);
+    let mut ignored = Vec::new();
+    for path in paths {
+        if rules.is_ignored(path, false)? {
+            ignored.push(path.clone());
+        }
+    }
+    Ok(ignored)
+}
+
+/// Like [`ignored_among`], but only by the project's rule files: neither the built-in names nor what
+/// jig generated in the folder count.
+pub fn ignored_by_rule_files<'a>(
+    folder: &Path,
+    paths: impl IntoIterator<Item = &'a RelPath>,
+) -> Result<Vec<RelPath>> {
+    let mut rules = RuleSet::without_generated(folder);
+    let mut ignored = Vec::new();
+    for path in paths {
+        if !path.components().any(crate::rules::is_builtin_ignored_name)
+            && rules.is_ignored(path, false)?
+        {
+            ignored.push(path.clone());
+        }
+    }
+    Ok(ignored)
+}
+
+/// Writes the files of `to` among `paths` (left out by [`apply`] because a rule file of the folder ignores
+/// them) where nothing is on disk; what is there is never touched. Returns the paths that are files of the
+/// project: the built-in names and what jig generated in the folder are not.
+pub fn write_ignored<'a>(
+    folder: &Path,
+    to: &Manifest,
+    paths: impl IntoIterator<Item = &'a RelPath>,
+    store: &Store,
+    options: ApplyOptions,
+) -> Result<Vec<RelPath>> {
+    let generated = crate::generated::Generated::load(folder);
+    let mut ctx = Ctx {
+        folder,
+        rules: RuleSet::new(folder),
+        chains: HashMap::new(),
+    };
+    let mut names = Names::default();
+    let mut tracked = Vec::new();
+    for path in paths {
+        let Some(entry) = to.entries.get(path).filter(|e| e.kind != EntryKind::Dir) else {
+            continue;
+        };
+        if path.components().any(crate::rules::is_builtin_ignored_name)
+            || generated.covers(path.as_str())
+        {
+            continue;
+        }
+        tracked.push(path.clone());
+        let parent = path.parent();
+        if ctx.chain(parent.as_ref())? == Chain::Blocked {
+            continue;
+        }
+        if names.aliased(folder, path.as_str())?.is_some() {
+            continue;
+        }
+        let target = path.to_fs_path(folder);
+        if inspect(&target)?.is_none() {
+            if let Some(p) = &parent {
+                std::fs::create_dir_all(p.to_fs_path(folder))?;
+                ctx.chains.insert(p.as_str().to_string(), Chain::Dirs);
+            }
+            write_entry(&target, entry, store, &None, options)?;
+            names.check(folder, path.as_str())?;
+        }
+    }
+    Ok(tracked)
+}
+
+/// Fails, naming both, when `to` holds two names that the disk of `folder` takes for one.
+pub fn check_writable(folder: &Path, to: &Manifest) -> Result<()> {
+    let pairs = jig_types::same_key_pairs(to.entries.keys());
+    match jig_fs::merged_by_disk(folder, pairs)? {
+        Some((a, b)) => Err(jig_types::merged_on_disk(a, b)),
+        None => Ok(()),
+    }
+}
+
+/// Writes into `folder` only what differs between `from` (what the folder holds) and `to`.
+///
+/// Files are written atomically (the blob is cloned to a temporary file in the destination directory,
+/// mode set, then renamed). Parent directories are created, directories left empty by deletions are
+/// removed, symlinks and the executable bit are restored. A path that exists on disk and does not
+/// match `from` (or `to`, when it is already as wanted) is never destroyed: it is reported in
+/// `skipped_dirty`. Paths ignored by the folder's rule files are never touched.
+///
+/// Racing writers: the disk is inspected, then the temporary file is prepared, and immediately before
+/// the rename (or the removal) the path is inspected again; if it changed in between it is skipped as
+/// dirty. What remains is the few microseconds between that last inspection and the `rename` system
+/// call: POSIX has no compare-and-rename, so a program that writes exactly then can still be
+/// overwritten. Folders are written only by their agent and `apply` runs under the folder's lock, so
+/// this needs an agent that writes while it runs a jig command.
+pub fn apply_with(
+    folder: &Path,
+    from: &Manifest,
+    to: &Manifest,
+    store: &Store,
+    options: ApplyOptions,
+) -> Result<ApplyOutcome> {
+    if lstat(folder)?.kind != FileKind::Dir {
+        return Err(JigError::invalid(format!(
+            "{} is not a directory",
+            folder.display()
+        )));
+    }
+    check_writable(folder, to)?;
+    let deletes: Vec<(&RelPath, &Entry)> = from
+        .entries
+        .iter()
+        .filter(|(p, _)| !to.entries.contains_key(*p))
+        .collect();
+    let writes: Vec<(&RelPath, &Entry)> = to
+        .entries
+        .iter()
+        .filter(|(p, e)| from.entries.get(*p) != Some(*e))
+        .collect();
+    for (path, entry) in &writes {
+        if entry.kind != EntryKind::Dir && !store.has_content(&entry.hash, entry.size) {
+            return Err(JigError::not_found(format!(
+                "content {} of {path} is not in the store",
+                entry.hash
+            )));
+        }
+    }
+
+    let mut ctx = Ctx {
+        folder,
+        rules: RuleSet::new(folder),
+        chains: HashMap::new(),
+    };
+    // Every rule file the loops below ask of is read now: one over its budget refuses the whole
+    // apply before anything is written or removed.
+    for (path, entry) in deletes.iter().chain(&writes) {
+        ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)?;
+    }
+    let mut out = ApplyOutcome::default();
+    // A path the disk takes for another entry is in the way like any dirty one: what is there is not
+    // what the manifest names, so it is neither removed nor written over.
+    let mut names = Names::default();
+
+    for (path, entry) in deletes {
+        if ctx.rules.is_ignored(path, false)? {
+            out.skipped_ignored.push(path.clone());
+            continue;
+        }
+        match ctx.chain(path.parent().as_ref())? {
+            Chain::Dirs => {}
+            Chain::Missing => continue,
+            Chain::Blocked => {
+                out.skipped_dirty.push(path.clone());
+                continue;
+            }
+        }
+        if names.aliased(folder, path.as_str())?.is_some() {
+            out.skipped_dirty.push(path.clone());
+            continue;
+        }
+        let target = path.to_fs_path(folder);
+        let seen = inspect(&target)?;
+        if entry.kind == EntryKind::Dir {
+            // An empty directory that is no longer wanted: removed only while it is still empty.
+            if seen.is_some_and(|st| st.0.kind == FileKind::Dir)
+                && std::fs::remove_dir(&target).is_ok()
+            {
+                out.removed_dirs.push(path.clone());
+                ctx.chains.remove(path.as_str());
+            }
+            continue;
+        }
+        match &seen {
+            None => {}
+            Some(st) if matches_entry(&target, st, entry)? => {
+                if inspect(&target)? != seen {
+                    out.skipped_dirty.push(path.clone());
+                    continue;
+                }
+                std::fs::remove_file(&target)?;
+                out.deleted.push(path.clone());
+            }
+            Some(_) => out.skipped_dirty.push(path.clone()),
+        }
+    }
+
+    for path in &out.deleted {
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if to.entries.get(&d).is_some_and(|e| e.kind == EntryKind::Dir)
+                || ctx.rules.is_ignored(&d, true)?
+                || std::fs::remove_dir(d.to_fs_path(folder)).is_err()
+            {
+                break;
+            }
+            ctx.chains.remove(d.as_str());
+            out.removed_dirs.push(d.clone());
+            dir = d.parent();
+        }
+    }
+    out.removed_dirs.sort();
+    out.removed_dirs.dedup();
+    let mut names = Names::default();
+
+    for (path, entry) in writes {
+        if ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)? {
+            out.skipped_ignored.push(path.clone());
+            continue;
+        }
+        let parent = path.parent();
+        match ctx.chain(parent.as_ref())? {
+            Chain::Blocked => {
+                out.skipped_dirty.push(path.clone());
+                continue;
+            }
+            Chain::Missing | Chain::Dirs => {}
+        }
+        if names.aliased(folder, path.as_str())?.is_some() {
+            out.skipped_dirty.push(path.clone());
+            continue;
+        }
+        let target = path.to_fs_path(folder);
+        let seen = inspect(&target)?;
+        if entry.kind == EntryKind::Dir {
+            match &seen {
+                None => {
+                    std::fs::create_dir_all(&target)?;
+                    ctx.chains.insert(path.as_str().to_string(), Chain::Dirs);
+                    out.written.push(path.clone());
+                }
+                Some(st) if st.0.kind == FileKind::Dir => {}
+                Some(_) => out.skipped_dirty.push(path.clone()),
+            }
+            continue;
+        }
+        if let Some(st) = &seen
+            && matches_entry(&target, st, entry)?
+        {
+            continue;
+        }
+        let expected_present = match (from.entries.get(path), &seen) {
+            (Some(old), Some(st)) => matches_entry(&target, st, old)?,
+            (Some(_), None) => false,
+            (None, seen) => seen.is_none(),
+        };
+        if !expected_present {
+            out.skipped_dirty.push(path.clone());
+            continue;
+        }
+        if let Some(p) = &parent {
+            std::fs::create_dir_all(p.to_fs_path(folder))?;
+            ctx.chains.insert(p.as_str().to_string(), Chain::Dirs);
+        }
+        if write_entry(&target, entry, store, &seen, options)? {
+            out.written.push(path.clone());
+        } else {
+            out.skipped_dirty.push(path.clone());
+        }
+    }
+    verify_names(folder, out.written.iter().map(RelPath::as_str))?;
+    Ok(out)
+}
+
+struct Ctx<'a> {
+    folder: &'a Path,
+    rules: RuleSet,
+    chains: HashMap<String, Chain>,
+}
+
+impl Ctx<'_> {
+    /// State of the directory chain from the folder root down to `dir` (None is the root itself).
+    fn chain(&mut self, dir: Option<&RelPath>) -> Result<Chain> {
+        let Some(dir) = dir else {
+            return Ok(Chain::Dirs);
+        };
+        if let Some(c) = self.chains.get(dir.as_str()) {
+            return Ok(*c);
+        }
+        let upper = self.chain(dir.parent().as_ref())?;
+        let state = if upper != Chain::Dirs {
+            upper
+        } else {
+            match lstat(&dir.to_fs_path(self.folder)) {
+                Ok(st) if st.kind == FileKind::Dir => Chain::Dirs,
+                Ok(_) => Chain::Blocked,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Chain::Missing,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if state != Chain::Missing {
+            self.chains.insert(dir.as_str().to_string(), state);
+        }
+        Ok(state)
+    }
+}
+
+/// The state of `path` on disk, or `None` when nothing is there (never follows a final symlink).
+pub(crate) fn inspect(path: &Path) -> Result<Option<Identity>> {
+    match lstat(path) {
+        Ok(st) => Ok(Some(Identity(st))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // A path component is a file: something is in the way, and it is not what any manifest says.
+        Err(e) if e.raw_os_error() == Some(20) => Ok(Some(Identity(Stat {
+            kind: FileKind::Other,
+            size: 0,
+            mode: 0,
+            executable: false,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            ino: 0,
+            dev: 0,
+        }))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What identifies a file on disk between two inspections.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Identity(Stat);
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Identity) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        a.kind == b.kind
+            && a.size == b.size
+            && a.mtime_ns == b.mtime_ns
+            && a.ctime_ns == b.ctime_ns
+            && a.ino == b.ino
+    }
+}
+
+/// Whether what is on disk at `path` (already inspected as `seen`) is `entry`.
+fn matches_entry(path: &Path, seen: &Identity, entry: &Entry) -> Result<bool> {
+    let st = &seen.0;
+    Ok(match (entry.kind, st.kind) {
+        (EntryKind::File { executable }, FileKind::File) => {
+            // A plain entry (no exact mode recorded) only cares about the executable bit, as before.
+            let same_mode = match entry.mode {
+                Some(exact) => st.mode & 0o1777 == u32::from(exact) & 0o1777,
+                None => st.executable == executable,
+            };
+            st.size == entry.size && same_mode && hash_file(path)? == entry.hash
+        }
+        (EntryKind::Dir, FileKind::Dir) => true,
+        (EntryKind::Symlink, FileKind::Symlink) => {
+            Hash::of(std::fs::read_link(path)?.as_os_str().as_bytes()) == entry.hash
+        }
+        _ => false,
+    })
+}
+
+fn hash_file(path: &Path) -> Result<Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(Hash(*hasher.finalize().as_bytes()))
+}
+
+/// Writes `entry` at `target` through a temporary file in the same directory and a rename.
+///
+/// Returns `false` (and writes nothing) when `target` is no longer as it was `seen` right before the
+/// rename.
+pub(crate) fn write_entry(
+    target: &Path,
+    entry: &Entry,
+    store: &Store,
+    seen: &Option<Identity>,
+    options: ApplyOptions,
+) -> Result<bool> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_name().unwrap_or(OsStr::new("file"));
+    let mut tmp_name = std::ffi::OsString::from(".");
+    let name = name.to_string_lossy();
+    let mut end = name.len().min(100);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    tmp_name.push(&name[..end]);
+    tmp_name.push(format!(
+        ".jig-tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp: PathBuf = dir.join(tmp_name);
+    let result = (|| -> Result<bool> {
+        match entry.kind {
+            EntryKind::File { .. } => {
+                let blob_mtime = store.copy_blob_to(&entry.hash, &tmp)?;
+                // Never set-user-ID or set-group-ID from a manifest.
+                let mode = entry.file_mode().unwrap_or(0o644) & 0o1777;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+                set_mtime_ns(
+                    &tmp,
+                    if options.preserve_mtime {
+                        blob_mtime
+                    } else {
+                        now_ns()
+                    },
+                )?;
+            }
+            EntryKind::Symlink => {
+                let bytes = store.read(&entry.hash)?;
+                std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &tmp)?;
+            }
+            // Empty directories are created by `apply_with` itself, never through a temporary file.
+            EntryKind::Dir => return Ok(false),
+        }
+        if inspect(target)? != *seen {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, target)?;
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The current time in nanoseconds since the Unix epoch.
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}

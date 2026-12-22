@@ -1,0 +1,545 @@
+//! Search by meaning (contract F10): the index of the trunk's files and of the change cards, kept up to
+//! date in the background after each `land`, and the `search` operation that answers questions.
+//!
+//! The index lives under `<home>/search/<project>/<embedder id>/`, outside the project directory (the
+//! `gc` scans that one for hashes), and can be deleted at any time: the next update rebuilds it.
+//! With no model installed the vectors come from the deterministic lexical embedder, so the command
+//! always answers; with a model (a helper process, see `jig_search::ProcessEmbedder`) the model's index
+//! is built in the background and queries use the lexical one until it is ready.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use jig_search::{
+    Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, ProcessEmbedder, Role, SearchError,
+    SourceFile, UpdateStats, is_indexable_path,
+};
+use jig_types::{EntryKind, Hash, JigError, TxId, TxRecord};
+use serde_json::{Value, json};
+
+use crate::project::Project;
+use crate::util::{Result, lock, now_ms};
+
+/// Longest file the index reads (the crate skips bigger ones anyway; this avoids reading them).
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// The background worker waits this long after a wake-up so a burst of lands is one update.
+const DEBOUNCE: Duration = Duration::from_millis(400);
+/// Least time between two background updates of one project.
+const MIN_GAP: Duration = Duration::from_secs(2);
+/// Notes and notes-blob characters that go into a card.
+const CARD_NOTES_CHARS: usize = 6000;
+/// A model that failed to start is not tried again for this long.
+const MODEL_RETRY: Duration = Duration::from_secs(60);
+/// Results per list when the request gives no `n`.
+const DEFAULT_N: usize = 8;
+/// Most chunks of one file in a result.
+const PER_FILE: usize = 2;
+
+enum Model {
+    Untried,
+    Ready(Arc<ProcessEmbedder>),
+    Failed(String, Instant),
+}
+
+/// Per-project state of the search.
+pub(crate) struct SearchState {
+    started: AtomicBool,
+    dirty: Mutex<bool>,
+    wake: Condvar,
+    /// One update at a time.
+    update: Mutex<()>,
+    cache: Mutex<HashMap<String, Arc<Index>>>,
+    model: Mutex<Model>,
+    status: Mutex<Status>,
+}
+
+impl SearchState {
+    /// Held while the index is being written.
+    pub(crate) fn update_lock(&self) -> &Mutex<()> {
+        &self.update
+    }
+}
+
+impl std::fmt::Debug for SearchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchState").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Status {
+    /// Embedder id and progress (done, total) of the update running now.
+    building: Option<(String, usize, usize)>,
+    last: Option<Value>,
+    last_error: Option<String>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        SearchState {
+            started: AtomicBool::new(false),
+            // True at the start: the first pass catches the index up with the trunk.
+            dirty: Mutex::new(true),
+            wake: Condvar::new(),
+            update: Mutex::new(()),
+            cache: Mutex::new(HashMap::new()),
+            model: Mutex::new(Model::Untried),
+            status: Mutex::new(Status::default()),
+        }
+    }
+}
+
+/// Starts the background indexer of `project` once, when the server is serving.
+pub(crate) fn start_if_serving(project: &Arc<Project>) {
+    if !crate::verify::serving()
+        || project.replica().is_some()
+        || project.search.started.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    if std::env::var("JIG_SEARCH").is_ok_and(|v| v == "off") {
+        return;
+    }
+    let p = Arc::clone(project);
+    let _ = std::thread::Builder::new()
+        .name(format!("search-{}", p.name))
+        .spawn(move || {
+            let mut last = Instant::now() - MIN_GAP;
+            loop {
+                p.search_wait();
+                if p.is_retired() {
+                    break;
+                }
+                if let Some(wait) = MIN_GAP.checked_sub(last.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+                p.search_background();
+                last = Instant::now();
+            }
+        });
+}
+
+fn core_err(e: SearchError) -> JigError {
+    JigError::internal(e.0)
+}
+
+fn sanitize(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn round4(x: f32) -> f64 {
+    (f64::from(x) * 10_000.0).round() / 10_000.0
+}
+
+impl Project {
+    /// Asks the background indexer to bring the index up to date (called after each `land`; never waits).
+    pub(crate) fn search_notify(&self) {
+        *lock(&self.search.dirty) = true;
+        self.search.wake.notify_one();
+    }
+
+    fn search_wait(&self) {
+        {
+            let mut dirty = lock(&self.search.dirty);
+            while !*dirty {
+                dirty = self
+                    .search
+                    .wake
+                    .wait(dirty)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        std::thread::sleep(DEBOUNCE);
+        *lock(&self.search.dirty) = false;
+    }
+
+    fn search_background(&self) {
+        if let Some(ms) = std::env::var("JIG_SEARCH_TEST_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        let (embedder, _) = self.search_embedder();
+        if let Err(e) = self.search_update(embedder.as_ref(), false) {
+            lock(&self.search.status).last_error = Some(e.message.clone());
+        }
+    }
+
+    fn search_dir(&self, embedder_id: &str) -> PathBuf {
+        self.home
+            .join("search")
+            .join(&self.name)
+            .join(sanitize(embedder_id))
+    }
+
+    /// The embedder to use now and, when it is the lexical fallback, why.
+    fn search_embedder(&self) -> (Arc<dyn Embedder>, Option<String>) {
+        let lexical = |why: String| -> (Arc<dyn Embedder>, Option<String>) {
+            (Arc::new(HashEmbedder::default()), Some(why))
+        };
+        if std::env::var("JIG_SEARCH_ENGINE").is_ok_and(|v| v == "hash") {
+            return lexical("motor léxico forzado por JIG_SEARCH_ENGINE=hash".into());
+        }
+        let dir = std::env::var_os("JIG_EMBED_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join("models").join("embed"));
+        let helper = std::env::var_os("JIG_EMBED_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join("bin").join("jig-embed"));
+        if !dir.is_dir() {
+            return lexical(format!(
+                "no hay modelo de vectores instalado ({}): respondo con búsqueda léxica, que halla palabras parecidas pero no sinónimos; el contrato F10 explica cómo instalar el modelo",
+                dir.display()
+            ));
+        }
+        let mut slot = lock(&self.search.model);
+        if matches!(&*slot, Model::Ready(m) if !m.is_alive()) {
+            *slot = Model::Failed("el programa auxiliar se cerró".into(), Instant::now());
+        }
+        match &*slot {
+            Model::Ready(m) => return (m.clone() as Arc<dyn Embedder>, None),
+            Model::Failed(why, at) if at.elapsed() < MODEL_RETRY => {
+                return lexical(format!(
+                    "el modelo de vectores no está disponible ({why}): búsqueda léxica"
+                ));
+            }
+            _ => {}
+        }
+        match ProcessEmbedder::spawn(&helper, &dir) {
+            Ok(m) => {
+                let m = Arc::new(m);
+                *slot = Model::Ready(Arc::clone(&m));
+                (m as Arc<dyn Embedder>, None)
+            }
+            Err(e) => {
+                *slot = Model::Failed(e.0.clone(), Instant::now());
+                lexical(format!(
+                    "el modelo de vectores no está disponible ({e}): búsqueda léxica"
+                ))
+            }
+        }
+    }
+
+    /// The index of `embedder`: from memory, else from disk (a damaged one is removed and reported).
+    fn search_current(&self, embedder: &dyn Embedder) -> Option<Arc<Index>> {
+        let id = embedder.id();
+        if let Some(i) = lock(&self.search.cache).get(&id) {
+            return Some(Arc::clone(i));
+        }
+        let dir = self.search_dir(&id);
+        match jig_search::load(&dir, &id, embedder.dim()) {
+            Loaded::Ready(index) => {
+                let index = Arc::new(index);
+                lock(&self.search.cache).insert(id, Arc::clone(&index));
+                Some(index)
+            }
+            Loaded::Missing => None,
+            Loaded::Damaged(why) => {
+                self.ext.event(
+                    json!({"event": "search_index_damaged", "project": self.name, "why": why}),
+                );
+                let _ = jig_search::remove(&dir);
+                None
+            }
+        }
+    }
+
+    fn card_text(&self, r: &TxRecord) -> String {
+        let mut text = format!("@{} {}\n", r.id.0, r.motive);
+        if !r.task.is_empty() {
+            text.push_str(&format!("tarea: {}\n", r.task));
+        }
+        text.push_str(&format!("autor: {}\n", r.author.agent));
+        if let Some(hash) = &r.dossier.notes
+            && let Ok(bytes) = self.store.read(hash)
+        {
+            text.push_str(&clip_chars(
+                &String::from_utf8_lossy(&bytes),
+                CARD_NOTES_CHARS,
+            ));
+            text.push('\n');
+        }
+        if let Ok(notes) = self.post_notes().for_tx(r.id.0) {
+            for (n, _) in notes {
+                text.push_str(&clip_chars(&n.text, 1500));
+                text.push('\n');
+            }
+        }
+        let paths: Vec<&str> = r.changes.iter().take(30).map(|c| c.path.as_str()).collect();
+        text.push_str(&format!("archivos: {}\n", paths.join(" ")));
+        text
+    }
+
+    /// Brings the index of `embedder` up to date with the tip, or rebuilds it (`full`).
+    /// Serialized: one update at a time per project. Never touches the trunk.
+    pub(crate) fn search_update(&self, embedder: &dyn Embedder, full: bool) -> Result<UpdateStats> {
+        let _one = lock(&self.search.update);
+        if self.is_retired() {
+            return Err(JigError::not_found(format!(
+                "el proyecto {} no existe",
+                self.name
+            )));
+        }
+        let id = embedder.id();
+        let dir = self.search_dir(&id);
+        if full {
+            lock(&self.search.cache).remove(&id);
+            jig_search::remove(&dir).map_err(core_err)?;
+        }
+        let prev = self.search_current(embedder);
+
+        let tip = self.store.tip();
+        let manifest = self.store.manifest(tip)?;
+        let mut hashes: HashMap<String, Hash> = HashMap::new();
+        let mut files = Vec::new();
+        for (path, entry) in &manifest.entries {
+            if matches!(entry.kind, EntryKind::File { .. })
+                && entry.size <= MAX_FILE_BYTES
+                && is_indexable_path(path.as_str())
+            {
+                files.push(SourceFile {
+                    path: path.as_str().to_string(),
+                    hash: entry.hash.to_hex(),
+                });
+                hashes.insert(path.as_str().to_string(), entry.hash);
+            }
+        }
+
+        let upto = prev
+            .as_ref()
+            .map(|p| {
+                p.items()
+                    .iter()
+                    .filter(|i| i.k == ItemKind::Change)
+                    .map(|i| i.t)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let mut cards = Vec::new();
+        if upto < tip.0 {
+            for r in self.store.records(upto + 1..=tip.0)? {
+                cards.push(Card {
+                    tx: r.id.0,
+                    text: self.card_text(&r),
+                });
+            }
+        }
+        // A note added to an old change changes its card.
+        let with_notes: BTreeSet<u64> = self
+            .post_notes()
+            .counts()
+            .map(|m| m.keys().copied().filter(|t| *t <= upto).collect())
+            .unwrap_or_default();
+        for tx in with_notes {
+            if let Ok(r) = self.store.record(TxId(tx)) {
+                cards.push(Card {
+                    tx,
+                    text: self.card_text(&r),
+                });
+            }
+        }
+
+        let read = |p: &str| hashes.get(p).and_then(|h| self.store.read(h).ok());
+        let progress = |done: usize, total: usize| {
+            lock(&self.search.status).building = Some((id.clone(), done, total));
+        };
+        progress(0, 0);
+        let result = jig_search::update(
+            &dir,
+            prev.as_deref(),
+            embedder,
+            &files,
+            &read,
+            &cards,
+            tip.0,
+            &progress,
+        );
+        lock(&self.search.status).building = None;
+        let (index, stats) = result.map_err(core_err)?;
+        lock(&self.search.cache).insert(id.clone(), Arc::new(index));
+        let summary =
+            json!({"embedder": id, "tip": tip.0, "stats": stats, "time_unix_ms": now_ms()});
+        {
+            let mut st = lock(&self.search.status);
+            st.last = Some(summary.clone());
+            st.last_error = None;
+        }
+        self.ext
+            .event(json!({"event": "search_index", "project": self.name, "update": summary}));
+        Ok(stats)
+    }
+
+    /// `search(project, query, mode, n, reindex)`: the answer to a question, or the state of the index when
+    /// `query` is empty.
+    pub(crate) fn search_op(
+        &self,
+        query: &str,
+        mode: &str,
+        n: Option<u64>,
+        reindex: bool,
+    ) -> Result<Value> {
+        if !matches!(mode, "both" | "code" | "changes") {
+            return Err(JigError::invalid(
+                "modo de búsqueda desconocido: usa both, code o changes",
+            ));
+        }
+        let n = (n.map(|n| n as usize).unwrap_or(DEFAULT_N)).clamp(1, 100);
+        let (mut embedder, mut note) = self.search_embedder();
+        let model = embedder.is_semantic();
+        let mut reindexed = false;
+        let mut update = Value::Null;
+
+        if reindex {
+            reindexed = true;
+            if model {
+                // The model takes minutes: rebuild in the background and answer from the lexical index.
+                lock(&self.search.cache).remove(&embedder.id());
+                let _ = jig_search::remove(&self.search_dir(&embedder.id()));
+                self.search_notify();
+                let (e, _) = lexical_pair();
+                embedder = e;
+                note = Some("reconstruyendo el índice del modelo en segundo plano; mientras tanto respondo con búsqueda léxica".into());
+            } else {
+                update = json!(self.search_update(embedder.as_ref(), true)?);
+            }
+        }
+
+        let mut index = self.search_current(embedder.as_ref());
+        let trunk_tip = self.store.tip().0;
+        let building = lock(&self.search.status).building.clone();
+        if embedder.is_semantic()
+            && (index.is_none() || index.as_ref().is_some_and(|i| i.tip() < trunk_tip))
+        {
+            self.search_notify();
+        }
+        if embedder.is_semantic() && index.is_none() {
+            // No model index yet: the lexical one answers meanwhile.
+            let (e, _) = lexical_pair();
+            embedder = e;
+            note.get_or_insert_with(|| {
+                "el índice del modelo se está construyendo en segundo plano; mientras tanto respondo con búsqueda léxica".into()
+            });
+            index = self.search_current(embedder.as_ref());
+        }
+        if !embedder.is_semantic()
+            && index.as_ref().is_none_or(|i| i.tip() < trunk_tip)
+            && !query.is_empty()
+        {
+            // The lexical index is cheap to bring up to date, and the answer should see the latest trunk.
+            update = json!(self.search_update(embedder.as_ref(), false)?);
+            index = self.search_current(embedder.as_ref());
+        }
+        let mut out = json!({
+            "query": query,
+            "mode": mode,
+            "engine": {"id": embedder.id(), "semantic": embedder.is_semantic(), "note": note},
+            "code": [],
+            "changes": [],
+            "reindexed": reindexed,
+        });
+        let state = match (&index, &building) {
+            (None, _) => "missing",
+            (Some(_), Some(_)) => "building",
+            (Some(i), None) if i.tip() < trunk_tip => "stale",
+            _ => "fresh",
+        };
+        out["index"] = json!({
+            "state": state,
+            "tip": index.as_ref().map(|i| i.tip()),
+            "trunk_tip": trunk_tip,
+            "rows": index.as_ref().map_or(0, |i| i.rows()),
+            "code_rows": index.as_ref().map_or(0, |i| i.count(ItemKind::Code)),
+            "change_rows": index.as_ref().map_or(0, |i| i.count(ItemKind::Change)),
+            "files": index.as_ref().map_or(0, |i| i.file_count()),
+            "building": building.map(|(id, done, total)| json!({"embedder": id, "done": done, "total": total})),
+            "last_error": lock(&self.search.status).last_error,
+            "update": update,
+        });
+        if query.trim().is_empty() {
+            return Ok(out);
+        }
+        let Some(index) = index else {
+            return Ok(out);
+        };
+        let q = embedder
+            .embed(&[query.to_string()], Role::Query)
+            .map_err(core_err)?
+            .pop()
+            .unwrap_or_default();
+        let manifest = self.store.manifest(self.store.tip())?;
+        if mode != "changes" {
+            let mut list = Vec::new();
+            for hit in index.search(&q, Some(ItemKind::Code), n, PER_FILE) {
+                let item = &index.items()[hit.row];
+                let lines = self.snippet(&manifest, &item.p, item.s, item.e);
+                list.push(json!({
+                    "path": item.p, "start": item.s, "end": item.e,
+                    "score": round4(hit.score), "snippet": lines,
+                }));
+            }
+            out["code"] = Value::Array(list);
+        }
+        if mode != "code" {
+            let mut list = Vec::new();
+            for hit in index.search(&q, Some(ItemKind::Change), n, 1) {
+                let item = &index.items()[hit.row];
+                let Ok(r) = self.store.record(TxId(item.t)) else {
+                    continue;
+                };
+                list.push(json!({
+                    "tx": r.id.0, "score": round4(hit.score), "motive": r.motive, "task": r.task,
+                    "agent": r.author.agent, "time_unix_ms": r.time_unix_ms,
+                }));
+            }
+            out["changes"] = Value::Array(list);
+        }
+        Ok(out)
+    }
+
+    fn snippet(
+        &self,
+        manifest: &jig_types::Manifest,
+        path: &str,
+        start: u32,
+        end: u32,
+    ) -> Vec<String> {
+        let Ok(rel) = jig_types::RelPath::new(path) else {
+            return Vec::new();
+        };
+        let Some(entry) = manifest.get(&rel) else {
+            return Vec::new();
+        };
+        let Ok(bytes) = self.store.read(&entry.hash) else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .skip(start.saturating_sub(1) as usize)
+            .take((end.saturating_sub(start) + 1) as usize)
+            .filter(|l| !l.trim().is_empty())
+            .take(3)
+            .map(|l| clip_chars(l.trim_end(), 120))
+            .collect()
+    }
+}
+
+fn lexical_pair() -> (Arc<dyn Embedder>, Option<String>) {
+    (Arc::new(HashEmbedder::default()), None)
+}

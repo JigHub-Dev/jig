@@ -1,0 +1,9 @@
+# Copias de laboratorio de otros proyectos (nunca se versionan)
+/lab/
+# Rust
+target/
+# Locales
+.env
+.env.*
+!.env.example
+.DS_Store

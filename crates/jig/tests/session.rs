@@ -1,0 +1,923 @@
+//! End-to-end tests of `jig`: real `jig` and `jigd` processes with temporary homes and folders roots.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+struct Env {
+    home: TempDir,
+    work: TempDir,
+}
+
+fn jigd_path() -> PathBuf {
+    static BUILD: Once = Once::new();
+    let jig = PathBuf::from(env!("CARGO_BIN_EXE_jig"));
+    let dir = jig.parent().unwrap().to_path_buf();
+    let jigd = dir.join("jigd");
+    BUILD.call_once(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "-p", "jig-server", "--bin", "jigd"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if dir.ends_with("release") {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().unwrap().success(), "could not build jigd");
+    });
+    assert!(jigd.is_file(), "jigd not found at {}", jigd.display());
+    jigd
+}
+
+impl Env {
+    fn new() -> Env {
+        Env {
+            home: tempfile::Builder::new().prefix("h").tempdir().unwrap(),
+            work: tempfile::Builder::new().prefix("w").tempdir().unwrap(),
+        }
+    }
+
+    fn jig_in(&self, cwd: &Path, args: &[&str], autostart: bool) -> Out {
+        self.jig_full(cwd, args, autostart, Some("agente-prueba"), &[])
+    }
+
+    /// Runs `jig` with an optional agent id (`JIG_AGENT`) and extra environment variables.
+    fn jig_full(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        autostart: bool,
+        agent: Option<&str>,
+        extra_env: &[(&str, &str)],
+    ) -> Out {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jig"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("JIG_HOME", self.home.path())
+            .env("JIG_WORK", self.work.path())
+            .env("JIG_JIGD", jigd_path())
+            .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+            .env_remove("JIG_AGENT")
+            .env_remove("JIG_NO_AUTOSTART")
+            .envs(extra_env.iter().copied());
+        if let Some(agent) = agent {
+            cmd.env("JIG_AGENT", agent);
+        }
+        if !autostart {
+            cmd.env("JIG_NO_AUTOSTART", "1");
+        }
+        let o = cmd.output().unwrap();
+        Out {
+            code: o.status.code().unwrap(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+
+    fn jig(&self, cwd: &Path, args: &[&str]) -> Out {
+        self.jig_in(cwd, args, true)
+    }
+
+    fn daemon_pid(&self) -> Option<u32> {
+        let mut s = UnixStream::connect(self.home.path().join("jigd.sock")).ok()?;
+        s.write_all(b"{\"id\":\"ping\",\"op\":\"ping\",\"args\":{}}\n")
+            .ok()?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).ok()?;
+        let v: Value = serde_json::from_str(&line).ok()?;
+        v["result"]["pid"].as_u64().map(|p| p as u32)
+    }
+
+    fn kill_daemon(&self) {
+        if let Some(pid) = self.daemon_pid() {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Imports a small synthetic project and returns its directory.
+    fn project(&self, extra: &[(&str, &str)]) -> TempDir {
+        let dir = tempfile::Builder::new().prefix("p").tempdir().unwrap();
+        for i in 0..30 {
+            write(
+                dir.path(),
+                &format!("src/m{}/f{}.txt", i / 5, i % 5),
+                &format!("file {i}\n"),
+            );
+        }
+        write(dir.path(), ".gitignore", ".env\n");
+        for (p, c) in extra {
+            write(dir.path(), p, c);
+        }
+        dir
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.kill_daemon();
+    }
+}
+
+fn write(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    std::fs::read_to_string(root.join(rel)).unwrap()
+}
+
+/// Imports and starts a task; returns the folder path (the first line of `jig start`).
+fn start(env: &Env, project: &Path, name: &str, task: &str) -> PathBuf {
+    let out = env.jig(project, &["start", task, "--project", name]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    PathBuf::from(out.stdout.lines().next().unwrap())
+}
+
+#[test]
+fn full_session_import_start_edit_test_land_log_show_cat_export() {
+    let env = Env::new();
+    let project = env.project(&[(
+        "jig.toml",
+        "[commands]\ntest = \"cat src/m0/f0.txt\"\ncheck = \"true\"\n",
+    )]);
+    let imported = env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    assert!(imported.stdout.contains("Proyecto demo creado"));
+    assert!(imported.stdout.contains("@1 con 32 archivos"));
+
+    let folder = start(&env, project.path(), "demo", "cambiar el primer archivo");
+    assert!(folder.starts_with(env.work.path()));
+    assert!(read(&folder, ".jig/env").contains("JIG_FOLDER=demo-01"));
+
+    write(&folder, "src/m0/f0.txt", "edited\n");
+    write(&folder, "notes.md", "nota\n");
+    let status = env.jig(&folder, &["status"]);
+    assert_eq!(status.code, 0);
+    assert!(
+        status.stdout.contains("Borrador: 1 modificado, 1 nuevo."),
+        "{}",
+        status.stdout
+    );
+    assert!(status.stdout.contains("M src/m0/f0.txt"));
+    assert!(status.stdout.contains("A notes.md"));
+
+    let test = env.jig(&folder, &["test", "--full"]);
+    assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
+    assert!(
+        test.stdout.starts_with("edited\n"),
+        "the test command's output is shown as is"
+    );
+    assert!(test.stdout.contains("Las pruebas pasaron (código 0)"));
+    assert!(test.stdout.contains("Comprobante guardado"));
+
+    let landed = env.jig(&folder, &["land", "primer", "cambio"]);
+    assert_eq!(landed.code, 0, "{}{}", landed.stdout, landed.stderr);
+    assert!(landed.stdout.starts_with("Entró @2 "), "{}", landed.stdout);
+    assert!(
+        landed
+            .stdout
+            .contains("Entró @2 (2 archivos: 1 modificado, 1 nuevo)")
+    );
+    assert!(landed.stdout.contains("check: pasó"));
+
+    let log = env.jig(&folder, &["log"]);
+    assert!(log.stdout.contains("@2 ") && log.stdout.contains("primer cambio"));
+    assert!(log.stdout.contains("@1 ") && log.stdout.contains("importación inicial"));
+    let show = env.jig(&folder, &["show", "@2"]);
+    assert!(show.stdout.contains("Tarea: cambiar el primer archivo"));
+    assert!(show.stdout.contains("Autor: agente-prueba en demo-01"));
+    let cat = env.jig(&folder, &["cat", "@2", "src/m0/f0.txt"]);
+    assert_eq!(cat.stdout, "edited\n");
+    let old = env.jig(&folder, &["cat", "@1", "src/m0/f0.txt"]);
+    assert_eq!(old.stdout, "file 0\n");
+
+    let dest = env.work.path().join("out");
+    let exp = env.jig(&folder, &["export", "@2", dest.to_str().unwrap()]);
+    assert_eq!(exp.code, 0, "{}", exp.stderr);
+    assert_eq!(read(&dest, "notes.md"), "nota\n");
+    assert_eq!(read(&dest, "src/m0/f0.txt"), "edited\n");
+
+    let folders = env.jig(&folder, &["folders"]);
+    assert!(folders.stdout.contains("demo-01  busy"));
+    let release = env.jig(&folder, &["release"]);
+    assert!(release.stdout.contains("Carpeta demo-01 liberada"));
+    let photos = env.jig(&folder, &["photos"]);
+    assert!(
+        photos.stdout.starts_with("Fotos de demo-01:"),
+        "{}",
+        photos.stdout
+    );
+}
+
+#[test]
+fn json_output_is_the_protocol_object() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let out = env.jig(project.path(), &["--json", "log", "--project", "demo"]);
+    assert_eq!(out.code, 0);
+    let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["result"]["tip"], 1);
+    let missing = env.jig(
+        project.path(),
+        &["--json", "show", "@9", "--project", "demo"],
+    );
+    assert_eq!(missing.code, 1);
+    let v: Value = serde_json::from_str(missing.stdout.trim()).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "NotFound");
+}
+
+#[test]
+fn conflicts_exit_with_3_leave_the_trunk_alone_and_resolve_works() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let one = start(&env, project.path(), "demo", "uno");
+    let two = start(&env, project.path(), "demo", "dos");
+    assert_ne!(one, two);
+    write(&one, "src/m0/f0.txt", "uno\n");
+    write(&two, "src/m0/f0.txt", "dos\n");
+    assert_eq!(env.jig(&one, &["land", "uno"]).code, 0);
+
+    let conflict = env.jig(&two, &["land", "dos"]);
+    assert_eq!(conflict.code, 3);
+    assert!(
+        conflict
+            .stderr
+            .contains("No entró: 1 archivo chocan con el tronco (@2)"),
+        "{}",
+        conflict.stderr
+    );
+    assert!(
+        conflict.stderr.contains(
+            "src/m0/f0.txt  [líneas]  tus líneas 1 chocan con las del tronco (1), cambiado en @2 «uno» (agente"
+        ),
+        "{}",
+        conflict.stderr
+    );
+    assert!(
+        conflict.stderr.contains("tuyo:    | dos"),
+        "{}",
+        conflict.stderr
+    );
+    assert!(
+        conflict.stderr.contains("tronco:  | uno"),
+        "{}",
+        conflict.stderr
+    );
+    assert!(
+        conflict.stderr.contains("jig sync")
+            && conflict
+                .stderr
+                .contains("jig resolve src/m0/f0.txt --theirs")
+    );
+    let log = env.jig(&two, &["log"]);
+    assert!(log.stdout.starts_with("Tronco de demo en @2:"));
+
+    let status = env.jig(&two, &["status"]);
+    assert!(status.stdout.contains("Conflictos con el tronco"));
+    let sync = env.jig(&two, &["sync"]);
+    assert_eq!(sync.code, 3, "sync with open conflicts exits 3");
+
+    let bad = env.jig(&two, &["resolve", "src/m0/f1.txt", "--mine"]);
+    assert_eq!(bad.code, 2);
+    let mine = env.jig(&two, &["resolve", "src/m0/f0.txt", "--mine"]);
+    assert_eq!(mine.code, 0, "{}", mine.stderr);
+    assert!(mine.stdout.contains("No quedan conflictos abiertos"));
+    let landed = env.jig(&two, &["land", "dos con mi versión"]);
+    assert!(landed.stdout.starts_with("Entró @3 "), "{}", landed.stdout);
+    assert_eq!(env.jig(&two, &["cat", "src/m0/f0.txt"]).stdout, "dos\n");
+
+    write(&one, "src/m1/f1.txt", "uno otra vez\n");
+    write(&two, "src/m1/f1.txt", "dos otra vez\n");
+    env.jig(&one, &["land", "uno 2"]);
+    assert_eq!(env.jig(&two, &["land", "dos 2"]).code, 3);
+    assert_eq!(
+        env.jig(&two, &["resolve", "src/m1/f1.txt", "--theirs"])
+            .code,
+        0
+    );
+    assert_eq!(read(&two, "src/m1/f1.txt"), "uno otra vez\n");
+}
+
+#[test]
+fn a_failing_check_exits_with_4_and_shows_its_output() {
+    let env = Env::new();
+    let project = env.project(&[(
+        "jig.toml",
+        "[commands]\ncheck = \"echo 'error[E0425]: no compila' >&2; exit 2\"\n",
+    )]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let folder = start(&env, project.path(), "demo", "romper");
+    write(&folder, "a.txt", "a\n");
+    let out = env.jig(&folder, &["land", "rompe"]);
+    assert_eq!(out.code, 4);
+    assert!(out.stderr.contains("el comando check falló con código 2"));
+    assert!(out.stderr.contains("error[E0425]: no compila"));
+    let log = env.jig(&folder, &["--json", "log"]);
+    let v: Value = serde_json::from_str(log.stdout.trim()).unwrap();
+    assert_eq!(v["result"]["tip"], 1);
+}
+
+#[test]
+fn usage_errors_and_missing_folder_marker_exit_with_2() {
+    let env = Env::new();
+    let plain = tempfile::tempdir().unwrap();
+    let out = env.jig(plain.path(), &["status"]);
+    assert_eq!(out.code, 2);
+    assert_eq!(out.stderr.lines().count(), 1);
+    assert!(out.stderr.contains("no tiene .jig/folder.json"));
+    assert_eq!(env.jig(plain.path(), &["frobnicate"]).code, 2);
+    assert_eq!(env.jig(plain.path(), &["land"]).code, 2);
+    assert_eq!(env.jig(plain.path(), &["import", "."]).code, 2);
+    let no_projects = env.jig(plain.path(), &["log"]);
+    assert_eq!(no_projects.code, 2);
+    assert!(no_projects.stderr.contains("No hay proyectos"));
+}
+
+#[test]
+fn an_unreachable_server_exits_with_5_and_autostart_can_be_disabled() {
+    let env = Env::new();
+    let dir = tempfile::tempdir().unwrap();
+    let out = env.jig_in(dir.path(), &["log", "--project", "demo"], false);
+    assert_eq!(out.code, 5);
+    assert!(out.stderr.contains("No se pudo hablar con jigd"));
+    assert!(
+        !env.home.path().join("jigd.sock").exists(),
+        "nothing was started"
+    );
+    let started = env.jig(dir.path(), &["log", "--project", "demo"]);
+    assert_eq!(
+        started.code, 1,
+        "the server started and answered NotFound: {}",
+        started.stderr
+    );
+    assert!(env.home.path().join("jigd.sock").exists());
+}
+
+#[test]
+fn jig_test_runs_with_the_folder_env_and_reports_failures() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let folder = start(&env, project.path(), "demo", "entorno");
+    let ok = env.jig(
+        &folder,
+        &[
+            "test",
+            "--",
+            "sh",
+            "-c",
+            "echo slot=$JIG_SLOT folder=$JIG_FOLDER base=$JIG_PORT_BASE",
+        ],
+    );
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    assert!(
+        ok.stdout.contains("slot=1 folder=demo-01 base=20010"),
+        "{}",
+        ok.stdout
+    );
+    let fail = env.jig(&folder, &["test", "--", "sh", "-c", "echo roto; exit 3"]);
+    assert_eq!(fail.code, 1);
+    assert!(fail.stdout.contains("roto"));
+    assert!(fail.stdout.contains("Las pruebas fallaron (código 3)"));
+    let none = env.jig(&folder, &["test", "--full"]);
+    assert_eq!(none.code, 2);
+    assert!(none.stderr.contains("No hay comando de pruebas"));
+    let light = env.jig(&folder, &["test"]);
+    assert_eq!(light.code, 0, "{}{}", light.stdout, light.stderr);
+    assert!(
+        light.stdout.contains("No hay nada ligero que correr") && light.stdout.contains("jig land"),
+        "{}",
+        light.stdout
+    );
+    let changing = env.jig(
+        &folder,
+        &["test", "--", "sh", "-c", "echo x >> touched.txt"],
+    );
+    assert!(
+        changing
+            .stdout
+            .contains("no se pudo guardar el comprobante"),
+        "{}",
+        changing.stdout
+    );
+    let receipts = env.home.path().join("projects/demo/receipts");
+    let dirs: Vec<_> = std::fs::read_dir(receipts)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "both runs probed the same content");
+    assert_eq!(std::fs::read_dir(&dirs[0]).unwrap().count(), 2);
+}
+
+#[test]
+fn start_reports_other_folders_zones_and_the_same_task_returns_the_same_folder() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let one = start(&env, project.path(), "demo", "primera");
+    write(&one, "src/m0/f0.txt", "changed\n");
+    env.jig(&one, &["status"]);
+    env.jig(&one, &["--json", "sync"]);
+    let again = env.jig(project.path(), &["start", "primera", "--project", "demo"]);
+    assert_eq!(again.stdout.lines().next().unwrap(), one.to_str().unwrap());
+    assert!(
+        again
+            .stdout
+            .contains("Ya tenías la carpeta demo-01 para esta tarea")
+    );
+    let second = env.jig(
+        project.path(),
+        &["start", "segunda", "--project", "demo", "--agent", "otro"],
+    );
+    assert!(
+        second
+            .stdout
+            .contains("Otras carpetas con cambios sin entrar:"),
+        "{}",
+        second.stdout
+    );
+    assert!(
+        second
+            .stdout
+            .contains("demo-01 (\"primera\"): src/m0/f0.txt")
+    );
+}
+
+#[test]
+fn the_server_dies_between_commands_and_jig_starts_it_again() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let folder = start(&env, project.path(), "demo", "reinicio");
+    write(&folder, "a.txt", "antes\n");
+    assert_eq!(env.jig(&folder, &["land", "antes del corte"]).code, 0);
+    write(&folder, "b.txt", "borrador\n");
+    let pid = env.daemon_pid().unwrap();
+    env.kill_daemon();
+    assert!(env.daemon_pid().is_none());
+    let status = env.jig(&folder, &["status"]);
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    assert!(status.stdout.contains("A b.txt"));
+    assert_ne!(env.daemon_pid().unwrap(), pid);
+    let landed = env.jig(&folder, &["land", "después del corte"]);
+    assert!(landed.stdout.starts_with("Entró @3 "), "{}", landed.stdout);
+}
+
+#[test]
+fn blocked_paths_are_refused_with_a_clear_message() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    write(project.path(), "config/.env", "TOKEN=1");
+    write(project.path(), ".gitignore", "");
+    let out = env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.contains("Rutas bloqueadas por seguridad"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("config/.env"));
+    assert!(!json!(out.stderr).to_string().contains("TOKEN"));
+}
+
+#[test]
+fn an_autostarted_server_does_not_inherit_the_environment_of_the_agent_that_started_it() {
+    let env = Env::new();
+    // The check can see a variable only if jigd itself holds it and the project passes it through.
+    let project = env.project(&[(
+        "jig.toml",
+        "[commands]\nenv_passthrough = [\"AGENT_API_KEY_FOR_TEST\"]\ncheck = \"test -z \\\"$AGENT_API_KEY_FOR_TEST\\\"\"\n",
+    )]);
+    let secret = [("AGENT_API_KEY_FOR_TEST", "not-a-real-key")];
+    let first = env.jig_full(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+        true,
+        Some("a1"),
+        &secret,
+    );
+    assert_eq!(first.code, 0, "{}{}", first.stdout, first.stderr);
+    let started = env.jig_full(
+        project.path(),
+        &["start", "tarea", "--project", "demo"],
+        true,
+        Some("a1"),
+        &secret,
+    );
+    assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+    let folder = PathBuf::from(started.stdout.lines().next().unwrap());
+    write(&folder, "nuevo.txt", "x\n");
+    let landed = env.jig_full(&folder, &["land", "entra"], true, Some("a1"), &secret);
+    assert_eq!(
+        landed.code, 0,
+        "the server inherited the agent's secret: {}{}",
+        landed.stdout, landed.stderr
+    );
+}
+
+#[test]
+fn land_refuses_a_mass_deletion_until_it_is_asked_for_explicitly() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let folder = start(&env, project.path(), "demo", "limpiar");
+    for i in 0..25 {
+        std::fs::remove_file(folder.join(format!("src/m{}/f{}.txt", i / 5, i % 5))).unwrap();
+    }
+    let refused = env.jig(&folder, &["land", "borro mucho"]);
+    assert_eq!(refused.code, 2, "{}{}", refused.stdout, refused.stderr);
+    assert!(
+        refused.stderr.contains("--allow-mass-delete"),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.stderr.contains("25"), "{}", refused.stderr);
+    let forced = env.jig(&folder, &["land", "borro mucho", "--allow-mass-delete"]);
+    assert_eq!(forced.code, 0, "{}{}", forced.stdout, forced.stderr);
+    assert!(forced.stdout.starts_with("Entró @2"), "{}", forced.stdout);
+}
+
+#[test]
+fn without_an_agent_id_two_starts_of_the_same_task_get_different_folders() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    let anonymous = |args: &[&str]| env.jig_full(project.path(), args, true, None, &[]);
+    assert_eq!(anonymous(&["import", ".", "--project", "demo"]).code, 0);
+    let first = anonymous(&["start", "misma tarea", "--project", "demo"]);
+    let second = anonymous(&["start", "misma tarea", "--project", "demo"]);
+    assert_eq!(first.code, 0, "{}{}", first.stdout, first.stderr);
+    assert_eq!(second.code, 0, "{}{}", second.stdout, second.stderr);
+    assert_ne!(
+        first.stdout.lines().next(),
+        second.stdout.lines().next(),
+        "two agents with the same task text shared a folder"
+    );
+    // With an explicit agent the same task comes back to the same folder.
+    let named = |args: &[&str]| env.jig_full(project.path(), args, true, Some("claude-1"), &[]);
+    let a = named(&["start", "otra tarea", "--project", "demo"]);
+    let b = named(&["start", "otra tarea", "--project", "demo"]);
+    assert_eq!(a.stdout.lines().next(), b.stdout.lines().next());
+}
+
+/// A folder's marker names the real server's home and socket. An explicit `JIG_HOME` or `--home` must still win: a
+/// harness that runs `jig` against its own home from a directory inside a folder (the lab of the real-project test lives
+/// under the work folder) must never reach the real server (found when `real_project` created a project in the real home).
+#[test]
+fn an_explicit_home_wins_over_the_folder_marker() {
+    let real = Env::new();
+    let project = real.project(&[]);
+    let imported = real.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    let folder = start(&real, project.path(), "demo", "tarea");
+    let marker = read(&folder, ".jig/folder.json");
+    assert!(marker.contains(&real.home.path().to_string_lossy().into_owned()));
+
+    // Another home, no server there, no autostart: the marker's server must not be reached.
+    let other = Env::new();
+    let out = other.jig_in(&folder, &["folders"], false);
+    assert_eq!(
+        out.code, 5,
+        "reached the marker's server: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(!other.home.path().join("jigd.sock").exists());
+
+    // With `--home` it is the same.
+    let flagged = real.jig_full(
+        &folder,
+        &["folders", "--home", &other.home.path().to_string_lossy()],
+        false,
+        None,
+        &[("JIG_HOME", &other.home.path().to_string_lossy())],
+    );
+    assert_eq!(flagged.code, 5, "{}{}", flagged.stdout, flagged.stderr);
+
+    // The folder's own home keeps working from inside the folder.
+    let own = real.jig(&folder, &["folders"]);
+    assert_eq!(own.code, 0, "{}{}", own.stdout, own.stderr);
+}
+
+const NINE: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+
+#[test]
+fn land_leads_with_the_result_names_the_check_and_keeps_the_notes_file_out() {
+    let env = Env::new();
+    let project = env.project(&[("jig.toml", "[commands]\ncheck = \"true\"\n")]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let folder = start(&env, project.path(), "demo", "con nota");
+    write(&folder, "src/m0/f0.txt", "cambiado\n");
+    write(&folder, "nota.md", "# Por qué\nporque sí\n");
+    let landed = env.jig(&folder, &["land", "cambia f0", "--notes-file", "nota.md"]);
+    assert_eq!(landed.code, 0, "{}{}", landed.stdout, landed.stderr);
+    let lines: Vec<&str> = landed.stdout.lines().collect();
+    assert_eq!(
+        lines[0], "Entró @2 (1 archivo: 1 modificado).",
+        "{}",
+        landed.stdout
+    );
+    assert!(
+        landed
+            .stdout
+            .contains("Tu archivo de notas nota.md no entró"),
+        "{}",
+        landed.stdout
+    );
+    assert!(landed.stdout.contains("--notes -"), "{}", landed.stdout);
+    assert!(
+        landed.stdout.contains("check: pasó «true» en "),
+        "{}",
+        landed.stdout
+    );
+    assert!(!folder.join("nota.md").exists());
+    let shown = env.jig(&folder, &["show", "@2"]);
+    assert!(shown.stdout.contains("porque sí"), "{}", shown.stdout);
+    assert!(!shown.stdout.contains("A nota.md"), "{}", shown.stdout);
+    assert!(
+        env.jig(&folder, &["status"])
+            .stdout
+            .contains("Borrador vacío")
+    );
+
+    let released = env.jig(&folder, &["release"]);
+    assert!(!released.stdout.contains("foto"), "{}", released.stdout);
+    let again = env.jig(project.path(), &["start", "otra", "--project", "demo"]);
+    assert!(
+        again
+            .stdout
+            .contains("limpia (sin restos de otro agente) y en la punta del tronco, @2"),
+        "{}",
+        again.stdout
+    );
+}
+
+#[test]
+fn a_conflict_is_marked_only_where_it_clashes_and_every_way_out_says_what_it_drops() {
+    let env = Env::new();
+    let project = env.project(&[("doc.txt", NINE)]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let one = start(&env, project.path(), "demo", "uno");
+    let two = start(&env, project.path(), "demo", "dos");
+    write(
+        &one,
+        "doc.txt",
+        &NINE.replace("l2", "ONE").replace("l5", "FIVE-A"),
+    );
+    write(
+        &two,
+        "doc.txt",
+        &NINE.replace("l5", "FIVE-B").replace("l8", "TWO"),
+    );
+    assert_eq!(env.jig(&one, &["land", "uno cambia doc"]).code, 0);
+
+    let sync = env.jig(&two, &["sync"]);
+    assert_eq!(sync.code, 3, "{}{}", sync.stdout, sync.stderr);
+    assert!(
+        sync.stdout
+            .starts_with("Al día con @2 salvo 1 archivo que choca"),
+        "{}",
+        sync.stdout
+    );
+    assert!(
+        sync.stdout.contains("Tuyo, sin entrar todavía: 1 archivo"),
+        "{}",
+        sync.stdout
+    );
+    assert!(
+        sync.stdout.contains("En conflicto (1 archivo"),
+        "{}",
+        sync.stdout
+    );
+    assert!(
+        sync.stdout.contains("jig resolve <ruta>"),
+        "{}",
+        sync.stdout
+    );
+    assert!(sync.stdout.contains("Último recurso"), "{}", sync.stdout);
+    let marked = read(&two, "doc.txt");
+    assert_eq!(marked.matches("<<<<<<< mine").count(), 1, "{marked}");
+    assert!(
+        marked.contains("l1\nONE\nl3") && marked.ends_with("l6\nl7\nTWO\nl9\n"),
+        "{marked}"
+    );
+
+    let refused = env.jig(&two, &["resolve", "doc.txt"]);
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.stderr.contains("todavía tiene marcas"),
+        "{}",
+        refused.stderr
+    );
+    let theirs = env.jig(&two, &["resolve", "doc.txt", "--theirs"]);
+    assert_eq!(theirs.code, 0, "{}", theirs.stderr);
+    assert!(
+        theirs
+            .stdout
+            .contains("Se descartaron 2 tramos: tu trabajo en este archivo (+2 −2 líneas)"),
+        "{}",
+        theirs.stdout
+    );
+    assert_eq!(
+        read(&two, "doc.txt"),
+        NINE.replace("l2", "ONE").replace("l5", "FIVE-A")
+    );
+
+    let topic = env.jig(&two, &["help", "conflictos"]);
+    assert!(
+        topic
+            .stdout
+            .contains("jig resolve <ruta>   cierra el archivo"),
+        "{}",
+        topic.stdout
+    );
+    assert!(topic.stdout.contains("Último recurso"), "{}", topic.stdout);
+}
+
+#[test]
+fn jig_diff_shows_the_draft_and_a_landed_change() {
+    let env = Env::new();
+    let project = env.project(&[("doc.txt", NINE)]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let folder = start(&env, project.path(), "demo", "diff");
+    write(&folder, "doc.txt", &NINE.replace("l5", "FIVE"));
+    write(&folder, "otro.txt", "hola\n");
+    let draft = env.jig(&folder, &["diff"]);
+    assert_eq!(draft.code, 0, "{}{}", draft.stdout, draft.stderr);
+    assert!(
+        draft
+            .stdout
+            .starts_with("Diff de tu borrador contra su base @1: 2 archivos."),
+        "{}",
+        draft.stdout
+    );
+    assert!(draft.stdout.contains("-l5\n+FIVE\n"), "{}", draft.stdout);
+    let one = env.jig(&folder, &["diff", "otro.txt"]);
+    assert!(
+        one.stdout.contains("(solo otro.txt)") && !one.stdout.contains("doc.txt"),
+        "{}",
+        one.stdout
+    );
+    assert_eq!(env.jig(&folder, &["land", "dos cambios"]).code, 0);
+    let by_tx = env.jig(&folder, &["diff", "@2"]);
+    let by_show = env.jig(&folder, &["show", "@2", "--diff"]);
+    assert_eq!(by_tx.stdout, by_show.stdout);
+    assert!(
+        by_tx.stdout.contains("+++ b/otro.txt") && by_tx.stdout.contains("+FIVE"),
+        "{}",
+        by_tx.stdout
+    );
+    let filtered = env.jig(&folder, &["diff", "@2", "doc.txt"]);
+    assert!(
+        !filtered.stdout.contains("otro.txt\n--- /dev/null"),
+        "{}",
+        filtered.stdout
+    );
+}
+
+#[test]
+fn jig_diff_ranges_renames_stat_all_and_no_photo_per_call() {
+    let env = Env::new();
+    let body: String = (0..20).map(|n| format!("contenido {n}\n")).collect();
+    let project = env.project(&[("doc.txt", NINE), ("viejo.txt", &body)]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let folder = start(&env, project.path(), "demo", "diff modos");
+
+    // Two draft diffs in a row, with an edit between them, record no photo of their own.
+    let photos = |env: &Env| env.jig(&folder, &["photos"]).stdout.lines().count();
+    let before = photos(&env);
+    write(&folder, "doc.txt", &NINE.replace("l5", "FIVE"));
+    let a = env.jig(&folder, &["diff"]);
+    let b = env.jig(&folder, &["diff"]);
+    assert_eq!(a.stdout, b.stdout);
+    write(&folder, "doc.txt", &NINE.replace("l5", "CINCO"));
+    assert_eq!(env.jig(&folder, &["diff"]).code, 0);
+    assert_eq!(photos(&env), before);
+
+    // A rename with two edits, and a range over two changes.
+    std::fs::remove_file(folder.join("viejo.txt")).unwrap();
+    write(
+        &folder,
+        "nuevo.txt",
+        &body
+            .replace("contenido 2\n", "X\n")
+            .replace("contenido 7\n", "Y\n"),
+    );
+    assert_eq!(env.jig(&folder, &["land", "uno"]).code, 0);
+    write(&folder, "otro.txt", "hola\n");
+    assert_eq!(env.jig(&folder, &["land", "dos"]).code, 0);
+    let one = env.jig(&folder, &["diff", "@2"]);
+    assert!(
+        one.stdout.contains("renombrado viejo.txt → nuevo.txt (")
+            && one.stdout.contains("-contenido 2\n+X\n")
+            && !one.stdout.contains("otro.txt"),
+        "{}",
+        one.stdout
+    );
+    let range = env.jig(&folder, &["diff", "@1..@3"]);
+    assert_eq!(range.code, 0, "{}{}", range.stdout, range.stderr);
+    assert!(
+        range.stdout.starts_with("Diff de @1..@3")
+            && range.stdout.contains("3 archivos")
+            && range.stdout.contains("+++ b/otro.txt")
+            && range.stdout.contains("-l5\n+CINCO\n"),
+        "{}",
+        range.stdout
+    );
+    let open = env.jig(&folder, &["diff", "@2.."]);
+    assert!(
+        open.stdout.contains("1 archivo.") && open.stdout.contains("otro.txt"),
+        "{}",
+        open.stdout
+    );
+    assert_ne!(env.jig(&folder, &["diff", "@x..@2"]).code, 0);
+
+    // --stat is only the list; --all is every text, and they exclude each other.
+    let stat = env.jig(&folder, &["diff", "@1..@3", "--stat"]);
+    assert!(
+        stat.stdout.contains("M +1 -1  doc.txt")
+            && stat.stdout.contains("R +2 -2  viejo.txt → nuevo.txt")
+            && !stat.stdout.contains("@@"),
+        "{}",
+        stat.stdout
+    );
+    let all = env.jig(&folder, &["diff", "@1..@3", "--all"]);
+    assert_eq!(all.code, 0, "{}{}", all.stdout, all.stderr);
+    assert!(
+        all.stdout.contains("@@") && all.stdout.contains("otro.txt"),
+        "{}",
+        all.stdout
+    );
+    assert_ne!(env.jig(&folder, &["diff", "--stat", "--all"]).code, 0);
+}
+
+#[test]
+fn jig_diff_with_many_files_lists_all_and_says_how_to_ask_for_the_rest() {
+    let env = Env::new();
+    let project = env.project(&[("a.txt", "a\n")]);
+    env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    let folder = start(&env, project.path(), "demo", "muchos");
+    for i in 0..8 {
+        let body: String = (0..4000)
+            .map(|n| format!("archivo {i} línea {n}\n"))
+            .collect();
+        write(&folder, &format!("big/f{i}.txt"), &body);
+    }
+    let cut = env.jig(&folder, &["diff"]);
+    assert_eq!(cut.code, 0, "{}{}", cut.stdout, cut.stderr);
+    assert!(
+        cut.stdout.contains("Sin texto por el tope")
+            && cut.stdout.contains("jig diff --all")
+            && cut.stdout.contains("jig diff --stat"),
+        "{}",
+        &cut.stdout[cut.stdout.len().saturating_sub(900)..]
+    );
+    for i in 0..8 {
+        assert!(cut.stdout.contains(&format!("big/f{i}.txt")), "falta f{i}");
+    }
+    let all = env.jig(&folder, &["diff", "--all"]);
+    assert!(!all.stdout.contains("recortado"), "{}", all.stdout.len());
+    assert_eq!(all.stdout.matches("\n+++ b/big/f").count(), 8);
+    let json = env.jig(&folder, &["diff", "--all", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).unwrap();
+    assert_eq!(v["result"]["files"].as_array().unwrap().len(), 8);
+}

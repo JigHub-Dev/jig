@@ -1,0 +1,2337 @@
+//! The daemon: project registry, request dispatch, idempotency, activity log and the Unix socket.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use jig_core::diff;
+use jig_scan::{StatCache, scan};
+use jig_store::{Store, clean_staging, list_projects};
+use jig_types::{Author, ErrorCode, Hash, JigError, Manifest, TxId, TxKind, TxRecord};
+use serde_json::{Value, json};
+
+use crate::activity::ActivityLog;
+use crate::caller::Caller;
+use crate::card::FolderCard;
+use crate::config::ProjectConfig;
+use crate::ledger::{self, LEDGER_TTL, LedgerEntry};
+use crate::owner_caps::OwnerSlot;
+use crate::policy::ServerPolicy;
+use crate::project::{Project, write_template};
+use crate::util::{Args, Result, busy, lock, now_ms};
+
+mod approvals;
+mod health;
+
+/// File name of the socket inside the jig home.
+pub const SOCKET_NAME: &str = "jigd.sock";
+/// Descriptors the server keeps for what is not a client connection: store files, logs, the verifier's
+/// children and their pipes.
+const FD_RESERVE: usize = 96;
+/// Longest request line the server reads.
+const MAX_LINE: u64 = 4 * 1024 * 1024;
+
+/// Default time a connection may stay silent before the server closes it.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default cap on simultaneous connections; one more is answered `Busy` and closed.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// How long a client may take to receive a response before the server gives up writing it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a starting server waits for the home lock a dead predecessor may still appear to hold.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How often the request ledger is pruned while the server runs.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Operations whose result the server remembers by request id (the generic path of `execute`).
+const REMEMBERED_OPS: [&str; 7] = [
+    "start",
+    "photo",
+    "sync",
+    "test_result",
+    "undo",
+    "release",
+    "project_delete",
+];
+/// Operations that remember and verify their own results (their replay depends on the state they
+/// changed); like the remembered ones, one request id never runs twice at once.
+/// What this server understands beyond the operations themselves, said by `ping`: a client that
+/// needs one asks first, because an older server ignores arguments it does not know.
+/// `land_files_base`: `land` with `files` joins against `base`, and its `dry_run` answers
+/// `{clean, tip, conflicts, zones}`.
+/// `blob_put`: `blob_missing`, `blob_put` and `files[].blob` exist.
+/// `revert`: the operation that undoes `@tx` without a folder.
+/// `project_org`: the operation, and `org`/`issuer` on `project_create`, `import`, `git_import` and
+/// `project_copy`.
+/// `expect_project_id`: every operation takes it, and refuses with `ProjectMismatch` when the
+/// project behind the name is not that one.
+/// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
+pub const CAPABILITIES: [&str; 7] = [
+    "land_files_base",
+    "blob_put",
+    "revert",
+    "project_org",
+    "tree_pages",
+    "diff_stat_limit",
+    "expect_project_id",
+];
+
+const SELF_RECORDING_OPS: [&str; 7] = [
+    "import",
+    "project_create",
+    "git_import",
+    "land",
+    "resolve",
+    "graft",
+    "revert",
+];
+
+/// Every operation `jigd` answers, in the order `docs/PROTOCOLO.md` documents them. A test keeps this
+/// list, the dispatch code and the document in step.
+pub const OPERATIONS: &[&str] = &[
+    "ping",
+    "projects",
+    "health",
+    "import",
+    "project_create",
+    "git_import",
+    "import_status",
+    "git_mirror",
+    "git_index",
+    "git_push",
+    "git_export",
+    "export",
+    "blob_missing",
+    "blob_put",
+    "remote_clone",
+    "trunk_tree",
+    "trunk_records",
+    "trunk_blobs",
+    "start",
+    "photo",
+    "photos",
+    "status",
+    "sync",
+    "resolve",
+    "land",
+    "undo",
+    "release",
+    "test_result",
+    "kit",
+    "trust",
+    "folders",
+    "queue",
+    "runs",
+    "tests",
+    "board",
+    "resolver_status",
+    "concerns",
+    "log",
+    "show",
+    "diff",
+    "cat",
+    "tree",
+    "blame",
+    "why",
+    "search",
+    "note",
+    "events",
+    "markers",
+    "mark_create",
+    "mark_move",
+    "mark_delete",
+    "approvals",
+    "approval",
+    "approval_policy",
+    "zone_for",
+    "approve",
+    "reject",
+    "reclaim",
+    "dash",
+    "verify_status",
+    "verify_now",
+    "verify_cancel",
+    "verify_dismiss",
+    "verify_accept_rules",
+    "verify_forget",
+    "repair",
+    "reapply",
+    "gc",
+    "child",
+    "adopt",
+    "split",
+    "authorship",
+    "project_copy",
+    "derivatives",
+    "project_info",
+    "project_access",
+    "project_server_exec",
+    "usage",
+    "project_quota",
+    "project_delete",
+    "trunks",
+    "trunk_create",
+    "trunk_close",
+    "graft",
+    "revert",
+    "stats",
+    "cuts",
+    "cuts_report",
+    "cuts_resolve",
+    "presence",
+    "notices",
+    "notice_claim",
+    "notice_close",
+    "runner_claim",
+    "runner_heartbeat",
+    "job_tree",
+    "blob_get",
+    "runner_result",
+    "runner_list",
+    "runner_revoke",
+    "runner_allow",
+    "project_org",
+];
+
+/// Separates the id a client sent from the scope the server adds to it.
+const SCOPE_MARK: char = '\u{1f}';
+
+/// The key a request is remembered under: its id, scoped by who asks (the caller the transport
+/// verified), the operation and the arguments. A request without an id gets one of its own, so
+/// nothing ever replays it.
+fn scoped_request_id(id: &str, caller: Option<&Value>, op: &str, args: &Value) -> String {
+    if id.is_empty() {
+        static ANONYMOUS: AtomicUsize = AtomicUsize::new(0);
+        let n = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
+        return format!("{SCOPE_MARK}{}-{}-{n}", std::process::id(), now_ms());
+    }
+    let who = caller.and_then(|c| c["id"].as_str()).unwrap_or("");
+    let scope = Hash::of(json!([who, op, args]).to_string().as_bytes()).to_hex();
+    format!("{id}{SCOPE_MARK}{scope}")
+}
+
+/// The id the client sent, out of a scoped request id.
+pub(crate) fn client_request_id(scoped: &str) -> &str {
+    scoped.split(SCOPE_MARK).next().unwrap_or(scoped)
+}
+
+/// The running daemon state; shared between connection threads.
+pub struct Server {
+    pub(crate) home: PathBuf,
+    work_default: PathBuf,
+    pub(crate) projects: RwLock<HashMap<String, Arc<Project>>>,
+    pub(crate) broken: Mutex<HashMap<String, JigError>>,
+    pub(crate) activity: Arc<ActivityLog>,
+    /// One lock per request id being served, so the same id arriving twice runs once.
+    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// What keeps a checked `expect_project_id` true while its request is served.
+    pub(crate) names: crate::expect::NameLocks,
+    connections: AtomicUsize,
+    /// When the last connection ended (ms), for `--idle-exit`.
+    quiet_since: AtomicU64,
+    max_connections: usize,
+    /// The paper cuts: the errors answered to clients, grouped (see `cuts.rs`).
+    pub(crate) cuts: crate::cuts::CutsLog,
+    /// The `git_import`s run since the server started (`import_status`).
+    pub(crate) imports: crate::lifecycle::Imports,
+    /// The verification jobs waiting for a runner, and the runners connected (P16).
+    pub(crate) runners: Arc<jig_runner::queue::Queue>,
+    /// `[net.limits]`, once the network is served; `health` judges by them.
+    pub(crate) net_limits: OnceLock<crate::net::Limits>,
+    /// `(label, iss)` of every `[auth.issuers.*]`, once the network is served.
+    pub(crate) net_issuers: OnceLock<Vec<(String, String)>>,
+    /// What has arrived near each `[[net.limits.identity]]`, since the start.
+    pub(crate) net_seen: std::sync::Mutex<Vec<crate::net::EntrySeen>>,
+    read_timeout: Duration,
+    replan_limit: usize,
+    last_prune: Mutex<Instant>,
+    /// When the idle trunks were last looked at (P1).
+    pub(crate) last_idle_check: Mutex<Instant>,
+    /// When presence and notices were last swept (P16).
+    pub(crate) last_sweep: Mutex<Instant>,
+    /// System users that may declare the author of a change on someone else's behalf (`[delegates]
+    /// allow` of `jigd.toml`, P3 §3.1).
+    delegates: Vec<String>,
+    /// `--net-config`: the file read instead of `<home>/jigd.toml`.
+    net_config: Option<PathBuf>,
+    /// The collector `serve` starts (`[gc]` of `jigd.toml`).
+    auto_gc: crate::autogc::AutoGc,
+    pub(crate) delete_backups: crate::lifecycle::DeleteBackups,
+    /// `[server] host_only` (P16 §3).
+    host_only: bool,
+    /// `[server] projects_widen_filter = false`.
+    strict_filter: bool,
+    /// `[projects.<name>.sandbox] unconfined`.
+    unconfined: std::collections::BTreeSet<String>,
+    /// `[server] trust_own_org_runners`.
+    pub(crate) trust_own_org_runners: bool,
+    /// `[intake]` of `jigd.toml`.
+    pub(crate) intake: crate::usage::Intake,
+    /// Port and token of the board once it is on (contract F5 §2.1).
+    dash: Mutex<Option<(u16, String)>>,
+    /// This server as an `Arc`, set once it serves (the board needs one).
+    me: OnceLock<Weak<Server>>,
+    /// The places of `project_copy`; the network listener sets its caps.
+    pub(crate) copies: crate::copy_slots::CopySlots,
+    /// The places taken by projects being made (`[net.limits]` on what one identity owns).
+    pub(crate) owner_slots: crate::owner_caps::OwnerSlots,
+    /// Set by the network listener, for `health`.
+    pub(crate) dpop_clock: OnceLock<crate::net::dpop::ClockNotice>,
+    started_ms: u64,
+    _lock: File,
+}
+
+impl Server {
+    /// Takes the home lock, runs recovery on every project and opens the activity log.
+    ///
+    /// `Busy` if another `jigd` already serves this home. A project that fails to open
+    /// (for example `Corrupt`) is reported by every request that names it; the others keep working.
+    pub fn open(home: &Path, work_default: &Path) -> Result<Server> {
+        Server::open_with(home, work_default, ServerPolicy::default())
+    }
+
+    /// Like [`Server::open`] under `policy`, which holds from the first project opened and cannot be
+    /// changed afterwards.
+    pub fn open_with(home: &Path, work_default: &Path, policy: ServerPolicy) -> Result<Server> {
+        if !home.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(home)?;
+        }
+        enforce_permissions(home)?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(home.join("jigd.lock"))?;
+        if !jig_fs::lock_exclusive_within(&lock_file, LOCK_WAIT)? {
+            return Err(busy(format!("ya hay un jigd usando {}", home.display())));
+        }
+        let activity = Arc::new(ActivityLog::open(home)?);
+        let server = Server {
+            home: home.to_path_buf(),
+            work_default: work_default.to_path_buf(),
+            projects: RwLock::new(HashMap::new()),
+            broken: Mutex::new(HashMap::new()),
+            activity,
+            inflight: Mutex::new(HashMap::new()),
+            names: Default::default(),
+            connections: AtomicUsize::new(0),
+            quiet_since: AtomicU64::new(now_ms()),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            cuts: crate::cuts::CutsLog::open(home),
+            imports: Default::default(),
+            runners: Default::default(),
+            owner_slots: Default::default(),
+            net_limits: Default::default(),
+            net_issuers: Default::default(),
+            net_seen: Default::default(),
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            replan_limit: crate::project::DEFAULT_REPLAN_LIMIT,
+            last_prune: Mutex::new(Instant::now()),
+            last_idle_check: Mutex::new(Instant::now()),
+            last_sweep: Mutex::new(Instant::now()),
+            delegates: policy.delegates,
+            net_config: None,
+            auto_gc: Default::default(),
+            host_only: policy.host_only,
+            delete_backups: Default::default(),
+            strict_filter: !policy.projects_widen_filter,
+            trust_own_org_runners: policy.trust_own_org_runners,
+            unconfined: policy.unconfined,
+            intake: {
+                let mut intake = policy.intake;
+                // A server that only hosts reads no folder of its own disk for a client.
+                if policy.host_only {
+                    intake.import_roots.clear();
+                }
+                intake
+            },
+            dash: Mutex::new(None),
+            me: OnceLock::new(),
+            copies: Default::default(),
+            dpop_clock: OnceLock::new(),
+            started_ms: now_ms(),
+            _lock: lock_file,
+        };
+        server.load_revoked_runners()?;
+        let staged = clean_staging(home)?;
+        let pruned = ledger::prune(home, LEDGER_TTL);
+        server.log_event(
+            json!({"event": "start", "staging_removed": staged, "ledger_pruned": pruned}),
+        );
+        server.migrate_server_exec()?;
+        for name in list_projects(home)? {
+            match Project::open(home, work_default, &name) {
+                Ok(mut project) => {
+                    server.apply_policy(&mut project);
+                    // Leftover commands first: their pid files live in the folders the recovery may remove.
+                    let killed = project.reap_leftover_commands()?;
+                    let (abandoned, released) = project.recover_reservations()?;
+                    server.log_event(json!({
+                        "event": "recovery",
+                        "project": name,
+                        "tip": project.store.tip().0,
+                        "truncated_bytes": project.store.recovery().truncated_bytes,
+                        "abandoned_folders": abandoned,
+                        "released_reservations": released,
+                        "killed_command_groups": killed,
+                    }));
+                    project.ext.set_activity(Arc::clone(&server.activity));
+                    let _ = project.ext.runners.set(Arc::clone(&server.runners));
+                    let project = Arc::new(project);
+                    project
+                        .family
+                        .register(crate::trunks::PRINCIPAL_NAME, &project);
+                    server
+                        .projects
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(name.clone(), Arc::clone(&project));
+                    // The other trunks of the project (P1): each is served by an instance of its own.
+                    for meta in project.store.trunk_metas().unwrap_or_default() {
+                        if let Err(e) = server.attach_trunk(&project, &meta.name) {
+                            server.log_event(json!({
+                                "event": "trunk_failed",
+                                "project": name,
+                                "trunk": meta.name,
+                                "code": e.code,
+                            }));
+                            lock(&server.broken)
+                                .insert(crate::trunks::instance_key(&name, &meta.name), e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    server.log_event(json!({
+                        "event": "project_failed",
+                        "project": name,
+                        "code": e.code,
+                    }));
+                    lock(&server.broken).insert(name, e);
+                }
+            }
+        }
+        // Changes a person approved that a crash left half-way enter now, once (same request id).
+        for project in server
+            .projects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let project = Arc::clone(project);
+            let _ = std::thread::Builder::new()
+                .name("jig-approvals".into())
+                .spawn(move || {
+                    project.redrive_approved();
+                });
+        }
+        Ok(server)
+    }
+
+    /// Takes out of an error that leaves by the network where things are on this disk and what
+    /// its environment holds. A convenience only, as [`jig_runner::redact`] says.
+    pub(crate) fn scrub(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                let paths = [
+                    (self.home.as_path(), "<home>"),
+                    (self.work_default.as_path(), "<project>"),
+                ];
+                *text = jig_runner::redact::redact(text, &paths);
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.scrub(v)),
+            _ => {}
+        }
+    }
+
+    /// Once per home (D79): the projects that existed before `server_exec` get it written as `true`.
+    /// From then on a project without it does not allow it.
+    fn migrate_server_exec(&self) -> Result<()> {
+        if let Some(done) = jig_store::migrate_server_exec(&self.home)? {
+            self.log_event(json!({
+                "event": "server_exec_migrated",
+                "allowed": done.allowed,
+                "from_network": done.review,
+                "failed": done.failed,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Sets how long a silent connection lives and how many connections are served at once.
+    pub fn with_limits(mut self, read_timeout: Duration, max_connections: usize) -> Server {
+        self.read_timeout = read_timeout;
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Sets how long a runner's lease lives without a heartbeat.
+    pub fn with_runner_lease(self, lease: Duration) -> Server {
+        self.runners.set_lease(lease);
+        self
+    }
+
+    /// Sets what a runner's job may take beyond the limit of its commands.
+    pub fn with_runner_grace(self, grace: Duration) -> Server {
+        self.runners.set_grace(grace);
+        self
+    }
+
+    /// Sets how long a runner that overran a job gets no other, the first time.
+    pub fn with_runner_cooldown(self, cooldown: Duration) -> Server {
+        self.runners.set_cooldown(cooldown);
+        self
+    }
+
+    /// Sets the file `--net-config` named, for what is read from it while serving.
+    pub fn with_net_config(mut self, file: Option<PathBuf>) -> Server {
+        self.net_config = file;
+        self
+    }
+
+    /// Sets what is kept of the backups `project_delete` makes.
+    pub fn with_delete_backups(mut self, limits: crate::lifecycle::DeleteBackups) -> Server {
+        self.delete_backups = limits;
+        self
+    }
+
+    /// Sets how the server collects garbage by itself.
+    pub fn with_auto_gc(mut self, auto_gc: crate::autogc::AutoGc) -> Server {
+        self.auto_gc = auto_gc;
+        self
+    }
+
+    /// Whether this server only hosts (`[server] host_only`).
+    pub(crate) fn hosts_only(&self) -> bool {
+        self.host_only
+    }
+
+    /// Puts the server's policy on a project nobody else can see yet.
+    fn apply_policy(&self, project: &mut Project) {
+        project.ext.host_only = self.host_only;
+        project.ext.strict_filter = self.strict_filter;
+        project.ext.unconfined = self.unconfined.contains(project.base_name());
+        project.tree_caps = self.intake.tree_caps();
+        project
+            .land_max
+            .store(self.intake.land_max(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn widens_filter(&self) -> bool {
+        !self.host_only && !self.strict_filter
+    }
+
+    /// Sets how many times a `land` is planned before it answers `Busy` (default 50). Projects
+    /// opened later by `import` and the ones already open both use it.
+    pub fn with_replan_limit(mut self, limit: usize) -> Server {
+        self.replan_limit = limit.max(1);
+        for project in self
+            .projects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            project
+                .replan_limit
+                .store(self.replan_limit, Ordering::Relaxed);
+        }
+        self
+    }
+
+    /// The jig home this server runs on.
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The path of the socket this server listens on.
+    pub fn socket_path(&self) -> PathBuf {
+        jig_fs::socket_path(&self.home)
+    }
+
+    /// Creates the socket with mode 0600 (bound in a private directory, then renamed into place).
+    pub fn bind(&self) -> Result<UnixListener> {
+        if jig_fs::self_marked() {
+            return Err(JigError::invalid(
+                "jigd no arranca: este proceso está dentro del aislamiento de un resolutor o de un reparador \
+                 (o tiene limitado RLIMIT_LOCKS, que jig usa para reconocerlos). Arráncalo desde una sesión normal",
+            ));
+        }
+        let socket = self.socket_path();
+        jig_fs::check_socket_len(&socket).map_err(JigError::invalid)?;
+        // Bound under a private name first: in the home, a directory of its own; a short socket's
+        // directory is private already.
+        let staging = self.home.join(jig_fs::BIND_DIR);
+        let _ = std::fs::remove_dir_all(&staging);
+        let tmp = if jig_fs::is_short_socket(&socket) {
+            jig_fs::prepare_short_dir(&socket)?;
+            let tmp = socket.with_extension("new");
+            let _ = std::fs::remove_file(&tmp);
+            tmp
+        } else {
+            std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+            staging.join(SOCKET_NAME)
+        };
+        let listener = UnixListener::bind(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        match std::fs::remove_file(&socket) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::rename(&tmp, &socket)?;
+        let _ = std::fs::remove_dir(&staging);
+        Ok(listener)
+    }
+
+    /// Accepts connections forever, one thread per connection; above the cap a connection is
+    /// answered `Busy` and closed without reading from it.
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        let _ = self.me.set(Arc::downgrade(self));
+        crate::verify::start_all(self);
+        self.start_markers_tick();
+        self.start_auto_gc(self.auto_gc.clone());
+        for project in self.all_instances() {
+            crate::search::start_if_serving(&project);
+        }
+        // The build id is a hash of the binary: take it now, not in the middle of the first error.
+        let _ = std::thread::Builder::new()
+            .name("jig-build-id".into())
+            .spawn(|| {
+                let _ = health::build_id();
+            });
+        let cap = self.connection_cap();
+        // One descriptor kept apart: when the process runs out of them, it is given back for a moment to
+        // accept the waiting connection and answer it `Busy`, instead of spinning on a failing `accept`.
+        let mut spare = File::open("/dev/null").ok();
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    if is_out_of_descriptors(&e) {
+                        self.record_door("Io", "Too many open files al aceptar una conexión");
+                        drop(spare.take());
+                        if let Ok((stream, _)) = listener.accept() {
+                            refuse(stream);
+                        }
+                        spare = File::open("/dev/null").ok();
+                    }
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    continue;
+                }
+            };
+            if self.connections.fetch_add(1, Ordering::SeqCst) >= cap {
+                self.connections.fetch_sub(1, Ordering::SeqCst);
+                self.record_door(
+                    "Busy",
+                    &format!("demasiadas conexiones abiertas (límite {cap})"),
+                );
+                refuse(stream);
+                continue;
+            }
+            let server = Arc::clone(self);
+            let spawned = std::thread::Builder::new().spawn(move || {
+                server.handle_connection(stream);
+                server.quiet_since.store(now_ms(), Ordering::SeqCst);
+                server.connections.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                self.connections.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// How long the server has had nobody connected.
+    pub fn idle_for(&self) -> Duration {
+        if self.connections.load(Ordering::SeqCst) > 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(now_ms().saturating_sub(self.quiet_since.load(Ordering::SeqCst)))
+    }
+
+    /// How many connections are served at once: the configured cap, and never more than the open-file limit
+    /// leaves room for (the store, the verifier's children and the logs need descriptors too).
+    pub(crate) fn connection_cap(&self) -> usize {
+        cap_for_limit(self.max_connections, jig_fs::nofile_soft())
+    }
+
+    /// Notes something that went wrong before a request existed (a refused or failed accept).
+    fn record_door(&self, code: &str, message: &str) {
+        self.cuts.record(&crate::cuts::CutEvent {
+            op: "(conexión)".into(),
+            code: code.into(),
+            message: message.into(),
+            source: "server".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: health::build_id().into(),
+            ms: now_ms(),
+            ..crate::cuts::CutEvent::default()
+        });
+    }
+
+    /// Notes an error answered to a client.
+    fn record_cut(&self, request: &Value, e: &JigError) {
+        let args = request.get("args");
+        let text = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+        let folder = text("folder");
+        let project =
+            text("project").or_else(|| folder.and_then(|f| f.rsplit_once('-')).map(|p| p.0));
+        self.cuts.record(&crate::cuts::CutEvent {
+            op: request
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .chars()
+                .take(40)
+                .collect(),
+            code: crate::cuts::code_name(e.code),
+            message: e.message.clone(),
+            project: project.map(str::to_string),
+            agent: text("agent")
+                .filter(|a| !crate::caller::names_the_daemon(a))
+                .map(jig_types::limits::cut_agent),
+            source: "server".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: health::build_id().into(),
+            human: None,
+            ms: now_ms(),
+        });
+    }
+
+    /// Runs the `[markers]` rules once a minute: a rule with `min_age` moves when time passes, not
+    /// only when the verifier does.
+    fn start_markers_tick(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("jig-markers".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    let Some(server) = weak.upgrade() else {
+                        return;
+                    };
+                    server.cuts.flush();
+                    for project in server.all_instances() {
+                        project.markers_tick();
+                    }
+                }
+            });
+    }
+
+    fn handle_connection(&self, stream: UnixStream) {
+        // A process the resolver started may not talk to the server (the sandbox already keeps it from
+        // connecting; this is the second wall for a project that turned the sandbox off, review RB4).
+        if let Some(refusal) = jig_resolver::peer_refusal(&stream) {
+            if refusal == jig_resolver::Refusal::Unidentified {
+                self.log_event(json!({"event": "refused_peer", "reason": "unidentified_peer"}));
+            }
+            refuse_peer(stream, refusal);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(self.read_timeout));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let caller = jig_fs::peer_user(&stream).map(|user| Caller::local(&user, &self.delegates));
+        // One descriptor per connection: `&UnixStream` reads and writes, so no `try_clone` doubles them.
+        let mut reader = BufReader::new(&stream);
+        let mut writer = &stream;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_until(b'\n', &mut line);
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let response = if line.len() as u64 > MAX_LINE {
+                error_response(
+                    Value::Null,
+                    &JigError::invalid("la petición supera el tamaño máximo"),
+                )
+            } else {
+                self.handle_line_from(&line, caller.as_ref())
+            };
+            let mut bytes = response.to_string().into_bytes();
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() || line.len() as u64 > MAX_LINE {
+                return;
+            }
+        }
+    }
+
+    /// Handles one request line and returns the response object.
+    pub fn handle_line(&self, line: &[u8]) -> Value {
+        self.handle_line_from(line, None)
+    }
+
+    /// Like [`Server::handle_line`] for a request that arrived from a verified `caller` (the peer of a
+    /// socket connection). A `caller` the client wrote in the request is discarded either way.
+    pub fn handle_line_from(&self, line: &[u8], caller: Option<&Caller>) -> Value {
+        let mut request: Value = match serde_json::from_slice(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return error_response(
+                    Value::Null,
+                    &JigError::invalid(format!("JSON inválido: {e}")),
+                );
+            }
+        };
+        if let Some(map) = request.as_object_mut() {
+            map.remove("caller");
+            map.remove("person");
+            // Only the network transport, from a token with `run`, says who a runner is.
+            map.remove("runner");
+            map.remove("revoker");
+            if let Some(caller) = caller {
+                map.insert("caller".into(), caller.to_value());
+            }
+        }
+        self.handle_value(request)
+    }
+
+    /// Handles one parsed request and returns the response object. Both the socket and the network
+    /// transport end here, so the answer to a request is the same whichever way it arrived.
+    pub fn handle_value(&self, request: Value) -> Value {
+        #[cfg(feature = "test-rig")]
+        if let Some(reply) = crate::rig::rigged(self.home(), &request) {
+            return reply;
+        }
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let started = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(&request)))
+            .unwrap_or_else(|_| Err(JigError::internal("error interno al atender la petición")));
+        self.log_request(&request, &outcome, started.elapsed().as_millis() as u64);
+        if let Err(e) = &outcome {
+            self.record_cut(&request, e);
+        }
+        match outcome {
+            Ok(result) => json!({"id": id, "ok": true, "result": result}),
+            Err(e) => error_response(id, &e),
+        }
+    }
+
+    fn execute(&self, request: &Value) -> Result<Value> {
+        let op = request
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| JigError::invalid("falta 'op'"))?;
+        let client_id = request.get("id").and_then(Value::as_str).unwrap_or("");
+        let empty = json!({});
+        let args = request.get("args").unwrap_or(&empty);
+        if !args.is_object() {
+            return Err(JigError::invalid("'args' debe ser un objeto"));
+        }
+        // The only `caller` an operation sees is the one the transport verified, never one in `args`.
+        let verified;
+        let args = {
+            let mut owned = args.clone();
+            if let Some(map) = owned.as_object_mut() {
+                map.remove("caller");
+                // Likewise the identity of a runner.
+                map.remove("runner");
+                if let Some(r) = request.get("runner").filter(|r| r.is_object()) {
+                    map.insert("runner".into(), r.clone());
+                }
+                // And the authenticated person behind it.
+                map.remove("person");
+                if let Some(p) = request.get("person").filter(|p| p.is_string()) {
+                    map.insert("person".into(), p.clone());
+                }
+                // And what a token may revoke.
+                map.remove("revoker");
+                if let Some(r) = request.get("revoker").filter(|r| r.is_object()) {
+                    map.insert("revoker".into(), r.clone());
+                }
+                if let Some(c) = request.get("caller").filter(|c| c.is_object()) {
+                    map.insert("caller".into(), c.clone());
+                }
+            }
+            verified = owned;
+            &verified
+        };
+        self.prune_ledger_if_due();
+        self.close_idle_trunks_if_due();
+        self.sweep_inboxes_if_due();
+        // Two clients may pick the same id: what is remembered is this caller asking for exactly this.
+        let scoped = scoped_request_id(client_id, request.get("caller"), op, args);
+        let request_id = scoped.as_str();
+        let remembered = REMEMBERED_OPS.contains(&op);
+        if client_id.is_empty() || !(remembered || SELF_RECORDING_OPS.contains(&op)) {
+            return self.dispatch(request_id, op, &Args(args));
+        }
+        // One request id never runs twice at once: a second arrival waits for the first and then
+        // finds its stored result.
+        self.with_request_lock(request_id, || {
+            if !remembered {
+                return self.dispatch(request_id, op, &Args(args));
+            }
+            if let Some(entry) = ledger::lookup(&self.home, request_id)? {
+                return Ok(entry.response);
+            }
+            let result = self.dispatch(request_id, op, &Args(args))?;
+            ledger::store(
+                &self.home,
+                request_id,
+                &LedgerEntry {
+                    op: op.to_string(),
+                    response: result.clone(),
+                    check: None,
+                },
+                false,
+            )?;
+            Ok(result)
+        })
+    }
+
+    fn with_request_lock<T>(&self, request_id: &str, f: impl FnOnce() -> T) -> T {
+        let slot = {
+            let mut map = lock(&self.inflight);
+            Arc::clone(map.entry(request_id.to_string()).or_default())
+        };
+        let outcome = {
+            let _turn = lock(&slot);
+            f()
+        };
+        let mut map = lock(&self.inflight);
+        // The map and this call hold one reference each; any more means another request waits.
+        if Arc::strong_count(&slot) == 2 {
+            map.remove(request_id);
+        }
+        outcome
+    }
+
+    /// Deletes the ledger entries past their time to live, at most once per [`PRUNE_EVERY`].
+    fn prune_ledger_if_due(&self) {
+        {
+            let mut last = lock(&self.last_prune);
+            if last.elapsed() < PRUNE_EVERY {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let pruned = ledger::prune(&self.home, LEDGER_TTL);
+        self.log_event(json!({"event": "ledger_pruned", "removed": pruned}));
+    }
+
+    fn dispatch(&self, request_id: &str, op: &str, args: &Args<'_>) -> Result<Value> {
+        crate::caller::refuse_reserved_names(op, args)?;
+        crate::caller::refuse_long_fields(op, args)?;
+        self.check_caller(op, args)?;
+        // Before anything looks the project up, so that nothing is done for another one.
+        self.with_expected_project(op, args.0, || self.dispatch_checked(request_id, op, args))
+    }
+
+    fn dispatch_checked(&self, request_id: &str, op: &str, args: &Args<'_>) -> Result<Value> {
+        // A request about another trunk (`trunk`, or `v1@12`) is pointed at the instance that serves it.
+        let routed = self.route_trunk(op, args)?;
+        if let Some(((ta, a), (tb, b))) = &routed.across {
+            return self.diff_across(args, (ta, a), (tb, b));
+        }
+        let rewritten;
+        let args = match routed.args {
+            Some(v) => {
+                rewritten = v;
+                Args(&rewritten)
+            }
+            None => Args(args.0),
+        };
+        let args = &args;
+        // `@name` in a reference argument becomes the `@N` it points at (petition P2); the answer
+        // says what each name resolved to.
+        let project = args
+            .0
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                args.0
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .and_then(|f| f.rsplit_once('-'))
+                    .map(|(p, _)| p.to_string())
+            })
+            .and_then(|name| self.project(&name).ok());
+        let mut resolved = None;
+        if let Some(project) = &project
+            && let Some((rewritten, names)) = project.resolve_refs(op, args.0)?
+        {
+            resolved = Some((rewritten, names));
+        }
+        let (args, names) = match &resolved {
+            Some((rewritten, names)) => (Args(rewritten), Some(names)),
+            None => (Args(args.0), None),
+        };
+        let answered = crate::verify::around(self, op, &args, |args| {
+            self.dispatch_core(request_id, op, args)
+        });
+        // A `land` that stops at a conflict has already left the server's tree in the folder.
+        let mut result = match answered {
+            Ok(result) => result,
+            Err(mut e) => {
+                if op == "land"
+                    && let Some(project) = &project
+                {
+                    let mut note = json!({});
+                    project.note_client_config(&mut note)?;
+                    if let (Some(found), Some(details)) =
+                        (note.get("client_config"), e.details.as_object_mut())
+                    {
+                        details.insert("client_config".into(), found.clone());
+                    } else if let Some(found) = note.get("client_config") {
+                        e.details = json!({"client_config": found});
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if let Some(names) = names
+            && let Some(map) = result.as_object_mut()
+        {
+            map.insert("resolved".into(), Value::Object(names.clone()));
+        }
+        if let Some(project) = &project
+            && ((op == "log" && args.flag("with_markers")) || op == "show")
+        {
+            project.annotate_markers(&mut result);
+        }
+        if let Some(project) = &project
+            && matches!(op, "log" | "show")
+        {
+            project.annotate_git(&mut result);
+        }
+        self.mark_trunk(op, project.as_ref(), &mut result);
+        // What a client keeps to send back as `expect_project_id`.
+        if matches!(
+            op,
+            "project_create" | "import" | "git_import" | "project_copy"
+        ) && let Some(map) = result.as_object_mut()
+            && let Some(id) = map
+                .get("project")
+                .and_then(Value::as_str)
+                .and_then(|name| self.project_id_of(name))
+        {
+            map.entry("project_id").or_insert_with(|| json!(id));
+        }
+        // Where a server's tree reaches this machine. A clone's project exists only now.
+        if matches!(op, "remote_clone" | "start" | "sync" | "land" | "split") {
+            let cloned = (op == "remote_clone")
+                .then(|| args.0.get("project").and_then(Value::as_str))
+                .flatten()
+                .and_then(|name| self.project(name).ok());
+            if let Some(project) = cloned.as_ref().or(project.as_ref()) {
+                project.note_client_config(&mut result)?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn dispatch_core(&self, request_id: &str, op: &str, args: &Args<'_>) -> Result<Value> {
+        if let Some(answer) = self.replica_gate(op, args)? {
+            return Ok(answer);
+        }
+        match op {
+            "ping" => Ok(json!({
+                "capabilities": CAPABILITIES,
+                "pid": std::process::id(),
+                "home": self.home,
+                "projects": self.project_names(),
+            })),
+            "projects" => Ok(self.projects_view()),
+            "project_copy" => self.project_copy(args),
+            "derivatives" => self.derivatives_op(args),
+            "project_info" => self.project_info(args),
+            "project_access" => self.project_access(args),
+            "project_server_exec" => self.project_server_exec(args),
+            "usage" => self.usage_op(args),
+            "project_quota" => self.project_quota(args),
+            "stats" => self.project(args.str("project")?)?.stats_op(args),
+            "cuts" => crate::cuts::cuts_op(&self.cuts, args),
+            "cuts_report" => crate::cuts::report_op(&self.cuts, args),
+            "cuts_resolve" => self.cuts_resolve(args),
+            "health" => self.health(args),
+            "runner_claim" => self.runner_claim(args),
+            "runner_heartbeat" => self.runner_heartbeat(args),
+            "job_tree" => self.job_tree(args),
+            "blob_get" => self.blob_get(args),
+            "runner_result" => self.runner_result(args),
+            "runner_list" => self.runner_list(args),
+            "runner_revoke" => self.runner_revoke(args),
+            "runner_allow" => self.runner_allow(args),
+            "project_org" => self.project_org(args),
+            "trunks" => self.trunks_op(args),
+            "trunk_create" => self.trunk_create_op(args),
+            "trunk_close" => self.trunk_close_op(args),
+            "graft" => self.graft_op(request_id, args),
+            "revert" => self.revert_op(request_id, args),
+            "presence" => self.presence_op(args),
+            "notices" => self.notices_op(args),
+            "notice_claim" => self.notice_claim(args),
+            "notice_close" => self.notice_close(args),
+            "import" => self.import(request_id, args),
+            "project_create" => self.project_create(request_id, args),
+            "import_status" => self.import_status(args),
+            "project_delete" => self.project_delete(args),
+            "git_import" => self.git_import(request_id, args),
+            "blob_missing" => self.blob_missing(args),
+            "blob_put" => self.blob_put(args),
+            "remote_clone" => self.remote_clone(args),
+            "trunk_tree" => self.trunk_tree(args),
+            "trunk_records" => self.trunk_records(args),
+            "trunk_blobs" => self.trunk_blobs(args),
+            "git_mirror" => self
+                .project(args.str("project")?)?
+                .git_mirror(args.flag("sync")),
+            "git_index" => self.project(args.str("project")?)?.git_index_op(args),
+            "git_push" => {
+                let project = self.project(args.str("project")?)?;
+                let (gitdir, sha, base) =
+                    (args.str("gitdir")?, args.str("sha")?, args.str("base")?);
+                if args.flag("over_network") {
+                    project.git_push_from_network(&self.intake, gitdir, sha, base)
+                } else {
+                    project.git_push(gitdir, sha, base)
+                }
+            }
+            "start" => {
+                let project = self.project(args.str("project")?)?;
+                let responsible = crate::caller::responsible_of(args)?;
+                let offline = self.pull_for_start(&project)?;
+                let mut started = project.start_as(
+                    args.str("task")?,
+                    args.opt_str("agent")?,
+                    args.opt_str("model")?,
+                    args.opt_str("human")?,
+                    responsible.as_ref(),
+                )?;
+                project.note_responsible(&mut started)?;
+                if let Some(warning) = offline {
+                    if !started["warnings"].is_array() {
+                        started["warnings"] = json!([]);
+                    }
+                    started["warnings"]
+                        .as_array_mut()
+                        .into_iter()
+                        .for_each(|list| list.push(warning.clone()));
+                }
+                Ok(started)
+            }
+            "photo" => self.folder_project(args.str("folder")?)?.photo(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.opt_str("reason")?.unwrap_or("manual"),
+            ),
+            "sync" => self.folder_project(args.str("folder")?)?.sync(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.flag("resolve"),
+            ),
+            "resolve" => self.folder_project(args.str("folder")?)?.resolve(
+                request_id,
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.str("path")?,
+                args.str("take")?,
+            ),
+            "land" if args.0.get("files").is_some_and(|f| !f.is_null()) => {
+                self.land_inline(request_id, args)
+            }
+            "land" => self.land_folder(request_id, args, args.str("folder")?, land_extras(args)?),
+            "child" => {
+                if args.opt_str("action")? == Some("list") {
+                    return self
+                        .folder_project(args.str("folder")?)?
+                        .child_list(args.str("folder")?);
+                }
+                let agent_path = args.str("agent_path")?;
+                let action = args.opt_str("action")?.unwrap_or("start");
+                if action == "find" {
+                    return self.project(args.str("project")?)?.child_find(agent_path);
+                }
+                if action == "finish" {
+                    let project = self.project(args.str("project")?)?;
+                    let found = project.child_find(agent_path)?;
+                    return match found["folder"].as_str() {
+                        Some(folder) => project.child_finish(folder, Some(agent_path)),
+                        None => Ok(json!({"folder": null, "released": false})),
+                    };
+                }
+                self.folder_project(args.str("folder")?)?.child_start(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    &crate::subagent::ChildReq {
+                        agent_path,
+                        session: args.opt_str("session")?,
+                        agent_parent: args.opt_str("agent_parent")?,
+                        subtask: args.opt_str("subtask")?,
+                        inherit_tip: args.opt_str("inherit")?.map(|i| i == "tip"),
+                    },
+                )
+            }
+            "authorship" => {
+                let paths: Vec<String> = args
+                    .0
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect();
+                self.folder_project(args.str("folder")?)?.authorship_op(
+                    args.str("folder")?,
+                    args.opt_str("action")?.unwrap_or("list"),
+                    args.opt_str("agent_path")?.unwrap_or(""),
+                    &paths,
+                    args.opt_str("task")?,
+                )
+            }
+            "adopt" => self.folder_project(args.str("folder")?)?.adopt(
+                args.str("folder")?,
+                args.str("child")?,
+                args.opt_str("agent")?,
+            ),
+            "split" => {
+                let groups: Vec<crate::subagent::SplitGroup> = args
+                    .0
+                    .get("groups")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| crate::subagent::SplitGroup {
+                        paths: g["paths"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p.as_str().map(str::to_string))
+                            .collect(),
+                        task: g["task"].as_str().map(str::to_string),
+                        motive: g["motive"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect();
+                if let Some(g) = groups.iter().position(|g| g.motive.trim().is_empty()) {
+                    return Err(JigError::invalid(format!(
+                        "el grupo {} no tiene motivo",
+                        g + 1
+                    )));
+                }
+                self.folder_project(args.str("folder")?)?.split(
+                    request_id,
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    &groups,
+                    args.flag("dry_run"),
+                )
+            }
+            "note" => self.project(args.str("project")?)?.note_op(
+                tx_arg(args)?,
+                args.opt_str("text")?,
+                args.opt_str("kind")?.unwrap_or("info"),
+                args.opt_str("agent")?.unwrap_or("agent"),
+                crate::caller::of(args).and_then(|c| c.person).as_ref(),
+                args.opt_str("resolve")?,
+            ),
+            "kit" => self
+                .folder_project(args.str("folder")?)?
+                .kit_install(args.str("folder")?, args.opt_str("agent")?),
+            "trust" => self.project(args.str("project")?)?.trust_op(
+                args.opt_str("approve")?,
+                args.flag("always"),
+                args.flag("revoke"),
+            ),
+            "search" => self.project(args.str("project")?)?.search_op(
+                args.opt_str("query")?.unwrap_or(""),
+                args.opt_str("mode")?.unwrap_or("both"),
+                args.opt_u64("n")?,
+                args.flag("reindex"),
+            ),
+            "why" => self
+                .project(args.str("project")?)?
+                .why(args.str("path")?, args.opt_u64("line")?),
+            "test_result" => {
+                let exit_code = args
+                    .0
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| JigError::invalid("falta 'exit_code'"))?;
+                self.folder_project(args.str("folder")?)?.test_result(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    args.str("command")?,
+                    exit_code,
+                    args.opt_u64("duration_ms")?.unwrap_or(0),
+                    args.str("manifest_before")?,
+                    args.str("manifest_after")?,
+                )
+            }
+            "undo" => self.folder_project(args.str("folder")?)?.undo(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.u64("photo")?,
+            ),
+            "release" => self
+                .folder_project(args.str("folder")?)?
+                .release(args.str("folder")?, args.opt_str("agent")?),
+            "status" => self
+                .folder_project(args.str("folder")?)?
+                .status(args.str("folder")?, args.opt_str("agent")?),
+            "photos" => self
+                .folder_project(args.str("folder")?)?
+                .photos(args.str("folder")?),
+            "events" => self.project(args.str("project")?)?.events_op(
+                args.opt_u64("after")?,
+                args.opt_u64("limit")?,
+                args.opt_u64("wait_ms")?,
+            ),
+            "markers" => self
+                .project(args.str("project")?)?
+                .markers_op(args.opt_str("name")?),
+            "mark_create" => self.project(args.str("project")?)?.mark_create_op(args),
+            "mark_move" => self.project(args.str("project")?)?.mark_move_op(args),
+            "mark_delete" => self.project(args.str("project")?)?.mark_delete_op(args),
+            "queue" => self.project(args.str("project")?)?.queue_op(),
+            "runs" => self.project(args.str("project")?)?.runs_op(
+                args.opt_u64("before")?,
+                args.opt_u64("limit")?,
+                args.flag("output"),
+            ),
+            "tests" => self
+                .project(args.str("project")?)?
+                .tests_op(tx_arg(args)?, args.flag("detail")),
+            "folders" => self.project(args.str("project")?)?.folders(),
+            "board" => self.project(args.str("project")?)?.board(),
+            "resolver_status" => self.project(args.str("project")?)?.resolver_status(),
+            "concerns" => {
+                Ok(json!({"concerns": self.project(args.str("project")?)?.concerns_view(None, 20)}))
+            }
+            "log" if crate::dossier::logq::wants_query(args) => {
+                self.project(args.str("project")?)?.log_query(args)
+            }
+            "blame" => self.project(args.str("project")?)?.blame_file(
+                args.str("path")?,
+                tx_arg(args)?,
+                args.flag("follow_renames"),
+            ),
+            "log"
+                if ["path", "agent", "since"]
+                    .iter()
+                    .any(|k| args.0.get(*k).is_some_and(|v| !v.is_null())) =>
+            {
+                self.project(args.str("project")?)?.log_filtered(
+                    args.opt_str("path")?,
+                    args.opt_str("agent")?,
+                    args.opt_str("since")?,
+                    args.opt_u64("limit")?.unwrap_or(20),
+                )
+            }
+            "log" => self.project(args.str("project")?)?.log(
+                args.opt_u64("from")?,
+                args.opt_u64("to")?,
+                args.opt_u64("limit")?.unwrap_or(20),
+            ),
+            "show" => {
+                let project = self.project(args.str("project")?)?;
+                let mut shown = project.show(tx_arg(args)?)?;
+                // The network drops it for readers without a token.
+                let tx = tx_arg(args)?.unwrap_or_else(|| project.store.tip().0);
+                shown["verification"] = project.verification_of(tx);
+                if !args.flag("hide_org") {
+                    let org = self.project_organization(args.str("project")?)?;
+                    if let (Some(issuer), Some(org)) = crate::runner_access::shown(org.as_deref()) {
+                        shown["organization"] = json!(org);
+                        shown["organization_issuer"] = json!(issuer);
+                    }
+                }
+                Ok(shown)
+            }
+            "diff" if args.0.get("folder").is_some_and(|f| !f.is_null()) => {
+                self.folder_project(args.str("folder")?)?.diff_draft(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    args.opt_str("path")?,
+                    crate::diffs::DiffOpts::from_args(args)?,
+                    args.opt_str("snapshot")?,
+                )
+            }
+            "diff" => {
+                let project = self.project(args.str("project")?)?;
+                let (only, opts) = (
+                    args.opt_str("path")?,
+                    crate::diffs::DiffOpts::from_args(args)?,
+                );
+                match range_arg(args)? {
+                    Some((from, to)) => project.diff_range(from, to, only, opts),
+                    None => project.diff_tx(tx_arg(args)?, only, opts),
+                }
+            }
+            "cat" => {
+                let project = self.project(args.str("project")?)?;
+                let mut out = project.cat(tx_arg(args)?, args.str("path")?)?;
+                if args.flag("inline") || args.0.get("offset").is_some_and(|v| !v.is_null()) {
+                    project.cat_content(
+                        &mut out,
+                        args.opt_u64("offset")?.unwrap_or(0),
+                        args.opt_u64("length")?,
+                    )?;
+                }
+                Ok(out)
+            }
+            "tree" => self.project(args.str("project")?)?.tree_op(
+                args.opt_str("path")?,
+                tx_arg(args)?,
+                args.opt_u64("limit")?,
+                args.opt_str("after")?,
+            ),
+            "git_export" => self.project(args.str("project")?)?.git_export(
+                tx_arg(args)?,
+                args.str("dest")?,
+                args.opt_str("push")?,
+                args.opt_str("markers")?,
+                args.flag("include_private"),
+                args.flag("skip_export_scan"),
+            ),
+            "export" => self.project(args.str("project")?)?.export(
+                tx_arg(args)?,
+                args.str("dest")?,
+                args.flag("include_private"),
+                args.flag("skip_export_scan"),
+            ),
+            "approvals" | "approval" | "approval_policy" | "zone_for" | "approve" | "reject"
+            | "reclaim" | "dash" => self.approval_op(op, args),
+            other => Err(JigError::invalid(format!("operación desconocida: {other}"))),
+        }
+    }
+
+    pub(crate) fn project_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .projects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|k| !k.contains('~'))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn project(&self, name: &str) -> Result<Arc<Project>> {
+        if let Some(p) = self
+            .projects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+        {
+            return Ok(Arc::clone(p));
+        }
+        if let Some(e) = lock(&self.broken).get(name) {
+            return Err(e.clone());
+        }
+        Err(JigError::not_found(format!("el proyecto {name} no existe")))
+    }
+
+    /// The project a folder id belongs to: ids are `<project>-<NN>`.
+    /// What a command run inside a folder may reach. The client says where the marker that named its
+    /// folder is (`folder_root`), so a copy of that marker anywhere else, such as in a downloaded
+    /// tree, acts on nothing. With `from_folder` (the working commands), writes stay in that folder
+    /// and those of its sub-agents, and reads of anything else follow `agent_reads`.
+    fn check_caller(&self, op: &str, args: &Args<'_>) -> Result<()> {
+        let text = |key: &str| args.0.get(key).and_then(Value::as_str);
+        let from = text("from_folder");
+        let (Some(marker), Some(root)) = (from.or_else(|| text("folder")), text("folder_root"))
+        else {
+            return Ok(());
+        };
+        let card = |folder: &str| {
+            self.folder_project(folder)
+                .and_then(|p| FolderCard::load(&p.cards_dir(), folder))
+        };
+        let not_there = |made: String| {
+            JigError::invalid(format!(
+                "{root} dice ser la carpeta {marker}{made}: su .jig/folder.json no es de ahí (¿viene de un archivo descargado?). No se hace nada."
+            ))
+        };
+        let Ok(mine) = card(marker) else {
+            // Without `from_folder`, the operation itself says what is wrong with the folder.
+            return match from {
+                Some(_) => Err(not_there(", que no existe".into())),
+                None => Ok(()),
+            };
+        };
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if real(Path::new(&mine.path)) != real(Path::new(root)) {
+            return Err(not_there(format!(", que está en {}", mine.path)));
+        }
+        if from.is_none() {
+            return Ok(());
+        }
+        let write = matches!(
+            op,
+            "start" | "sync" | "land" | "release" | "resolve" | "undo" | "split" | "adopt"
+        );
+        if !write
+            && !matches!(
+                op,
+                "status" | "log" | "show" | "diff" | "cat" | "why" | "tree"
+            )
+        {
+            return Ok(());
+        }
+        // Its own folder, or one made from it for a sub-agent.
+        let own = |folder: &str| {
+            let mut next = Some(folder.to_string());
+            for _ in 0..16 {
+                match next {
+                    Some(id) if id == mine.id => return true,
+                    Some(id) => next = card(&id).ok().and_then(|c| c.lineage.parent),
+                    None => break,
+                }
+            }
+            false
+        };
+        let config = self.net_config.as_deref();
+        let reads = crate::net::load_agent_reads(&self.home, config);
+        let refused = |what: String| {
+            let why = if write {
+                "desde una carpeta solo se escribe en ella y en las de sus subagentes".to_string()
+            } else {
+                format!(
+                    "`agent_reads` de {} no lo permite",
+                    crate::net::agent_reads_file(&self.home, config).display()
+                )
+            };
+            Err(
+                JigError::invalid(format!("{what} no es de tu carpeta {}: {why}.", mine.id))
+                    .with_details(json!({"reason": "not_yours", "setting": "agent_reads"})),
+            )
+        };
+        if let Some(project) = text("project")
+            && project != mine.project
+            && (write || !reads.allows(project))
+        {
+            return refused(format!("el proyecto {project}"));
+        }
+        if let Some(folder) = text("folder")
+            && !own(folder)
+            && (write || !card(folder).is_ok_and(|c| reads.allows_folder(&c.project)))
+        {
+            return refused(format!("la carpeta {folder}"));
+        }
+        // Writing, the agent is the folder's own or one of its sub-agents (`land --as` too).
+        // `start` begins other work, under whatever name it is given.
+        if write
+            && op != "start"
+            && mine.agent_explicit
+            && let Some(owner) = mine.agent.as_deref()
+            && let Some(other) = ["agent", "as"].into_iter().filter_map(text).find(|a| {
+                !a.trim().is_empty() && *a != owner && !crate::subagent::is_ancestor(owner, a)
+            })
+        {
+            return Err(JigError::invalid(format!(
+                "la carpeta {} es de {owner}: desde ella no se actúa como {other}.",
+                mine.id
+            ))
+            .with_details(json!({"reason": "not_owner", "owner": owner, "you": other})));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn folder_project(&self, folder: &str) -> Result<Arc<Project>> {
+        let (name, _) = folder.rsplit_once('-').ok_or_else(|| {
+            JigError::invalid(format!("identificador de carpeta inválido: {folder}"))
+        })?;
+        self.project(name)
+    }
+
+    /// `import(project, dir, template)`: creates the project with `@1` from a photo of `dir`.
+    ///
+    /// Everything is built in a staging directory and the project appears under its name, whole,
+    /// only after `@1` is durable; a crash leaves nothing but a staging directory the next start
+    /// removes. The response is stored (durably) before publishing, and a retry of the same request
+    /// id is answered from it when the project holds that `@1`.
+    fn import(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
+        let name = args.str("project")?;
+        let dir = Path::new(args.str("dir")?);
+        let restricted = args.flag("restricted");
+        let over_network = args.flag("over_network");
+        // A template keeps a copy of the whole directory, filtered or not: only for `admin`, and never
+        // from the network.
+        let template = args.flag("template") && !restricted && !over_network;
+        if !request_id.is_empty()
+            && let Some(replayed) = self.replay_import(request_id, name)?
+        {
+            return Ok(replayed);
+        }
+        let dir = if over_network {
+            crate::sources::outside_dir(&self.intake, dir)?
+        } else {
+            crate::sources::source_dir(&self.intake, dir, restricted)?
+        };
+        if !dir.is_dir() {
+            return Err(JigError::invalid(format!(
+                "{} no es una carpeta",
+                dir.display()
+            )));
+        }
+        let staged = Store::stage(&self.home, name)?;
+        let staging = staged.dir().to_path_buf();
+        let author = Author {
+            agent: "jig".into(),
+            model: None,
+            human: None,
+            responsible: None,
+        };
+        let prepared = self.prepare_new(&staged, args);
+        let imported = prepared.and_then(|slot| {
+            if over_network {
+                crate::sources::check_outside_tree(&dir, staged.blobs().ceiling())?;
+            }
+            import_tree(
+                &staged,
+                &dir,
+                template,
+                TxKind::Import,
+                "importación inicial",
+                author,
+                self.widens_filter(),
+                self.intake.tree_caps(),
+            )
+            .map(|done| (done, slot))
+        });
+        let ((files, manifest, excluded), _slot) = match imported {
+            Ok(done) => done,
+            Err(e) => {
+                drop(staged);
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        let response = json!({
+            "project": name,
+            "tx": 1,
+            "files": files,
+            "template": template,
+            "manifest": manifest,
+            "excluded_count": excluded.0,
+            "excluded": excluded.1,
+        });
+        self.publish_import(request_id, name, staged, response)
+    }
+
+    /// `land` of what `folder` holds, with what the request declares.
+    pub(crate) fn land_folder(
+        &self,
+        request_id: &str,
+        args: &Args<'_>,
+        folder: &str,
+        extras: crate::dossier::LandExtras,
+    ) -> Result<Value> {
+        let project = self.folder_project(folder)?;
+        let (model, human) = (args.opt_str("model")?, args.opt_str("human")?);
+        let responsible = crate::caller::responsible_of(args)?;
+        let required = project.tip_config()?.project.require_responsible;
+        if model.is_some() || human.is_some() || responsible.is_some() || required {
+            // What the caller declares at `land` time replaces what `start` recorded.
+            let declared = project.with_folder(folder, |ctx| {
+                ctx.check_owner(args.opt_str("agent")?)?;
+                ctx.declare(
+                    model.map(str::trim).filter(|m| !m.is_empty()),
+                    human.map(str::trim).filter(|h| !h.is_empty()),
+                )?;
+                ctx.declare_responsible(responsible)?;
+                if required && ctx.card.responsible.is_none() {
+                    return Err(JigError::forbidden(
+                        "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene",
+                        "responsible",
+                        "declara JIG_RESPONSIBLE=<id> (o --responsible <id>) antes de jig land, o entra con un token que lleve la reclamación responsible",
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(e) = declared {
+                return project.entered_anyway(folder, request_id, e);
+            }
+        }
+        project.dossier.set_extras(folder, extras);
+        let landed = project.land(
+            request_id,
+            folder,
+            args.opt_str("agent")?,
+            args.str("motive")?,
+            args.flag("allow_mass_delete"),
+            args.flag("retry_resolver"),
+        );
+        project.dossier.clear_extras(folder);
+        landed
+    }
+
+    /// `git_import(project, repo, branch, history)`: creates the project with one `@N` per commit of
+    /// `branch` (see `gitbridge`); built in staging and published whole, like `import`. `repo` is read
+    /// through a copy of jig's own (see `sources`).
+    fn git_import(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
+        let name = args.str("project")?;
+        if !request_id.is_empty()
+            && let Some(replayed) = self.replay_import(request_id, name)?
+        {
+            return Ok(replayed);
+        }
+        let repo = args.str("repo")?;
+        // A refused source is a failed import too: `import_status` says why.
+        self.imports.begin(name)?;
+        let checked = if args.flag("over_network") && !repo.starts_with("https://") {
+            crate::sources::foreign_git_dir(&self.intake, repo).map(|_| ())
+        } else {
+            Ok(())
+        };
+        let outcome = checked
+            .and_then(|()| crate::sources::git_source(&self.intake, repo, args.flag("restricted")))
+            .and_then(|repo| self.git_import_run(request_id, args, &repo));
+        self.imports.finish(name, &outcome);
+        outcome
+    }
+
+    fn git_import_run(
+        &self,
+        request_id: &str,
+        args: &Args<'_>,
+        repo: &crate::sources::GitSource,
+    ) -> Result<Value> {
+        let name = args.str("project")?;
+        let branch = args.opt_str("branch")?;
+        if branch.is_some_and(|b| b.starts_with('-')) {
+            return Err(JigError::invalid("el nombre de la rama no empieza por -"));
+        }
+        let history = args
+            .0
+            .get("history")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let staged = Store::stage(&self.home, name)?;
+        let staging = staged.dir().to_path_buf();
+        let copy = staging.join("import-source.git");
+        let progress = |done: u64, total: u64| self.imports.step(name, done, total);
+        let limit = Duration::from_secs(self.intake.import_timeout_s);
+        let deadline = Instant::now() + limit;
+        let imported = self.prepare_new(&staged, args).and_then(|slot| {
+            crate::sources::clone_bare(repo, &copy, limit, self.intake.import_max())?;
+            crate::gitbridge::import_history(
+                &staged,
+                &copy,
+                branch,
+                history,
+                deadline,
+                &progress,
+                self.widens_filter(),
+                // The lower of `import_max_mb` and the quota of the new project.
+                staged.blobs().ceiling().min(self.intake.import_max()),
+                self.intake.tree_caps(),
+            )
+            .map_err(|mut e| {
+                // The caller knows the source, not the server's copy of it.
+                let shown = match repo {
+                    crate::sources::GitSource::Https { url, .. } => url.clone(),
+                    crate::sources::GitSource::Dir(dir) => dir.display().to_string(),
+                };
+                e.message = e.message.replace(&copy.display().to_string(), &shown);
+                e
+            })
+            .map(|done| (done, slot))
+        });
+        let _ = std::fs::remove_dir_all(&copy);
+        let (mut response, _slot) = match imported {
+            Ok(done) => done,
+            Err(e) => {
+                drop(staged);
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        response["project"] = json!(name);
+        self.publish_import(request_id, name, staged, response)
+    }
+
+    /// The quota a new project gets when nothing is asked for: the configured one, or
+    /// `NETWORK_QUOTA_MB` for one made over the network.
+    pub(crate) fn default_quota(&self, args: &Args<'_>) -> Option<u64> {
+        let networked = args.0.get("quota_capped").is_some();
+        let unsaid = networked && self.intake.new_project_quota_mb.is_none();
+        self.intake
+            .new_project_quota()
+            .or_else(|| unsaid.then_some(crate::usage::NETWORK_QUOTA_MB << 20))
+    }
+
+    /// The limits and the owner of a project that is being imported or created. What it answers is
+    /// held until the project is served: its place among those its owner may have.
+    pub(crate) fn prepare_new(&self, staged: &Store, args: &Args<'_>) -> Result<OwnerSlot<'_>> {
+        let asked = match args.0.get("quota_bytes") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                JigError::invalid("'quota_bytes' debe ser un número de bytes o null")
+            })?),
+        };
+        // 0 asks for no limit, which only `admin` may; anybody else can only lower the default.
+        // Said by the network transport: whether the caller is short of `all:admin`.
+        let capped = args.0.get("quota_capped").and_then(Value::as_bool);
+        let default = self.default_quota(args);
+        let quota = if args.flag("restricted") || capped == Some(true) {
+            [asked.filter(|n| *n > 0), default]
+                .into_iter()
+                .flatten()
+                .min()
+        } else {
+            asked.map_or(default, |n| Some(n).filter(|n| *n > 0))
+        };
+        let max = self.intake.import_max();
+        staged
+            .blobs()
+            .set_ceiling(Some(quota.map_or(max, |q| q.min(max))));
+        let slot = self.reserve_owner_caps(args, args.str("project")?, quota)?;
+        // The one an administrator names, else its creator's.
+        let organization = self
+            .named_for_new(args, args.str("project")?)?
+            .or_else(|| crate::runner_access::creator_organization(&args.0["caller"]));
+        let owner = crate::project::Owner::of(args);
+        crate::project::init_settings(staged.dir(), owner, organization, quota)?;
+        // Made over the network: nothing of it runs here until an administrator allows it (D79).
+        jig_store::write_server_exec(staged.dir(), !args.flag("over_network"), false)?;
+        Ok(slot)
+    }
+
+    /// Stores the response, publishes the staged project under its name and starts serving it.
+    pub(crate) fn publish_import(
+        &self,
+        request_id: &str,
+        name: &str,
+        staged: Store,
+        response: Value,
+    ) -> Result<Value> {
+        if !request_id.is_empty() {
+            ledger::store(
+                &self.home,
+                request_id,
+                &LedgerEntry {
+                    op: "import".into(),
+                    response: response.clone(),
+                    check: None,
+                },
+                true,
+            )?;
+        }
+        let store = match staged.publish() {
+            Ok(store) => store,
+            Err(e) => {
+                if !request_id.is_empty() {
+                    ledger::forget(&self.home, request_id);
+                }
+                return Err(e);
+            }
+        };
+        self.serve_new_project(name, store);
+        Ok(response)
+    }
+
+    /// Starts serving a project that was just published (an import or a copy).
+    pub(crate) fn serve_new_project(&self, name: &str, store: Store) -> Arc<Project> {
+        let mut project = Project::from_store(&self.home, &self.work_default, store);
+        self.apply_policy(&mut project);
+        project
+            .replan_limit
+            .store(self.replan_limit, Ordering::Relaxed);
+        project.ext.set_activity(Arc::clone(&self.activity));
+        let _ = project.ext.runners.set(Arc::clone(&self.runners));
+        let project = Arc::new(project);
+        project
+            .family
+            .register(crate::trunks::PRINCIPAL_NAME, &project);
+        self.projects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), Arc::clone(&project));
+        crate::verify::start_if_serving(&project);
+        crate::search::start_if_serving(&project);
+        project
+    }
+
+    /// The stored response of an `import` with this request id, when the project it created exists
+    /// with that same `@1`.
+    pub(crate) fn replay_import(&self, request_id: &str, name: &str) -> Result<Option<Value>> {
+        let Some(entry) = ledger::lookup(&self.home, request_id)? else {
+            return Ok(None);
+        };
+        if entry.op != "import"
+            || entry.response.get("project").and_then(Value::as_str) != Some(name)
+        {
+            return Ok(None);
+        }
+        let Ok(project) = self.project(name) else {
+            return Ok(None);
+        };
+        let recorded = entry
+            .response
+            .get("manifest")
+            .and_then(Value::as_str)
+            .and_then(|h| Hash::from_hex(h).ok());
+        let first = project.store.record(TxId(1)).ok().map(|r| r.manifest);
+        Ok((recorded.is_some() && recorded == first).then_some(entry.response))
+    }
+
+    pub(crate) fn log_event(&self, event: Value) {
+        self.activity.event(event);
+    }
+
+    /// Every open project (its first trunk; see [`Server::all_instances`] for every trunk).
+    pub(crate) fn all_projects(&self) -> Vec<Arc<Project>> {
+        self.projects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(k, _)| !k.contains('~'))
+            .map(|(_, p)| Arc::clone(p))
+            .collect()
+    }
+
+    /// Sets the size at which `activity.log` rotates.
+    pub fn with_activity_max_bytes(self, bytes: u64) -> Server {
+        self.activity.set_max_bytes(bytes);
+        self
+    }
+
+    fn log_request(&self, request: &Value, outcome: &Result<Value>, duration_ms: u64) {
+        // Readers of the event diary poll all day; the diary is its own record.
+        if request.get("op").and_then(Value::as_str) == Some("events") && outcome.is_ok() {
+            return;
+        }
+        let args = request.get("args");
+        let text = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+        let folder = text("folder");
+        let project =
+            text("project").or_else(|| folder.and_then(|f| f.rsplit_once('-')).map(|p| p.0));
+        self.log_event(json!({
+            "op": request.get("op"),
+            "id": request.get("id"),
+            "project": project,
+            "folder": folder,
+            "agent": text("agent").map(jig_types::limits::cut_agent),
+            "ok": outcome.is_ok(),
+            "code": outcome.as_ref().err().map(|e| e.code),
+            "ms": duration_ms,
+        }));
+    }
+}
+
+/// Photographs `dir` into the staged project, appends `@1` and registers the template if asked;
+/// returns the file count, the hash of the `@1` manifest and what was left out as not source.
+///
+/// The configuration the tree carries must parse and validate: a project whose `jig.toml` cannot be
+/// read could not start a single folder. All contents are made durable once, then the record is
+/// appended.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_tree(
+    store: &Store,
+    dir: &Path,
+    template: bool,
+    kind: TxKind,
+    motive: &str,
+    author: Author,
+    widens_filter: bool,
+    caps: crate::usage::TreeCaps,
+) -> Result<(usize, Hash, (usize, Vec<Value>))> {
+    let mut cache = StatCache::new();
+    cache.set_entry_limit(Some(caps.per_commit));
+    let mut manifest = scan(dir, store, &mut cache)?.manifest;
+    caps.check_commit(manifest.len() as u64)?;
+    let cfg = ProjectConfig::from_manifest(store, &manifest)?;
+    cfg.validate()?;
+    // Only source enters: the rest stays where it is, and the answer says which.
+    let mut screen = crate::landfilter::ImportScreen::new(&cfg.land, widens_filter);
+    let paths: Vec<_> = manifest.entries.keys().cloned().collect();
+    screen.sweep(store, &mut manifest, &paths)?;
+    let manifest_hash = store.put_manifest_charged(&manifest)?;
+    store.sync_blobs()?;
+    let record = TxRecord {
+        by_verifier: false,
+        id: TxId(1),
+        parent: TxId(0),
+        manifest: manifest_hash,
+        changes: diff(&Manifest::new(), &manifest),
+        kind,
+        motive: motive.into(),
+        task: String::new(),
+        author,
+        folder: None,
+        time_unix_ms: now_ms(),
+        dossier: Default::default(),
+    };
+    store.append(&record)?;
+    if template {
+        write_template(store.dir(), dir)?;
+    }
+    Ok((manifest.len(), manifest_hash, screen.report()))
+}
+
+/// Answers a connection the server has no room for: `Busy`, then close.
+/// The connections to serve at once under an open-file limit `soft`: the `configured` cap, but at most what is
+/// left after [`FD_RESERVE`] descriptors for everything else (never under a quarter of the limit, never under 4).
+pub(crate) fn cap_for_limit(configured: usize, soft: Option<u64>) -> usize {
+    let Some(soft) = soft else {
+        return configured;
+    };
+    let soft = usize::try_from(soft).unwrap_or(usize::MAX);
+    let room = soft.saturating_sub(FD_RESERVE).max(soft / 4).max(4);
+    configured.min(room)
+}
+
+/// Whether an `accept` failed for lack of descriptors (`EMFILE`, a process limit; `ENFILE`, the system's).
+fn is_out_of_descriptors(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23 | 24))
+}
+
+fn refuse(mut stream: UnixStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let error = busy("jigd tiene demasiadas conexiones abiertas; reintenta en unos segundos");
+    let mut bytes = error_response(Value::Null, &error).to_string().into_bytes();
+    bytes.push(b'\n');
+    let _ = stream.write_all(&bytes);
+}
+
+/// Sets the permissions the jig home needs: `0700` on the home and on the directories of every
+/// project (and the request ledger), `0600` on the files that hold state. Blobs are immutable
+/// `0444` and sit below directories only the owner can enter, so they are left as they are.
+fn enforce_permissions(home: &Path) -> Result<()> {
+    fn set(path: &Path, mode: u32) -> Result<()> {
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn files_in(dir: &Path) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                set(&entry.path(), 0o600)?;
+            }
+        }
+        Ok(())
+    }
+    set(home, 0o700)?;
+    files_in(home)?;
+    set(&home.join("requests"), 0o700)?;
+    set(&home.join("projects"), 0o700)?;
+    let Ok(projects) = std::fs::read_dir(home.join("projects")) else {
+        return Ok(());
+    };
+    for project in projects.flatten() {
+        let dir = project.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        set(&dir, 0o700)?;
+        files_in(&dir)?;
+        for sub in ["blobs", "log", "folders", "cache", "receipts"] {
+            set(&dir.join(sub), 0o700)?;
+            if sub != "blobs" {
+                files_in(&dir.join(sub))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The notes and links a `land` request carries for the change's card.
+pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras> {
+    let mut links = Vec::new();
+    for l in args
+        .0
+        .get("links")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = l["kind"]
+            .as_str()
+            .ok_or_else(|| JigError::invalid("un enlace sin 'kind'"))?;
+        let to = l["to"]
+            .as_u64()
+            .ok_or_else(|| JigError::invalid("un enlace sin 'to'"))?;
+        links.push((kind.to_string(), to));
+    }
+    let delegated = crate::caller::delegated_author(args)?;
+    Ok(crate::dossier::LandExtras {
+        graft: None,
+        author: delegated.as_ref().map(|(a, _)| a.clone()),
+        merged_by: delegated.map(|(_, by)| by),
+        notes: args.opt_str("notes")?.map(str::to_string),
+        links,
+        notes_file: args.opt_str("notes_file")?.map(str::to_string),
+        git: crate::gitbridge::origin_arg(args)?,
+        unchanged_since: crate::inline_land::since_of(args.0.get("if_unchanged_since"))?,
+        unchanged_paths: Vec::new(),
+        paths: args
+            .0
+            .get("paths")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect(),
+        record_task: args.opt_str("record_task")?.map(str::to_string),
+        declared_task: args.opt_str("task")?.map(str::to_string),
+        dry_run: args.flag("dry_run"),
+        mine: if args.flag("mine") {
+            Some(
+                args.opt_str("as")?
+                    .or(args.opt_str("agent")?)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        } else {
+            None
+        },
+        with_shared: args.flag("with_shared"),
+    })
+}
+
+/// `tx` written as a range, `@A..@B` or `@A..` (to the tip): `(from, to)`.
+pub(crate) fn range_arg(args: &Args<'_>) -> Result<Option<(u64, Option<u64>)>> {
+    let Some(Value::String(s)) = args.0.get("tx") else {
+        return Ok(None);
+    };
+    let Some((a, b)) = s.split_once("..") else {
+        return Ok(None);
+    };
+    let num = |t: &str| -> Result<u64> {
+        t.trim().trim_start_matches('@').parse().map_err(|_| {
+            JigError::new(
+                ErrorCode::InvalidArgument,
+                format!("rango inválido: {s} (usa @A..@B o @A..)"),
+            )
+        })
+    };
+    let to = match b.trim() {
+        "" | "tip" | "@tip" => None,
+        t => Some(num(t)?),
+    };
+    Ok(Some((num(a)?, to)))
+}
+
+pub(crate) fn tx_arg(args: &Args<'_>) -> Result<Option<u64>> {
+    match args.0.get("tx") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| JigError::invalid("'tx' inválido")),
+        Some(Value::String(s)) => {
+            let s = s.trim().trim_start_matches('@');
+            if s.is_empty() || s == "tip" {
+                return Ok(None);
+            }
+            s.parse().map(Some).map_err(|_| {
+                JigError::new(ErrorCode::InvalidArgument, format!("'tx' inválido: {s}"))
+            })
+        }
+        Some(_) => Err(JigError::invalid("'tx' inválido")),
+    }
+}
+
+fn error_response(id: Value, e: &JigError) -> Value {
+    json!({"id": id, "ok": false, "error": e})
+}
+
+/// How long a refused peer may take to send what it is told it cannot ask, and how much of it is read.
+const REFUSE_WAIT: Duration = Duration::from_secs(2);
+const REFUSE_MAX: usize = 64 * 1024;
+
+/// Answers a peer that is not served. Its request is read (and dropped) first: closing before the
+/// client has sent it would break its write and lose the answer.
+fn refuse_peer(mut stream: UnixStream, refusal: jig_resolver::Refusal) {
+    let (message, reason) = match refusal {
+        jig_resolver::Refusal::Resolver => (
+            "el servidor no atiende a procesos del resolutor ni del reparador",
+            "from_resolver",
+        ),
+        jig_resolver::Refusal::Unidentified => (
+            "no se pudo identificar el proceso que conecta, así que no se atiende (terminó antes de la \
+             respuesta, o está en otro contenedor o espacio de procesos). Espera la respuesta antes de \
+             salir; desde un contenedor, conéctate por la red con `jig login`",
+            "unidentified_peer",
+        ),
+    };
+    let deadline = Instant::now() + REFUSE_WAIT;
+    let (mut chunk, mut read) = ([0u8; 4096], 0);
+    while read < REFUSE_MAX {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 && !chunk[..n].contains(&b'\n') => read += n,
+            _ => break,
+        }
+    }
+    let error =
+        JigError::new(ErrorCode::InvalidArgument, message).with_details(json!({"reason": reason}));
+    let mut bytes = error_response(Value::Null, &error).to_string().into_bytes();
+    bytes.push(b'\n');
+    let _ = stream.set_write_timeout(Some(REFUSE_WAIT));
+    let _ = stream.write_all(&bytes);
+}
+
+#[cfg(test)]
+mod protocol_doc_tests {
+    use super::*;
+
+    const DOC: &str = include_str!("../../../docs/PROTOCOLO.md");
+
+    fn documented() -> Vec<String> {
+        DOC.lines()
+            .filter_map(|l| l.strip_prefix("### `"))
+            .filter_map(|l| l.split('`').next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The operation names that appear as match arms in the dispatch code.
+    fn dispatched() -> std::collections::BTreeSet<String> {
+        let sources = [
+            include_str!("server.rs"),
+            include_str!("verify/ops.rs"),
+            include_str!("server/approvals.rs"),
+        ];
+        let arm = |line: &str| -> Vec<String> {
+            let t = line.trim_start();
+            if !t.starts_with('"') {
+                return Vec::new();
+            }
+            let mut names = Vec::new();
+            let mut rest = t;
+            loop {
+                let Some(body) = rest.strip_prefix('"') else {
+                    return Vec::new();
+                };
+                let Some((name, after)) = body.split_once('"') else {
+                    return Vec::new();
+                };
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    return Vec::new();
+                }
+                names.push(name.to_string());
+                let after = after.trim_start();
+                if let Some(next) = after.strip_prefix('|') {
+                    rest = next.trim_start();
+                } else if after.is_empty() || after.starts_with("=>") || after.starts_with("if ") {
+                    return names;
+                } else {
+                    return Vec::new();
+                }
+            }
+        };
+        let mut out = std::collections::BTreeSet::new();
+        for src in sources {
+            // Only the code before the tests: the tests quote operation names too.
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            // Decorating helpers match on op names for their own business; the dispatch is above them.
+            let code = code.split("fn decorate").next().unwrap_or(code);
+            for line in code.lines() {
+                out.extend(arm(line));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_document_the_list_and_the_dispatch_name_the_same_operations() {
+        let mut docs = documented();
+        let mut list: Vec<String> = OPERATIONS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            docs, list,
+            "docs/PROTOCOLO.md and OPERATIONS differ (same order, one heading per operation)"
+        );
+        docs.sort();
+        list.sort();
+        list.dedup();
+        assert_eq!(docs, list, "an operation is listed twice");
+        let known: std::collections::BTreeSet<String> = list.iter().cloned().collect();
+        let in_code = dispatched();
+        let missing: Vec<&String> = in_code.difference(&known).collect();
+        assert!(
+            missing.is_empty(),
+            "the dispatch answers operations that are not in OPERATIONS and docs/PROTOCOLO.md: {missing:?}"
+        );
+        let unreachable: Vec<&String> = known.difference(&in_code).collect();
+        assert!(
+            unreachable.is_empty(),
+            "listed but not found in the dispatch: {unreachable:?}"
+        );
+    }
+
+    #[test]
+    fn every_listed_operation_is_known_to_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        for op in OPERATIONS.iter().filter(|o| **o != "dash") {
+            let line = json!({"id": "t", "op": op, "args": {}}).to_string();
+            let reply = server.handle_line(line.as_bytes());
+            let message = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                !message.contains("operación desconocida"),
+                "{op} is listed but the server does not know it"
+            );
+        }
+        let reply = server.handle_line(br#"{"id":"t","op":"no_existe","args":{}}"#);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("operación desconocida")
+        );
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_on_connections_leaves_room_for_the_other_descriptors() {
+        // launchd's 256: the old default of 256 connections would have used every one.
+        assert_eq!(cap_for_limit(256, Some(256)), 160);
+        assert_eq!(cap_for_limit(256, Some(10_240)), 256);
+        assert_eq!(
+            cap_for_limit(2, Some(256)),
+            2,
+            "never above what was configured"
+        );
+        assert_eq!(cap_for_limit(256, Some(64)), 16, "a quarter at least");
+        assert_eq!(cap_for_limit(256, Some(8)), 4);
+        assert_eq!(cap_for_limit(256, None), 256);
+        assert_eq!(cap_for_limit(256, Some(u64::MAX)), 256);
+    }
+
+    #[test]
+    fn running_out_of_descriptors_is_told_from_other_accept_errors() {
+        for raw in [24, 23] {
+            assert!(is_out_of_descriptors(&std::io::Error::from_raw_os_error(
+                raw
+            )));
+        }
+        assert!(!is_out_of_descriptors(&std::io::Error::from_raw_os_error(
+            4
+        )));
+        assert!(!is_out_of_descriptors(&std::io::Error::other("otra cosa")));
+    }
+}

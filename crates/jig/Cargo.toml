@@ -1,0 +1,27 @@
+[package]
+name = "jig"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jig-fs.workspace = true
+jig-runner.workspace = true
+jig-store.workspace = true
+jig-types.workspace = true
+base64.workspace = true
+libc.workspace = true
+unicode-normalization.workspace = true
+jig-agentkit.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jig-server = { workspace = true, features = ["test-rig"] }
+rcgen = { workspace = true, features = ["ring", "pem"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tempfile.workspace = true

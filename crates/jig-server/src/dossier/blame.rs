@@ -1,0 +1,168 @@
+//! Which change introduced a line (contract F6 §2.5): the file's history walked backwards, one
+//! `line_hunks` diff per change that touched it. No renames: a delete and a later add start over.
+
+use jig_core::line_hunks;
+
+/// One step of a file's history, newest first when passed to [`origin_of_line`].
+#[derive(Debug, Clone)]
+pub struct Step {
+    /// The change.
+    pub tx: u64,
+    /// The content before the change (`None` when the change created the file).
+    pub before: Option<Vec<u8>>,
+}
+
+/// Walks `steps` (newest first; `after` of the first is the content being asked about) and returns
+/// the change that introduced 0-based line `line` of the content `current`.
+///
+/// `contents` supplies, lazily, the content `before` each step is already given; the content after a
+/// step is the `before` of the step that follows it in time, i.e. the previous element walked.
+pub fn origin_of_line(current: &[u8], steps: &[Step], line: usize) -> Option<u64> {
+    let mut after: &[u8] = current;
+    let mut pos = line;
+    for step in steps {
+        let Some(before) = &step.before else {
+            return Some(step.tx);
+        };
+        let mut shift: isize = 0;
+        for h in line_hunks(before, after) {
+            if h.b_start <= pos && pos < h.b_end {
+                return Some(step.tx);
+            }
+            if h.b_end <= pos {
+                shift += (h.b_end - h.b_start) as isize - (h.a_end - h.a_start) as isize;
+            }
+        }
+        pos = (pos as isize - shift).max(0) as usize;
+        after = before;
+    }
+    None
+}
+
+/// The change that introduced every line of `current`, in one walk over `steps` (newest first, as
+/// for [`origin_of_line`]). `None` for a line whose origin cannot be told (the history that
+/// created the file is missing). Costs one diff per step, however many lines the file has.
+pub fn owners(current: &[u8], steps: &[Step]) -> Vec<Option<u64>> {
+    let total = jig_core::split_lines(current).len();
+    let mut owner: Vec<Option<u64>> = vec![None; total];
+    // The lines not placed yet: (position in the content after the step, line of `current`).
+    let mut live: Vec<(usize, usize)> = (0..total).map(|i| (i, i)).collect();
+    let mut after: &[u8] = current;
+    for step in steps {
+        if live.is_empty() {
+            break;
+        }
+        let Some(before) = &step.before else {
+            for (_, line) in live.drain(..) {
+                owner[line] = Some(step.tx);
+            }
+            break;
+        };
+        let hunks = line_hunks(before, after);
+        let mut next = Vec::with_capacity(live.len());
+        let (mut h, mut shift) = (0usize, 0isize);
+        for (pos, line) in live {
+            while h < hunks.len() && hunks[h].b_end <= pos {
+                shift += (hunks[h].b_end - hunks[h].b_start) as isize
+                    - (hunks[h].a_end - hunks[h].a_start) as isize;
+                h += 1;
+            }
+            if h < hunks.len() && hunks[h].b_start <= pos && pos < hunks[h].b_end {
+                owner[line] = Some(step.tx);
+            } else {
+                next.push(((pos as isize - shift).max(0) as usize, line));
+            }
+        }
+        live = next;
+        after = before;
+    }
+    owner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(tx: u64, before: Option<&str>) -> Step {
+        Step {
+            tx,
+            before: before.map(|s| s.as_bytes().to_vec()),
+        }
+    }
+
+    // History of the file: @1 creates "a b c", @2 inserts "x" after a, @3 changes c to C,
+    // @4 deletes the first line. Final content: "x b C".
+    fn history() -> (Vec<u8>, Vec<Step>) {
+        (
+            b"x\nb\nC\n".to_vec(),
+            vec![
+                step(4, Some("a\nx\nb\nC\n")),
+                step(3, Some("a\nx\nb\nc\n")),
+                step(2, Some("a\nb\nc\n")),
+                step(1, None),
+            ],
+        )
+    }
+
+    #[test]
+    fn each_line_is_attributed_to_the_change_that_introduced_it() {
+        let (now, steps) = history();
+        assert_eq!(origin_of_line(&now, &steps, 0), Some(2), "x came with @2");
+        assert_eq!(
+            origin_of_line(&now, &steps, 1),
+            Some(1),
+            "b is from the creation"
+        );
+        assert_eq!(
+            origin_of_line(&now, &steps, 2),
+            Some(3),
+            "C replaced c in @3"
+        );
+    }
+
+    #[test]
+    fn owners_agree_with_the_origin_of_every_single_line() {
+        let (now, steps) = history();
+        let all = owners(&now, &steps);
+        assert_eq!(all, vec![Some(2), Some(1), Some(3)]);
+        for (i, owner) in all.iter().enumerate() {
+            assert_eq!(*owner, origin_of_line(&now, &steps, i));
+        }
+        let now = b"l1\nl2\nl3\nl4\nl5\n";
+        let steps = vec![
+            step(4, Some("l1\nl2\nl3\nl4\nold\n")),
+            step(3, Some("l1\nl3\nl4\nold\n")),
+            step(2, Some("l0\nl1\nl3\nl4\nold\n")),
+            step(1, None),
+        ];
+        let all = owners(now, &steps);
+        for (i, owner) in all.iter().enumerate() {
+            assert_eq!(*owner, origin_of_line(now, &steps, i), "line {i}");
+        }
+        assert_eq!(all, vec![Some(1), Some(3), Some(1), Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn a_line_untouched_by_every_later_change_goes_back_to_the_creation() {
+        let now = b"l1\nl2\nl3\nl4\n";
+        let steps = vec![
+            step(3, Some("l1\nl2\nl4\n")),
+            step(2, Some("l0\nl1\nl2\nl4\n")),
+            step(1, None),
+        ];
+        assert_eq!(origin_of_line(now, &steps, 2), Some(3));
+        assert_eq!(origin_of_line(now, &steps, 0), Some(1));
+        assert_eq!(origin_of_line(now, &steps, 3), Some(1));
+    }
+
+    #[test]
+    fn an_identical_line_added_again_belongs_to_the_change_that_added_it() {
+        let now = b"a\na\n";
+        let steps = vec![step(2, Some("a\n")), step(1, None)];
+        let who = origin_of_line(now, &steps, 1);
+        assert!(who == Some(2) || who == Some(1));
+        // Exactly one of the two lines is from @2.
+        let owners: Vec<_> = (0..2).map(|i| origin_of_line(now, &steps, i)).collect();
+        assert_eq!(owners.iter().filter(|o| **o == Some(2)).count(), 1);
+    }
+}

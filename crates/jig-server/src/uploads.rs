@@ -1,0 +1,246 @@
+//! Content a `land` with `files` names by hash instead of carrying: `blob_missing` says what the
+//! server lacks and `blob_put` takes it in parts (P16 §4.2). A finished upload waits in
+//! `<home>/uploads/<project>/`, outside every project, until a `land` names it or an hour passes.
+
+use std::collections::HashMap;
+use std::io::ErrorKind::NotFound;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use jig_types::{Hash, JigError};
+use serde_json::{Value, json};
+
+use crate::project::Project;
+use crate::server::Server;
+use crate::util::{Args, Result, lock};
+
+/// The most bytes of content one `blob_put` carries.
+pub(crate) const PART_MAX: usize = 2 * 1024 * 1024;
+/// How long an upload nobody landed is kept.
+const KEEP: Duration = Duration::from_secs(3600);
+/// The most contents that wait in one project: empty parts take no bytes but do take files.
+const MAX_WAITING: usize = 25_000;
+
+/// The lock of one project's uploads: one writer at a time in each.
+fn writer_of(dir: &Path) -> Arc<Mutex<()>> {
+    static WRITING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    Arc::clone(lock(&WRITING).entry(dir.to_path_buf()).or_default())
+}
+
+fn directory(home: &Path, project: &Project) -> PathBuf {
+    home.join("uploads").join(project.base_name())
+}
+
+/// Drops what has waited for too long and says how much is left, in bytes and in files.
+fn sweep(dir: &Path) -> (u64, usize) {
+    let mut left = 0;
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > KEEP);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        } else {
+            left += meta.len();
+            files += 1;
+        }
+    }
+    (left, files)
+}
+
+/// What the uploads of `project` take, dropping the ones whose hour has passed.
+pub(crate) fn waiting_bytes(home: &Path, project: &Project) -> u64 {
+    sweep(&directory(home, project)).0
+}
+
+/// Drops the expired uploads of every project, at most once a minute.
+fn sweep_all(home: &Path) {
+    static LAST: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+    {
+        let mut last = lock(&LAST);
+        let now = Instant::now();
+        if last
+            .get(home)
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
+        {
+            return;
+        }
+        last.insert(home.to_path_buf(), now);
+    }
+    for entry in std::fs::read_dir(home.join("uploads"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        sweep(&entry.path());
+    }
+}
+
+/// The size of the content `hash` once it is in the store of `project`, bringing it from the uploads
+/// when it waits there (where it stays with `keep`); `None` when the server does not have it.
+pub(crate) fn take(home: &Path, project: &Project, hash: &Hash, keep: bool) -> Result<Option<u64>> {
+    if project.store.blobs().contains(hash) {
+        return Ok(Some(project.store.blobs().read_verified(hash)?.len() as u64));
+    }
+    let waiting = directory(home, project).join(hash.to_hex());
+    match std::fs::read(&waiting) {
+        Ok(bytes) if project.store.put_bytes(&bytes)? == *hash => {
+            // It is the store's now, and counted there.
+            if !keep {
+                let _ = std::fs::remove_file(&waiting);
+            }
+            Ok(Some(bytes.len() as u64))
+        }
+        Ok(_) => Err(JigError::corrupt(
+            "una subida guardada no coincide con su hash",
+        )),
+        // Another `land` may have taken it between the two looks.
+        Err(e) if e.kind() == NotFound => {
+            if project.store.blobs().contains(hash) {
+                Ok(Some(project.store.blobs().read_verified(hash)?.len() as u64))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Server {
+    /// `blob_missing(project, hashes)`: which of them a `land` could not name yet.
+    pub(crate) fn blob_missing(&self, args: &Args<'_>) -> Result<Value> {
+        let project = self.project(args.str("project")?)?;
+        let dir = directory(&self.home, &project);
+        let mut missing = Vec::new();
+        for text in args
+            .0
+            .get("hashes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let hash = Hash::from_hex(text)?;
+            if !project.store.blobs().contains(&hash) && !dir.join(hash.to_hex()).is_file() {
+                missing.push(text);
+            }
+        }
+        Ok(json!({"missing": missing}))
+    }
+
+    /// `blob_put(project, hash, offset, data, last)`: one part of one content. Sending a part again
+    /// writes the same bytes in the same place.
+    pub(crate) fn blob_put(&self, args: &Args<'_>) -> Result<Value> {
+        let project = self.project(args.str("project")?)?;
+        project.ensure_open()?;
+        let hash = Hash::from_hex(args.str("hash")?)?;
+        let offset = args.u64("offset")?;
+        let data = STANDARD
+            .decode(args.str("data")?)
+            .map_err(|e| JigError::invalid(format!("data ilegible ({e})")))?;
+        if data.len() > PART_MAX {
+            return Err(
+                JigError::invalid(format!("una parte lleva como mucho {PART_MAX} bytes"))
+                    .with_details(json!({"reason": "too_large", "max_part": PART_MAX})),
+            );
+        }
+        let max = project.land_max.load(Ordering::Relaxed);
+        if offset.saturating_add(data.len() as u64) > max {
+            return Err(
+                JigError::invalid(format!("un contenido no pasa de {max} bytes"))
+                    .with_details(json!({"reason": "land_too_large", "max": max})),
+            );
+        }
+        if project.store.blobs().contains(&hash) {
+            return Ok(json!({"stored": true}));
+        }
+        let dir = directory(&self.home, &project);
+        let done = dir.join(hash.to_hex());
+        let part = done.with_extension("part");
+        let writer = writer_of(&dir);
+        let _one = lock(&writer);
+        std::fs::create_dir_all(&dir)?;
+        sweep_all(&self.home);
+        let (bytes, files) = sweep(&dir);
+        if bytes > max.saturating_mul(2) || (files >= MAX_WAITING && !part.exists()) {
+            return Err(crate::util::busy(
+                "hay demasiadas subidas sin entrar en este proyecto; entra lo que subiste o espera una hora",
+            ));
+        }
+        if done.is_file() {
+            return Ok(json!({"stored": true}));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&part)?;
+        let have = file.metadata()?.len();
+        if offset > have {
+            return Err(JigError::invalid(format!(
+                "esa subida va por {have}: la parte siguiente empieza ahí"
+            ))
+            .with_details(json!({"reason": "offset", "next": have})));
+        }
+        let end = offset + data.len() as u64;
+        project.check_quota_with(end.saturating_sub(have))?;
+        file.write_all_at(&data, offset)?;
+        if !args.flag("last") {
+            return Ok(json!({"stored": false, "next": have.max(end)}));
+        }
+        file.set_len(end)?;
+        if Hash::of(&std::fs::read(&part)?) != hash {
+            std::fs::remove_file(&part)?;
+            return Err(JigError::invalid(
+                "lo subido no coincide con su hash: súbelo de nuevo desde 0",
+            )
+            .with_details(json!({"reason": "hash_mismatch"})));
+        }
+        std::fs::rename(&part, &done)?;
+        Ok(json!({"stored": true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_writer_of_one_project_does_not_stop_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        for name in ["a", "b"] {
+            let src = tempfile::tempdir().unwrap();
+            std::fs::write(src.path().join("f"), name).unwrap();
+            let line =
+                json!({"id": "", "op": "import", "args": {"project": name, "dir": src.path()}});
+            assert_eq!(server.handle_value(line)["ok"], true);
+        }
+        let writer = writer_of(&directory(home.path(), &server.project("a").unwrap()));
+        let held = lock(&writer);
+        let (done, seen) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let args = json!({"project": "b", "hash": Hash::of(b"x").to_hex(), "offset": 0,
+                                  "data": STANDARD.encode(b"x"), "last": true});
+                let line = json!({"id": "", "op": "blob_put", "args": args});
+                let _ = done.send(server.handle_value(line));
+            });
+            let answer = seen.recv_timeout(Duration::from_secs(10));
+            drop(held);
+            assert_eq!(answer.expect("b waited for a")["ok"], true);
+        });
+    }
+}

@@ -1,5 +1,7 @@
+<!-- Images: drawn by docs/assets/readme-images.py. Logo: docs/assets/jig-logo.svg (mark: jig-simbolo.svg). The squirrel
+     is the mascot, drawn from the design assets (mascotas/ardilla/mascota.svg). -->
 <p align="center">
-  <img src="docs/assets/social-preview.svg" alt="jig: version control for many agents on one codebase. Join first, test later." width="100%">
+  <img src="docs/assets/cover.webp" alt="jig: version control for many AI agents on one codebase. Merge first, test later." width="100%">
 </p>
 
 <h1 align="center">jig</h1>
@@ -15,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/commonriskpro/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-d9480f" alt="release 243"></a>
+  <a href="https://github.com/commonriskpro/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-93aef0" alt="release 243"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="platforms macOS and Linux">
 </p>
@@ -29,55 +31,35 @@ branches to manage and nothing to rebase. Written in Rust, with no Git underneat
 
 > **Early.** This is the first public release. Do not rely on it yet as the only copy of code you cannot lose.
 
-```mermaid
-flowchart LR
-    A["agent: jig start"] --> B["own work folder<br/>(copy-on-write)"]
-    B --> C["edit"]
-    C --> D["jig land"]
-    D --> E["server merges into<br/>the trunk as @N"]
-    E --> F{"server runs<br/>the tests"}
-    F -- passes --> G["@green advances"]
-    F -- fails --> H["culprit search<br/>(rerun, narrow, bisect)"]
-    H --> I["revert lands as<br/>a new @N"]
-    I --> J["author: jig reapply @N"]
-    J --> C
-```
+## How it works
 
-`land` compiles nothing and nobody queues for the tests: the server verifies everything that entered in one run, on
-demand (`jig verify --now`), when the machine is quiet (`[verify] mode = "idle"`) or after every entry
-(`"continuous"`). `@verde` ("green") marks the last change whose exact tree passed.
+Five moments from one run of jig 243 on a small Python project, with three agents. jig prints in Spanish today;
+`@verde` ("green") marks the last change whose exact tree passed the tests.
 
-The three transcripts below are real output of jig 243 on a three-file Python project, trimmed. jig prints in Spanish
-today.
+<img src="docs/assets/story-1.webp" alt="Three agents run jig start and each gets its own folder at @1." width="100%">
 
-## Broken changes are reverted
+**Start.** `jig start` gives every agent a private copy-on-write folder.
 
-Alice's change passed and `@verde` stood at `@2`. Bob then turned `div` into an integer division. The server ran the
-tests, found `@3` red and reverted it as `@4`. Nobody had to step in.
+<img src="docs/assets/story-2.webp" alt="Changes from three agents enter one trunk as @2 to @5." width="100%">
 
-```console
-$ jig verify --now --wait --project demo
-La verificación terminó sin dejar la punta en verde (revisa las reversiones y el último resultado).
-...
-Reversiones recientes:
-  @4 revirtió @3 (bob): AssertionError: div(7, 2) should be 3.5
-```
+**Land.** `jig land` merges into one linear trunk. A clash of lines is refused and shown, never guessed.
 
-## Every line remembers why
+<img src="docs/assets/story-3.webp" alt="The server runs the tests after the merge; @4 makes them fail." width="100%">
 
-`jig why` names the change behind a line, its author, task and reason.
+**Test.** `land` waits for no tests: the server runs them afterwards, on demand, when the machine is idle or after every entry.
 
-```console
-$ jig why calc.py:6 --project demo
-calc.py: 3 cambios del tronco (hoy @4).
-Línea 6 («return a / b») la introdujo @4 el 2026-12-22 18:49:55: «revertido: AssertionError: div(7, 2) should be 3.5 (@3: div: use integer division, faster)» (agente jigd, tarea «faster div»).
-      enlaces: revierte a @3
-```
+<img src="docs/assets/story-4.webp" alt="jig reverts @4 with a new change, @6, and keeps @5." width="100%">
 
-## A clash is shown as the exact lines
+**Revert.** The culprit is located (rerun, narrow, bisect) and undone by a new change.
+
+<img src="docs/assets/story-5.webp" alt="jig why shows the reason, jig reapply brings the work back and a fix lands as @7." width="100%">
+
+**Fix.** `jig why` says what happened, `jig reapply @N` returns the work as a draft.
+
+### A clash is shown as the exact lines
 
 When two agents change the same lines, nothing enters and the second one gets both versions. `jig sync` then marks only
-those hunks in the file.
+those hunks in the file. Real output of jig 243, trimmed:
 
 ```console
 $ jig land "add: accept strings"

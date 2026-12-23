@@ -235,6 +235,12 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
         "operacion",
     ),
     (
+        "leftovers",
+        "jig leftovers",
+        "cuenta los restos de subidas rechazadas.",
+        "operacion",
+    ),
+    (
         "board",
         "jig board",
         "lo pendiente del proyecto de un vistazo.",
@@ -607,13 +613,16 @@ Espejo a un remoto, apagado mientras no lo enciendas; lo empuja tu jig, nunca el
   jig git mirror status · jig git mirror off
 
 Entrada desde Git:
-  jig git upload <repo local> --project <nombre> --dry-run [--json]   base común y qué tiene cada lado; no sube nada
+  jig git upload <repo local> --project <nombre> --dry-run [--json]   base común y qué tiene cada lado; no sube nada,
+                                        y sale con el código que daría la subida rechazada (3 si jig va por delante, 1 por secretos)
   jig git upload <repo local> --project <nombre> [--branch <rama>]   sube la historia de un repositorio de TU máquina, también
-                                        a un servidor remoto: proyecto nuevo (@1..@N) o solo avance directo sobre el que hay
+                                        a un servidor remoto: proyecto nuevo (@1..@N) o solo avance directo sobre el que hay.
+                                        Los secretos (.env, *.pem, …) se quedan fuera; si el servidor no sabe filtrar, se
+                                        rechaza y no se envía nada (--include-secrets los envía igual, también en git import)
   jig git import --history <repo> --project <nombre>   proyecto nuevo con un @N por confirmación (primer padre de main; --branch <rama>)
   jig git import <repo> --project <nombre>             sin historia: un solo @1 con el árbol de la punta
   git clone jig::<proyecto> · git fetch · git push origin main   (git-remote-jig; el push entra como un land por confirmación)
-Las fusiones se aplanan; el autor es el de Git (o el que digan los trailers Jig-* de un espejo); el espejo reproduce los SHA de lo importado
+Las fusiones se aplanan; el autor jig es quien sube o importa (lo de Git queda como «según git»); el espejo reproduce los SHA de lo importado
 o empujado en historia lineal. Un push solo avanza sobre el último @N que viste: si el tronco avanzó, git fetch y rebase. Un rechazo
 (check, choque) vuelve como «remote rejected» con el mensaje de jig. Lo que Git no guarda (carpetas vacías, permisos finos) no se borra.\n"
             .to_string(),

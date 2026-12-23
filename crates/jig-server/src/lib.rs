@@ -50,6 +50,7 @@ mod kit;
 mod land;
 mod landfilter;
 mod ledger;
+mod leftovers;
 mod lifecycle;
 mod local_exec;
 mod markers;
@@ -113,6 +114,7 @@ pub use net::{Exempt as NetExempt, Limits as NetLimits};
 pub use policy::{HostOnly, ServerPolicy};
 pub use project::Project;
 pub use read::Hidden;
+pub use read::with_private_paths_shown;
 pub use search::set_memory_limits;
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, EngineConfig, OPERATIONS, SOCKET_NAME, Server,

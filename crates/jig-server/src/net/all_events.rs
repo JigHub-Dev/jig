@@ -259,10 +259,10 @@ pub(super) fn closed(sh: &Shared, who: &Principal) -> Option<&'static str> {
 /// As [`closed`], for a request already let in: with the leeway its token got on arrival, so that
 /// none is refused only for that.
 pub(super) fn lapsed(sh: &Shared, who: &Principal) -> Option<&'static str> {
-    if sh.now_ms() / 1000 >= sh.auth.good_until(who) {
-        return Some("token_expired");
+    if sh.auth.is_revoked(who) {
+        return Some("token_revoked");
     }
-    sh.auth.is_revoked(who).then_some("token_revoked")
+    (sh.now_ms() / 1000 >= sh.auth.good_until(who)).then_some("token_expired")
 }
 
 pub(super) fn reauth(reason: &str) -> Bytes {

@@ -60,6 +60,8 @@ pub struct Intake {
     pub apply_max: u64,
     /// Seconds a bundle that went over a limit is refused up front (0: never).
     pub refused_upload_s: u64,
+    /// Seconds what a history upload left waiting is kept without being used.
+    pub history_upload_ttl_s: u64,
     /// `[net] import_allow_private`: whether `git_import` from the network may reach addresses that
     /// are not public.
     #[serde(skip)]
@@ -154,6 +156,7 @@ impl Default for Intake {
             apply_per_identity: 1,
             apply_max: 2,
             refused_upload_s: 3600,
+            history_upload_ttl_s: 86_400,
             import_allow_private: false,
             quota: EntryQuota::default(),
         }

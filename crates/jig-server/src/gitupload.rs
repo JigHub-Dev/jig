@@ -5,7 +5,7 @@
 //! home, by a `git` with no configuration of the machine, no hooks and no protocol, and what it
 //! holds enters as an import (a project that does not exist) or as one `land` per commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind::NotFound;
 use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use jig_core::diff;
 use jig_git::{CatFile, Header, Raw, git, git_err, run_git};
 use jig_store::Store;
-use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, Spellings, TxId};
+use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, RelPath, Spellings, TxId};
 use serde_json::{Value, json};
 
+use crate::batch::{Group, Outcome};
 use crate::dossier::LandExtras;
 use crate::gc::Pinned;
 use crate::gitbridge::{
@@ -66,15 +67,34 @@ fn new_upload_name(owner: &str, name: &str, hash: &Hash) -> String {
     format!("{owner}.{name}.{}", hash.to_hex())
 }
 
-/// One pending upload of a new project per identity: refuses while `owner` has one for another
-/// project. One for the same project under another hash is what the caller is now sending again, so
-/// the first part (`restarts`) takes its place.
+/// The most new projects one identity may have an upload waiting for.
+pub(crate) const NEW_PENDING_MAX: usize = 4;
+
+pub(crate) fn too_many_pending(projects: &[String], kept: &str) -> JigError {
+    JigError::new(
+        ErrorCode::Conflict,
+        format!(
+            "ya tienes {} subidas pendientes de proyectos nuevos ({}): termina alguna o espera a que caduque ({kept})",
+            projects.len(),
+            projects.join(", ")
+        ),
+    )
+    .with_details(json!({"reason": "upload_pending", "project": projects.first(),
+                         "projects": projects, "max": NEW_PENDING_MAX}))
+}
+
+/// Refuses an upload of one new project more than [`NEW_PENDING_MAX`]. One for a project already
+/// pending under another hash is what the caller is now sending again, so the first part
+/// (`restarts`) takes its place.
 fn admit_new(dir: &Path, owner: &str, name: &str, file: &str, restarts: bool) -> Result<()> {
     let prefix = format!("{owner}.");
     let mine = format!("{file}.part");
+    let mut others = std::collections::BTreeSet::new();
+    let mut pending = false;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let found = entry.file_name().to_string_lossy().into_owned();
         if found == file || found == mine {
+            pending = true;
             continue;
         }
         let Some(rest) = found.strip_prefix(&prefix) else {
@@ -82,17 +102,18 @@ fn admit_new(dir: &Path, owner: &str, name: &str, file: &str, restarts: bool) ->
         };
         let rest = rest.strip_suffix(".part").unwrap_or(rest);
         let other = rest.rsplit_once('.').map_or(rest, |(project, _)| project);
-        if other == name && restarts {
-            std::fs::remove_file(entry.path())?;
+        if other != name {
+            others.insert(other.to_string());
             continue;
         }
-        return Err(JigError::new(
-            ErrorCode::Conflict,
-            format!(
-                "ya tienes una subida pendiente de un proyecto nuevo ({other}): aplícala o espera a que caduque (una hora)"
-            ),
-        )
-        .with_details(json!({"reason": "upload_pending", "project": other})));
+        pending = true;
+        if restarts {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    if !pending && others.len() >= NEW_PENDING_MAX {
+        let others: Vec<String> = others.into_iter().collect();
+        return Err(too_many_pending(&others, "una hora"));
     }
     Ok(())
 }
@@ -233,6 +254,117 @@ fn fetch_bundle(
     Ok(Hash::of_reader(std::fs::File::open(dest)?)? == *hash)
 }
 
+/// The files the security rules block that some commit of `range` adds or changes, merged branches
+/// included: each with the newest commit that does.
+fn secrets_of(repo: &Path, range: &str) -> Result<Vec<(String, String)>> {
+    let mut log = sealed(Some(repo));
+    log.args([
+        "log",
+        "-z",
+        "-m",
+        "--root",
+        "--no-renames",
+        "--diff-filter=ACMRT",
+        "--name-only",
+        "--format=%x01%H",
+        range,
+        "--",
+    ]);
+    let out = run_git(log, "log")?;
+    // The shared filter says what a secret is.
+    let mut screen = ImportScreen::new(&Default::default(), false);
+    screen.secrets = true;
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut commit = "";
+    for token in out.split('\0') {
+        let token = token.strip_prefix('\n').unwrap_or(token);
+        if let Some(sha) = token
+            .strip_prefix('\u{1}')
+            .filter(|s| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            commit = sha;
+        } else if RelPath::new(token).is_ok_and(|p| screen.blocks(&p)) && seen.insert(token) {
+            found.push((token.to_string(), commit.to_string()));
+        }
+    }
+    Ok(found)
+}
+
+/// Adds to the `excluded` of an import the secrets only a merged branch had.
+fn name_secrets(response: &mut Value, secrets: Vec<(String, String)>) {
+    let mut list = response["excluded"].as_array().cloned().unwrap_or_default();
+    let mut more = 0;
+    for (path, commit) in secrets {
+        if list.iter().any(|f| f["path"] == path.as_str()) {
+            continue;
+        }
+        more += 1;
+        list.push(
+            json!({"path": path, "commit": commit, "why": crate::landfilter::SECRET,
+                         "exposed_in_git": true}),
+        );
+    }
+    if more > 0 {
+        response["excluded_count"] = json!(response["excluded_count"].as_u64().unwrap_or(0) + more);
+        response["excluded"] = json!(list);
+    }
+}
+
+/// A [`Source`] that remembers what it put in the store, to remove what does not enter.
+pub(crate) struct Tracked<'a> {
+    inner: &'a mut dyn Source,
+    stored: HashSet<Hash>,
+}
+
+impl<'a> Tracked<'a> {
+    pub(crate) fn new(inner: &'a mut dyn Source) -> Self {
+        Tracked {
+            inner,
+            stored: HashSet::new(),
+        }
+    }
+
+    /// Removes the stored contents nothing refers to. After an upload that entered, only those no
+    /// commit of it took (`used`); after a refused one, all of them. Call it with their pins dropped.
+    pub(crate) fn forget(mut self, project: &Project, used: Option<&HashSet<Hash>>) {
+        if let Some(used) = used {
+            self.stored.retain(|hash| !used.contains(hash));
+        }
+        if let Err(e) = project.sweep(&self.stored) {
+            eprintln!(
+                "jigd: {}: {} contenidos de una subida quedan sin borrar ({})",
+                project.name,
+                self.stored.len(),
+                e.message
+            );
+        }
+    }
+}
+
+impl Source for Tracked<'_> {
+    fn changes(&mut self, commit: &Header, max: usize) -> Result<Vec<Raw>> {
+        self.inner.changes(commit, max)
+    }
+
+    fn content(&mut self, oid: &str) -> Result<(Hash, u64)> {
+        let found = self.inner.content(oid)?;
+        self.stored.insert(found.0);
+        Ok(found)
+    }
+
+    fn leaves_out_secrets(&self) -> bool {
+        self.inner.leaves_out_secrets()
+    }
+}
+
+/// The contents the steps of an upload bring into the trunk.
+pub(crate) fn hashes_of(steps: &[Step]) -> impl Iterator<Item = Hash> + '_ {
+    (steps.iter())
+        .flat_map(|s| s.files.iter())
+        .filter_map(|f| f.content.as_ref().map(|c| c.hash))
+}
+
 /// The commits of an upload, checked and with their contents in the store.
 pub(crate) struct Step {
     commit: Header,
@@ -347,6 +479,7 @@ impl Server {
             _ => None,
         };
         let ttl = self.intake.refused_upload_s;
+        let _running = crate::writer::Writer::current().running().enter();
         let outcome = match note.as_deref().map(|note| check_refused(note, ttl)) {
             Some(Err(refusal)) => Err(refusal),
             _ => {
@@ -357,13 +490,30 @@ impl Server {
                 outcome
             }
         };
-        if let Err(e) = &outcome
-            && args.flag("new")
-            && !matches!(e.code, ErrorCode::Busy | ErrorCode::Io)
+        // The upload leaves as soon as it ends, well or not; a busy server has not looked at it yet.
+        if outcome
+            .as_ref()
+            .map_or_else(|e| e.code != ErrorCode::Busy, |_| true)
         {
-            self.drop_new_upload(args);
+            match args.flag("new") {
+                true => self.drop_new_upload(args),
+                false => self.drop_upload(args),
+            }
         }
         outcome
+    }
+
+    /// Removes the bundle of a project that exists, whole or in parts.
+    fn drop_upload(&self, args: &Args<'_>) {
+        let (Ok(name), Ok(hash)) = (args.str("project"), args.str("hash")) else {
+            return;
+        };
+        let (Ok(project), Ok(hash)) = (self.project(name), Hash::from_hex(hash)) else {
+            return;
+        };
+        let dir = crate::uploads::directory(&self.home, &project);
+        let _ = std::fs::remove_file(dir.join(format!("{}.part", hash.to_hex())));
+        let _ = std::fs::remove_file(dir.join(hash.to_hex()));
     }
 
     fn apply_bundle(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
@@ -463,6 +613,7 @@ impl Server {
             quota.map_or(import_max, |q| q.min(import_max)),
             deadline,
         )?;
+        let secrets = secrets_of(repo, &sha)?;
         let branch = reference.strip_prefix("refs/heads/").unwrap_or("main");
         let full = format!("refs/heads/{branch}");
         for command in [
@@ -476,6 +627,7 @@ impl Server {
         let mut given = args.0.clone();
         given["branch"] = json!(branch);
         given["history"] = json!(true);
+        given["secrets_out"] = json!(true);
         let source = GitSource::Dir(repo.to_path_buf());
         self.imports.begin(name)?;
         let outcome = self
@@ -487,7 +639,9 @@ impl Server {
                 e
             });
         self.imports.finish(name, &outcome);
-        outcome
+        let mut response = outcome?;
+        name_secrets(&mut response, secrets);
+        Ok(response)
     }
 
     /// A project that exists: fast-forward only. Every commit is checked before the first one
@@ -569,8 +723,9 @@ impl Server {
             self.intake.import_max().min(project.quota_left()?),
             deadline,
         )?;
+        // The secrets of every commit, also the ones only a merged branch had, to name them.
+        let secrets = secrets_of(repo, &range)?;
         let commits = headers_in(sealed(Some(repo)), &range, false)?;
-        // `_pinned` keeps `gc` off the contents until the lands name them.
         let mut given = args.0.clone();
         if pristine {
             given["allow_mass_delete"] = json!(true);
@@ -596,30 +751,40 @@ impl Server {
             prev: base.clone().unwrap_or_else(|| EMPTY_TREE.to_string()),
             cat,
         };
-        let (steps, _pinned, excluded) = self.check_steps(
-            args,
-            project,
-            names,
-            commits,
-            pristine,
-            deadline,
-            &mut source,
-        )?;
-        // The caps of the token are asked of the whole upload, for the same reason as the rest.
-        let changes: Vec<usize> = (steps.iter())
-            .filter(|s| !s.files.is_empty())
-            .map(|s| s.files.len())
-            .collect();
-        crate::identity_caps::check(project.base_name(), &changes)?;
-        // The same for the paths: no upload stops halfway at one its token may not change.
-        crate::writer::Writer::current()
-            .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
-        let mut response = self.land_bundle(args, project, tip, &sha, steps, deadline, false)?;
-        if !excluded.is_empty() {
-            response["excluded_count"] = json!(excluded.len());
-            response["excluded"] = json!(&excluded[..excluded.len().min(EXCLUDED_LISTED)]);
-        }
-        Ok(response)
+        let mut tracked = Tracked::new(&mut source);
+        let mut used = HashSet::new();
+        let outcome = (|| -> Result<Value> {
+            // `_pinned` keeps `gc` off the contents until the lands name them.
+            let (steps, _pinned, excluded) = self.check_steps(
+                args,
+                project,
+                names,
+                commits,
+                pristine,
+                deadline,
+                &mut tracked,
+            )?;
+            used.extend(hashes_of(&steps));
+            // The caps of the token are asked of the whole upload, for the same reason as the rest.
+            let changes: Vec<usize> = (steps.iter())
+                .filter(|s| !s.files.is_empty())
+                .map(|s| s.files.len())
+                .collect();
+            crate::identity_caps::check(project.base_name(), &changes)?;
+            // The same for the paths: no upload stops halfway at one its token may not change.
+            crate::writer::Writer::current()
+                .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
+            let mut response =
+                self.land_bundle(args, project, tip, &sha, steps, deadline, false)?;
+            if !excluded.is_empty() {
+                response["excluded_count"] = json!(excluded.len());
+                response["excluded"] = json!(&excluded[..excluded.len().min(EXCLUDED_LISTED)]);
+            }
+            name_secrets(&mut response, secrets);
+            Ok(response)
+        })();
+        tracked.forget(project, outcome.is_ok().then_some(&used));
+        outcome
     }
 
     /// Asks of each commit what a `land` would refuse, taking its changes and contents from
@@ -684,7 +849,7 @@ impl Server {
                         raw.path, raw.new_mode
                     ))));
                 }
-                if source.leaves_out_secrets() && jig_scan::is_blocked_path(&path) {
+                if jig_scan::is_blocked_path(&path) {
                     // A version jig already has stays as it is.
                     let kept = tree.get(&path).is_some();
                     if !kept {
@@ -816,8 +981,14 @@ impl Server {
         deadline: Instant,
         keep_author: bool,
     ) -> Result<Value> {
-        let mut at = tip.0;
-        let mut entered: Vec<Value> = Vec::new();
+        // Every commit is made ready first; then all enter at once, or none does.
+        let changing = steps.iter().filter(|s| !s.files.is_empty()).count();
+        let mut group = Group {
+            id: (changing > 1).then(crate::batch::next_group),
+            ..Group::default()
+        };
+        // Each commit, with its place among the lands if it changes something.
+        let mut queued: Vec<(String, Option<usize>)> = Vec::new();
         for Step {
             commit,
             files,
@@ -825,50 +996,98 @@ impl Server {
         } in steps
         {
             if files.is_empty() {
-                entered.push(json!({"commit": commit.sha, "tx": null, "skipped": "sin cambios"}));
+                queued.push((commit.sha, None));
                 continue;
             }
-            let done = entered.iter().filter(|e| !e["tx"].is_null()).count();
-            let wrap = |e: JigError| not_entered(&commit.sha, done, e);
+            let wrap = |e: JigError| not_entered(&commit.sha, 0, e);
             check_deadline(Some(deadline)).map_err(wrap)?;
+            crate::writer::Writer::current()
+                .check_token()
+                .map_err(wrap)?;
             let parsed = capped_message(&commit.message).0;
             let motive = match parsed.motive.is_empty() {
                 true => "(sin mensaje)".to_string(),
                 false => parsed.motive,
             };
+            let mut origin = GitOrigin {
+                merged,
+                commit: commit.sha.clone(),
+                author: commit.author.clone(),
+                committer: commit.committer.clone(),
+                message: commit.message.clone(),
+                claimed: None,
+            };
+            // Whose author is who uploads: what Git says of it is kept as said.
+            if keep_author {
+                origin.claimed = Some(crate::gitbridge::claimed(&origin));
+            }
             let extras = LandExtras {
-                git: Some(GitOrigin {
-                    merged,
-                    commit: commit.sha.clone(),
-                    author: commit.author.clone(),
-                    committer: commit.committer.clone(),
-                    message: commit.message.clone(),
-                }),
+                git: Some(origin),
                 record_task: Some("subida desde git".into()),
                 keep_author,
                 ..LandExtras::default()
             };
+            let place = group.jobs.len();
             // The same commit over the same change: sent again, it does not enter twice.
+            let at = tip.0 + place as u64;
             let id = format!("gitbundle-{}-{}-{at}", project.name, commit.sha);
-            let r = self
-                .land_without_folder(&id, args, project, &files, Some(at), extras, &motive)
-                .map_err(wrap)?;
-            if r["pending"] == true {
-                return Err(wrap(refused(
-                    ErrorCode::Conflict,
-                    "needs_approval",
-                    "queda pendiente de la aprobación de una persona (jig approvals)",
-                )));
-            }
-            match r["tx"].as_u64() {
-                Some(tx) => {
-                    at = tx;
-                    entered.push(json!({"commit": commit.sha, "tx": tx}));
-                }
-                None => entered
-                    .push(json!({"commit": commit.sha, "tx": null, "skipped": "sin cambios"})),
+            self.land_without_folder(
+                &id,
+                args,
+                project,
+                &files,
+                Some(tip.0),
+                extras,
+                &motive,
+                Some(&mut group),
+            )
+            .map_err(wrap)?;
+            queued.push((commit.sha, Some(place)));
+        }
+        let Group { id, jobs, pins } = group;
+        let outcomes: Vec<Result<Outcome>> = match id {
+            Some(_) => project.submit_group(jobs),
+            None => jobs
+                .into_iter()
+                .map(|(job, inbox)| project.submit(job, &inbox))
+                .collect(),
+        };
+        drop(pins);
+        // The culprit's error says more than the «try again» of the rest of its group.
+        let mut failure: Option<(usize, JigError)> = None;
+        for (place, outcome) in outcomes.iter().enumerate() {
+            if let Err(e) = outcome
+                && failure
+                    .as_ref()
+                    .is_none_or(|(_, f)| f.code == ErrorCode::Busy)
+            {
+                failure = Some((place, e.clone()));
             }
         }
+        if let Some((place, e)) = failure {
+            let sha = queued
+                .iter()
+                .find(|(_, at)| *at == Some(place))
+                .map_or(head, |(sha, _)| sha.as_str());
+            // The trunk moved under the upload.
+            if e.details["reason"] == "file_conflict" {
+                return Err(crate::history::non_fast_forward(project.store.tip()));
+            }
+            return Err(not_entered(sha, 0, e));
+        }
+        let entered: Vec<Value> = queued
+            .into_iter()
+            .map(|(sha, at)| {
+                let tx = at.and_then(|at| match &outcomes[at] {
+                    Ok(Outcome::Landed(landed)) => landed.response["tx"].as_u64(),
+                    _ => None,
+                });
+                match tx {
+                    Some(tx) => json!({"commit": sha, "tx": tx}),
+                    None => json!({"commit": sha, "tx": null, "skipped": "sin cambios"}),
+                }
+            })
+            .collect();
         let tx = project.store.tip().0;
         Ok(
             json!({"project": project.name, "tx": tx, "commits": entered.len(), "head": head,
@@ -980,6 +1199,213 @@ mod tests {
         }
     }
 
+    /// Contents of `texts` that the server still holds: in a project's store or waiting in `uploads/`.
+    fn left(fx: &Fixture, project: &str, texts: &[&str]) -> Vec<String> {
+        let store = &fx.server.project(project).ok();
+        let mut found: Vec<String> = texts
+            .iter()
+            .filter(|t| {
+                store
+                    .as_ref()
+                    .is_some_and(|p| p.store.blobs().contains(&Hash::of(t.as_bytes())))
+            })
+            .map(|t| format!("blob {t:?}"))
+            .collect();
+        let mut dirs = vec![fx._home.path().join("uploads")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match entry.path().is_dir() {
+                    true => dirs.push(entry.path()),
+                    false => found.push(format!("upload {}", entry.path().display())),
+                }
+            }
+        }
+        found
+    }
+
+    fn write(fx: &Fixture, path: &str, text: &str) {
+        std::fs::write(fx.repo.path().join(path), text).unwrap();
+        fx.git(&["add", "-f", path]);
+    }
+
+    fn save(fx: &Fixture, message: &str) {
+        fx.git(&["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    const ENV: &str = "KEY=invented-old\n";
+    const PEM: &str = "invented-private-key\n";
+
+    /// Uploads `main` and answers the change it is at, with no secret in the store.
+    fn taken(fx: &Fixture, project: &str, new: bool) -> (u64, String) {
+        let reply = fx.upload(project, "main", new);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(left(fx, project, &[ENV, PEM]), Vec::<String>::new());
+        assert_eq!(held(fx, project), 0, "the bundle stays");
+        (
+            reply["result"]["tx"].as_u64().unwrap(),
+            reply["result"]["excluded"].to_string(),
+        )
+    }
+
+    /// The files of bundles the server holds for `project`.
+    fn held(fx: &Fixture, project: &str) -> usize {
+        fn count(dir: &std::path::Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .map(|e| match e.path().is_dir() {
+                    true => count(&e.path()),
+                    false => 1,
+                })
+                .sum()
+        }
+        let p = fx.server.project(project).unwrap();
+        count(&crate::uploads::directory(&fx.server.home, &p))
+    }
+
+    #[test]
+    fn secrets_stay_out_and_the_upload_goes_on_to_the_same_change_every_time() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, ".env", ENV);
+        write(&fx, "app.py", "print(1)\n");
+        save(&fx, "uno");
+        fx.git(&["rm", "-q", ".env"]);
+        save(&fx, "dos");
+        write(&fx, "server.pem", PEM);
+        write(&fx, "more.py", "y\n");
+        save(&fx, "tres");
+        let (tx, named) = taken(&fx, "p", false);
+        assert!(
+            named.contains(".env") && named.contains("server.pem"),
+            "{named}"
+        );
+        assert_eq!(taken(&fx, "p", false).0, tx, "sent again");
+        write(&fx, "app.py", "print(2)\n");
+        save(&fx, "cuatro");
+        assert_eq!(taken(&fx, "p", false).0, tx + 1, "on top of it");
+        assert_eq!(taken(&fx, "p", false).0, tx + 1);
+    }
+
+    #[test]
+    fn a_commit_that_only_changes_a_secret_enters_nothing_and_later_ones_follow() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, "app.py", "print(1)\n");
+        save(&fx, "uno");
+        let (tx, _) = taken(&fx, "p", false);
+        write(&fx, ".env", ENV);
+        save(&fx, "only the secret");
+        assert_eq!(taken(&fx, "p", false).0, tx);
+        assert_eq!(taken(&fx, "p", false).0, tx);
+        write(&fx, "app.py", "print(2)\n");
+        save(&fx, "tres");
+        assert_eq!(taken(&fx, "p", false).0, tx + 1);
+    }
+
+    #[test]
+    fn a_secret_deleted_or_renamed_later_does_not_stop_the_upload() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, ".env", ENV);
+        write(&fx, "server.pem", PEM);
+        write(&fx, "app.py", "print(1)\n");
+        save(&fx, "uno");
+        let (tx, _) = taken(&fx, "p", false);
+        fx.git(&["rm", "-q", "server.pem"]);
+        save(&fx, "deleted");
+        assert_eq!(taken(&fx, "p", false).0, tx);
+        fx.git(&["mv", ".env", ".env.production"]);
+        save(&fx, "renamed");
+        let (same, named) = taken(&fx, "p", false);
+        assert_eq!(same, tx);
+        assert!(named.contains(".env.production"), "{named}");
+    }
+
+    #[test]
+    fn a_secret_born_and_deleted_on_a_merged_branch_is_named_and_the_merge_enters() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, "app.py", "print(1)\n");
+        save(&fx, "uno");
+        fx.git(&["checkout", "-q", "-b", "side"]);
+        write(&fx, ".env", ENV);
+        save(&fx, "born");
+        fx.git(&["rm", "-q", ".env"]);
+        save(&fx, "gone");
+        fx.git(&["checkout", "-q", "main"]);
+        write(&fx, "more.py", "y\n");
+        save(&fx, "dos");
+        fx.git(&["merge", "-q", "--no-ff", "side", "-m", "join"]);
+        let (tx, named) = taken(&fx, "p", false);
+        assert!(named.contains(".env"), "{named}");
+        assert_eq!(taken(&fx, "p", false).0, tx);
+    }
+
+    #[test]
+    fn what_an_upload_stored_before_it_was_refused_is_removed() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, "base.txt", "base\n");
+        save(&fx, "uno");
+        assert_eq!(fx.upload("p", "main", false)["ok"], true);
+        write(&fx, ".gitignore", "private.txt\n");
+        write(&fx, "good.txt", "invented-good\n");
+        save(&fx, "dos");
+        write(&fx, "private.txt", "invented-ignored\n");
+        save(&fx, "tres");
+        let reply = fx.upload("p", "main", false);
+        assert_eq!(
+            reply["error"]["details"]["paths"][0], "private.txt",
+            "{reply}"
+        );
+        let texts = ["invented-good\n", "invented-ignored\n"];
+        assert_eq!(left(&fx, "p", &texts), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_a_first_upload_leaves_out_is_not_kept() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, ".gitignore", "private.txt\n");
+        write(&fx, "private.txt", "invented-ignored\n");
+        save(&fx, "uno");
+        let reply = fx.upload("p", "main", false);
+        assert_eq!(
+            reply["result"]["excluded"][0]["path"], "private.txt",
+            "{reply}"
+        );
+        assert_eq!(
+            left(&fx, "p", &["invented-ignored\n"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_new_project_from_a_bundle_takes_no_secret_and_names_it() {
+        let fx = fixture();
+        write(&fx, ".env", ENV);
+        write(&fx, "app.py", "print(1)\n");
+        save(&fx, "uno");
+        fx.git(&["checkout", "-q", "-b", "side"]);
+        write(&fx, "server.pem", PEM);
+        save(&fx, "born");
+        fx.git(&["rm", "-q", "server.pem"]);
+        save(&fx, "gone");
+        fx.git(&["checkout", "-q", "main"]);
+        fx.git(&["merge", "-q", "--no-ff", "side", "-m", "join"]);
+        let reply = fx.upload("q", "main", true);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let named = reply["result"]["excluded"].to_string();
+        assert!(
+            named.contains(".env") && named.contains("server.pem"),
+            "{reply}"
+        );
+        assert_eq!(left(&fx, "q", &[ENV, PEM]), Vec::<String>::new());
+    }
+
     #[test]
     fn a_history_makes_a_project_and_later_commits_append_to_it() {
         let fx = fixture();
@@ -1017,16 +1443,15 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_commit_leaves_the_trunk_as_it_was_and_an_empty_project_takes_a_history() {
+    fn an_empty_project_takes_a_history_without_its_secrets_and_what_comes_on_top() {
         let fx = fixture();
         fx.ok("project_create", json!({"project": "p"}));
         fx.commit("a.txt", "uno\n");
         fx.commit(".env", "X=1\n");
-        let refused = fx.upload("p", "main", false);
-        assert_eq!(refused["error"]["code"], "BlockedPath", "{refused}");
-        assert_eq!(fx.tip("p"), 1);
+        let taken = fx.upload("p", "main", false);
+        assert_eq!(taken["result"]["tx"], 2, "{taken}");
+        assert_eq!(taken["result"]["excluded"][0]["path"], ".env", "{taken}");
 
-        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
         fx.commit("b.txt", "dos\n");
         let added = fx.upload("p", "main", false);
         assert_eq!(added["result"]["tx"], 3, "{added}");
@@ -1055,22 +1480,20 @@ mod tests {
     }
 
     #[test]
-    fn each_identity_has_one_pending_upload_of_a_new_project() {
+    fn each_identity_has_a_few_pending_uploads_of_new_projects() {
         let fx = fixture();
-        assert_eq!(put_new(&fx, "ana", "p", b"uno", false)["ok"], true);
-        let second = put_new(&fx, "ana", "q", b"dos", true);
+        for name in ["p", "q", "r", "s"] {
+            let sent = put_new(&fx, "ana", name, name.as_bytes(), true);
+            assert_eq!(sent["ok"], true, "{name}: {sent}");
+        }
+        let fifth = put_new(&fx, "ana", "t", b"cinco", true);
         assert_eq!(
-            second["error"]["details"]["reason"], "upload_pending",
-            "{second}"
+            fifth["error"]["details"]["reason"], "upload_pending",
+            "{fifth}"
         );
-        // Another identity is not held back, and the same project may be sent again.
-        assert_eq!(put_new(&fx, "eva", "q", b"dos", true)["ok"], true);
+        // Another identity is not held back, and a project already pending may be sent again.
+        assert_eq!(put_new(&fx, "eva", "t", b"cinco", true)["ok"], true);
         assert_eq!(put_new(&fx, "ana", "p", b"otra vez", true)["ok"], true);
-        let still = put_new(&fx, "ana", "q", b"dos", true);
-        assert_eq!(
-            still["error"]["details"]["reason"], "upload_pending",
-            "{still}"
-        );
     }
 
     #[test]

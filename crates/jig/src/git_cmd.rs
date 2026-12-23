@@ -209,6 +209,9 @@ fn bundle_of(repo: &Path, name: &str, have: Option<&str>) -> Result<Vec<u8>, Str
 /// How many commits one request of `jig git upload --dry-run` asks about.
 const ASKED: usize = 2000;
 
+/// The exit code of a `Conflict` (`render::error`): what a refused upload ends with.
+const EXIT_CONFLICT: u8 = 3;
+
 /// How many commits of the first-parent line of `sha` are not in `base`.
 fn count_after(repo: &Path, base: Option<&str>, sha: &str) -> Result<u64, String> {
     let range = base.map_or_else(|| sha.to_string(), |b| format!("{b}..{sha}"));
@@ -220,8 +223,12 @@ fn count_after(repo: &Path, base: Option<&str>, sha: &str) -> Result<u64, String
     .map_err(|_| "git no contó las confirmaciones".to_string())
 }
 
-/// How many file versions one request of the preview describes.
+/// How many file versions one request of the preview describes, at most.
 const PREVIEWED: usize = 500;
+
+/// What the descriptions of one such request add up to, at most: a server may take no more than
+/// 3 MiB of request.
+const PREVIEWED_BYTES: usize = 2 * 1024 * 1024 + 512 * 1024;
 
 /// The bytes of a file the content rules look at.
 const HEAD_BYTES: usize = 4096;
@@ -368,6 +375,69 @@ fn uploaded(r: &Value) -> String {
     text
 }
 
+/// Whether the server takes a history converted here, with its secrets left out.
+fn offers_history(ping: &Value) -> bool {
+    (ping["result"]["capabilities"].as_array())
+        .is_some_and(|c| c.iter().any(|c| c == "history_upload"))
+}
+
+/// Said at the end of an upload that entered.
+fn warn_twins(code: u8, files: &[(String, String, bool, String)]) {
+    if code != 0 {
+        return;
+    }
+    for (path, secret) in crate::git_history::twins(files) {
+        err(&format!(
+            "AVISO: {} se ha subido y es idéntico a {}, que se quedó fuera: revisa si lleva esa clave.\n",
+            term::line(path),
+            term::line(secret)
+        ));
+    }
+}
+
+/// The server's definitive answer for an operation it does not have; any other error is one.
+fn unknown_op(error: &Value) -> bool {
+    error["message"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("operación desconocida"))
+}
+
+/// The secrets of a history, one a line.
+fn secret_list(secrets: &[(String, String)]) -> String {
+    (secrets.iter())
+        .map(|(path, commit)| {
+            format!(
+                "  {} (confirmación {}): lo bloquean las reglas de seguridad (secretos)",
+                term::line(path),
+                term::line(&commit[..12.min(commit.len())]),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Why what holds `secrets` goes nowhere without `--include-secrets`.
+fn unfiltered(secrets: &[(String, String)]) -> String {
+    format!(
+        "el servidor no admite la subida filtrada; esto subiría secretos. No se ha enviado nada.\n{}\nPara enviarlos igualmente: --include-secrets",
+        secret_list(secrets)
+    )
+}
+
+/// What an upload says when jig has changes the Git history does not.
+const PULL_FIRST: &str = "trae antes los cambios de jig a Git";
+
+/// The repository `repo` names: a folder of this machine, or a URL cloned here.
+fn opened(repo: &str) -> Result<(PathBuf, Option<Cloned>), String> {
+    match std::fs::canonicalize(repo) {
+        Ok(dir) => Ok((dir, None)),
+        Err(_) => {
+            let clone = remote_url(repo).and_then(|url| clone_of(&url))?;
+            Ok((clone.0.clone(), Some(clone)))
+        }
+    }
+}
+
 /// What `jig git import` says of the server's answer.
 fn imported(r: &Value) -> String {
     let mut text = crate::render_verify::git_import(r);
@@ -507,6 +577,7 @@ impl App {
         repo: &str,
         branch: Option<&str>,
         allow_mass_delete: bool,
+        include_secrets: bool,
     ) -> u8 {
         let folder = self.folder.as_ref().map(|f| f.project.clone());
         let Some(project) = self.cli.project.clone().or(folder) else {
@@ -521,10 +592,24 @@ impl App {
             Err(e) => return self.git_refuse(&e),
         };
         if self.cli.dry_run {
-            return self.compare_upload(&project, &dir, &sha);
+            return self.compare_upload(&project, &dir, &sha, include_secrets);
         }
         if let Some(code) = self.history_upload(&project, &dir, &sha, allow_mass_delete) {
             return code;
+        }
+        // A bundle carries the history as it is: nothing leaves a secret out of it.
+        let secrets = match crate::git_history::secrets(&dir, &sha) {
+            Ok(secrets) => secrets,
+            Err(e) => return self.git_refuse(&e),
+        };
+        if !secrets.is_empty() {
+            if !include_secrets {
+                return self.git_refuse(&unfiltered(&secrets));
+            }
+            err(&format!(
+                "AVISO: se envían secretos:\n{}\n",
+                secret_list(&secrets)
+            ));
         }
         let (new, head) =
             match self.request("git_mirror", json!({"project": project, "sync": true})) {
@@ -584,16 +669,20 @@ impl App {
         sha: &str,
         allow_mass_delete: bool,
     ) -> Option<u8> {
-        let ping = self.request("ping", json!({})).ok()?;
-        let able = ping["result"]["capabilities"].as_array()?;
-        if !able.iter().any(|c| c == "history_upload") {
+        let ping = match self.request("ping", json!({})) {
+            Ok(ping) => ping,
+            Err(fail) => return Some(self.report(fail)),
+        };
+        if !offers_history(&ping) {
             return None;
         }
-        let ancestors = git(
+        let ancestors = match git(
             dir,
             &["--no-replace-objects", "rev-list", "--topo-order", sha],
-        )
-        .ok()?;
+        ) {
+            Ok(list) => list,
+            Err(e) => return Some(self.git_refuse(&e)),
+        };
         let ancestors: Vec<&str> = ancestors.lines().collect();
         let mut found = Value::Null;
         let mut new = false;
@@ -605,7 +694,8 @@ impl App {
                     new = true;
                     found = json!({"pristine": true});
                 }
-                Err(_) => return None,
+                Err(Fail::Server { error, .. }) if unknown_op(&error) => return None,
+                Err(fail) => return Some(self.report(fail)),
             }
             if !found["base"].is_null() || found["pristine"] == true {
                 break;
@@ -617,9 +707,22 @@ impl App {
                               "head": sha, "tx": found["tx"]});
             return Some(self.git_say(same, &format!("{project} ya está en esa confirmación.")));
         }
-        // What jig has over the base is not in these commits.
-        if found["pristine"] != true && (base.is_none() || found["base"]["tx"] != found["tx"]) {
-            return None;
+        if found["pristine"] != true {
+            // A base only the server's mirror knows (commits jig wrote) goes as a bundle.
+            if base.is_none() {
+                return None;
+            }
+            // What jig has over the base is not in these commits: nothing is sent.
+            if found["base"]["tx"] != found["tx"] {
+                let error = json!({"code": "Conflict",
+                "details": {"reason": "non_fast_forward"},
+                "message": format!(
+                    "la subida se rechaza: jig llega a @{} y Git parte de @{}; {PULL_FIRST}. No se ha enviado nada.",
+                    found["tx"], found["base"]["tx"]
+                )});
+                let response = json!({"ok": false, "error": error});
+                return Some(self.report(Fail::Server { error, response }));
+            }
         }
         let history = match crate::git_history::convert(dir, base, sha, false) {
             Ok(history) => history?,
@@ -629,9 +732,9 @@ impl App {
             Ok(secrets) => secrets,
             Err(e) => return Some(self.git_refuse(&e)),
         };
-        let file = history.file.into_bytes();
-        let hash = jig_types::Hash::of(&file).to_hex();
-        if let Err(code) = self.put_missing(project, new, dir, &history.objects, (&hash, &file)) {
+        let file = history.file.as_bytes();
+        let hash = jig_types::Hash::of(file).to_hex();
+        if let Err(code) = self.put_missing(project, new, dir, &history.objects, (&hash, file)) {
             return Some(code);
         }
         let apply = json!({"project": project, "hash": hash, "new": new,
@@ -657,7 +760,9 @@ impl App {
             mark_exposed(&mut r["result"], &secrets);
             r
         });
-        Some(self.finish(response, uploaded))
+        let code = self.finish(response, uploaded);
+        warn_twins(code, &history.files);
+        Some(code)
     }
 
     /// `jig git import` with the Git run here: a new project from a repository of this machine or
@@ -668,22 +773,41 @@ impl App {
         repo: &str,
         branch: Option<&str>,
         history: bool,
+        include_secrets: bool,
     ) -> Option<u8> {
-        let ping = self.request("ping", json!({})).ok()?;
-        let able = ping["result"]["capabilities"].as_array()?;
-        if !able.iter().any(|c| c == "history_upload") {
-            return None;
+        let ping = match self.request("ping", json!({})) {
+            Ok(ping) => ping,
+            Err(fail) => return Some(self.report(fail)),
+        };
+        if offers_history(&ping) {
+            return Some(self.import_from(project, repo, branch, history));
         }
-        Some(self.import_from(project, repo, branch, history))
+        // The server reads the repository itself and leaves no secret out: it is read here first.
+        let found = opened(repo).and_then(|(dir, _cloned)| {
+            let (_, sha) = import_tip(&dir, branch)?;
+            crate::git_history::secrets(&dir, &sha)
+        });
+        match found {
+            Ok(secrets) if secrets.is_empty() => None,
+            Ok(secrets) if include_secrets => {
+                err(&format!(
+                    "AVISO: se envían secretos:\n{}\n",
+                    secret_list(&secrets)
+                ));
+                None
+            }
+            Ok(secrets) => Some(self.git_refuse(&unfiltered(&secrets))),
+            Err(_) if include_secrets => None,
+            Err(e) => Some(self.git_refuse(&format!(
+                "el servidor no admite la subida filtrada y el repositorio no se puede revisar aquí ({e}). No se ha enviado nada."
+            ))),
+        }
     }
 
     fn import_from(&self, project: &str, repo: &str, branch: Option<&str>, history: bool) -> u8 {
-        let (dir, _cloned) = match std::fs::canonicalize(repo) {
-            Ok(dir) => (dir, None),
-            Err(_) => match remote_url(repo).and_then(|url| clone_of(&url)) {
-                Ok(clone) => (clone.0.clone(), Some(clone)),
-                Err(e) => return self.git_refuse(&e),
-            },
+        let (dir, _cloned) = match opened(repo) {
+            Ok(found) => found,
+            Err(e) => return self.git_refuse(&e),
         };
         let (name, sha) = match import_tip(&dir, branch) {
             Ok(tip) => tip,
@@ -704,9 +828,9 @@ impl App {
             Ok(secrets) => secrets,
             Err(e) => return self.git_refuse(&e),
         };
-        let file = converted.file.into_bytes();
-        let hash = jig_types::Hash::of(&file).to_hex();
-        if let Err(code) = self.put_missing(project, true, &dir, &converted.objects, (&hash, &file))
+        let file = converted.file.as_bytes();
+        let hash = jig_types::Hash::of(file).to_hex();
+        if let Err(code) = self.put_missing(project, true, &dir, &converted.objects, (&hash, file))
         {
             return code;
         }
@@ -719,7 +843,9 @@ impl App {
             mark_exposed(&mut r["result"], &secrets);
             r
         });
-        self.finish(response, imported)
+        let code = self.finish(response, imported);
+        warn_twins(code, &converted.files);
+        code
     }
 
     /// Uploads the objects of `dir` and the history file that the server does not have yet, so a
@@ -773,11 +899,39 @@ impl App {
 
     /// `jig git upload --dry-run`: the common base of the repository and the trunk, and what each
     /// side has beyond it. Nothing is uploaded.
-    fn compare_upload(&self, project: &str, dir: &Path, sha: &str) -> u8 {
-        let able = self.request("ping", json!({})).is_ok_and(|r| {
-            (r["result"]["capabilities"].as_array())
-                .is_some_and(|c| c.iter().any(|c| c == "history_upload"))
-        });
+    fn compare_upload(&self, project: &str, dir: &Path, sha: &str, include_secrets: bool) -> u8 {
+        // Read here first: a dry run names the secrets whatever the server says.
+        let secrets = match crate::git_history::secrets(dir, sha) {
+            Ok(secrets) => secrets,
+            Err(e) => return self.git_refuse(&e),
+        };
+        let ping = self.request("ping", json!({}));
+        let able = ping.as_ref().is_ok_and(offers_history);
+        if !able && !secrets.is_empty() && !include_secrets {
+            let mut answer = json!({"project": project, "head": sha, "would_upload": false,
+                "excluded": []});
+            mark_exposed(&mut answer, &secrets);
+            return match ping {
+                // The code of the refusal the upload itself would end with.
+                Ok(_) => {
+                    self.git_say(answer, &unfiltered(&secrets));
+                    EXIT_OTHER
+                }
+                Err(fail) => {
+                    err(&format!("{}\n", secret_list(&secrets)));
+                    self.report(fail)
+                }
+            };
+        }
+        let failed = |fail: Fail| {
+            if !secrets.is_empty() {
+                err(&format!(
+                    "Secretos en la historia:\n{}\n",
+                    secret_list(&secrets)
+                ));
+            }
+            self.report(fail)
+        };
         let ancestors = match git(dir, &["rev-list", "--topo-order", sha]) {
             Ok(list) => list,
             Err(e) => return self.git_refuse(&e),
@@ -799,7 +953,7 @@ impl App {
             match self.request(asked_of, args) {
                 Ok(r) => found = Some(r["result"].clone()),
                 Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => break,
-                Err(fail) => return self.report(fail),
+                Err(fail) => return failed(fail),
             }
             if found.as_ref().is_some_and(|r| !r["base"].is_null()) {
                 break;
@@ -817,7 +971,7 @@ impl App {
         }
         if found.as_ref().is_some_and(|r| r["pristine"].is_null()) {
             return self.git_refuse(
-                "el servidor es de una versión anterior y no sabe comparar: actualízalo",
+                "este servidor es demasiado antiguo para comparar sin subir nada: actualízalo (la subida sin --dry-run va por el camino antiguo)",
             );
         }
         let base = found.as_ref().and_then(|r| r["base"]["commit"].as_str());
@@ -833,28 +987,44 @@ impl App {
             },
             |r| {
                 // As `append_bundle` asks: the history follows the tip, or the project is empty.
-                let would = r["pristine"] == true || r["base"]["tx"] == r["tx"];
+                let would = r["pristine"] == true
+                    || r["base"]["tx"] == r["tx"]
+                    || r["base"]["commit"] == sha;
                 json!({"project": project, "project_exists": true, "head": sha, "base": r["base"],
                     "tx": r["tx"], "commits": commits, "jig_only": r["jig_only"],
                     "would_upload": would})
             },
         );
+        // What the upload would send as a bundle: nothing leaves a secret out of it.
+        let mut bundled = !able || asked_of == "git_mirror";
         // As `history_upload`: nothing is converted when this history would be refused.
         if able && answer["would_upload"] == true {
             match self.preview_upload(project, dir, base, sha, found.is_none()) {
-                Ok((left, kept)) => {
+                Ok(Some((left, kept))) => {
                     answer["excluded"] = Value::Array(left);
                     answer["kept_by_filter"] = Value::Array(kept);
                 }
+                Ok(None) => bundled |= base != Some(sha),
                 Err(code) => return code,
             }
         }
-        match crate::git_history::secrets(dir, sha) {
-            Ok(secrets) => mark_exposed(&mut answer, &secrets),
-            Err(e) => return self.git_refuse(&e),
+        mark_exposed(&mut answer, &secrets);
+        let refused = bundled && !secrets.is_empty() && !include_secrets;
+        if refused {
+            answer["would_upload"] = json!(false);
         }
-        let text = compared(&answer);
-        self.git_say(answer, &text)
+        let would = answer["would_upload"] == true;
+        let text = match refused {
+            true => unfiltered(&secrets),
+            false => compared(&answer),
+        };
+        self.git_say(answer, &text);
+        // A dry run ends as the upload would, so a script can trust it.
+        match (refused, would) {
+            (true, _) => EXIT_OTHER,
+            (false, false) => EXIT_CONFLICT,
+            (false, true) => 0,
+        }
     }
 
     /// What the upload of `base..sha` would leave out, asked before anything is uploaded.
@@ -865,11 +1035,11 @@ impl App {
         base: Option<&str>,
         sha: &str,
         new: bool,
-    ) -> Result<(Vec<Value>, Vec<Value>), u8> {
+    ) -> Result<Option<(Vec<Value>, Vec<Value>)>, u8> {
         let history =
             crate::git_history::convert(dir, base, sha, false).map_err(|e| self.git_refuse(&e))?;
         let Some(history) = history else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(None);
         };
         let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
         let mut rules = Vec::new();
@@ -905,9 +1075,31 @@ impl App {
         let mut listed = std::collections::HashSet::new();
         // The versions of one path go together: the server follows them in order.
         others.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-        let batches = others.chunks(PREVIEWED);
-        let none = others.is_empty().then_some(&[][..]);
-        for batch in batches.chain(none) {
+        // Every request carries the rule files. Many versions of a big one would not fit: then
+        // the latest of each path stands for them.
+        let size = |v: &Value| v.to_string().len() + 1;
+        let mut fixed: usize = rules.iter().map(size).sum();
+        if fixed > PREVIEWED_BYTES / 2 {
+            let mut seen = std::collections::HashSet::new();
+            let mut latest: Vec<Value> = (rules.into_iter().rev())
+                .filter(|r| seen.insert(r["path"].to_string()))
+                .collect();
+            latest.reverse();
+            rules = latest;
+            fixed = rules.iter().map(size).sum();
+        }
+        let mut batches: Vec<&[Value]> = Vec::new();
+        let (mut from, mut bytes) = (0, fixed);
+        for (at, other) in others.iter().enumerate() {
+            let more = size(other);
+            if at > from && (at - from == PREVIEWED || bytes + more > PREVIEWED_BYTES) {
+                batches.push(&others[from..at]);
+                (from, bytes) = (at, fixed);
+            }
+            bytes += more;
+        }
+        batches.push(&others[from..]);
+        for batch in batches {
             // Every request carries the rule files: they decide about the others.
             let files: Vec<&Value> = rules.iter().chain(batch).collect();
             let args = json!({"project": project, "new": new, "hashes": [], "files": files});
@@ -922,7 +1114,7 @@ impl App {
                 }
             }
         }
-        Ok((left, kept))
+        Ok(Some((left, kept)))
     }
 
     pub(crate) fn run_git_pull(&self, remote: &str, branch: Option<&str>) -> u8 {

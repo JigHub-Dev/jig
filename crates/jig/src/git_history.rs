@@ -27,6 +27,21 @@ pub(crate) fn is_secret(path: &str) -> bool {
     RelPath::new(path).is_ok_and(|p| is_blocked_path(&p))
 }
 
+/// The paths of an upload that carry exactly what a secret one does (`files` of [`History`]), with
+/// that one's path. They are not left out: `.env.example` may well be a copy of `.env`.
+pub(crate) fn twins(files: &[(String, String, bool, String)]) -> BTreeSet<(&str, &str)> {
+    // Git's name of the empty content: nothing to say of it.
+    const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let secrets: HashMap<&str, &str> = (files.iter())
+        .filter(|(path, oid, ..)| !oid.is_empty() && oid != EMPTY && is_secret(path))
+        .map(|(path, oid, ..)| (oid.as_str(), path.as_str()))
+        .collect();
+    (files.iter())
+        .filter(|(path, ..)| !is_secret(path))
+        .filter_map(|(path, oid, ..)| Some((path.as_str(), *secrets.get(oid.as_str())?)))
+        .collect()
+}
+
 /// Every secret any commit reachable from `sha` ever held, with the first one that did.
 pub(crate) fn secrets(dir: &Path, sha: &str) -> Result<Vec<(String, String)>, String> {
     let log = git(

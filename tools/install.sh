@@ -11,7 +11,7 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='304'
+JIG_DEFAULT_VERSION='305'
 JIG_DEFAULT_BASE='https://github.com/commonriskpro/jig/releases/download'
 
 # The oldest glibc the Linux package runs on.
@@ -178,7 +178,11 @@ main() {
     mv -f "$staged_jig" "$bin/jig"
 
     say "Instalados jig y jigd (versión $version) en $bin. No se instaló ningún servicio."
-    [ "$update" != 1 ] || say "Si había un jigd en marcha, reinícialo para que use el binario nuevo."
+    if [ "$update" = 1 ]; then
+        # Stops a jigd of an older release, waiting for its work; the next command starts the new one.
+        JIG_HOME="$HOME/.jig" JIG_STOP_STALE=1 "$bin/jig" --version >/dev/null ||
+            say "Si había un jigd en marcha, reinícialo para que use el binario nuevo."
+    fi
     case ":${PATH:-}:" in
         *":$bin:"*) ;;
         *)

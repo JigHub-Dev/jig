@@ -43,6 +43,23 @@ const WITH_CAP: usize = 32;
 /// How many paths one overlap entry lists.
 const OVERLAP_PATHS: usize = 12;
 
+/// A group id no other group of this process has.
+pub(crate) fn next_group() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GROUPS: AtomicU64 = AtomicU64::new(1);
+    GROUPS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Lands made ready one after another, each on the one before, to be queued together.
+#[derive(Default)]
+pub(crate) struct Group {
+    /// `None` for a single land, which goes as any other.
+    pub id: Option<u64>,
+    pub jobs: Vec<(Job, Receiver<Msg>)>,
+    /// Keeps `gc` off what the jobs name until they are queued.
+    pub pins: Vec<crate::gc::Pinned>,
+}
+
 /// A `land` waiting to enter: everything the batch needs from the folder, taken while its thread
 /// holds the folder lock.
 #[derive(Debug)]

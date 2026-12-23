@@ -445,6 +445,8 @@ impl Project {
     /// `split`: a draft that mixes tasks enters as several changes, each with its own task and motive; what no
     /// group takes stays as draft. Everything is checked before anything enters; a group that fails stops the
     /// rest, and the answer says which ones already entered.
+    // One argument per field of the request.
+    #[allow(clippy::too_many_arguments)]
     pub fn split(
         &self,
         request_id: &str,

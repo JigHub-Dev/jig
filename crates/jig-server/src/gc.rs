@@ -257,6 +257,28 @@ fn walk_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) 
     }
 }
 
+/// Every loose blob below `dir`, with where it is.
+fn loose_blobs(dir: &Path) -> Result<Vec<(Hash, PathBuf)>> {
+    let mut out = Vec::new();
+    for shard in std::fs::read_dir(dir)?.flatten() {
+        let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if prefix.len() != 2 || !shard.path().is_dir() {
+            continue;
+        }
+        for blob in std::fs::read_dir(shard.path())?.flatten() {
+            let Some(rest) = blob.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Ok(hash) = Hash::from_hex(&format!("{prefix}{rest}")) {
+                out.push((hash, blob.path()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Files bigger than this are not searched for references (none of ours is).
 const MAX_STATE_FILE: u64 = 256 * 1024 * 1024;
 
@@ -381,6 +403,22 @@ impl Project {
         Ok(())
     }
 
+    /// The loose contents nothing refers to that were written at least `age` ago, with their sizes.
+    /// Reads only.
+    pub(crate) fn unreferenced(&self, age: Duration) -> Result<HashMap<Hash, u64>> {
+        let mut marks = Marks::default();
+        self.mark(&mut marks)?;
+        let loose = loose_blobs(&self.store.root_dir().join("blobs"))?;
+        Ok(loose
+            .into_iter()
+            .filter(|(hash, path)| !marks.roots.contains(hash) && older_than(path, age))
+            .map(|(hash, path)| {
+                let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+                (hash, size)
+            })
+            .collect())
+    }
+
     /// Removes, of `candidates`, the loose contents nothing refers to, without waiting for their
     /// grace time: what a refused operation stored.
     pub(crate) fn sweep(&self, candidates: &HashSet<Hash>) -> Result<()> {
@@ -496,27 +534,14 @@ impl Project {
         let (mut total, mut kept) = (0u64, 0u64);
         let mut candidates: Vec<(Hash, PathBuf, u64)> = Vec::new();
         let blobs = self.store.root_dir().join("blobs");
-        for shard in std::fs::read_dir(&blobs)?.flatten() {
-            let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if prefix.len() != 2 || !shard.path().is_dir() {
+        for (hash, path) in loose_blobs(&blobs)? {
+            total += 1;
+            if marks.roots.contains(&hash) || !older_than(&path, grace) {
+                kept += 1;
                 continue;
             }
-            for blob in std::fs::read_dir(shard.path())?.flatten() {
-                let Some(rest) = blob.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                let Ok(hash) = Hash::from_hex(&format!("{prefix}{rest}")) else {
-                    continue;
-                };
-                total += 1;
-                if marks.roots.contains(&hash) || !older_than(&blob.path(), grace) {
-                    kept += 1;
-                    continue;
-                }
-                candidates.push((hash, blob.path(), blob.metadata().map_or(0, |m| m.len())));
-            }
+            let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+            candidates.push((hash, path, size));
         }
 
         // 4. The new pack, written and checked while the project keeps working.

@@ -231,6 +231,21 @@ pub struct AgentOrigin {
     pub parent_folder: Option<String>,
 }
 
+/// What a commit says about who made it: what Git declares, never checked. Nothing decides
+/// anything by it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claimed {
+    /// The Git author, `Name <email>`.
+    pub author: String,
+    /// The `Jig-Agent`, `Jig-Model` and `Jig-Human` trailers of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<String>,
+}
+
 /// The identity of the Git commit a change was made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitOrigin {
@@ -246,6 +261,9 @@ pub struct GitOrigin {
     /// have no `@N` of their own (oldest first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<String>,
+    /// Of an upload, whose author is who uploaded: who Git says it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<Claimed>,
 }
 
 fn is_zero_u64(n: &u64) -> bool {
@@ -291,6 +309,7 @@ mod tests {
                 author: "Ana <a@b> 1 +0000".into(),
                 committer: "Ana <a@b> 1 +0000".into(),
                 message: "hola\n".into(),
+                claimed: None,
             }),
             ..Dossier::default()
         };

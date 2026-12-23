@@ -19,7 +19,6 @@
 //! - `dry_run` only says whether it would clash: nothing in the folder or the trunk changes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
@@ -706,8 +705,7 @@ impl Project {
         who: &GraftWho,
         merged: &Merged,
     ) -> Result<Option<Value>> {
-        static GROUPS: AtomicU64 = AtomicU64::new(1);
-        let group = (steps.len() > 1).then(|| GROUPS.fetch_add(1, Ordering::Relaxed));
+        let group = (steps.len() > 1).then(crate::batch::next_group);
         let mut jobs = Vec::with_capacity(steps.len());
         for (&(from, to), (before, after)) in steps.iter().zip(&merged.steps) {
             let (reply, inbox) = channel();

@@ -1,6 +1,8 @@
 //! `jig runner`: this machine runs the verification of the projects its token allows (P16 §2).
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jig_runner::client::{Client, Endpoint, Key};
@@ -26,6 +28,27 @@ Sin --token-file usa la sesión de jig runner login. La clave, la sesión y las 
 const WAIT_MS: u64 = 25_000;
 /// Exit code of a runner that was revoked (the one of `Forbidden`).
 const REVOKED: u8 = 10;
+
+const UNCONFINED: &str = "jig runner: AVISO: --tasks-unconfined: las órdenes de las tareas corren sin aislamiento, con los permisos y los archivos de este usuario";
+
+/// Says on stderr, and leaves in `<dir>/runner.log`, that this runner does not confine tasks.
+fn warn_unconfined(dir: &Path) {
+    crate::err(&format!("{UNCONFINED}\n"));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let logged = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join("runner.log"))
+        .and_then(|mut log| writeln!(log, "{now} {UNCONFINED}"));
+    if let Err(e) = logged {
+        crate::err(&format!(
+            "jig runner: no pude anotar el aviso en runner.log: {e}\n"
+        ));
+    }
+}
 
 /// A mistake in the arguments: the usage is printed with it.
 fn usage(message: impl Into<String>) -> JigError {
@@ -147,6 +170,9 @@ fn start(args: &[String]) -> Result<()> {
         )?;
         println!("Máquina aprobada. Ahora: jig runner");
         return Ok(());
+    }
+    if limits.tasks_unconfined {
+        warn_unconfined(&dir);
     }
     let session = match token_file {
         Some(_) => None,

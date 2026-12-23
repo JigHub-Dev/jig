@@ -139,10 +139,15 @@ fn every_way_into_a_trunk_is_refused_by_a_freeze_and_by_a_trunk_limit() {
     );
     let bytes = std::fs::read(bundle).unwrap();
     let hash = Hash::of(&bytes).to_hex();
-    d.ok(
-        "git_bundle_put",
-        json!({"project": "demo", "hash": hash, "offset": 0, "data": STANDARD.encode(&bytes), "last": true}),
-    );
+    // A refused upload leaves the server at once: it is sent again before each apply.
+    let resend = |d: &Daemon, op: &str| {
+        if op == "git_bundle_apply" {
+            d.ok(
+                "git_bundle_put",
+                json!({"project": "demo", "hash": hash, "offset": 0, "data": STANDARD.encode(&bytes), "last": true}),
+            );
+        }
+    };
 
     let ways: Vec<(&str, Value)> = vec![
         ("land", json!({"folder": folder, "motive": "carpeta"})),
@@ -173,6 +178,7 @@ fn every_way_into_a_trunk_is_refused_by_a_freeze_and_by_a_trunk_limit() {
     // Each way that writes files, under a token whose `paths` hold none of them. The last two of the
     // list only retire a trunk.
     for (op, args) in &ways[..ways.len() - 2] {
+        resend(&d, op);
         let reply = within(&d, &["nada/**"], true, op, args.clone());
         assert_eq!(reply["error"]["code"], "Forbidden", "{op}: {reply}");
         let details = &reply["error"]["details"];
@@ -189,6 +195,7 @@ fn every_way_into_a_trunk_is_refused_by_a_freeze_and_by_a_trunk_limit() {
     let reply = within(&d, &[], true, "land", inline("e.txt"));
     assert_eq!(reply["error"]["details"]["reason"], "path_scope", "{reply}");
     for (op, args) in &ways {
+        resend(&d, op);
         let reply = limited(&d, op, args.clone());
         assert_eq!(reply["error"]["code"], "Forbidden", "{op}: {reply}");
         assert_eq!(
@@ -205,6 +212,7 @@ fn every_way_into_a_trunk_is_refused_by_a_freeze_and_by_a_trunk_limit() {
         json!({"project": "demo", "until_ms": now + 3_600_000}),
     );
     for (op, args) in &ways {
+        resend(&d, op);
         let error = d.err(op, args.clone());
         assert_eq!(error["code"], "Forbidden", "{op}: {error}");
         assert_eq!(error["details"]["reason"], "frozen", "{op}: {error}");

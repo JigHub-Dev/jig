@@ -220,6 +220,7 @@ struct Machine {
 
 struct Out {
     ok: bool,
+    code: Option<i32>,
     text: String,
 }
 
@@ -365,6 +366,7 @@ impl Machine {
         let o = command.output().unwrap();
         Out {
             ok: o.status.success(),
+            code: o.status.code(),
             text: format!(
                 "{}{}",
                 String::from_utf8_lossy(&o.stdout),
@@ -623,7 +625,7 @@ fn git_upload_converts_here_and_the_uploader_is_the_author() {
     assert!(said.contains("@3"), "{said}");
     let log = server("log", json!({"project": "vacio"}));
     assert_eq!(log["tip"], 3, "{log}");
-    assert!(!log.to_string().contains("falso"), "{log}");
+    only_claimed(&log, "falso");
     let file = server("cat", json!({"project": "vacio", "path": "src"}));
     let content = std::fs::read_to_string(file["blob"].as_str().unwrap()).unwrap();
     assert_eq!(content, "ya no es carpeta\n");
@@ -744,6 +746,19 @@ fn git_import_reads_the_repository_here_with_and_without_history() {
     }
 }
 
+/// The trailer's agent is shown only as what Git says, never as an author.
+fn only_claimed(log: &Value, agent: &str) {
+    let text = log.to_string();
+    assert!(
+        !text.contains(&format!("\"agent\":\"{agent}\",\"batch_id\"")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\"claimed\":{{\"agent\":\"{agent}\"")),
+        "{text}"
+    );
+}
+
 #[test]
 fn git_upload_makes_a_new_project_from_what_was_converted_here() {
     let cloud = cloud();
@@ -790,7 +805,7 @@ fn git_upload_makes_a_new_project_from_what_was_converted_here() {
         .server
         .handle_value(json!({"id": "l", "op": "log", "args": {"project": "nuevo"}}));
     assert_eq!(log["result"]["tip"], 2, "{log}");
-    assert!(!log.to_string().contains("falso"), "{log}");
+    only_claimed(&log, "falso");
 }
 
 #[test]
@@ -1393,6 +1408,7 @@ fn person(m: &Machine, cloud: &Cloud, args: &[&str]) -> Out {
         .unwrap();
     Out {
         ok: o.status.success(),
+        code: o.status.code(),
         text: format!(
             "{}{}",
             String::from_utf8_lossy(&o.stdout),
@@ -1623,6 +1639,7 @@ fn at_terminal(m: &Machine, cloud: &Cloud, cwd: &Path, args: &[&str], answer: &s
     drop(stdin);
     Out {
         ok: o.status.success(),
+        code: o.status.code(),
         text: String::from_utf8_lossy(&o.stdout).into_owned(),
     }
 }
@@ -2362,6 +2379,7 @@ fn typed(m: &Machine, cwd: &Path, line: &str) -> Out {
         .unwrap();
     Out {
         ok: o.status.success(),
+        code: o.status.code(),
         text: String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
     }
 }
@@ -2766,8 +2784,17 @@ fn git_upload_dry_run_reports_the_base_and_both_sides_without_writing() {
         args.extend(extra);
         ana.must(&cloud, ana.scratch.path(), &args)
     };
-    let dry = || -> Value {
-        let text = run(&["--dry-run", "--json"]);
+    // A dry run ends as the upload would: `code` 3 when it would be refused.
+    let dry_said = |extra: &[&str], code: i32| {
+        let mut args = vec!["--server", &cloud.url, "--project", "vacio"];
+        args.extend(["git", "upload", source, "--dry-run"]);
+        args.extend(extra);
+        let said = ana.jig(&cloud, ana.scratch.path(), &args);
+        assert_eq!(said.code, Some(code), "{}", said.text);
+        said.text
+    };
+    let dry = |code: i32| -> Value {
+        let text = dry_said(&["--json"], code);
         serde_json::from_str::<Value>(&text).unwrap()["result"].clone()
     };
     let server_tip = || {
@@ -2784,7 +2811,7 @@ fn git_upload_dry_run_reports_the_base_and_both_sides_without_writing() {
     for name in ["c.txt", "d.txt", "e.txt"] {
         commit(name);
     }
-    let ahead = dry();
+    let ahead = dry(0);
     assert_eq!(ahead["base"], json!({"commit": base, "tx": tip}), "{ahead}");
     assert_eq!(ahead["commits"], 3, "{ahead}");
     assert_eq!(ahead["jig_only"]["count"], 0, "{ahead}");
@@ -2797,7 +2824,7 @@ fn git_upload_dry_run_reports_the_base_and_both_sides_without_writing() {
             "files": [{"path": "jig.txt", "content_base64": "eAo="}],
         }}));
     assert_eq!(reply["ok"], true, "{reply}");
-    let diverged = dry();
+    let diverged = dry(3);
     assert_eq!(
         diverged["base"],
         json!({"commit": base, "tx": tip}),
@@ -2812,7 +2839,7 @@ fn git_upload_dry_run_reports_the_base_and_both_sides_without_writing() {
         "{diverged}"
     );
     assert_eq!(diverged["would_upload"], false, "{diverged}");
-    let said = run(&["--dry-run"]);
+    let said = dry_said(&[], 3);
     assert!(said.contains("solo en jig"), "{said}");
 
     assert_eq!(server_tip(), tip + 1);
@@ -2887,6 +2914,263 @@ fn a_clone_with_an_expired_token_says_so_and_not_whether_the_project_exists() {
     assert_eq!(said("demo"), said("nada"));
 }
 
+/// A repository of the person's with a secret at the tip (`.env`) and one only in its history.
+fn secretive() -> TempDir {
+    let repo = temp("k");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = || {
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "c",
+            ],
+        );
+    };
+    write(repo.path(), "a.txt", "uno\n");
+    write(repo.path(), "id.pem", "no-sale-del-pem\n");
+    commit();
+    std::fs::remove_file(repo.path().join("id.pem")).unwrap();
+    write(repo.path(), ".env", "TOKEN=no-sale-del-env\n");
+    commit();
+    repo
+}
+
+/// The requests that would carry content of a repository to the server.
+fn carried(cloud: &Cloud) -> Vec<String> {
+    let ops = [
+        "git_bundle_put",
+        "git_bundle_apply",
+        "git_import",
+        "history_put",
+    ];
+    (cloud.server.received().into_iter())
+        .filter(|r| ops.iter().any(|op| r.contains(&format!("\"op\":\"{op}\""))))
+        .collect()
+}
+
+fn uploader_of(cloud: &Cloud) -> Machine {
+    let ana = Machine::new(cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(cloud, &key, "all:read all:land all:create");
+    ana
+}
+
+/// The server answers as one from before `history_upload`.
+fn make_old(cloud: &Cloud) {
+    cloud.server.rig(
+        "ping",
+        Some(json!({"ok": true, "result": {"capabilities": []}})),
+    );
+    for op in [
+        "history_base",
+        "history_missing",
+        "history_put",
+        "history_apply",
+    ] {
+        let unknown = json!({"ok": false, "error": {"code": "InvalidArgument",
+            "message": format!("operación desconocida: {op}")}});
+        cloud.server.rig(op, Some(unknown));
+    }
+}
+
+#[test]
+fn an_upload_stops_on_an_error_of_the_server_instead_of_sending_a_bundle() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = secretive();
+    let failed = json!({"ok": false, "error": {"code": "Io", "message": "el proxy respondió 500"}});
+    cloud.server.rig("history_base", Some(failed));
+    let source = repo.path().to_str().unwrap();
+    for more in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec![
+            "--server",
+            &cloud.url,
+            "--project",
+            "nuevo",
+            "git",
+            "upload",
+            source,
+        ];
+        args.extend(more);
+        let said = ana.jig(&cloud, ana.scratch.path(), &args);
+        assert!(!said.ok && said.text.contains("500"), "{}", said.text);
+        // A dry run names the secrets whatever the server says.
+        if !more.is_empty() {
+            assert!(said.text.contains("id.pem"), "{}", said.text);
+        }
+    }
+    assert_eq!(carried(&cloud), Vec::<String>::new());
+}
+
+#[test]
+fn a_server_without_the_filtered_upload_gets_no_secret() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = secretive();
+    make_old(&cloud);
+    let source = repo.path().to_str().unwrap();
+    let upload = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "viejo",
+        "git",
+        "upload",
+        source,
+    ];
+    let import = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "viejo",
+        "git",
+        "import",
+        source,
+    ];
+    let mut dry = upload.to_vec();
+    dry.push("--dry-run");
+    for args in [&upload[..], &import[..], &dry[..]] {
+        let said = ana.jig(&cloud, ana.scratch.path(), args);
+        // The dry run ends with the code of the refusal it foretells.
+        assert_eq!(said.code, Some(1), "{}", said.text);
+        for needle in [".env", "id.pem", "no admite la subida filtrada"] {
+            assert!(said.text.contains(needle), "{needle}: {}", said.text);
+        }
+    }
+    assert_eq!(carried(&cloud), Vec::<String>::new());
+    let received = cloud.server.received().concat();
+    assert!(!received.contains("no-sale-del"), "{received}");
+
+    // Who decides to send them says so, and is still told which.
+    let mut decided = upload.to_vec();
+    decided.push("--include-secrets");
+    let said = ana.must(&cloud, ana.scratch.path(), &decided);
+    assert!(said.contains("id.pem") && said.contains("@"), "{said}");
+    assert!(!carried(&cloud).is_empty());
+}
+
+#[test]
+fn a_clean_repository_still_goes_to_an_older_server_as_a_bundle() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    make_old(&cloud);
+    let repo = temp("c");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(repo.path(), "a.txt", "uno\n");
+    write(repo.path(), ".env.example", "TOKEN=\n");
+    git_in(repo.path(), &["add", "-A"]);
+    git_in(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Ana",
+            "-c",
+            "user.email=ana@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "c",
+        ],
+    );
+    let source = repo.path().to_str().unwrap();
+    let said = ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "--project",
+            "limpio",
+            "git",
+            "upload",
+            source,
+        ],
+    );
+    assert!(
+        carried(&cloud)
+            .iter()
+            .any(|r| r.contains("git_bundle_apply")),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_upload_behind_what_jig_has_sends_nothing() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("b");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = || {
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "c",
+            ],
+        );
+    };
+    write(repo.path(), "a.txt", "uno\n");
+    commit();
+    let source = repo.path().to_str().unwrap();
+    let upload = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "atras",
+        "git",
+        "upload",
+        source,
+    ];
+    ana.must(&cloud, ana.scratch.path(), &upload);
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "j", "op": "land", "args": {
+            "project": "atras", "agent": "dueno", "motive": "solo en jig",
+            "files": [{"path": "jig.txt", "content_base64": "eAo="}],
+        }}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    write(repo.path(), ".env", "TOKEN=no-sale-por-detras\n");
+    commit();
+    let sent = carried(&cloud);
+    let said = ana.jig(&cloud, ana.scratch.path(), &upload);
+    assert_eq!(said.code, Some(3), "{}", said.text);
+    let mut dry = upload.to_vec();
+    dry.push("--dry-run");
+    let foretold = ana.jig(&cloud, ana.scratch.path(), &dry);
+    assert_eq!(foretold.code, Some(3), "{}", foretold.text);
+    for text in [&said.text, &foretold.text] {
+        assert!(
+            text.contains("trae antes los cambios de jig a Git"),
+            "{text}"
+        );
+    }
+    assert_eq!(carried(&cloud), sent);
+    assert!(
+        !cloud
+            .server
+            .received()
+            .concat()
+            .contains("no-sale-por-detras")
+    );
+}
+
 thread_local! {
     static OLD: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -2931,7 +3215,11 @@ fn a_pending_land_left_by_an_old_cli_does_not_stick() {
 
     write(&a, "big.txt", "x\n");
     for n in 0..8 {
-        write(&a, &format!("parte{n}.txt"), &format!("{}{n}\n", "p".repeat(30_000)));
+        write(
+            &a,
+            &format!("parte{n}.txt"),
+            &format!("{}{n}\n", "p".repeat(30_000)),
+        );
     }
     cloud.proxy.mode.store(CUT_EARLY, Ordering::SeqCst);
     // Confirmed here, so that it leaves this machine; then made what an old `jig` sends: the same
@@ -2942,15 +3230,176 @@ fn a_pending_land_left_by_an_old_cli_does_not_stick() {
     let file = a.join(".jig/pending.json");
     let mut pending: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    pending["args"].as_object_mut().unwrap().remove("clobber_guard");
+    pending["args"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clobber_guard");
     pending["args"]["replace"] = serde_json::json!([]);
     std::fs::write(&file, pending.to_string()).unwrap();
 
     let refused = ana.jig(&cloud, &a, &["land", "pisa"]);
-    assert!(!refused.ok && refused.text.contains("pisada"), "{}", refused.text);
+    assert!(
+        !refused.ok && refused.text.contains("pisada"),
+        "{}",
+        refused.text
+    );
     assert!(!file.exists(), "a final refusal is not sent again");
     assert_eq!(tip(&cloud.server), before);
     write(&a, "big.txt", &lines(200));
     ana.must(&cloud, &a, &["land", "el resto"]);
     assert_eq!(tip(&cloud.server), before + 1);
+}
+
+#[test]
+fn no_request_of_an_upload_passes_three_mebibytes() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("m");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = || {
+        git_in(repo.path(), &["add", "-A"]);
+        let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        git_in(
+            repo.path(),
+            &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+        );
+    };
+    for n in 0..900 {
+        write(
+            repo.path(),
+            &format!("f{n}.txt"),
+            &format!("{n} linea\n").repeat(600),
+        );
+    }
+    let rules = "# una regla que no dice nada\nnada-*.tmp\n".repeat(700);
+    for n in 0..60 {
+        write(repo.path(), ".gitignore", &format!("{rules}v{n}.tmp\n"));
+        commit();
+    }
+    let source = repo.path().to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "grande"];
+    args.extend(["git", "upload", source, "--dry-run"]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    args.pop();
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let largest = cloud.server.received().iter().map(String::len).max();
+    assert!(largest.unwrap() <= 3 * 1024 * 1024, "{largest:?}");
+}
+
+/// `JIG_OLD_JIGD`: a released `jigd` to run with `[net]`; none, nothing to do.
+#[test]
+fn the_new_cli_over_https_against_an_old_jigd() {
+    let Some(jigd) = std::env::var_os("JIG_OLD_JIGD") else {
+        return;
+    };
+    let mut cloud = cloud();
+    let (home, work) = (temp("oh"), temp("ow"));
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    cloud.url = format!("https://127.0.0.1:{port}");
+    let (dir, url) = (cloud.cfg.path().display(), &cloud.url);
+    std::fs::write(
+        home.path().join("jigd.toml"),
+        format!(
+            "[net]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"{dir}/cert.pem\"\ntls_key = \"{dir}/key.pem\"\n\
+             public_url = \"{url}\"\n\n[auth.issuers.main]\niss = \"{ISS}\"\naudience = \"{url}\"\n\
+             jwks = \"file://{dir}/jwks.json\"\nmax_lifetime_s = 3600\n"
+        ),
+    )
+    .unwrap();
+    let mut old = std::process::Command::new(jigd)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--work")
+        .arg(work.path())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ana = uploader_of(&cloud);
+    let upload = |project: &str, source: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "--server",
+            &cloud.url,
+            "--project",
+            project,
+            "git",
+            "upload",
+        ];
+        args.push(source.to_str().unwrap());
+        args.extend(extra);
+        ana.jig(&cloud, ana.scratch.path(), &args)
+    };
+    let clean = temp("oc");
+    git_in(clean.path(), &["init", "-q", "-b", "main"]);
+    write(clean.path(), "a.txt", "uno\n");
+    git_in(clean.path(), &["add", "-A"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(
+        clean.path(),
+        &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+    );
+    let said = upload("limpio", clean.path(), &[]);
+    assert!(said.ok, "{}", said.text);
+    let secret = secretive();
+    let first = upload("sucio", secret.path(), &[]);
+    let bytes_there = |home: &Path| {
+        let found = std::process::Command::new("grep")
+            .args(["-r", "-l", "no-sale-del"])
+            .arg(home)
+            .output()
+            .unwrap();
+        !found.stdout.is_empty()
+    };
+    let (arrived, staged) = (
+        bytes_there(home.path()),
+        files_under(&home.path().join("uploads")),
+    );
+    // A release that leaves secrets out of a history takes it; an older one is refused.
+    let filtered = first.ok;
+    let sent = (!filtered).then(|| upload("sucio", secret.path(), &["--include-secrets"]));
+    old.kill().unwrap();
+    old.wait().unwrap();
+    assert!(!arrived, "{}", first.text);
+    assert_eq!(staged, 0, "{}", first.text);
+    match sent {
+        None => assert!(first.text.contains("cámbiala"), "{}", first.text),
+        Some(sent) => {
+            assert_eq!(first.code, Some(1), "{}", first.text);
+            assert!(first.text.contains("--include-secrets"), "{}", first.text);
+            assert!(sent.ok, "{}", sent.text);
+        }
+    }
+    eprintln!("filtered: {filtered}");
+}
+
+#[test]
+fn a_copy_of_a_left_out_secret_is_named_and_still_goes() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("t");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(repo.path(), ".env", "TOKEN=abc\n");
+    write(repo.path(), "copia.txt", "TOKEN=abc\n");
+    git_in(repo.path(), &["add", "-A", "-f"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(
+        repo.path(),
+        &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+    );
+    let source = repo.path().to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "gemelo"];
+    args.extend(["git", "upload", source]);
+    let said = ana.must(&cloud, ana.scratch.path(), &args);
+    assert!(
+        said.contains("copia.txt se ha subido y es idéntico a .env"),
+        "{said}"
+    );
 }

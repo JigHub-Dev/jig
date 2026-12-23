@@ -1482,7 +1482,12 @@ pub fn log(r: &Value) -> String {
                 ))
                 .unwrap_or_default()
         ));
-        let marks = format!("{}{}", crate::dossier_cmd::log_marks(t), marker_names(t));
+        let marks = format!(
+            "{}{}{}",
+            according_to_git(t),
+            crate::dossier_cmd::log_marks(t),
+            marker_names(t)
+        );
         if !marks.is_empty() {
             out.pop();
             out.push_str(&marks);
@@ -1502,6 +1507,26 @@ fn marker_names(r: &Value) -> String {
         .filter_map(|m| m["name"].as_str())
         .map(|name| format!(" @{name}"))
         .collect()
+}
+
+/// Who Git says made a change that somebody else uploaded; empty when it says nothing.
+pub(crate) fn according_to_git(r: &Value) -> String {
+    let said: Vec<String> = [
+        ("agente", "agent"),
+        ("modelo", "model"),
+        ("persona", "human"),
+        ("autor", "author"),
+    ]
+    .iter()
+    .filter_map(|(label, key)| {
+        let v = r["claimed"][*key].as_str()?;
+        Some(format!("{label} {}", crate::term::line(v)))
+    })
+    .collect();
+    match said.is_empty() {
+        true => String::new(),
+        false => format!(" [según git (sin verificar): {}]", said.join(", ")),
+    }
 }
 
 /// `jig show`.
@@ -1541,6 +1566,10 @@ pub fn show(r: &Value) -> String {
     }
     if let Some(commit) = r["git_commit"].as_str() {
         out.push_str(&format!("Confirmación de Git: {commit}\n"));
+    }
+    let said = according_to_git(r);
+    if !said.is_empty() {
+        out.push_str(&format!("Origen:{said}\n"));
     }
     let names = marker_names(r);
     if !names.is_empty() {

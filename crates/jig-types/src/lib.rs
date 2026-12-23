@@ -13,7 +13,7 @@ mod secrets;
 pub mod trunk;
 
 pub use dossier::{
-    AgentOrigin, AgentTest, BornFrom, Dossier, Evidence, GitOrigin, Graft, Link, LinkKind,
+    AgentOrigin, AgentTest, BornFrom, Claimed, Dossier, Evidence, GitOrigin, Graft, Link, LinkKind,
     NotesRedacted, RanCommand,
 };
 pub use error::{ErrorCode, JigError};

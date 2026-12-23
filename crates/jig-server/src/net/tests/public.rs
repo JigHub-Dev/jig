@@ -1374,3 +1374,78 @@ fn the_seventeenth_read_without_scope_from_one_address_waits_and_a_member_does_n
     let r = runtime().block_on(fx.call(&outsider(0), false, "blame", blame()));
     assert_eq!(r.status, 200, "{:?}", r.json());
 }
+
+/// Everything a copy downloads of `priv` and everything it reads of it, as `who` (`None`: without a
+/// token). Who wrote each change is left out: an outsider is told less of that, not of the files.
+async fn copy_of_priv(fx: &Fixture, who: Option<&Client>) -> Vec<Value> {
+    async fn ask(fx: &Fixture, who: Option<&Client>, op: &str, mut args: Value) -> Value {
+        args["project"] = json!("priv");
+        let r = match who {
+            Some(who) => fx.call(who, false, op, args).await,
+            None => anon(fx, op, args).await,
+        };
+        assert_eq!(r.status, 200, "{op}: {:?}", r.json());
+        r.json()["result"].clone()
+    }
+    let decode = |v: &Value| STANDARD.decode(v.as_str().unwrap()).unwrap();
+    let mut got = Vec::new();
+    for tx in 1..=3 {
+        let tree = ask(fx, who, "trunk_tree", json!({"tx": tx})).await;
+        let manifest = jig_types::Manifest::from_bytes(&decode(&tree["data"])).unwrap();
+        assert_eq!(tree["manifest"], json!(manifest.hash()));
+        let hashes: Vec<String> = manifest.entries.values().map(|e| e.hash.to_hex()).collect();
+        let blobs = ask(fx, who, "trunk_blobs", json!({"tx": tx, "hashes": hashes})).await;
+        got.push(json!([tree["manifest"], tree["data"], blobs]));
+    }
+    let records = ask(fx, who, "trunk_records", json!({"from": 1})).await;
+    for line in decode(&records["data"]).split(|b| *b == b'\n') {
+        if !line.is_empty() {
+            let r: jig_types::TxRecord = serde_json::from_slice(line).unwrap();
+            got.push(json!([r.manifest, r.changes, r.motive]));
+        }
+    }
+    for (op, args) in [
+        ("tree", json!({})),
+        ("diff", json!({"tx": "@1..@3"})),
+        ("diff", json!({"tx": 2})),
+    ] {
+        got.push(ask(fx, who, op, args).await);
+    }
+    let cat = json!({"path": "secreto/uno.txt", "tx": 1, "inline": true});
+    got.push(ask(fx, who, "cat", cat).await["content"].clone());
+    let log = json!({"path": "secreto/uno.txt", "count": true});
+    got.push(ask(fx, who, "log", log).await["total_matching"].clone());
+    let shown = ask(fx, who, "show", json!({"tx": 3, "diff": true})).await;
+    got.push(json!([shown["changes"], shown["manifest"], shown["diff"]]));
+    got
+}
+
+#[test]
+fn p11_with_private_paths_included_an_outsiders_copy_is_the_members() {
+    let fx = Fixture::start("public_reads_include_private = true", "");
+    with_private_paths(&fx);
+    // One private file is left only in the history.
+    fx.local(
+        "land",
+        json!({"project": "priv", "agent": "a", "motive": "tres", "files": [
+            {"path": "secreto/uno.txt", "delete": true},
+        ]}),
+    );
+    runtime().block_on(async {
+        let member = copy_of_priv(&fx, Some(&Client::new("project:priv:read"))).await;
+        assert!(json!(member).to_string().contains("secreto/uno.txt"));
+        assert_eq!(copy_of_priv(&fx, None).await, member);
+        let outsider = Client::new("project:otro:read");
+        assert_eq!(copy_of_priv(&fx, Some(&outsider)).await, member);
+    });
+    // What leaves the server as an export still keeps them.
+    let out = tempfile::tempdir().unwrap();
+    let refused = fx.local_raw(
+        "export",
+        json!({"project": "priv", "tx": 1, "dest": out.path()}),
+    );
+    assert_eq!(
+        refused["error"]["details"]["reason"], "private_paths",
+        "{refused}"
+    );
+}

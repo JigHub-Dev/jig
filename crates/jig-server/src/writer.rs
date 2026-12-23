@@ -122,12 +122,33 @@ impl Writer {
         Entered(CURRENT.replace(self))
     }
 
+    /// The writer of a request already accepted whose work goes on: its token running out no longer
+    /// cuts it; revoked, it stays revoked.
+    pub(crate) fn running(mut self) -> Writer {
+        if let Some(check) = self.token.take() {
+            let revoked = std::sync::OnceLock::new();
+            self.token = Some(TokenCheck(Arc::new(move || {
+                revoked.get().copied().or_else(|| {
+                    let reason = (check.0)().filter(|r| *r != "token_expired")?;
+                    Some(*revoked.get_or_init(|| reason))
+                })
+            })));
+        }
+        self
+    }
+
+    /// Refuses going on once the token is no longer good.
+    pub(crate) fn check_token(&self) -> Result<()> {
+        match self.token.as_ref().and_then(|check| (check.0)()) {
+            Some(reason) => Err(lapsed(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses the write of `trunk` of `project`: with a token no longer good, outside the trunks of
     /// the token, or frozen.
     pub(crate) fn admit(&self, home: &Path, project: &str, trunk: &str) -> Result<()> {
-        if let Some(reason) = self.token.as_ref().and_then(|check| (check.0)()) {
-            return Err(lapsed(reason));
-        }
+        self.check_token()?;
         if let Some(trunks) = self.limit.get(project)
             && !trunks.iter().any(|t| t == trunk)
         {
@@ -254,6 +275,7 @@ mod tests {
             [
                 "approval.rs",
                 "batch.rs",
+                "gitupload.rs",
                 "graft.rs",
                 "inline_land.rs",
                 "land.rs",

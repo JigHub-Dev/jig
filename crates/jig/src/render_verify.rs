@@ -1321,6 +1321,24 @@ pub fn reapply(r: &Value) -> String {
 }
 
 /// `jig gc`.
+pub fn leftovers(r: &Value) -> String {
+    let line = |x: &Value| {
+        format!(
+            "{} contenidos sin referencia ({} bytes) y {} subidas viejas ({} bytes)",
+            n(x, "blobs"),
+            n(x, "blob_bytes"),
+            n(x, "bundles"),
+            n(x, "bundle_bytes")
+        )
+    };
+    let mut out = format!("Hay {}.\n", line(r));
+    for project in r["projects"].as_array().into_iter().flatten() {
+        let name = project["project"].as_str().unwrap_or("?");
+        out.push_str(&format!("  {name}: {}.\n", line(project)));
+    }
+    out
+}
+
 pub fn gc(r: &Value) -> String {
     let verb = if r["dry_run"] == true {
         "Se borrarían"

@@ -410,6 +410,10 @@ pub fn why(r: &Value) -> String {
                 flat(s(line, "agent")),
                 flat(s(line, "task"))
             ));
+            let said = crate::render::according_to_git(line);
+            if !said.is_empty() {
+                out.push_str(&format!(" {said}\n"));
+            }
             out.push_str(&links_text(line));
             if let Some(note) = line["note"].as_str() {
                 out.push_str(&format!("  nota: {}\n", flat(note)));
@@ -430,6 +434,10 @@ pub fn why(r: &Value) -> String {
             },
             flat(s(c, "motive"))
         ));
+        let said = crate::render::according_to_git(c);
+        if !said.is_empty() {
+            out.push_str(&format!("     {said}\n"));
+        }
         out.push_str(&links_text(c));
         if let Some(note) = c["note"].as_str() {
             out.push_str(&format!("      nota: {}\n", flat(note)));

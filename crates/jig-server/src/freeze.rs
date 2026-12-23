@@ -215,6 +215,10 @@ impl Server {
         };
         freezes.windows.push(freeze.clone());
         save(&self.home, name, &freezes)?;
+        // What was waiting to enter it goes with the access.
+        if from_ms <= now {
+            crate::history::drop_uploads_to(&self.home, name);
+        }
         Ok(json!({"project": name, "freeze": freeze}))
     }
 

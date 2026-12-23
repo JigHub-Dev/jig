@@ -294,6 +294,20 @@ pub fn thread_cpu_time() -> std::time::Duration {
     std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+/// Sends SIGTERM to the process `pid`; `false` when it could not be sent.
+pub fn terminate(pid: u32) -> bool {
+    // SAFETY: `kill` has no memory-safety preconditions; `pid` is checked to name one process.
+    pid > 1
+        && pid < i32::MAX as u32
+        && unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0
+}
+
+/// Whether a process `pid` exists that this user may signal.
+pub fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 sends nothing.
+    pid > 1 && pid < i32::MAX as u32 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+}
+
 /// Sends SIGKILL to every process of the group led by `pid` (a child started with `process_group(0)`).
 pub fn kill_process_group(pid: u32) {
     // SAFETY: `kill` has no memory-safety preconditions; a negative pid addresses a process group.

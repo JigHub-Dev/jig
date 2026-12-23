@@ -43,6 +43,6 @@ pub use socket::{
 };
 pub use sys::{
     barrier_fsync, drive_flushes, flush_batch, fsync_submit, full_fsync, full_fsync_path,
-    kill_process_group, lock_exclusive_within, submitted_syncs, swap, sync_dir, thread_cpu_time,
-    try_lock_exclusive,
+    kill_process_group, lock_exclusive_within, process_alive, submitted_syncs, swap, sync_dir,
+    terminate, thread_cpu_time, try_lock_exclusive,
 };

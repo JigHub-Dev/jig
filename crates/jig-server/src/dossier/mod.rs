@@ -449,6 +449,7 @@ impl Project {
             "agent_says": {
                 "motive": r.motive,
                 "task": r.task,
+                "claimed": d.git.as_ref().and_then(|g| g.claimed.as_ref()),
                 "agent": r.author.agent,
                 "author": r.author.human,
                 "responsible": r.author.responsible,
@@ -795,6 +796,7 @@ impl Project {
             "responsible": r.author.responsible,
             "merged_by": r.dossier.evidence.as_ref().and_then(|e| e.merged_by.as_deref()),
             "time_unix_ms": r.time_unix_ms,
+            "claimed": r.dossier.git.as_ref().and_then(|g| g.claimed.as_ref()),
             "links": links,
             "note": self.notes_text(&r.dossier).map(|t| brief(&t)).filter(|b| !b.is_empty()),
         })

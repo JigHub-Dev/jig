@@ -198,6 +198,11 @@ struct NetSection {
     /// with one that has no permission on the project. `false` answers them as for a private one.
     #[serde(default = "d_true")]
     public_reads: bool,
+    /// `true` publishes the `[export] private` paths of public projects: whoever reads one without
+    /// a permission on it gets the whole project, history included. `[export] private` still keeps
+    /// them out of `jig export` and the Git mirror.
+    #[serde(default)]
+    public_reads_include_private: bool,
     /// Which `[auth.issuers.<name>]` `jig runner login` uses; needed only with several.
     login_issuer: Option<String>,
     /// A plain HTTP listener for a TLS-terminating proxy: loopback only unless `behind_proxy`.
@@ -570,6 +575,7 @@ pub struct NetConfig {
     pub listen_http: Option<SocketAddr>,
     pub public_url: String,
     pub public_reads: bool,
+    pub public_reads_include_private: bool,
     pub max_connections: usize,
     pub max_in_flight: usize,
     pub max_sse_streams: usize,
@@ -1027,6 +1033,7 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
     )?;
     Ok(Some(NetConfig {
         public_reads: net.public_reads,
+        public_reads_include_private: net.public_reads_include_private,
         login_issuer,
         listen,
         tls,

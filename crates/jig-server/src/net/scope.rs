@@ -116,6 +116,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "repair"
         | "reapply"
         | "gc"
+        | "leftovers"
         | "freeze_set"
         | "freeze_remove"
         | "dash"

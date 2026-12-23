@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// The file that marks a jig home as the one of a server's clones, with the server's URL.
 pub const SERVER_FILE: &str = "server.url";
 /// After this long with nobody connected, the `jigd` of a server's clones stops.
-const IDLE_EXIT_S: &str = "900";
+pub(crate) const IDLE_EXIT_S: &str = "900";
 /// How many times a request is sent before giving up.
 const ATTEMPTS: u32 = 6;
 /// How long to wait for a freshly started `jigd` to listen.
@@ -227,6 +227,10 @@ impl Client {
             return Err(crate::discover::unknown_home(&self.home));
         }
         jig_fs::check_socket_len(&self.socket)?;
+        // Before connecting: what stops is started again below.
+        if self.autostart {
+            crate::stale::replace_older(self);
+        }
         jig_fs::trusted_socket(&self.socket).map_err(|e| e.to_string())?;
         match jig_fs::connect_socket(&self.socket) {
             Ok(s) => Ok(s),
@@ -332,7 +336,7 @@ impl Client {
 }
 
 /// Where the `jigd` binary is: `JIG_JIGD`, next to `jig`, or on `PATH`.
-fn jigd_path() -> PathBuf {
+pub(crate) fn jigd_path() -> PathBuf {
     if let Some(p) = std::env::var_os("JIG_JIGD").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }

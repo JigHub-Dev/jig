@@ -39,6 +39,7 @@ fn authors_come_from_trailers_or_from_the_git_author() {
     };
     let from_git = Dossier {
         git: Some(GitOrigin {
+            claimed: None,
             merged: Vec::new(),
             commit: "a".repeat(40),
             author: "Ana Pérez <ana@x.org> 1600000000 +0200".into(),

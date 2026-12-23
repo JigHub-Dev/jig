@@ -34,6 +34,7 @@ mod run;
 mod runner_cmd;
 mod search_cmd;
 mod service;
+mod stale;
 mod term;
 mod trunk_cmd;
 mod trust_cmd;
@@ -1113,7 +1114,8 @@ impl App {
                 repo,
                 branch,
                 allow_mass_delete,
-            } => self.run_git_upload(repo, branch.as_deref(), *allow_mass_delete),
+                include_secrets,
+            } => self.run_git_upload(repo, branch.as_deref(), *allow_mass_delete, *include_secrets),
             Command::GitMirrorSet {
                 remote,
                 when,
@@ -1126,13 +1128,14 @@ impl App {
                 repo,
                 branch,
                 history,
+                include_secrets,
             } => {
                 let Some(project) = self.cli.project.clone() else {
                     err("uso: jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n");
                     return EXIT_USAGE;
                 };
                 if let Some(code) =
-                    self.git_import_here(&project, repo, branch.as_deref(), *history)
+                    self.git_import_here(&project, repo, branch.as_deref(), *history, *include_secrets)
                 {
                     return code;
                 }
@@ -1262,6 +1265,10 @@ impl App {
                 let r = self.request("gc", args);
                 self.finish(r, render_verify::gc)
             }),
+            Command::Leftovers => {
+                let r = self.request("leftovers", json!({}));
+                self.finish(r, render_verify::leftovers)
+            }
             Command::Folders => self.with_project(|p| {
                 let r = self.request("folders", json!({"project": p}));
                 self.finish(r, render_verify::folders)

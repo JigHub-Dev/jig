@@ -273,6 +273,7 @@ pub const OPERATIONS: &[&str] = &[
     "repair",
     "reapply",
     "gc",
+    "leftovers",
     "child",
     "adopt",
     "split",
@@ -583,7 +584,10 @@ impl Server {
             hooks,
             trust_own_org_runners: policy.trust_own_org_runners,
             unconfined: policy.unconfined,
-            intake: policy.intake,
+            intake: {
+                crate::history::set_room_ttl(policy.intake.history_upload_ttl_s);
+                policy.intake
+            },
             applies: Default::default(),
             dash: Mutex::new(None),
             me: OnceLock::new(),
@@ -1539,6 +1543,7 @@ impl Server {
             "cuts_report" => crate::cuts::report_op(&self.cuts, args),
             "cuts_resolve" => self.cuts_resolve(args),
             "health" => self.health(args),
+            "leftovers" => self.leftovers(args),
             "runner_claim" => self.runner_op("runner_claim", args),
             "runner_heartbeat" => self.runner_op("runner_heartbeat", args),
             "job_tree" => self.runner_op("job_tree", args),
@@ -2354,6 +2359,7 @@ impl Server {
                 // The lower of `import_max_mb` and the quota of the new project.
                 staged.blobs().ceiling().min(self.intake.import_max()),
                 self.intake.tree_caps(),
+                args.flag("secrets_out"),
             )
             .map_err(|mut e| {
                 // The caller knows the source, not the server's copy of it.
@@ -2441,6 +2447,18 @@ impl Server {
         staged: Store,
         response: Value,
     ) -> Result<Value> {
+        // The last step before all of it is there to be seen.
+        let allowed = crate::writer::Writer::current().running().admit(
+            &self.home,
+            name,
+            crate::trunks::PRINCIPAL_NAME,
+        );
+        if let Err(e) = allowed {
+            let dir = staged.dir().to_path_buf();
+            drop(staged);
+            let _ = std::fs::remove_dir_all(dir);
+            return Err(e);
+        }
         if !request_id.is_empty() {
             ledger::store(
                 &self.home,

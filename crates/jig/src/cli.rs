@@ -179,11 +179,14 @@ pub enum Command {
         repo: String,
         branch: Option<String>,
         allow_mass_delete: bool,
+        /// Sends secrets to a server that cannot leave them out.
+        include_secrets: bool,
     },
     GitImport {
         repo: String,
         branch: Option<String>,
         history: bool,
+        include_secrets: bool,
     },
     /// `jig git pull <remoto> [--branch <rama>] [--dry-run]`: the new commits of a Git remote enter
     /// the trunk.
@@ -239,6 +242,8 @@ pub enum Command {
         verify_packs: bool,
         max_depth: Option<u64>,
     },
+    /// `jig leftovers`.
+    Leftovers,
     /// `jig runner revoke <iss-url> <sub>`.
     RunnerRevoke { issuer: String, id: String },
     /// `jig runner allow|deny <iss-url> <id>`.
@@ -512,6 +517,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let (mut repack_flag, mut verify_packs_flag) = (false, false);
     let mut max_depth_flag: Option<u64> = None;
     let mut history_flag = false;
+    let mut include_secrets = false;
     let mut when_flag: Option<String> = None;
     let mut branch_flag: Option<String> = None;
     let mut notes_file: Option<String> = None;
@@ -681,6 +687,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--push" => push_remote = Some(value(&mut iter, "--push")?),
             "--history" => history_flag = true,
+            "--include-secrets" => include_secrets = true,
             "--when" if positional.first().is_some_and(|c| c == "git") => {
                 when_flag = Some(value(&mut iter, "--when")?)
             }
@@ -1185,11 +1192,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     repo: repo.clone(),
                     branch: branch_flag,
                     allow_mass_delete,
+                    include_secrets,
                 },
                 [sub, repo] if sub == "import" => Command::GitImport {
                     repo: repo.clone(),
                     branch: branch_flag,
                     history: history_flag,
+                    include_secrets,
                 },
                 [sub, dest] if sub == "export" => Command::GitExport {
                     tx: None,
@@ -1299,6 +1308,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 );
             }
         },
+        Some("leftovers") => no_args(&rest, Command::Leftovers, "leftovers")?,
         Some("gc") => no_args(
             &rest,
             Command::Gc {
@@ -1703,6 +1713,7 @@ mod tests {
                 repo: "/r".into(),
                 branch: Some("dev".into()),
                 history: true,
+                include_secrets: false,
             }
         );
         assert!(matches!(
@@ -1716,7 +1727,7 @@ mod tests {
         assert!(p(&["git", "import"]).is_err());
         assert!(matches!(
             p(&["git", "upload", "--branch", "dev", "/r"]).unwrap().command,
-            Command::GitUpload { repo, branch: Some(b), allow_mass_delete: false }
+            Command::GitUpload { repo, branch: Some(b), allow_mass_delete: false, .. }
                 if repo == "/r" && b == "dev"
         ));
         assert!(p(&["git", "upload"]).is_err());

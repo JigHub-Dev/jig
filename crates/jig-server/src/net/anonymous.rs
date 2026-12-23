@@ -312,10 +312,11 @@ async fn answer(
     let is_public = |name: &str| sh.server.project(name).is_ok_and(|p| p.is_public());
     let server = Arc::clone(&sh.server);
     let request = prepared.request.clone();
+    let shown = sh.cfg.public_reads_include_private;
     let mut response = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         crate::net::hold::wait(&server);
-        server.handle_value(request)
+        crate::read::with_private_paths_shown(shown, || server.handle_value(request))
     })
     .await
     .unwrap_or_else(|_| {

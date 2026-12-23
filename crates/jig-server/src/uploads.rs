@@ -93,6 +93,54 @@ pub(crate) fn sweep_expired(home: &Path) {
     }
 }
 
+/// Every waiting upload not written for `age`: the project it is for and its size. Reads only.
+pub(crate) fn stale(home: &Path, age: Duration) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let entries = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect::<Vec<_>>()
+    };
+    let mut take = |dir: &Path, project: &dyn Fn(&str) -> Option<String>| {
+        for (name, path) in entries(dir) {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let old = meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|since| since >= age);
+            if let Some(project) = project(&name).filter(|_| old) {
+                out.push((project, meta.len()));
+            }
+        }
+    };
+    for (name, dir) in entries(&home.join("uploads")) {
+        match name.as_str() {
+            // `<owner>.<project>.<hash>[.part]`, of a project that does not exist yet.
+            ".new" => take(&dir, &|file| {
+                let file = file.strip_suffix(".part").unwrap_or(file);
+                let (_, rest) = file.split_once('.')?;
+                Some(rest.rsplit_once('.')?.0.to_string())
+            }),
+            // `<owner>.<project>/`, the contents of a history on its way in.
+            crate::history::ROOMS => {
+                for (room, path) in entries(&dir) {
+                    let project = room.split_once('.').map(|(_, p)| p.to_string());
+                    take(&path, &|_| project.clone());
+                }
+            }
+            _ => take(&dir, &|_| Some(name.clone())),
+        }
+    }
+    out
+}
+
 /// The size of the content `hash` once it is in the store of `project`, bringing it from the uploads
 /// when it waits there (where it stays with `keep`); `None` when the server does not have it.
 pub(crate) fn take(home: &Path, project: &Project, hash: &Hash, keep: bool) -> Result<Option<u64>> {

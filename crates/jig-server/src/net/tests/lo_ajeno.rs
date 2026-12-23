@@ -479,6 +479,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ("repair", vec![none.clone()]),
         ("reapply", vec![none.clone()]),
         ("gc", vec![json!({"dry_run": true})]),
+        ("leftovers", vec![none.clone()]),
         (
             "child",
             vec![

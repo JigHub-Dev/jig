@@ -69,6 +69,7 @@ pub(crate) fn summary(r: &TxRecord) -> Value {
         "has_notes": r.dossier.notes.is_some(),
         "links": r.dossier.links.len(),
         "git_commit": r.dossier.git.as_ref().map(|g| g.commit.as_str()),
+        "claimed": r.dossier.git.as_ref().and_then(|g| g.claimed.as_ref()),
         "batch_id": r.dossier.evidence.as_ref().map(|e| e.batch_id).filter(|b| *b > 0),
     })
 }
@@ -110,6 +111,24 @@ impl Hidden {
     }
 }
 
+std::thread_local! {
+    static PRIVATE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `read` with no path hidden from a public reader when `shown`: the transport's
+/// `[net] public_reads_include_private`. It holds for this thread only and ends with `read`;
+/// what exports apply is not touched.
+pub fn with_private_paths_shown<T>(shown: bool, read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRIVATE_SHOWN.set(self.0);
+        }
+    }
+    let _restore = Restore(PRIVATE_SHOWN.replace(shown));
+    read()
+}
+
 fn compile(patterns: &[String]) -> Result<Vec<Glob>> {
     patterns
         .iter()
@@ -125,6 +144,8 @@ pub(crate) struct Privacy<'a> {
     /// The changes that touched `jig.toml`, oldest first.
     versions: Vec<u64>,
     seen: HashMap<u64, Hidden>,
+    /// Nothing is hidden: see [`with_private_paths_shown`].
+    all: bool,
 }
 
 impl Privacy<'_> {
@@ -142,7 +163,9 @@ impl Privacy<'_> {
             Slot::Occupied(known) => known.into_mut(),
             Slot::Vacant(slot) => {
                 let mut globs = self.tip.0.clone();
-                globs.extend(self.project.globs_at(tx)?);
+                if !self.all {
+                    globs.extend(self.project.globs_at(tx)?);
+                }
                 slot.insert(Hidden(globs))
             }
         })
@@ -156,7 +179,15 @@ impl Privacy<'_> {
     pub(crate) fn strip(&mut self, record: &mut TxRecord) -> Result<&Hidden> {
         let hidden = self.at(record.id)?;
         hidden.changes(&mut record.changes);
+        unclaim(record);
         Ok(hidden)
+    }
+}
+
+/// A public reader is not told who Git says made a change: it names people and their e-mail.
+fn unclaim(record: &mut TxRecord) {
+    if let Some(git) = record.dossier.git.as_mut() {
+        git.claimed = None;
     }
 }
 
@@ -192,9 +223,11 @@ impl Project {
 
     /// The rules for one request that looks at many changes.
     pub(crate) fn privacy(&self) -> Result<Privacy<'_>> {
+        let all = PRIVATE_SHOWN.get();
         Ok(Privacy {
+            all,
             project: self,
-            tip: Hidden(self.tip_globs()?),
+            tip: Hidden(if all { Vec::new() } else { self.tip_globs()? }),
             versions: self.changes_of("jig.toml")?,
             seen: HashMap::new(),
         })
@@ -202,6 +235,9 @@ impl Project {
 
     /// What a public reader of the changes `at` does not see.
     pub fn hidden(&self, at: &[TxId]) -> Result<Hidden> {
+        if PRIVATE_SHOWN.get() {
+            return Ok(Hidden::default());
+        }
         Ok(Hidden(self.private_globs(at)?))
     }
 
@@ -225,6 +261,7 @@ impl Project {
         }
         let hidden = self.hidden(&[record.id])?;
         hidden.changes(&mut record.changes);
+        unclaim(record);
         Ok(hidden)
     }
 

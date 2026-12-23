@@ -121,6 +121,21 @@ pub(crate) fn capped_message(message: &str) -> (Parsed, Vec<Truncated>) {
     (p, cuts)
 }
 
+/// Who the commit of `origin` says made it, within the limits of a change.
+pub(crate) fn claimed(origin: &GitOrigin) -> jig_types::Claimed {
+    let (p, _) = capped_message(&origin.message);
+    let author = match origin.author.rfind('>') {
+        Some(end) => &origin.author[..=end],
+        None => &origin.author,
+    };
+    jig_types::Claimed {
+        author: limits::cut(author, limits::PERSON_MAX).to_string(),
+        agent: p.agent,
+        model: p.model,
+        human: p.human,
+    }
+}
+
 /// The fields of a change that are cut because `origin` has them over their limit.
 pub(crate) fn truncations(origin: &GitOrigin) -> Vec<Truncated> {
     let (p, mut cuts) = capped_message(&origin.message);
@@ -194,6 +209,7 @@ pub(crate) fn origin_arg(args: &Args<'_>) -> Result<Option<GitOrigin>> {
         committer: text("committer")?,
         message: text("message")?,
         merged: Vec::new(),
+        claimed: None,
     }))
 }
 
@@ -457,6 +473,7 @@ pub(crate) fn import_history(
     widens_filter: bool,
     max_bytes: u64,
     caps: TreeCaps,
+    secrets_out: bool,
 ) -> Result<Value> {
     let started = Instant::now();
     if !repo.is_absolute() {
@@ -551,6 +568,7 @@ pub(crate) fn import_history(
         .unwrap_or_default();
     let mut screen = ImportScreen::new(&settings, widens_filter);
     screen.deadline = Some(deadline);
+    screen.secrets = secrets_out;
     let mut build = Build::new(store, screen, caps);
     let mut each = |header: Header, raws: Vec<Raw>| -> Result<()> {
         check_deadline(Some(deadline))?;
@@ -619,11 +637,16 @@ pub(crate) struct Build<'a> {
     head: String,
     tip_manifest_hash: Hash,
     parent: TxId,
+    /// Contents read into the store, and those some commit took.
+    fetched: HashSet<Hash>,
+    used: HashSet<Hash>,
 }
 
 impl<'a> Build<'a> {
     pub(crate) fn new(store: &'a Store, screen: ImportScreen, caps: TreeCaps) -> Build<'a> {
         Build {
+            fetched: Default::default(),
+            used: Default::default(),
             store,
             contents: Contents::default(),
             manifest: Manifest::new(),
@@ -658,10 +681,16 @@ impl<'a> Build<'a> {
         let history = how.branch.is_none();
         let id = self.parent.next();
         self.screen.commit = how.uploader.map(|_| header.sha.clone());
+        let fetched = &mut self.fetched;
+        let mut fetch = |sha: &str| {
+            let found = fetch(sha)?;
+            fetched.insert(found.0);
+            Ok(found)
+        };
         let changes = apply_raw(
             store,
             &mut self.contents,
-            fetch,
+            &mut fetch,
             &mut self.manifest,
             &raws,
             &mut self.report.skipped,
@@ -707,7 +736,8 @@ impl<'a> Build<'a> {
             }
             _ => TxKind::Land,
         };
-        let origin = GitOrigin {
+        let mut origin = GitOrigin {
+            claimed: None,
             commit: header.sha.clone(),
             author: header.author.clone(),
             committer: header.committer.clone(),
@@ -730,7 +760,10 @@ impl<'a> Build<'a> {
             }
         }
         let author = match how.uploader {
-            Some(uploader) => uploader.clone(),
+            Some(uploader) => {
+                origin.claimed = Some(claimed(&origin));
+                uploader.clone()
+            }
             None => {
                 let mut author = author_for(
                     &Dossier {
@@ -792,6 +825,11 @@ impl<'a> Build<'a> {
             },
         };
         store.append_unsynced(&record)?;
+        for change in &record.changes {
+            if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op {
+                self.used.insert(e.hash);
+            }
+        }
         self.parent = id;
         self.report.commits += 1;
         self.head = header.sha;
@@ -808,11 +846,19 @@ impl<'a> Build<'a> {
             screen,
             head,
             tip_manifest_hash,
+            fetched,
+            used,
             ..
         } = self;
         ProjectConfig::from_manifest(store, &manifest)?.validate()?;
         store.sync_blobs()?;
         store.sync_log()?;
+        // What was read to be screened and no commit took does not stay in the new project. After
+        // the flush, which asks for every content written.
+        for hash in fetched.difference(&used) {
+            let _ = std::fs::remove_file(store.blobs().get_path(hash));
+        }
+        store.blobs().forget_usage();
         Ok(json!({
             "tx": report.commits,
             "commits": report.commits,
@@ -1150,6 +1196,7 @@ impl Project {
                     links: Vec::new(),
                     notes_file: None,
                     git: Some(GitOrigin {
+                        claimed: None,
                         merged: Vec::new(),
                         commit: c.sha.clone(),
                         author: c.author.clone(),

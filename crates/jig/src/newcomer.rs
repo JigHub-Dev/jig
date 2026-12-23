@@ -230,6 +230,23 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         autostart: false,
         remote: None,
     };
+    // The installer asks this way for the `jigd`s of an older release to stop.
+    if std::env::var_os("JIG_STOP_STALE").is_some() {
+        crate::stale::replace_older(&client);
+        for entry in std::fs::read_dir(home.join("remotes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let dir = entry.path();
+            crate::stale::replace_older(&Client {
+                socket: jig_fs::socket_path(&dir),
+                home: dir,
+                autostart: false,
+                remote: None,
+            });
+        }
+    }
     let server = client
         .call_once(&new_request_id(), "ping", json!({}))
         .ok()

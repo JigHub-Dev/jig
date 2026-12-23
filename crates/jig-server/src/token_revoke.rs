@@ -63,6 +63,7 @@ impl Server {
             JigError::new(e.code, message)
                 .with_details(json!({"reason": "revocation_not_saved", "applied": true}))
         })?;
+        crate::history::drop_uploads_of(self.home(), sub);
         self.log_event(json!({"event": "token_revoke", "sub": sub, "before": before}));
         Ok(json!({"revoked": true, "sub": sub, "before": before}))
     }

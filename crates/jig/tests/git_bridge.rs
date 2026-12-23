@@ -420,8 +420,11 @@ fn jig_to_mirror_to_import_gives_the_same_manifests_and_authors() {
     assert_eq!(a.len(), 3);
     assert_eq!(b.len(), 3);
     for (x, y) in a.iter().zip(b) {
-        // Who it was, by the message, is not believed: the author is who imports.
+        // The author is who imports; who it was is kept as what Git says.
         assert_eq!(y["agent"], "prueba", "@{}", y["tx"]);
+        assert_eq!(y["claimed"]["agent"], x["agent"], "@{}", y["tx"]);
+        assert_eq!(y["claimed"]["model"], x["model"], "@{}", y["tx"]);
+        assert_eq!(y["claimed"]["human"], x["human"], "@{}", y["tx"]);
         for key in ["motive", "tx"] {
             assert_eq!(x[key], y[key], "{key} de @{}", x["tx"]);
         }

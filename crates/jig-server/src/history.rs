@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use ring::digest;
 use serde_json::{Value, json};
 
 use crate::gitbridge::{Build, How};
-use crate::gitupload::{Source, uploader};
+use crate::gitupload::{Source, Tracked, hashes_of, uploader};
 use crate::landfilter::{ImportScreen, Offered, check_deadline};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
@@ -42,7 +42,7 @@ fn bad_object(message: impl Into<String>) -> JigError {
     refused(ErrorCode::InvalidArgument, "bad_object", message)
 }
 
-fn non_fast_forward(tip: TxId) -> JigError {
+pub(crate) fn non_fast_forward(tip: TxId) -> JigError {
     refused(
         ErrorCode::Conflict,
         "non_fast_forward",
@@ -71,9 +71,63 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Where history uploads wait, one folder per identity and project. Project names do not start
 /// with a dot and neither does this folder's parent's use by a project.
-const ROOMS: &str = ".history";
-/// How long a room nothing was written to is kept.
-const ROOM_KEEP: Duration = Duration::from_secs(3600);
+pub(crate) const ROOMS: &str = ".history";
+/// Seconds a room nothing was sent to or asked of is kept (`[intake] history_upload_ttl_s`). It
+/// belongs to who uploads and the project, not to a token: a new one goes on where the upload was.
+static ROOM_TTL_S: AtomicU64 = AtomicU64::new(86_400);
+
+pub(crate) fn set_room_ttl(seconds: u64) {
+    ROOM_TTL_S.store(seconds, Ordering::Relaxed);
+}
+/// The identities that sent or asked for something of each room.
+static HOLDERS: LazyLock<Mutex<HashMap<PathBuf, HashSet<String>>>> =
+    LazyLock::new(Default::default);
+/// Why a room was taken away, for who comes back for what was in it.
+static GONE: LazyLock<Mutex<HashMap<PathBuf, &'static str>>> = LazyLock::new(Default::default);
+
+fn drop_room(room: &Path, why: &'static str) {
+    let writer = crate::uploads::writer_of(room);
+    let _one = lock(&writer);
+    if std::fs::remove_dir_all(room).is_ok() {
+        lock(&GONE).insert(room.to_path_buf(), why);
+    }
+    lock(&SIZES).remove(room);
+    lock(&HOLDERS).remove(room);
+    lock(&WANTED).retain(|file, _| !file.starts_with(room));
+}
+
+/// Takes away what `sub` had under way: it lost its access.
+pub(crate) fn drop_uploads_of(home: &Path, sub: &str) {
+    let rooms: Vec<PathBuf> = (lock(&HOLDERS).iter())
+        .filter(|(room, holders)| room.starts_with(home) && holders.contains(sub))
+        .map(|(room, _)| room.clone())
+        .collect();
+    for room in rooms {
+        drop_room(&room, "revoked");
+    }
+}
+
+/// Takes away what was under way for the project `name`: it takes no writes now.
+pub(crate) fn drop_uploads_to(home: &Path, name: &str) {
+    for room in rooms_of(home, name).collect::<Vec<_>>() {
+        drop_room(&room, "frozen");
+    }
+}
+
+/// The room is in use by who asks: its time starts again.
+fn in_use(room: &Path, args: &Args<'_>) {
+    let Ok(dir) = std::fs::File::open(room) else {
+        return;
+    };
+    let _ = dir.set_modified(std::time::SystemTime::now());
+    lock(&GONE).remove(room);
+    if let Some(caller) = crate::caller::of(args) {
+        lock(&HOLDERS)
+            .entry(room.to_path_buf())
+            .or_default()
+            .insert(caller.id);
+    }
+}
 /// The most contents one room holds.
 const ROOM_FILES: usize = 200_000;
 
@@ -84,6 +138,10 @@ fn rooms(home: &Path) -> PathBuf {
 fn room_of(home: &Path, owner: &str, name: &str) -> PathBuf {
     rooms(home).join(format!("{owner}.{name}"))
 }
+
+/// How many uploads under way count on each content waiting in a room: each asks which the server
+/// lacks before it applies, and only the last one to use a content takes it away.
+static WANTED: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);
 
 /// Bytes and files of each room, so that a part does not list every file before it.
 static SIZES: LazyLock<Mutex<HashMap<PathBuf, (u64, usize)>>> = LazyLock::new(Default::default);
@@ -109,8 +167,9 @@ fn size_of(room: &Path) -> (u64, usize) {
     size
 }
 
-/// Drops the rooms nothing was written to for an hour, and the empty ones.
+/// Drops the rooms not used for `ROOM_TTL_S`.
 fn sweep_rooms(home: &Path) {
+    let keep = Duration::from_secs(ROOM_TTL_S.load(Ordering::Relaxed));
     for entry in std::fs::read_dir(rooms(home))
         .into_iter()
         .flatten()
@@ -121,10 +180,9 @@ fn sweep_rooms(home: &Path) {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age > ROOM_KEEP);
+            .is_some_and(|age| age > keep);
         if old {
-            let _ = std::fs::remove_dir_all(entry.path());
-            lock(&SIZES).remove(&entry.path());
+            drop_room(&entry.path(), "expired");
         }
     }
 }
@@ -154,11 +212,34 @@ pub(crate) fn waiting_bytes(home: &Path, name: &str) -> u64 {
 fn clear(room: &Path, hashes: &[Hash]) {
     let writer = crate::uploads::writer_of(room);
     let _one = lock(&writer);
-    for hash in hashes {
-        let _ = std::fs::remove_file(room.join(hash.to_hex()));
+    let mut wanted = lock(&WANTED);
+    // A history may name a content twice; an upload asks for it once.
+    for hash in hashes.iter().collect::<HashSet<_>>() {
+        let file = room.join(hash.to_hex());
+        match wanted.get_mut(&file) {
+            Some(others) if *others > 1 => *others -= 1,
+            _ => {
+                wanted.remove(&file);
+                let _ = std::fs::remove_file(file);
+            }
+        }
     }
+    drop(wanted);
     let _ = std::fs::remove_dir(room);
     lock(&SIZES).remove(room);
+}
+
+/// Takes away what a refused history brought. The whole room, unless another upload under way is
+/// waiting for something in it.
+fn discard(room: &Path, named: &[Hash], why: &'static str) {
+    let mine: HashSet<PathBuf> = named.iter().map(|h| room.join(h.to_hex())).collect();
+    let others = why == "refused"
+        && (lock(&WANTED).iter())
+            .any(|(file, n)| file.starts_with(room) && (*n > 1 || !mine.contains(file)));
+    match others {
+        true => clear(room, named),
+        false => drop_room(room, why),
+    }
 }
 
 /// An uploaded content: in the store, or waiting in `room`. Both are checked.
@@ -168,12 +249,25 @@ fn uploaded(store: &Store, room: &Path, hash: &Hash) -> Result<Vec<u8>> {
     }
     match std::fs::read(room.join(hash.to_hex())) {
         Ok(bytes) if Hash::of(&bytes) == *hash => Ok(bytes),
-        _ => Err(refused(
-            ErrorCode::NotFound,
-            "unknown_blob",
-            "el servidor no tiene un contenido que la subida nombra: súbelo con history_put y repite",
-        )
-        .with_details(json!({"reason": "unknown_blob", "missing": [hash.to_hex()]}))),
+        _ => Err(
+            refused(ErrorCode::NotFound, "unknown_blob", missing_because(room))
+                .with_details(json!({"reason": "unknown_blob", "missing": [hash.to_hex()]})),
+        ),
+    }
+}
+
+fn missing_because(room: &Path) -> &'static str {
+    match lock(&GONE).get(room) {
+        Some(&"expired") => {
+            "la subida caducó (se guarda 24 h sin uso): súbela de nuevo con history_put y repite"
+        }
+        Some(&"revoked") => "la subida se canceló por revocación: súbela de nuevo con history_put",
+        Some(&"frozen") => {
+            "la subida se canceló porque el proyecto quedó congelado: súbela de nuevo cuando se abra"
+        }
+        _ => {
+            "el servidor no tiene un contenido que la subida nombra: súbelo con history_put y repite"
+        }
     }
 }
 
@@ -556,11 +650,21 @@ impl Server {
         sweep_rooms(&self.home);
         let room = room_of(&self.home, &uploader(args), args.str("project")?);
         let mut missing = Vec::new();
-        for text in texts(&args.0["hashes"]) {
-            let hash = Hash::from_hex(text)?;
-            let stored = (project.as_ref()).is_some_and(|p| p.store.blobs().contains(&hash));
-            if !stored && !room.join(hash.to_hex()).is_file() {
-                missing.push(text);
+        in_use(&room, args);
+        {
+            let writer = crate::uploads::writer_of(&room);
+            let _one = lock(&writer);
+            for text in texts(&args.0["hashes"]).collect::<HashSet<_>>() {
+                let hash = Hash::from_hex(text)?;
+                let stored = (project.as_ref()).is_some_and(|p| p.store.blobs().contains(&hash));
+                if stored {
+                    continue;
+                }
+                let file = room.join(hash.to_hex());
+                if !file.is_file() {
+                    missing.push(text);
+                }
+                *lock(&WANTED).entry(file).or_default() += 1;
             }
         }
         let mut answer = json!({"missing": missing});
@@ -645,27 +749,23 @@ impl Server {
         sweep_rooms(&self.home);
         let writer = crate::uploads::writer_of(&room);
         let _one = lock(&writer);
-        // One project that does not exist per identity.
-        if project.is_none() {
+        // A few projects that do not exist per identity; one already under way is never refused.
+        if project.is_none() && !room.exists() {
             let prefix = format!("{owner}.");
-            let busy = std::fs::read_dir(rooms(&self.home))
+            let others: Vec<String> = std::fs::read_dir(rooms(&self.home))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter_map(|e| e.file_name().into_string().ok())
                 .filter_map(|f| f.strip_prefix(&prefix).map(str::to_string))
-                .find(|other| other != name && self.project(other).is_err());
-            if let Some(other) = busy {
-                return Err(JigError::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "ya tienes una subida pendiente de un proyecto nuevo ({other}): termínala o espera a que caduque (una hora)"
-                    ),
-                )
-                .with_details(json!({"reason": "upload_pending", "project": other})));
+                .filter(|other| self.project(other).is_err())
+                .collect();
+            if others.len() >= crate::gitupload::NEW_PENDING_MAX {
+                return Err(crate::gitupload::too_many_pending(&others, "24 h sin uso"));
             }
         }
         std::fs::create_dir_all(&room)?;
+        in_use(&room, args);
         let (bytes, files) = size_of(&room);
         let file = part.hash.to_hex();
         if files >= ROOM_FILES && !room.join(format!("{file}.part")).exists() {
@@ -725,41 +825,27 @@ impl Server {
             return Ok(replayed);
         }
         let _slot = self.applies.enter(&uploader(args), &self.intake)?;
+        let _running = crate::writer::Writer::current().running().enter();
         let room = room_of(&self.home, &uploader(args), name);
-        let project = self.room_project(args)?;
-        // One history at a time on a project: the second one sees what the first one entered.
-        let turn = (project.as_ref()).map(|p| crate::uploads::writer_of(&p.home.join(ROOMS)));
-        let _turn = turn.as_deref().map(lock);
-        let lines = match &project {
-            Some(p) => parse_lines(&uploaded(&p.store, &room, &hash)?)?,
-            None => {
-                let store_less = std::fs::read(room.join(hash.to_hex()));
-                let text = store_less.ok().filter(|b| Hash::of(b) == hash);
-                parse_lines(&text.ok_or_else(|| {
-                    refused(
-                        ErrorCode::NotFound,
-                        "unknown_blob",
-                        "el servidor no tiene el archivo de historia: súbelo con history_put y repite",
-                    )
-                })?)?
-            }
-        };
-        let outcome = match &project {
-            Some(p) => self.apply_history(args, p, &room, &lines),
-            None => self.create_from_history(request_id, args, &room, &lines),
-        };
-        // What the history named has been used or is refused. It stays to be sent again only when
-        // the server was busy or failed, or something of it is missing.
-        let keep = outcome.as_ref().is_err_and(|e| {
-            matches!(e.code, ErrorCode::Busy | ErrorCode::Io)
-                || e.details["reason"] == "unknown_blob"
-        });
-        if !keep {
-            let used: Vec<Hash> = named_by(&lines).chain([hash]).collect();
-            clear(&room, &used);
+        let mut named = vec![hash];
+        let outcome = self.apply_from_room(request_id, args, &room, &hash, &mut named);
+        // Refused or failed: nothing of it stays. It stays to be sent again only when the server was
+        // busy, or something of it is missing.
+        // A token that ran out takes nothing away: a new one goes on.
+        if let Err(e) = &outcome
+            && e.code != ErrorCode::Busy
+            && e.details["reason"] != "unknown_blob"
+            && e.details["reason"] != "token_expired"
+        {
+            let why = match e.details["reason"].as_str() {
+                Some("token_revoked") => "revoked",
+                Some("frozen") => "frozen",
+                _ => "refused",
+            };
+            discard(&room, &named, why);
         }
         let response = outcome?;
-        if project.is_some() && !request_id.is_empty() {
+        if !new && !request_id.is_empty() {
             let entry = LedgerEntry {
                 op: "history_apply".into(),
                 response: response.clone(),
@@ -768,6 +854,41 @@ impl Server {
             ledger::store(&self.home, request_id, &entry, true)?;
         }
         Ok(response)
+    }
+
+    fn apply_from_room(
+        &self,
+        request_id: &str,
+        args: &Args<'_>,
+        room: &Path,
+        hash: &Hash,
+        named: &mut Vec<Hash>,
+    ) -> Result<Value> {
+        let project = self.room_project(args)?;
+        let hash = *hash;
+        // One history at a time on a project: the second one sees what the first one entered.
+        let turn = (project.as_ref()).map(|p| crate::uploads::writer_of(&p.home.join(ROOMS)));
+        let _turn = turn.as_deref().map(lock);
+        let lines = match &project {
+            Some(p) => parse_lines(&uploaded(&p.store, room, &hash)?)?,
+            None => {
+                let store_less = std::fs::read(room.join(hash.to_hex()));
+                let text = store_less.ok().filter(|b| Hash::of(b) == hash);
+                parse_lines(&text.ok_or_else(|| {
+                    refused(ErrorCode::NotFound, "unknown_blob", missing_because(&room))
+                })?)?
+            }
+        };
+        named.extend(named_by(&lines));
+        let outcome = match &project {
+            Some(p) => self.apply_history(args, p, room, &lines),
+            None => self.create_from_history(request_id, args, room, &lines),
+        };
+        // What the history named has been used.
+        if outcome.is_ok() {
+            clear(room, named);
+        }
+        outcome
     }
 
     fn create_from_history(
@@ -944,30 +1065,38 @@ impl Server {
             }
         }
         let headers = commits.into_iter().map(|c| c.header).collect();
-        // `_pinned` keeps `gc` off the contents until the lands name them.
-        let (mut steps, _pinned, excluded) =
-            self.check_steps(args, project, names, headers, true, deadline, &mut source)?;
-        for (step, line) in steps.iter_mut().zip(lines) {
-            step.merged = texts(&line["merged"]).map(str::to_string).collect();
-        }
-        let changes: Vec<usize> = (steps.iter())
-            .filter(|s| !s.files.is_empty())
-            .map(|s| s.files.len())
-            .collect();
-        crate::identity_caps::check(project.base_name(), &changes)?;
-        crate::writer::Writer::current()
-            .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
-        let mut response = self.land_bundle(args, project, tip, &head, steps, deadline, true)?;
-        let (kept, excluded): (Vec<Value>, Vec<Value>) =
-            (excluded.into_iter()).partition(|f| f["kept_by_filter"] == true);
-        if !excluded.is_empty() {
-            response["excluded_count"] = json!(excluded.len());
-            response["excluded"] = json!(excluded);
-        }
-        if !kept.is_empty() {
-            response["kept_by_filter"] = json!(kept);
-        }
-        Ok(response)
+        let mut tracked = Tracked::new(&mut source);
+        let mut used = HashSet::new();
+        let outcome = (|| -> Result<Value> {
+            // `_pinned` keeps `gc` off the contents until the lands name them.
+            let (mut steps, _pinned, excluded) =
+                self.check_steps(args, project, names, headers, true, deadline, &mut tracked)?;
+            used.extend(hashes_of(&steps));
+            for (step, line) in steps.iter_mut().zip(lines) {
+                step.merged = texts(&line["merged"]).map(str::to_string).collect();
+            }
+            let changes: Vec<usize> = (steps.iter())
+                .filter(|s| !s.files.is_empty())
+                .map(|s| s.files.len())
+                .collect();
+            crate::identity_caps::check(project.base_name(), &changes)?;
+            crate::writer::Writer::current()
+                .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
+            let mut response =
+                self.land_bundle(args, project, tip, &head, steps, deadline, true)?;
+            let (kept, excluded): (Vec<Value>, Vec<Value>) =
+                (excluded.into_iter()).partition(|f| f["kept_by_filter"] == true);
+            if !excluded.is_empty() {
+                response["excluded_count"] = json!(excluded.len());
+                response["excluded"] = json!(excluded);
+            }
+            if !kept.is_empty() {
+                response["kept_by_filter"] = json!(kept);
+            }
+            Ok(response)
+        })();
+        tracked.forget(project, outcome.is_ok().then_some(&used));
+        outcome
     }
 }
 
@@ -983,6 +1112,8 @@ fn declared(args: &Args<'_>, key: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -1005,14 +1136,18 @@ mod tests {
 
     /// Uploads `bytes` as a content of the project `p` and answers its hash.
     fn put(fx: &Fixture, bytes: &[u8]) -> String {
+        put_in(fx, "p", bytes)
+    }
+
+    fn put_in(fx: &Fixture, project: &str, bytes: &[u8]) -> String {
         let hash = Hash::of(bytes).to_hex();
-        let new = fx.server.project("p").is_err();
+        let new = fx.server.project(project).is_err();
         let parts = bytes.len().div_ceil(1 << 20).max(1);
         for (at, part) in (0..parts).map(|n| (n << 20, n + 1 == parts)) {
             let data = STANDARD.encode(&bytes[at..bytes.len().min(at + (1 << 20))]);
             fx.ok(
                 "history_put",
-                json!({"project": "p", "new": new, "hash": hash, "offset": at, "last": part,
+                json!({"project": project, "new": new, "hash": hash, "offset": at, "last": part,
                        "data": data}),
             );
         }
@@ -1022,24 +1157,28 @@ mod tests {
     /// One line of the history file for `oid`: the commit, every tree of it and of its parent, and
     /// every file it has.
     fn line(fx: &Fixture, oid: &str) -> Value {
+        line_in(fx, "p", oid)
+    }
+
+    fn line_in(fx: &Fixture, project: &str, oid: &str) -> Value {
         let mut trees = BTreeSet::new();
         let mut blobs = BTreeMap::new();
         let parents = fx.git(&["rev-list", "--parents", "-n", "1", oid]);
         for commit in parents.split(' ') {
             let root = fx.git(&["rev-parse", &format!("{commit}^{{tree}}")]);
-            trees.insert(put(fx, &object(fx, "tree", &root)));
+            trees.insert(put_in(fx, project, &object(fx, "tree", &root)));
             for entry in fx.git(&["ls-tree", "-r", "-t", commit]).lines() {
                 let (head, _) = entry.split_once('\t').unwrap();
                 let mut part = head.split(' ').skip(1);
                 let (kind, id) = (part.next().unwrap(), part.next().unwrap());
                 if kind == "tree" {
-                    trees.insert(put(fx, &object(fx, "tree", id)));
+                    trees.insert(put_in(fx, project, &object(fx, "tree", id)));
                 } else {
-                    blobs.insert(id.to_string(), put(fx, &object(fx, "blob", id)));
+                    blobs.insert(id.to_string(), put_in(fx, project, &object(fx, "blob", id)));
                 }
             }
         }
-        json!({"commit": put(fx, &object(fx, "commit", oid)), "trees": trees, "blobs": blobs})
+        json!({"commit": put_in(fx, project, &object(fx, "commit", oid)), "trees": trees, "blobs": blobs})
     }
 
     /// Uploads the history of `oids`, oldest first, on `base`, and applies it.
@@ -1066,6 +1205,24 @@ mod tests {
         fx.git(&["add", "-A"]);
         fx.git(&["commit", "-q", "-m", message]);
         fx.git(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn a_history_whose_head_only_changes_a_secret_enters_nothing_and_later_ones_follow() {
+        let fx = fixture();
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        fx.ok("project_create", json!({"project": "p"}));
+        let first = apply(&fx, None, &[&one]);
+        assert_eq!(first["ok"], true, "{first}");
+        let tx = first["result"]["tx"].clone();
+        let secret = commit(&fx, ".env", "KEY=invented\n", "only the secret");
+        for _ in 0..2 {
+            let again = apply(&fx, Some(&one), &[&secret]);
+            assert_eq!(again["result"]["tx"], tx, "{again}");
+        }
+        let three = commit(&fx, "a.txt", "dos\n", "tres");
+        let added = apply(&fx, Some(&one), &[&secret, &three]);
+        assert_eq!(added["result"]["tx"], tx.as_u64().unwrap() + 1, "{added}");
     }
 
     #[test]
@@ -1252,10 +1409,215 @@ mod tests {
         assert_eq!(left_over(&fx), (0, 0));
     }
 
+    /// What happens between the first step of an upload and the next one.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Meanwhile {
+        Expires,
+        Revoked,
+        Frozen,
+    }
+
+    fn meanwhile<T>(fx: &Arc<Fixture>, what: Meanwhile, f: impl FnOnce() -> T) -> T {
+        let server = Arc::clone(fx);
+        let asked = AtomicUsize::new(0);
+        let check = move || {
+            let n = asked.fetch_add(1, Ordering::SeqCst);
+            if n == 1 && what == Meanwhile::Frozen {
+                let until = crate::util::now_ms() + 600_000;
+                server.ok("freeze_set", json!({"project": "p", "until_ms": until}));
+            }
+            match what {
+                _ if n == 0 => None,
+                Meanwhile::Expires => Some("token_expired"),
+                Meanwhile::Revoked => Some("token_revoked"),
+                Meanwhile::Frozen => None,
+            }
+        };
+        crate::writer::with_token(check, f)
+    }
+
+    #[test]
+    fn an_upload_enters_whole_or_not_at_all_whatever_happens_to_its_token() {
+        for bundle in [false, true] {
+            for what in [Meanwhile::Expires, Meanwhile::Revoked, Meanwhile::Frozen] {
+                let fx = Arc::new(fixture());
+                fx.ok("project_create", json!({"project": "p"}));
+                let base = commit(&fx, "base.txt", "base\n", "base");
+                // A bundle is followed from a commit the server has seen in one.
+                let entered = if bundle {
+                    fx.upload("p", "main", false)
+                } else {
+                    apply(&fx, None, &[&base])
+                };
+                assert_eq!(entered["result"]["tx"], 2, "{entered}");
+                let oids: Vec<String> = ["a", "b", "c"]
+                    .iter()
+                    .map(|n| commit(&fx, &format!("{n}.txt"), n, n))
+                    .collect();
+                let reply = if bundle {
+                    meanwhile(&fx, what, || fx.upload("p", "main", false))
+                } else {
+                    let mut lines: Vec<Value> = oids.iter().map(|o| line(&fx, o)).collect();
+                    lines[0]["base"] = json!(put(&fx, &object(&fx, "commit", &base)));
+                    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+                    let hash = put(&fx, text.as_bytes());
+                    meanwhile(&fx, what, || {
+                        fx.call("history_apply", json!({"project": "p", "hash": hash}))
+                    })
+                };
+                let case = format!("bundle={bundle} {what:?}: {reply}");
+                if what == Meanwhile::Expires {
+                    assert_eq!(reply["result"]["tx"], 5, "{case}");
+                    assert_eq!(fx.tip("p"), 5, "{case}");
+                } else {
+                    let reason = match what {
+                        Meanwhile::Frozen => "frozen",
+                        _ => "token_revoked",
+                    };
+                    assert_eq!(reply["error"]["details"]["reason"], reason, "{case}");
+                    assert_eq!(fx.tip("p"), 2, "{case}");
+                }
+            }
+        }
+    }
+
+    /// What a client does before it applies: it asks which contents the server lacks.
+    fn asks(fx: &Fixture, lines: &[Value], file: &str) {
+        let mut hashes = vec![file.to_string()];
+        for l in lines {
+            hashes.extend(l["commit"].as_str().map(String::from));
+            hashes.extend(l["base"].as_str().map(String::from));
+            hashes.extend(
+                (l["trees"].as_array().into_iter().flatten())
+                    .chain(l["blobs"].as_object().into_iter().flat_map(|b| b.values()))
+                    .filter_map(|v| v.as_str().map(String::from)),
+            );
+        }
+        let reply = fx.ok("history_missing", json!({"project": "p", "hashes": hashes}));
+        assert_eq!(reply["missing"], json!([]), "{reply}");
+    }
+
+    #[test]
+    fn two_uploads_under_way_share_what_they_have_in_common() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let base = commit(&fx, "base.txt", "base\n", "base");
+        assert_eq!(apply(&fx, None, &[&base])["result"]["tx"], 2);
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let two = commit(&fx, "b.txt", "dos\n", "dos");
+        let under_way = |oid: &str, follows: &str| {
+            let mut l = line(&fx, oid);
+            l["base"] = json!(put(&fx, &object(&fx, "commit", follows)));
+            let file = put(&fx, format!("{l}\n").as_bytes());
+            asks(&fx, &[l], &file);
+            file
+        };
+        let first = under_way(&one, &base);
+        let second = under_way(&two, &one);
+        for (hash, tx) in [(first, 3), (second, 4)] {
+            let reply = fx.call("history_apply", json!({"project": "p", "hash": hash}));
+            assert_eq!(reply["result"]["tx"], tx, "{reply}");
+        }
+        assert_eq!(left_over(&fx), (0, 0));
+    }
+
+    /// An upload of `bot` under way: every content of one commit and its history file.
+    fn under_way_of_bot(fx: &Fixture) -> (String, Value) {
+        let text = "uno\n";
+        let hash = Hash::of(text.as_bytes()).to_hex();
+        let put = as_bot(
+            fx,
+            "history_put",
+            json!({"project": "p", "hash": hash, "offset": 0, "last": true,
+                   "data": STANDARD.encode(text)}),
+        );
+        assert_eq!(put["result"]["stored"], true, "{put}");
+        let asked = json!({"project": "p", "hashes": [hash]});
+        (hash, asked)
+    }
+
+    fn as_bot(fx: &Fixture, op: &str, args: Value) -> Value {
+        fx.server.handle_value(
+            json!({"id": "", "op": op, "args": args, "caller": {"id": "bot", "act_as": []}}),
+        )
+    }
+
+    fn unused_for(fx: &Fixture, hours: u64) {
+        for room in std::fs::read_dir(super::rooms(&fx.server.home)).unwrap() {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+            let dir = std::fs::File::open(room.unwrap().path()).unwrap();
+            dir.set_modified(at).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upload_waits_a_day_for_its_owner_and_says_why_it_is_gone() {
+        for (end, why) in [
+            ("expired", "caducó"),
+            ("revoked", "revocación"),
+            ("frozen", "congelado"),
+        ] {
+            let fx = fixture();
+            fx.ok("project_create", json!({"project": "p"}));
+            let (hash, asked) = under_way_of_bot(&fx);
+            unused_for(&fx, 2);
+            let there = as_bot(&fx, "history_missing", asked.clone());
+            assert_eq!(there["result"]["missing"], json!([]), "{end}: {there}");
+            match end {
+                "expired" => unused_for(&fx, 25),
+                "revoked" => {
+                    let now = crate::util::now_ms() / 1000;
+                    fx.ok("token_revoke", json!({"sub": "bot", "before": now}));
+                }
+                _ => {
+                    let until = crate::util::now_ms() + 600_000;
+                    fx.ok("freeze_set", json!({"project": "p", "until_ms": until}));
+                }
+            }
+            if end == "expired" {
+                // Any question about the project's uploads cleans up.
+                fx.ok("usage", json!({"project": "p"}));
+            }
+            assert_eq!(left_over(&fx).0, 0, "{end}");
+            let applied = as_bot(&fx, "history_apply", json!({"project": "p", "hash": hash}));
+            let said = applied["error"]["message"].as_str().unwrap_or("");
+            assert!(said.contains(why), "{end}: {applied}");
+        }
+    }
+
+    #[test]
+    fn new_projects_under_way_do_not_wait_for_each_other() {
+        let fx = fixture();
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let started = |project: &str| {
+            let line = line_in(&fx, project, &one);
+            put_in(&fx, project, format!("{line}\n").as_bytes())
+        };
+        let apply = |project: &str, hash: &str| {
+            let args = json!({"project": project, "new": true, "hash": hash});
+            fx.call("history_apply", args)
+        };
+        // `p` is left half done; `q` and `r` go on meanwhile.
+        let kept = put_in(&fx, "p", &object(&fx, "commit", &one));
+        let (q, r) = (started("q"), started("r"));
+        assert_eq!(apply("q", &q)["result"]["tx"], 1);
+        assert_eq!(apply("r", &r)["result"]["tx"], 1);
+        // Tried again under its name, `p` still has what was sent.
+        let asked = json!({"project": "p", "new": true, "hashes": [kept]});
+        assert_eq!(fx.ok("history_missing", asked)["missing"], json!([]));
+        let p = started("p");
+        assert_eq!(apply("p", &p)["result"]["tx"], 1);
+    }
+
     #[test]
     fn a_history_makes_a_project_that_does_not_exist() {
         let fx = fixture();
-        let one = commit(&fx, "a.txt", "uno\n", "uno\n\nJig-Agent: falso");
+        let one = commit(
+            &fx,
+            "a.txt",
+            "uno\n",
+            "uno\n\nJig-Agent: falso\nJig-Human: Jefa\nJig-Responsible: jefa",
+        );
         let two = commit(&fx, "node_modules/x.js", "x\n", "dos");
         let lines: Vec<Value> = [&one, &two].iter().map(|oid| line(&fx, oid)).collect();
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
@@ -1270,7 +1632,14 @@ mod tests {
         assert_eq!(made["result"]["excluded_count"], 1, "{made}");
         assert_eq!(made["result"]["excluded"][0]["commit"], two, "{made}");
         let store = &fx.server.project("p").unwrap().store;
-        assert_eq!(store.record(TxId(1)).unwrap().author.agent, "subidor");
+        // A forged trailer is only what Git says: the author and the responsible are the uploader's.
+        let first = store.record(TxId(1)).unwrap();
+        assert_eq!(first.author.agent, "subidor");
+        assert_eq!(first.author.human, None);
+        assert_eq!(first.author.responsible, None);
+        let said = first.dossier.git.unwrap().claimed.unwrap();
+        assert_eq!(said.agent.as_deref(), Some("falso"));
+        assert_eq!(said.human.as_deref(), Some("Jefa"));
         assert_eq!(
             store.record(TxId(2)).unwrap().dossier.git.unwrap().commit,
             two
@@ -1317,6 +1686,34 @@ mod tests {
                 .get(&jig_types::RelPath::new(".env.example").unwrap())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_refused_history_leaves_neither_its_room_nor_its_contents() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        assert_eq!(apply(&fx, None, &[&one])["ok"], true);
+        let two = commit(&fx, "good.txt", "invented-good\n", "dos");
+        // The same name spelled two ways: no commit of jig's can hold that.
+        let blob = fx.git(&["rev-parse", "HEAD:a.txt"]);
+        let cached = format!("100644,{blob},A.txt");
+        fx.git(&["update-index", "--add", "--cacheinfo", &cached]);
+        fx.git(&["commit", "-q", "-m", "tres"]);
+        let three = fx.git(&["rev-parse", "HEAD"]);
+        // Refused at a later commit, after the earlier contents were stored; one content that no
+        // line names waits in the room as well.
+        put(&fx, b"invented-extra\n");
+        let refused = apply(&fx, Some(&one), &[&two, &three]);
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(left_over(&fx), (0, 0), "{refused}");
+        let store = &fx.server.project("p").unwrap().store;
+        for text in ["invented-good\n", "invented-extra\n"] {
+            assert!(
+                !store.blobs().contains(&Hash::of(text.as_bytes())),
+                "{text}"
+            );
+        }
     }
 
     #[test]

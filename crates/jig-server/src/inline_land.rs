@@ -22,7 +22,7 @@ use jig_types::{
 use serde_json::{Value, json};
 
 use crate::approval::{NewApproval, change_rows_of};
-use crate::batch::{Job, Outcome};
+use crate::batch::{Group, Job, Outcome};
 use crate::dossier::LandExtras;
 use crate::landfilter::{MAX_LINK, check_link};
 use crate::ledger::{self, LedgerEntry};
@@ -599,6 +599,7 @@ impl Server {
         base: Option<u64>,
         extras: LandExtras,
         motive: &str,
+        mut group: Option<&mut Group>,
     ) -> Result<Value> {
         let responsible = crate::caller::responsible_of(args)?;
         if responsible.is_none() && project.tip_config()?.project.require_responsible {
@@ -620,9 +621,12 @@ impl Server {
         let (tip, tip_manifest, cfg) = project.tip_state()?;
         let store = &project.store;
         refuse_over_quota(project, files)?;
-        let old = match base {
-            Some(n) => started_from(store, &tip_manifest, files, n)?,
-            None => (*tip_manifest).clone(),
+        // In a group, on what the one before leaves.
+        let before = group.as_ref().and_then(|g| g.jobs.last());
+        let old = match (before, base) {
+            (Some((job, _)), _) => job.photo.clone(),
+            (None, Some(n)) => started_from(store, &tip_manifest, files, n)?,
+            (None, None) => (*tip_manifest).clone(),
         };
         let next = edited(store, &old, files)?;
         check_sent(project, &next, files)?;
@@ -689,6 +693,13 @@ impl Server {
         let base_tx = base.unwrap_or(tip.0);
         let reasons = project.hold_reasons(&old, &next, &mine, extras.review.as_deref(), motive)?;
         if !reasons.is_empty() {
+            if group.is_some() {
+                return Err(JigError::new(
+                    ErrorCode::Conflict,
+                    "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land",
+                )
+                .with_details(json!({"reason": "needs_approval"})));
+            }
             let held = project.open_approval(NewApproval {
                 request_id,
                 folder: "",
@@ -743,12 +754,17 @@ impl Server {
             author,
             approved_by: None,
             dossier,
-            group: None,
+            group: group.as_ref().and_then(|g| g.id),
             judge_exact: false,
             writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply,
         };
+        if let Some(group) = group.as_mut() {
+            group.pins.extend([_pinned.0, _pinned.1]);
+            group.jobs.push((job, inbox));
+            return Ok(json!({"queued": true}));
+        }
         match project.submit(job, &inbox) {
             Ok(Outcome::Landed(landed)) => {
                 let mut response = landed.response;
@@ -868,6 +884,7 @@ impl Server {
                 base,
                 extras,
                 motive.trim(),
+                None,
             );
         };
         route.land_through_folder(

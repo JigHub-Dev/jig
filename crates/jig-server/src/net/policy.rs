@@ -138,8 +138,8 @@ pub(crate) fn where_of<'a>(op: &str, project: Option<&'a str>) -> Where<'a> {
         // Letting another organization's runner in is for whoever administers the server.
         // Nor may a project's own administrator say whose it is.
         ("runner_allow" | "project_group", _) => Where::Global,
-        // It answers for every project whatever `project` says.
-        ("health", _) => Where::Global,
+        // They answer for every project whatever `project` says.
+        ("health" | "leftovers", _) => Where::Global,
         (_, Some(project)) => Where::Project(project),
         (_, None) => Where::Global,
     }
@@ -1364,6 +1364,7 @@ mod tests {
             "project_access",
             "project_quota",
             "gc",
+            "leftovers",
             "export",
             "git_push",
             "verify_cancel",

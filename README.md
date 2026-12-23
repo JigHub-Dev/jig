@@ -9,7 +9,7 @@
 <p align="center"><b>Version control for many AI agents on one codebase.</b></p>
 
 <p align="center">
-  <a href="https://github.com/commonriskpro/jig/releases"><b>Releases</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/jighub-dev/jig/releases"><b>Releases</b></a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/commonriskpro/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-93aef0" alt="release 243"></a>
+  <a href="https://github.com/jighub-dev/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-93aef0" alt="release 243"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="platforms macOS and Linux">
 </p>
@@ -76,7 +76,7 @@ Binaries for macOS (Apple silicon) and Linux (x86_64) put `jig` and `jigd` into 
 sudo:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commonriskpro/jig/main/tools/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jighub-dev/jig/main/tools/install.sh | sh
 export PATH="$HOME/.jig/bin:$PATH"
 ```
 
@@ -90,7 +90,7 @@ On Windows, run it inside WSL2.
 `rustup` picks up the version pinned in `rust-toolchain.toml`.
 
 ```sh
-git clone https://github.com/commonriskpro/jig && cd jig
+git clone https://github.com/jighub-dev/jig && cd jig
 cargo build --release
 mkdir -p ~/.jig/bin
 cp target/release/jig target/release/jigd ~/.jig/bin/
@@ -202,7 +202,7 @@ docs/       protocol, service and Linux guides, assets
 
 ## See also
 
-Hosting and a web UI for jig: [jighub](https://github.com/commonriskpro/jighub).
+Hosting and a web UI for jig: [jighub](https://github.com/jighub-dev/jighub).
 
 ## License
 

@@ -234,6 +234,126 @@ fn collision(a: &str, b: &str) -> JigError {
     .with_details(serde_json::json!({"paths": [a, b]}))
 }
 
+/// Every name a tree holds, kept up to date change by change, to tell in time proportional to the
+/// change whether it could bring in what [`Manifest::validate`] or [`Manifest::check_new_names`]
+/// refuse. It only points: the one that refuses, with its words, is still the whole check.
+#[derive(Debug, Default)]
+pub struct NameIndex {
+    /// Parent node and key of a component, to its node; 0 is the root.
+    nodes: HashMap<(u32, String), u32>,
+    /// For each node after the root, the spellings in use and how many paths use each.
+    spellings: Vec<Vec<(String, u32)>>,
+}
+
+impl NameIndex {
+    /// The index of the names of `tree`.
+    pub fn of(tree: &Manifest) -> NameIndex {
+        let mut index = NameIndex::default();
+        for path in tree.entries.keys() {
+            index.add(path.as_str());
+        }
+        index
+    }
+
+    /// The node of each prefix of `path`, made if missing.
+    fn walk<'a>(&mut self, path: &'a str) -> Vec<(usize, &'a str)> {
+        let (mut parent, mut start) = (0u32, 0);
+        let mut out = Vec::new();
+        for prefix in prefixes(path) {
+            let key = name_key(&prefix[start..]);
+            let spellings = &mut self.spellings;
+            parent = *self.nodes.entry((parent, key)).or_insert_with(|| {
+                spellings.push(Vec::new());
+                spellings.len() as u32
+            });
+            out.push((parent as usize - 1, prefix));
+            start = prefix.len() + 1;
+        }
+        out
+    }
+
+    fn add(&mut self, path: &str) {
+        for (node, prefix) in self.walk(path) {
+            match self.spellings[node].iter_mut().find(|(s, _)| s == prefix) {
+                Some((_, n)) => *n += 1,
+                None => self.spellings[node].push((prefix.to_string(), 1)),
+            }
+        }
+    }
+
+    fn remove(&mut self, path: &str) {
+        for (node, prefix) in self.walk(path) {
+            let held = &mut self.spellings[node];
+            if let Some(at) = held.iter().position(|(s, _)| s == prefix) {
+                held[at].1 -= 1;
+                if held[at].1 == 0 {
+                    held.swap_remove(at);
+                }
+            }
+        }
+    }
+
+    /// Takes a change: the paths that left the tree and the ones new to it. `true` when one of the
+    /// new ones is too long, uses a reserved name or spells in a second way a name in use.
+    pub fn apply<'a>(
+        &mut self,
+        removed: impl IntoIterator<Item = &'a RelPath>,
+        added: impl IntoIterator<Item = &'a RelPath>,
+    ) -> bool {
+        let added: Vec<&RelPath> = added.into_iter().collect();
+        // The spellings the tree had before the change: those are not new.
+        let mut had = HashSet::new();
+        for path in &added {
+            for (node, prefix) in self.walk(path.as_str()) {
+                if self.spellings[node].iter().any(|(s, _)| s == prefix) {
+                    had.insert(prefix);
+                }
+            }
+        }
+        for path in removed {
+            self.remove(path.as_str());
+        }
+        for path in &added {
+            self.add(path.as_str());
+        }
+        let mut suspicious = false;
+        for path in added {
+            suspicious |= too_long(path.as_str()) || path.reaches_rename_temp();
+            for (node, prefix) in self.walk(path.as_str()) {
+                suspicious |= !had.contains(prefix) && self.spellings[node].len() > 1;
+            }
+        }
+        suspicious
+    }
+}
+
+impl Manifest {
+    /// Whether one of `paths`, entries of this tree, is below a file, or is a file with entries
+    /// below it: what [`Manifest::validate`] refuses, asked only of what changed.
+    pub fn clashes_at<'a>(&self, paths: impl IntoIterator<Item = &'a RelPath>) -> bool {
+        paths.into_iter().any(|path| {
+            let Some(entry) = self.entries.get(path) else {
+                return false;
+            };
+            let s = path.as_str();
+            let below_a_file = s.match_indices('/').any(|(i, _)| {
+                RelPath::new(&s[..i])
+                    .ok()
+                    .and_then(|p| self.entries.get(&p))
+                    .is_some_and(|e| e.kind != EntryKind::Dir)
+            });
+            if below_a_file || entry.kind == EntryKind::Dir {
+                return below_a_file;
+            }
+            let prefix = format!("{s}/");
+            self.entries
+                .range::<RelPath, _>((std::ops::Bound::Excluded(path), std::ops::Bound::Unbounded))
+                .take_while(|(next, _)| next.as_str().starts_with(s))
+                .any(|(next, _)| next.as_str().starts_with(&prefix))
+        })
+    }
+}
+
 /// Fails with `CaseCollision`, naming both, when two paths (or two of their directory prefixes) are
 /// one name on some disk.
 pub fn check_case_collisions<'a>(
@@ -382,6 +502,46 @@ mod tests {
             m.insert(p(s), file(i as u8));
         }
         m
+    }
+
+    #[test]
+    fn what_the_name_index_lets_pass_the_whole_check_accepts() {
+        let names = [
+            "a", "A", "a/b", "A/b", "a/B", "b", "b/c/d", "B/c", "c.d", "C.D", "e\u{301}", "\u{e9}",
+        ];
+        let mut seed = 7u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..4000 {
+            let mut before = Manifest::new();
+            for _ in 0..roll(5) {
+                before.insert(p(names[roll(names.len())]), file(1));
+            }
+            let mut next = before.clone();
+            for _ in 0..1 + roll(3) {
+                let path = p(names[roll(names.len())]);
+                if next.entries.remove(&path).is_none() {
+                    next.insert(path, file(2));
+                }
+            }
+            let removed = before.entries.keys().filter(|k| !next.entries.contains_key(*k));
+            let added: Vec<&RelPath> = (next.entries.keys())
+                .filter(|k| !before.entries.contains_key(*k))
+                .collect();
+            let flagged = NameIndex::of(&before).apply(removed, added.iter().copied());
+            if next.check_new_names(&before).is_err() {
+                assert!(flagged, "{before:?} -> {next:?}");
+            }
+            if before.validate().is_ok() {
+                assert_eq!(
+                    next.clashes_at(added.iter().copied()),
+                    next.validate().is_err(),
+                    "{before:?} -> {next:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::TryLockError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,12 @@ use crate::project::Project;
 use crate::server::Server;
 use crate::uploads::Part;
 use crate::util::{Args, Result};
+
+#[path = "history_pack.rs"]
+mod pack;
+#[path = "history_staging.rs"]
+mod staging;
+pub(crate) use pack::PACK_MAX_BYTES;
 
 /// Commits `history_base` takes in one question.
 const ASKED_MAX: usize = 2000;
@@ -88,6 +95,7 @@ static GONE: LazyLock<Mutex<HashMap<PathBuf, &'static str>>> = LazyLock::new(Def
 fn drop_room(room: &Path, why: &'static str) {
     let writer = crate::uploads::writer_of(room);
     let _one = lock(&writer);
+    staging::forget(room);
     if std::fs::remove_dir_all(room).is_ok() {
         lock(&GONE).insert(room.to_path_buf(), why);
     }
@@ -143,7 +151,7 @@ fn room_of(home: &Path, owner: &str, name: &str) -> PathBuf {
 /// lacks before it applies, and only the last one to use a content takes it away.
 static WANTED: LazyLock<Mutex<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);
 
-/// Bytes and files of each room, so that a part does not list every file before it.
+/// Bytes and objects of each room, so that a part does not list every file before it.
 static SIZES: LazyLock<Mutex<HashMap<PathBuf, (u64, usize)>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -155,13 +163,15 @@ fn size_of(room: &Path) -> (u64, usize) {
         return *known;
     }
     let mut size = (0, 0);
-    for meta in std::fs::read_dir(room)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-    {
-        size = (size.0 + meta.len(), size.1 + 1);
+    for entry in std::fs::read_dir(room).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let objects = match entry.file_name() == staging::LOG {
+            true => staging::of(room).objects(),
+            false => 1,
+        };
+        size = (size.0 + meta.len(), size.1 + objects);
     }
     lock(&SIZES).insert(room.to_path_buf(), size);
     size
@@ -214,6 +224,7 @@ fn clear(room: &Path, hashes: &[Hash]) {
     let _one = lock(&writer);
     let mut wanted = lock(&WANTED);
     // A history may name a content twice; an upload asks for it once.
+    let mut done = Vec::new();
     for hash in hashes.iter().collect::<HashSet<_>>() {
         let file = room.join(hash.to_hex());
         match wanted.get_mut(&file) {
@@ -221,8 +232,14 @@ fn clear(room: &Path, hashes: &[Hash]) {
             _ => {
                 wanted.remove(&file);
                 let _ = std::fs::remove_file(file);
+                done.push(*hash);
             }
         }
+    }
+    // The one file of everything that waits goes once, when nothing in it waits any more.
+    if staging::of(room).release(&done) {
+        let _ = std::fs::remove_file(room.join(staging::LOG));
+        staging::forget(room);
     }
     drop(wanted);
     let _ = std::fs::remove_dir(room);
@@ -247,9 +264,9 @@ fn uploaded(store: &Store, room: &Path, hash: &Hash) -> Result<Vec<u8>> {
     if store.blobs().contains(hash) {
         return store.blobs().read_verified(hash);
     }
-    match std::fs::read(room.join(hash.to_hex())) {
-        Ok(bytes) if Hash::of(&bytes) == *hash => Ok(bytes),
-        _ => Err(
+    match pack::waiting_content(store, room, hash, u8::MAX)? {
+        Some((bytes, _)) => Ok(bytes),
+        None => Err(
             refused(ErrorCode::NotFound, "unknown_blob", missing_because(room))
                 .with_details(json!({"reason": "unknown_blob", "missing": [hash.to_hex()]})),
         ),
@@ -370,8 +387,9 @@ fn parse_tree(mut bytes: &[u8], length: usize) -> Result<BTreeMap<String, (Strin
 struct Converted<'a> {
     store: &'a Store,
     room: PathBuf,
-    /// Object name of a tree to its bytes.
-    trees: HashMap<String, Vec<u8>>,
+    /// Object name of a tree to the content uploaded for it: a long history has more trees than
+    /// it is worth holding.
+    trees: HashMap<String, Hash>,
     /// Object name of a file to the content uploaded for it.
     blobs: HashMap<String, Hash>,
     /// Commit object name to its tree and the one before it.
@@ -384,7 +402,7 @@ impl Converted<'_> {
             return Ok(BTreeMap::new());
         };
         match self.trees.get(id) {
-            Some(bytes) => parse_tree(bytes, id.len()),
+            Some(hash) => parse_tree(&uploaded(self.store, &self.room, hash)?, id.len()),
             None if object_name("tree", b"", id.len()) == id => Ok(BTreeMap::new()),
             None => Err(bad_object(format!("falta el árbol {id} en la subida"))),
         }
@@ -486,7 +504,48 @@ impl Source for Converted<'_> {
                 "lo subido como {oid} no es ese objeto de Git"
             )));
         }
-        Ok((self.store.put_bytes(&bytes)?, bytes.len() as u64))
+        let stored = self.store.put_bytes(&bytes)?;
+        // It is the store's now: a file of its own goes at once. What shares the room's one file,
+        // a record to be packed among it, goes with it once the history has entered.
+        if !staging::of(&self.room).holds(hash) {
+            let _ = std::fs::remove_file(self.room.join(hash.to_hex()));
+        }
+        Ok((stored, bytes.len() as u64))
+    }
+}
+
+/// Left in the room while its history is applied, and gone however the apply ends. Found there,
+/// the process died applying it: that upload is dropped instead of tried again.
+struct Applying(PathBuf);
+
+impl Applying {
+    fn begin(room: &Path) -> Result<Option<Applying>> {
+        if !room.is_dir() {
+            return Ok(None);
+        }
+        let marker = room.join("applying");
+        if marker.is_file() {
+            let writer = crate::uploads::writer_of(room);
+            let _one = lock(&writer);
+            staging::forget(room);
+            std::fs::remove_dir_all(room)?;
+            lock(&SIZES).remove(room);
+            return Err(refused(
+                ErrorCode::Conflict,
+                "history_apply_crashed",
+                "esta subida tumbó el servidor a medio aplicar: no se reintenta y se ha descartado",
+            ));
+        }
+        let file = std::fs::File::create(&marker)?;
+        jig_fs::full_fsync(&file)?;
+        jig_fs::sync_dir(room)?;
+        Ok(Some(Applying(marker)))
+    }
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -565,9 +624,9 @@ impl Converted<'_> {
             }
             let length = commit.tree.len();
             for name in line["trees"].as_array().into_iter().flatten() {
-                let bytes = self.read(name)?;
-                self.trees
-                    .insert(object_name("tree", &bytes, length), bytes);
+                let hash = hash_of(name)?;
+                let bytes = uploaded(self.store, &self.room, &hash)?;
+                self.trees.insert(object_name("tree", &bytes, length), hash);
             }
             for (oid, name) in line["blobs"].as_object().into_iter().flatten() {
                 self.blobs.insert(oid.clone(), hash_of(name)?);
@@ -661,7 +720,7 @@ impl Server {
                     continue;
                 }
                 let file = room.join(hash.to_hex());
-                if !file.is_file() {
+                if !pack::waits(&room, &hash) {
                     missing.push(text);
                 }
                 *lock(&WANTED).entry(file).or_default() += 1;
@@ -768,14 +827,17 @@ impl Server {
         in_use(&room, args);
         let (bytes, files) = size_of(&room);
         let file = part.hash.to_hex();
+        let staged = staging::of(&room);
+        if staged.holds(&part.hash) {
+            return Ok(json!({"stored": true}));
+        }
         if files >= ROOM_FILES && !room.join(format!("{file}.part")).exists() {
             return Err(JigError::invalid(format!(
                 "una subida de historia no pasa de {ROOM_FILES} objetos"
             ))
             .with_details(json!({"reason": "too_large", "max_files": ROOM_FILES})));
         }
-        let before = std::fs::metadata(room.join(format!("{file}.part"))).map(|m| m.len());
-        let answer = part.store_in(&room, &file, &|more| {
+        let admit = |more: u64| {
             if bytes.saturating_add(more) > total {
                 return Err(JigError::new(
                     ErrorCode::QuotaExceeded,
@@ -785,8 +847,22 @@ impl Server {
             }
             project
                 .as_ref()
-                .map_or(Ok(()), |p| p.check_quota_with(more))
-        });
+                .map_or(Ok(()), |p| p.check_staging_quota(more))
+        };
+        // A content that comes whole, as almost all do, needs no file of its own.
+        if let Some(data) = part.whole()
+            && !room.join(format!("{file}.part")).exists()
+            && !room.join(&file).is_file()
+        {
+            admit(data.len() as u64)?;
+            let mut batch = staging::Batch::default();
+            batch.add(part.hash, false, data);
+            staged.append(batch)?;
+            lock(&SIZES).insert(room.clone(), (bytes + data.len() as u64, files + 1));
+            return Ok(json!({"stored": true}));
+        }
+        let before = std::fs::metadata(room.join(format!("{file}.part"))).map(|m| m.len());
+        let answer = part.store_in(&room, &file, &admit);
         // Counted from the files, whatever happened.
         let after = std::fs::metadata(room.join(&file))
             .or_else(|_| std::fs::metadata(room.join(format!("{file}.part"))))
@@ -827,7 +903,29 @@ impl Server {
         let _slot = self.applies.enter(&uploader(args), &self.intake)?;
         let _running = crate::writer::Writer::current().running().enter();
         let room = room_of(&self.home, &uploader(args), name);
+        // One apply of a room at a time, also where several applies run at once.
+        let own = crate::uploads::writer_of(&room.join("applying-turn"));
+        let _own = match own.try_lock() {
+            Ok(turn) => turn,
+            Err(TryLockError::Poisoned(turn)) => turn.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(crate::gitcaps::apply_busy()),
+        };
         let mut named = vec![hash];
+        let _cache = staging::rebuilding(&room);
+        // A request asked again after the first one finished finds its history used up: it is told
+        // what that one did. The same identity, project and history only.
+        let done = format!(
+            "history_applied\0{}\0{name}\0{}",
+            uploader(args),
+            hash.to_hex()
+        );
+        if !pack::waits(&room, &hash)
+            && let Some(response) = self.applied_before(&done, name, &asked)?
+        {
+            return Ok(response);
+        }
+        #[cfg(feature = "test-rig")]
+        let held = crate::rig::stall(&self.home);
         let outcome = self.apply_from_room(request_id, args, &room, &hash, &mut named);
         // Refused or failed: nothing of it stays. It stays to be sent again only when the server was
         // busy, or something of it is missing.
@@ -845,6 +943,14 @@ impl Server {
             discard(&room, &named, why);
         }
         let response = outcome?;
+        if let Some(check) = self.applied_check(name, &response, &asked) {
+            let entry = LedgerEntry {
+                op: "history_applied".into(),
+                response: response.clone(),
+                check: Some(check),
+            };
+            ledger::store(&self.home, &done, &entry, true)?;
+        }
         if !new && !request_id.is_empty() {
             let entry = LedgerEntry {
                 op: "history_apply".into(),
@@ -853,7 +959,31 @@ impl Server {
             };
             ledger::store(&self.home, request_id, &entry, true)?;
         }
+        #[cfg(feature = "test-rig")]
+        {
+            drop(_slot);
+            std::thread::sleep(held);
+        }
         Ok(response)
+    }
+
+    /// What an apply that answered `response` asked for, with the manifest it left the trunk at.
+    fn applied_check(&self, name: &str, response: &Value, asked: &Value) -> Option<Value> {
+        let project = self.project(name).ok()?;
+        let record = project.store.record(TxId(response["tx"].as_u64()?)).ok()?;
+        let mut check = asked.clone();
+        check["manifest"] = json!(record.manifest.to_hex());
+        Some(check)
+    }
+
+    /// The answer of an earlier apply noted as `done`, while what it entered is still there: a project
+    /// deleted and made again under its name is another.
+    fn applied_before(&self, done: &str, name: &str, asked: &Value) -> Result<Option<Value>> {
+        let Some(entry) = ledger::lookup(&self.home, done)? else {
+            return Ok(None);
+        };
+        let still = self.applied_check(name, &entry.response, asked);
+        Ok((still.is_some() && still == entry.check).then_some(entry.response))
     }
 
     fn apply_from_room(
@@ -869,13 +999,13 @@ impl Server {
         // One history at a time on a project: the second one sees what the first one entered.
         let turn = (project.as_ref()).map(|p| crate::uploads::writer_of(&p.home.join(ROOMS)));
         let _turn = turn.as_deref().map(lock);
+        let _marker = Applying::begin(room)?;
         let lines = match &project {
             Some(p) => parse_lines(&uploaded(&p.store, room, &hash)?)?,
             None => {
-                let store_less = std::fs::read(room.join(hash.to_hex()));
-                let text = store_less.ok().filter(|b| Hash::of(b) == hash);
+                let text = pack::whole(room, &hash).filter(|b| Hash::of(b) == hash);
                 parse_lines(&text.ok_or_else(|| {
-                    refused(ErrorCode::NotFound, "unknown_blob", missing_because(&room))
+                    refused(ErrorCode::NotFound, "unknown_blob", missing_because(room))
                 })?)?
             }
         };
@@ -1072,6 +1202,7 @@ impl Server {
             let (mut steps, _pinned, excluded) =
                 self.check_steps(args, project, names, headers, true, deadline, &mut tracked)?;
             used.extend(hashes_of(&steps));
+            let admitted: Vec<Hash> = hashes_of(&steps).collect();
             for (step, line) in steps.iter_mut().zip(lines) {
                 step.merged = texts(&line["merged"]).map(str::to_string).collect();
             }
@@ -1084,6 +1215,13 @@ impl Server {
                 .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
             let mut response =
                 self.land_bundle(args, project, tip, &head, steps, deadline, true)?;
+            // It has entered: what cannot be packed stays loose.
+            if let Err(e) = pack_admitted(project, room, &admitted) {
+                eprintln!(
+                    "jigd: {}: no se empaquetó lo subido: {}",
+                    project.name, e.message
+                );
+            }
             let (kept, excluded): (Vec<Value>, Vec<Value>) =
                 (excluded.into_iter()).partition(|f| f["kept_by_filter"] == true);
             if !excluded.is_empty() {
@@ -1098,6 +1236,21 @@ impl Server {
         tracked.forget(project, outcome.is_ok().then_some(&used));
         outcome
     }
+}
+
+/// Writes into one pack, as the client built them, the records of the contents that entered.
+/// `admitted` is in history order, so a delta finds its base already written; one whose base is
+/// not there (the filters left it out) is kept whole. What no record came for stays loose.
+fn pack_admitted(project: &Project, room: &Path, admitted: &[Hash]) -> Result<()> {
+    let _gate = project.ext.gate.enter();
+    project.store.mark_packs_allowed()?;
+    let mut series = project.store.blobs().series()?;
+    for hash in admitted {
+        if let Some(record) = pack::record_of(room, hash) {
+            series.add_record(*hash, record, project.store.blobs().read_verified(hash)?)?;
+        }
+    }
+    series.publish()
 }
 
 /// A text the request declares, without its spaces.
@@ -1205,6 +1358,44 @@ mod tests {
         fx.git(&["add", "-A"]);
         fx.git(&["commit", "-q", "-m", message]);
         fx.git(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn an_upload_that_was_being_applied_when_the_process_died_is_not_tried_again() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let line = line(&fx, &one);
+        let rooms = fx.server.home.join("uploads").join(super::ROOMS);
+        let room = std::fs::read_dir(&rooms).unwrap().next().unwrap().unwrap();
+        std::fs::write(room.path().join("applying"), b"").unwrap();
+        let refused = apply_lines(&fx, None, vec![line]);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "history_apply_crashed",
+            "{refused}"
+        );
+        assert!(!room.path().exists(), "what was staged is dropped");
+        let again = apply(&fx, None, &[&one]);
+        assert_eq!(again["ok"], true, "{again}");
+        assert!(!room.path().join("applying").exists());
+    }
+
+    #[test]
+    fn what_waits_of_a_history_may_pass_the_quota_that_what_enters_does_not() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let project = fx.server.project("p").unwrap();
+        let quota = 2 * 1024 * 1024;
+        project.set_quota(Some(quota)).unwrap();
+        // What a history brings and never enters, as its trees: here, contents nobody names.
+        for n in 0..4u8 {
+            put(&fx, &vec![n; 1 << 20]);
+        }
+        assert!(super::waiting_bytes(&fx.server.home, "p") > quota);
+        let added = apply(&fx, None, &[&one]);
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(project.store.tip().0, 2);
     }
 
     #[test]
@@ -1714,6 +1905,30 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_name_that_comes_in_and_is_carried_on_is_refused_at_its_own_commit() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "dir/a.txt", "uno\n", "uno");
+        assert_eq!(apply(&fx, None, &[&one])["ok"], true);
+        let tip = fx.server.project("p").unwrap().store.tip();
+        let blob = fx.git(&["rev-parse", "HEAD:dir/a.txt"]);
+        // A second spelling of the directory comes in, and the commit after only touches another file.
+        let cached = format!("100644,{blob},DIR/b.txt");
+        fx.git(&["update-index", "--add", "--cacheinfo", &cached]);
+        fx.git(&["commit", "-q", "-m", "dos"]);
+        let two = fx.git(&["rev-parse", "HEAD"]);
+        let other = format!("100644,{blob},other.txt");
+        fx.git(&["update-index", "--add", "--cacheinfo", &other]);
+        fx.git(&["commit", "-q", "-m", "tres"]);
+        let three = fx.git(&["rev-parse", "HEAD"]);
+        let refused = apply(&fx, Some(&one), &[&two, &three]);
+        assert_eq!(refused["error"]["code"], "CaseCollision", "{refused}");
+        assert!(refused.to_string().contains(&two[..12]), "{refused}");
+        assert!(!refused.to_string().contains(&three[..12]), "{refused}");
+        assert_eq!(fx.server.project("p").unwrap().store.tip(), tip);
     }
 
     #[test]

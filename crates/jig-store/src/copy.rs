@@ -190,16 +190,27 @@ impl Store {
             ..CopyReport::default()
         };
         for record in &records {
-            want(&mut needed, &mut seen, record.manifest);
             if o.notes
                 && let Some(notes) = record.dossier.notes
             {
                 want(&mut needed, &mut seen, notes);
             }
         }
-        let manifests: Vec<Hash> = records.iter().map(|r| r.manifest).collect();
-        for manifest_hash in manifests {
-            let manifest = self.read_manifest(&manifest_hash)?;
+        // With each, the manifests it is kept against, the bottom of its chain first: one of them
+        // may be named by no record of this trunk.
+        let mut named = HashSet::new();
+        let mut manifests: Vec<Hash> = Vec::new();
+        for record in &records {
+            let mut chain = Vec::new();
+            let mut next = Some(record.manifest);
+            while let Some(hash) = next.filter(|h| named.insert(*h)) {
+                chain.push(hash);
+                next = self.blobs().manifest_base(&hash)?;
+            }
+            manifests.extend(chain.into_iter().rev());
+        }
+        for manifest_hash in records.iter().map(|r| &r.manifest) {
+            let manifest = self.manifest_shared(manifest_hash)?;
             for entry in manifest.entries.values() {
                 if !matches!(entry.kind, EntryKind::Dir) {
                     want(&mut needed, &mut seen, entry.hash);
@@ -229,6 +240,48 @@ impl Store {
             }
             dest.mark_packs_allowed()?;
             dest.blobs().reload_packs();
+        }
+
+        // Manifests. A record goes as it is when what it rests on goes too; the rest, and what a
+        // shared pack does not hold, is written again after the manifest before it.
+        let mut previous = None;
+        for hash in &manifests {
+            if !dest.blobs().contains(hash) {
+                let loose = crate::manifests::record_path(&self.blobs().root, hash);
+                let carried = crate::manifests::loose_header(&self.blobs().root, hash).is_some();
+                let kept_whole = fs::symlink_metadata(self.blobs().get_path(hash)).is_ok();
+                if carried || kept_whole {
+                    let (from, to) = match kept_whole {
+                        true => (self.blobs().get_path(hash), dest.blobs().get_path(hash)),
+                        false => (
+                            loose,
+                            crate::manifests::record_path(&dest.blobs().root, hash),
+                        ),
+                    };
+                    if let Some(parent) = to.parent() {
+                        sync.dir(parent)?;
+                    }
+                    if !kept_whole {
+                        dest.mark_packs_allowed()?;
+                    }
+                    let (shared, bytes) = put(&from, &to, o.share, &mut sync)?;
+                    report.bytes_copied += bytes;
+                    if shared {
+                        report.blobs_shared += 1;
+                    } else {
+                        report.blobs_copied += 1;
+                    }
+                } else {
+                    let tree = self.manifest_shared(hash)?;
+                    match previous {
+                        Some(previous) => dest.put_manifest_after(&previous, &tree)?,
+                        None => dest.put_manifest(&tree)?,
+                    };
+                    report.blobs_copied += 1;
+                }
+                report.blobs += 1;
+            }
+            previous = Some(*hash);
         }
 
         for hash in &needed {

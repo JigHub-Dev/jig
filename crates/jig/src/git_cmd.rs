@@ -4,7 +4,6 @@
 //! reads and writes repositories on this disk. The mirror setting lives in this home and not in
 //! `jig.toml`: a change that landed must never be able to say where the code is pushed to.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -207,7 +206,7 @@ fn bundle_of(repo: &Path, name: &str, have: Option<&str>) -> Result<Vec<u8>, Str
 }
 
 /// How many commits one request of `jig git upload --dry-run` asks about.
-const ASKED: usize = 2000;
+pub(crate) const ASKED: usize = 2000;
 
 /// The exit code of a `Conflict` (`render::error`): what a refused upload ends with.
 const EXIT_CONFLICT: u8 = 3;
@@ -445,6 +444,9 @@ fn imported(r: &Value) -> String {
     text
 }
 
+/// What an upload would leave out: `excluded` and `kept_by_filter`.
+type LeftOut = (Vec<Value>, Vec<Value>);
+
 /// A bare clone this command made of a remote repository, removed when it ends.
 struct Cloned(PathBuf);
 
@@ -539,7 +541,7 @@ fn pulled(r: &Value) -> String {
 }
 
 impl App {
-    fn git_refuse(&self, message: &str) -> u8 {
+    pub(crate) fn git_refuse(&self, message: &str) -> u8 {
         let message = redact(message);
         if self.cli.json {
             out(&format!(
@@ -612,7 +614,7 @@ impl App {
             ));
         }
         let (new, head) =
-            match self.request("git_mirror", json!({"project": project, "sync": true})) {
+            match self.mirror_in_turn("git_mirror", json!({"project": project, "sync": true})) {
                 Ok(r) => (
                     false,
                     r["result"]["head_commit"].as_str().map(str::to_string),
@@ -651,7 +653,7 @@ impl App {
             },
             |pause| {
                 err(&format!(
-                    "el servidor está ocupado con otra subida: reintento en {} s\n",
+                    "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n",
                     pause.as_secs()
                 ));
                 std::thread::sleep(pause);
@@ -709,9 +711,7 @@ impl App {
         }
         if found["pristine"] != true {
             // A base only the server's mirror knows (commits jig wrote) goes as a bundle.
-            if base.is_none() {
-                return None;
-            }
+            base?;
             // What jig has over the base is not in these commits: nothing is sent.
             if found["base"]["tx"] != found["tx"] {
                 let error = json!({"code": "Conflict",
@@ -734,7 +734,8 @@ impl App {
         };
         let file = history.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
-        if let Err(code) = self.put_missing(project, new, dir, &history.objects, (&hash, file)) {
+        let lots = crate::upload_pack::lot_max(&ping);
+        if let Err(code) = self.put_missing(project, new, dir, &history, (&hash, file), lots) {
             return Some(code);
         }
         let apply = json!({"project": project, "hash": hash, "new": new,
@@ -742,20 +743,7 @@ impl App {
             "model": self.declared_model(), "human": self.declared_human(),
             "responsible": self.declared_responsible(),
             "responsible_kind": self.declared_responsible_kind()});
-        let response = retry_while_busy(
-            || self.request("history_apply", apply.clone()),
-            |response| {
-                matches!(response, Err(Fail::Server { error, .. })
-                    if error["details"]["reason"] == "apply_busy")
-            },
-            |pause| {
-                err(&format!(
-                    "el servidor está ocupado con otra subida: reintento en {} s\n",
-                    pause.as_secs()
-                ));
-                std::thread::sleep(pause);
-            },
-        );
+        let response = self.apply_in_turn(&apply);
         let response = response.map(|mut r| {
             mark_exposed(&mut r["result"], &secrets);
             r
@@ -763,6 +751,35 @@ impl App {
         let code = self.finish(response, uploaded);
         warn_twins(code, &history.files);
         Some(code)
+    }
+
+    /// `op`, asked again while the server says to come back (`git_mirror` loads one at a time).
+    fn mirror_in_turn(&self, op: &str, args: Value) -> Result<Value, Fail> {
+        crate::git_remote_export::patient(
+            || self.request(op, args.clone()),
+            |why, pause| {
+                err(&format!("jig git: {}\n", crate::term::line(why)));
+                std::thread::sleep(pause);
+            },
+        )
+    }
+
+    /// `history_apply`, asked again while the server is applying another upload, or still this one.
+    fn apply_in_turn(&self, apply: &Value) -> Result<Value, Fail> {
+        retry_while_busy(
+            || self.request("history_apply", apply.clone()),
+            |response| {
+                matches!(response, Err(Fail::Server { error, .. })
+                    if error["details"]["reason"] == "apply_busy")
+            },
+            |pause| {
+                err(&format!(
+                    "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n",
+                    pause.as_secs()
+                ));
+                std::thread::sleep(pause);
+            },
+        )
     }
 
     /// `jig git import` with the Git run here: a new project from a repository of this machine or
@@ -830,8 +847,7 @@ impl App {
         };
         let file = converted.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
-        if let Err(code) = self.put_missing(project, true, &dir, &converted.objects, (&hash, file))
-        {
+        if let Err(code) = self.put_missing(project, true, &dir, &converted, (&hash, file), None) {
             return code;
         }
         let apply = json!({"project": project, "hash": hash, "new": true,
@@ -839,7 +855,7 @@ impl App {
             "model": self.declared_model(), "human": self.declared_human(),
             "responsible": self.declared_responsible(),
             "responsible_kind": self.declared_responsible_kind()});
-        let response = self.request("history_apply", apply).map(|mut r| {
+        let response = self.apply_in_turn(&apply).map(|mut r| {
             mark_exposed(&mut r["result"], &secrets);
             r
         });
@@ -849,52 +865,76 @@ impl App {
     }
 
     /// Uploads the objects of `dir` and the history file that the server does not have yet, so a
-    /// cut upload goes on where it was.
+    /// cut upload goes on where it was: in lots when the server takes them (`lots`, their size)
+    /// and the project exists, else one content after another.
     fn put_missing(
         &self,
         project: &str,
         new: bool,
         dir: &Path,
-        objects: &HashMap<String, (String, &'static str)>,
+        history: &crate::git_history::History,
         (file_hash, file): (&str, &[u8]),
+        lots: Option<usize>,
     ) -> Result<(), u8> {
-        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
-        let mut hashes: Vec<&str> = objects.keys().map(String::as_str).collect();
+        let mut hashes: Vec<&str> = history.objects.keys().map(String::as_str).collect();
         hashes.push(file_hash);
+        let mut missing = std::collections::HashSet::new();
         for asked in hashes.chunks(ASKED) {
             let args = json!({"project": project, "new": new, "hashes": asked});
             let reply = self
                 .request("history_missing", args)
                 .map_err(|fail| self.report(fail))?;
-            let missing = reply["result"]["missing"].as_array();
-            for hash in missing.into_iter().flatten().filter_map(Value::as_str) {
-                let read;
-                let bytes = match objects.get(hash) {
-                    Some((oid, kind)) => {
-                        read = cat
-                            .read_object(oid, kind)
-                            .map_err(|e| self.git_refuse(&e.message))?;
-                        &read[..]
-                    }
-                    None => file,
-                };
-                let mut offset = 0;
-                loop {
-                    let to = bytes.len().min(offset + UPLOAD_PART);
-                    let part = json!({"project": project, "new": new, "hash": hash,
-                        "offset": offset, "data": STANDARD.encode(&bytes[offset..to]),
-                        "last": to == bytes.len()});
-                    let put = self
-                        .request("history_put", part)
-                        .map_err(|fail| self.report(fail))?;
-                    if put["result"]["stored"] == true || to == bytes.len() {
-                        break;
-                    }
-                    offset = to;
+            let absent = reply["result"]["missing"].as_array();
+            missing.extend(
+                (absent.into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+        if let Some(max) = lots.filter(|_| !new) {
+            return self.put_lots(project, dir, history, (file_hash, file), &missing, max);
+        }
+        let max = lots.unwrap_or(usize::MAX);
+        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
+        for hash in hashes.into_iter().filter(|h| missing.contains(*h)) {
+            let read;
+            let bytes = match history.objects.get(hash) {
+                Some((oid, kind)) => {
+                    read = cat
+                        .read_object(oid, kind)
+                        .map_err(|e| self.git_refuse(&e.message))?;
+                    &read[..]
                 }
-            }
+                None => file,
+            };
+            self.put_parts(project, new, hash, bytes, max)
+                .map_err(|fail| self.report(fail))?;
         }
         Ok(())
+    }
+
+    /// One content by `history_put`, in parts whose requests stay within `max`.
+    pub(crate) fn put_parts(
+        &self,
+        project: &str,
+        new: bool,
+        hash: &str,
+        bytes: &[u8],
+        max: usize,
+    ) -> Result<(), Fail> {
+        let size = UPLOAD_PART.min(max.saturating_sub(1024) / 4 * 3).max(1);
+        let mut offset = 0;
+        loop {
+            let to = bytes.len().min(offset + size);
+            let part = json!({"project": project, "new": new, "hash": hash,
+                "offset": offset, "data": STANDARD.encode(&bytes[offset..to]),
+                "last": to == bytes.len()});
+            let put = self.request("history_put", part)?;
+            if put["result"]["stored"] == true || to == bytes.len() {
+                return Ok(());
+            }
+            offset = to;
+        }
     }
 
     /// `jig git upload --dry-run`: the common base of the repository and the trunk, and what each
@@ -950,7 +990,7 @@ impl App {
                 "history_base" => json!({"project": project, "commits": asked}),
                 _ => json!({"project": project, "known_of": asked}),
             };
-            match self.request(asked_of, args) {
+            match self.mirror_in_turn(asked_of, args) {
                 Ok(r) => found = Some(r["result"].clone()),
                 Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => break,
                 Err(fail) => return failed(fail),
@@ -1035,7 +1075,7 @@ impl App {
         base: Option<&str>,
         sha: &str,
         new: bool,
-    ) -> Result<Option<(Vec<Value>, Vec<Value>)>, u8> {
+    ) -> Result<Option<LeftOut>, u8> {
         let history =
             crate::git_history::convert(dir, base, sha, false).map_err(|e| self.git_refuse(&e))?;
         let Some(history) = history else {

@@ -60,9 +60,14 @@ fn sweep(dir: &Path) -> (u64, usize) {
 
 /// What the uploads of `project` take, dropping the ones whose hour has passed.
 pub(crate) fn waiting_bytes(home: &Path, project: &Project) -> u64 {
-    sweep(&directory(home, project))
-        .0
+    waiting_contents(home, project)
         .saturating_add(crate::history::waiting_bytes(home, project.base_name()))
+}
+
+/// Those of them that wait for a `land`: not the histories on their way in, which have a quota
+/// of their own ([`Project::check_staging_quota`]).
+pub(crate) fn waiting_contents(home: &Path, project: &Project) -> u64 {
+    sweep(&directory(home, project)).0
 }
 
 /// Drops the expired uploads of every project, at most once a minute.
@@ -240,6 +245,11 @@ impl Part {
             data,
             last: args.flag("last"),
         })
+    }
+
+    /// The content, when this one part is all of it and it has the hash it says.
+    pub(crate) fn whole(&self) -> Option<&[u8]> {
+        (self.offset == 0 && self.last && Hash::of(&self.data) == self.hash).then_some(&self.data)
     }
 
     /// Refuses a content that would pass `max` bytes.

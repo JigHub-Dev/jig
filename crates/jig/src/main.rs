@@ -39,6 +39,7 @@ mod term;
 mod trunk_cmd;
 mod trust_cmd;
 mod update_cmd;
+mod upload_pack;
 mod watch;
 
 use base64::Engine;
@@ -1483,10 +1484,11 @@ impl App {
     fn request_with_id(&self, id: &str, op: &str, mut args: Value) -> Result<Value, Fail> {
         // Reads and settings that name a project are about the trunk of the context; what is about the
         // project as a whole, or about the trunks themselves, is not.
-        const WHOLE_PROJECT: [&str; 22] = [
+        const WHOLE_PROJECT: [&str; 23] = [
             "history_base",
             "history_missing",
             "history_put",
+            "history_pack",
             "history_apply",
             "git_bundle_put",
             "git_bundle_apply",

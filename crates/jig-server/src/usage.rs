@@ -147,14 +147,14 @@ impl Default for Intake {
             entries_per_commit: 200_000,
             changes_per_import: 5_000_000,
             push_commits: 10_000,
-            // Sized for a jigd held to 1664 MiB: two applies with one git each leave room for it.
+            // One history at a time on the whole server: the others wait for their turn.
             git_memory_mb: 400,
             git_cpu_s: 600,
             git_file_mb: 2048,
             git_oom_score_adj: 900,
             git_blob_max_mb: 64,
             apply_per_identity: 1,
-            apply_max: 2,
+            apply_max: 1,
             refused_upload_s: 3600,
             history_upload_ttl_s: 86_400,
             import_allow_private: false,
@@ -329,7 +329,7 @@ impl Project {
         let (usage, unreferenced) = self.disk();
         (usage.loose_bytes + usage.pack_bytes)
             .saturating_sub(unreferenced)
-            .saturating_add(crate::uploads::waiting_bytes(&self.home, self))
+            .saturating_add(crate::uploads::waiting_contents(&self.home, self))
             .saturating_add(crate::lifecycle::bytes_below(&self.mirrors()))
             .saturating_add(self.store.blobs().entry_charge())
     }
@@ -442,6 +442,33 @@ impl Project {
     }
 }
 
+/// The least a history on its way in may take over the quota of its project.
+const STAGING_SLACK: u64 = 512 * 1024 * 1024;
+
+impl Project {
+    /// The quota of a history on its way in: what waits of it is not part of the project, and much
+    /// of it never will be (trees). The project and all that waits may reach twice the quota, or
+    /// [`STAGING_SLACK`] over it; what enters is held to the quota itself.
+    pub(crate) fn check_staging_quota(&self, more: u64) -> Result<()> {
+        let Some(quota) = self.quota_bytes()? else {
+            return Ok(());
+        };
+        let used = self
+            .used_bytes()
+            .saturating_add(crate::history::waiting_bytes(&self.home, self.base_name()));
+        if used.saturating_add(more) <= quota.saturating_add(quota.max(STAGING_SLACK)) {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "el proyecto y lo que espera entrar ocupan {used} bytes, demasiado para su tope ({quota})"
+            ),
+        )
+        .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
+    }
+}
+
 /// How long the size of the backups of deleted projects is remembered.
 const BACKUP_BYTES_FOR: Duration = Duration::from_secs(60);
 
@@ -460,7 +487,9 @@ impl Server {
         // Base64 as bytes, near enough.
         let decoded = |v: &Value| v.as_str().map_or(0, |s| s.len() as u64 / 4 * 3);
         let incoming = match op {
-            "blob_put" | "git_bundle_put" | "history_put" => args.0.get("data").map_or(0, decoded),
+            "blob_put" | "git_bundle_put" | "history_put" | "history_pack" => {
+                args.0.get("data").map_or(0, decoded)
+            }
             "land" | "project_create" => match args.0.get("files").and_then(Value::as_array) {
                 Some(files) if !files.is_empty() && files.iter().all(|f| f["delete"] == true) => {
                     return Ok(());

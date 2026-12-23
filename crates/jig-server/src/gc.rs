@@ -51,10 +51,14 @@ pub struct GcOptions {
     pub cache_bytes: usize,
 }
 
-/// Files deleted per closing of the gate.
+/// The most files one closing of the gate deletes, and the most time it goes on deleting before it
+/// lets the waiting operations pass: whichever comes first.
 const CHUNK: usize = 500;
+const SLICE: Duration = Duration::from_millis(30);
+/// Loose copies removed between two looks at the clock.
+const STEP: usize = 16;
 /// The longest one attempt to close the gate keeps newcomers waiting before it lets them pass again.
-const MAX_ATTEMPT: Duration = Duration::from_millis(400);
+const MAX_ATTEMPT: Duration = Duration::from_millis(50);
 /// Where what a collection learned is kept (project directory), for `usage` and `autogc`.
 pub(crate) const STATE_FILE: &str = "gc-state.json";
 
@@ -65,6 +69,9 @@ pub(crate) struct GcState {
     pub last_unix_ms: u64,
     /// Stored bytes of packed contents nothing referred to, which the next merge drops.
     pub unreferenced_bytes: u64,
+    /// The loose copies of the tip's contents, which stay loose: not work for the next collection.
+    pub tip_cache_files: u64,
+    pub tip_cache_bytes: u64,
 }
 
 impl GcState {
@@ -88,13 +95,61 @@ impl GcState {
     }
 }
 
+/// What a collection learns that the next one can use: contents are named by their hash, so what a
+/// manifest lists never changes. Without it every run read every manifest the history names (one per
+/// change and per photo), and grew with it.
+#[derive(Debug, Default)]
+pub(crate) struct Memory {
+    /// Every content a change of a trunk log names. The logs are only appended to: once read, these
+    /// stay referenced (those of a deleted trunk until the server restarts).
+    logged: HashSet<Hash>,
+    /// Of each referenced content already looked into, the entries `logged` does not cover (empty for
+    /// what is not a manifest).
+    /// What each manifest looked into lists, and the manifest it is kept against.
+    manifests: HashMap<Hash, (Box<[Hash]>, Option<Hash>)>,
+    /// Manifests read from the store.
+    pub(crate) read: u64,
+    /// The last record of the default trunk looked into, and its manifest.
+    read_to: u64,
+    last_manifest: Option<Hash>,
+    /// The previous version of each content at the same path (and of each manifest): the bases a
+    /// repack prefers for its deltas.
+    hints: HashMap<Hash, Hash>,
+    /// The hashes each state file held, while the file is the same.
+    files: HashMap<PathBuf, (FileSign, Box<[Hash]>)>,
+}
+
+/// What tells whether a file is still the one that was read: inode, modification time and length.
+type FileSign = (u64, i64, i64, u64);
+
+fn sign(m: &std::fs::Metadata) -> FileSign {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+}
+
+/// The files below `dir` (a shard or a receipts directory each) in the directories changed since
+/// `since`: what is written there is renamed into place, which changes its directory.
+fn files_of_changed_dirs(dir: &Path, since: SystemTime, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                if changed_since(&entry.path(), since) {
+                    walk_files(&entry.path(), &|_| false, out);
+                }
+            }
+            Ok(t) if t.is_file() => out.push(entry.path()),
+            _ => {}
+        }
+    }
+}
+
 /// What is referenced, built in one full pass and then topped up with what changed.
 #[derive(Default)]
 struct Marks {
     roots: HashSet<Hash>,
-    /// The previous version of each content at the same path (and of each manifest): the bases a
-    /// repack prefers for its deltas.
-    hints: HashMap<Hash, Hash>,
     /// The tip of the first trunk already read.
     tip: u64,
     /// Records already read of each other trunk.
@@ -257,9 +312,12 @@ fn walk_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) 
     }
 }
 
-/// Every loose blob below `dir`, with where it is.
+/// Every loose blob below `dir`, contents and manifest records, with where it is.
 fn loose_blobs(dir: &Path) -> Result<Vec<(Hash, PathBuf)>> {
     let mut out = Vec::new();
+    if dir.join("manifests").is_dir() {
+        out = loose_blobs(&dir.join("manifests"))?;
+    }
     for shard in std::fs::read_dir(dir)?.flatten() {
         let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
             continue;
@@ -283,68 +341,127 @@ fn loose_blobs(dir: &Path) -> Result<Vec<(Hash, PathBuf)>> {
 const MAX_STATE_FILE: u64 = 256 * 1024 * 1024;
 
 impl Project {
-    /// The content a manifest blob lists, when `hash` names one.
-    fn manifest_blob(&self, hash: &Hash) -> Option<Manifest> {
+    /// The hashes a manifest blob lists (none when `hash` is some other content) and the manifest
+    /// it is kept as changes against, or `None` when the content cannot be read now.
+    fn listed(&self, hash: &Hash) -> Option<(Vec<Hash>, Option<Hash>)> {
+        match self.store.blobs().manifest_refs(hash) {
+            Ok(Some(refs)) => return Some(refs),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
         let len = self.store.blobs().size_of(hash)?;
         if len > 256 * 1024 * 1024 {
-            return None;
+            return Some((Vec::new(), None));
         }
         let prefix = self.store.blobs().read_range(hash, 0, 11).ok()?;
         if prefix != b"{\"entries\":" {
-            return None;
+            return Some((Vec::new(), None));
         }
         let bytes = self.store.read(hash).ok()?;
-        if !bytes.starts_with(b"{\"entries\":") {
-            return None;
-        }
-        Manifest::from_bytes(&bytes).ok()
+        // Every hash written in it: the entries', without building the tree.
+        Some((hex_words(&bytes), None))
     }
 
     /// Adds to `marks` what is referenced: everything the first time, then what changed since.
-    fn mark(&self, marks: &mut Marks) -> Result<()> {
+    fn mark(&self, marks: &mut Marks, memory: &mut Memory) -> Result<()> {
         let began = SystemTime::now();
         let since = marks.since.replace(began);
         let mut roots: Vec<Hash> = Vec::new();
 
         // Every trunk of the project counts: a content only a closed trunk refers to is still referenced.
+        // The default trunk is never deleted, so what was read of it in an earlier run stays read.
+        let kept = self.trunk() == jig_store::DEFAULT_TRUNK;
+        if since.is_none() {
+            marks.roots.extend(memory.logged.iter().copied());
+            if kept {
+                marks.tip = memory.read_to;
+            }
+        }
         let tip = self.store.tip();
-        let mut logs: Vec<Vec<jig_types::TxRecord>> = Vec::new();
+        let mut logs: Vec<(bool, Vec<jig_types::TxRecord>)> = Vec::new();
         if tip.0 > marks.tip {
-            logs.push(self.store.records(marks.tip + 1..=tip.0)?);
+            logs.push((kept, self.store.records(marks.tip + 1..=tip.0)?));
             marks.tip = tip.0;
         }
-        for (name, records) in self.store.extra_trunk_records()? {
-            let read = marks.extra.entry(name).or_insert(0);
-            let new: Vec<_> = records.into_iter().skip(*read).collect();
-            *read += new.len();
-            logs.push(new);
+        let store_dir = self.store.root_dir().to_path_buf();
+        // Reading a trunk's log takes its whole length: once per run, and again only if one changed.
+        let extra_changed = since.is_none_or(|since| {
+            std::fs::read_dir(store_dir.join(jig_store::TRUNKS_DIR))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|t| changed_since(&t.path().join("log/trunk.log"), since))
+                || (self.trunk() != jig_store::DEFAULT_TRUNK
+                    && changed_since(&store_dir.join("log/trunk.log"), since))
+        });
+        if extra_changed {
+            for (name, records) in self.store.extra_trunk_records()? {
+                let read = marks.extra.entry(name).or_insert(0);
+                let new: Vec<_> = records.into_iter().skip(*read).collect();
+                *read += new.len();
+                logs.push((false, new));
+            }
         }
-        for records in logs {
-            let mut previous_manifest: Option<Hash> = None;
-            for record in records {
-                roots.push(record.manifest);
+        for (kept, records) in logs {
+            let mut previous_manifest = if kept { memory.last_manifest } else { None };
+            let mut manifests = Vec::new();
+            for record in &records {
+                manifests.push(record.manifest);
                 if let Some(prev) = previous_manifest.replace(record.manifest)
                     && prev != record.manifest
                 {
-                    marks.hints.insert(record.manifest, prev);
+                    memory.hints.insert(record.manifest, prev);
                 }
                 if let Some(notes) = record.dossier.notes {
-                    roots.push(notes);
+                    memory.logged.insert(notes);
+                    marks.roots.insert(notes);
                 }
                 for change in &record.changes {
-                    match &change.op {
+                    let named = match &change.op {
                         jig_types::ChangeOp::Add(e) | jig_types::ChangeOp::Delete(e) => {
-                            roots.push(e.hash);
+                            [e.hash, e.hash]
                         }
                         jig_types::ChangeOp::Modify { from, to } => {
-                            roots.push(from.hash);
-                            roots.push(to.hash);
                             if from.hash != to.hash {
-                                marks.hints.insert(to.hash, from.hash);
+                                memory.hints.insert(to.hash, from.hash);
                             }
+                            [from.hash, to.hash]
                         }
+                    };
+                    memory.logged.extend(named);
+                    marks.roots.extend(named);
+                }
+            }
+            // A record's manifest lists what the changes up to it name; whatever else it may list is
+            // kept too, so it is looked into this once and never again.
+            let mut all_read = true;
+            for manifest in manifests {
+                // Down the manifests it is kept against, until one already looked into.
+                let mut next = Some(manifest);
+                while let Some(manifest) = next.take() {
+                    marks.roots.insert(manifest);
+                    if memory.logged.contains(&manifest) {
+                        break;
+                    }
+                    match self.listed(&manifest) {
+                        Some((listed, base)) => {
+                            memory.read += 1;
+                            for hash in listed {
+                                memory.logged.insert(hash);
+                                marks.roots.insert(hash);
+                            }
+                            memory.logged.insert(manifest);
+                            // All it lists is in `logged`: a state file that names it finds it done.
+                            memory.manifests.insert(manifest, (Box::default(), None));
+                            next = base;
+                        }
+                        None => all_read = false,
                     }
                 }
+            }
+            if kept && all_read {
+                memory.read_to = marks.tip;
+                memory.last_manifest = previous_manifest;
             }
         }
         // Everything the project keeps besides the contents and the log can name a content: the cards,
@@ -352,7 +469,6 @@ impl Project {
         // and base), the resolver's records and attempts, the settings. The scan is by directory, not
         // by a list that would have to grow with every feature (review RB1). The receipts are the
         // exception: the expired ones were deleted before the first pass.
-        let store_dir = self.store.root_dir().to_path_buf();
         let receipts = self.receipts_dir();
         let mut files: Vec<PathBuf> = Vec::new();
         walk_files(
@@ -368,20 +484,46 @@ impl Project {
             },
             &mut files,
         );
-        json_files(&receipts, &mut files);
-        json_files(&self.home.join("requests"), &mut files);
+        match since {
+            None => {
+                json_files(&receipts, &mut files);
+                json_files(&self.home.join("requests"), &mut files);
+            }
+            Some(since) => {
+                files_of_changed_dirs(&receipts, since, &mut files);
+                files_of_changed_dirs(&self.home.join("requests"), since, &mut files);
+            }
+        }
         for file in &files {
             if since.is_some_and(|since| !changed_since(file, since)) {
                 continue;
             }
-            if std::fs::metadata(file).is_ok_and(|m| m.len() <= MAX_STATE_FILE)
+            let Ok(meta) = std::fs::metadata(file) else {
+                continue;
+            };
+            let now = sign(&meta);
+            if let Some((then, known)) = memory.files.get(file)
+                && *then == now
+            {
+                roots.extend(known.iter().copied());
+            } else if meta.len() <= MAX_STATE_FILE
                 && let Ok(bytes) = std::fs::read(file)
             {
-                roots.extend(hex_words(&bytes));
+                let found = hex_words(&bytes);
+                roots.extend(found.iter().copied());
+                memory
+                    .files
+                    .insert(file.clone(), (now, found.into_boxed_slice()));
             }
         }
+        if since.is_none() {
+            let seen: HashSet<&PathBuf> = files.iter().collect();
+            memory.files.retain(|file, _| seen.contains(file));
+        }
+        // The receipts are filed under the content they are for.
         for dir in std::fs::read_dir(&receipts).into_iter().flatten().flatten() {
-            if let Some(name) = dir.file_name().to_str()
+            if since.is_none_or(|since| changed_since(&dir.path(), since))
+                && let Some(name) = dir.file_name().to_str()
                 && let Ok(hash) = Hash::from_hex(name)
             {
                 roots.push(hash);
@@ -390,24 +532,60 @@ impl Project {
         marks
             .roots
             .extend(lock(&self.family.pins.0).keys().copied());
-        for hash in roots {
+        if since.is_none() {
+            marks.roots.extend(memory.logged.iter().copied());
+        }
+        // A manifest's base is looked into too, so this list grows while it is walked.
+        let mut at = 0;
+        while let Some(&hash) = roots.get(at) {
+            at += 1;
             marks.roots.insert(hash);
-            if marks.expanded.insert(hash)
-                && let Some(manifest) = self.manifest_blob(&hash)
-            {
-                marks
-                    .roots
-                    .extend(manifest.entries.values().map(|e| e.hash));
+            if !marks.expanded.insert(hash) {
+                continue;
             }
+            if let Some((known, base)) = memory.manifests.get(&hash) {
+                marks.roots.extend(known.iter().copied());
+                roots.extend(*base);
+                continue;
+            }
+            let Some((mut listed, base)) = self.listed(&hash) else {
+                continue;
+            };
+            memory.read += u64::from(!listed.is_empty());
+            listed.retain(|h| !memory.logged.contains(h));
+            marks.roots.extend(listed.iter().copied());
+            roots.extend(base);
+            memory
+                .manifests
+                .insert(hash, (listed.into_boxed_slice(), base));
         }
         Ok(())
+    }
+
+    /// A record nothing refers to yet (it is young, or waits for the next collection) still needs
+    /// the manifests under it: they are kept while it is there.
+    fn keep_bases_of_records(&self, marks: &mut Marks) {
+        let blobs = self.store.blobs();
+        for (hash, ..) in blobs.list_records(Duration::ZERO) {
+            if marks.roots.contains(&hash) {
+                continue;
+            }
+            let mut next = hash;
+            while let Ok(Some((_, Some(base)))) = blobs.manifest_refs(&next) {
+                if !marks.roots.insert(base) {
+                    break;
+                }
+                next = base;
+            }
+        }
     }
 
     /// The loose contents nothing refers to that were written at least `age` ago, with their sizes.
     /// Reads only.
     pub(crate) fn unreferenced(&self, age: Duration) -> Result<HashMap<Hash, u64>> {
         let mut marks = Marks::default();
-        self.mark(&mut marks)?;
+        // Only reads: nothing of this is kept for a collection.
+        self.mark(&mut marks, &mut Memory::default())?;
         let loose = loose_blobs(&self.store.root_dir().join("blobs"))?;
         Ok(loose
             .into_iter()
@@ -427,7 +605,7 @@ impl Project {
         }
         let wait = Duration::from_secs(10);
         let deadline = Instant::now() + wait;
-        let _one = loop {
+        let mut memory = loop {
             match self.family.collecting.try_lock() {
                 Ok(one) => break one,
                 Err(TryLockError::Poisoned(one)) => break one.into_inner(),
@@ -445,10 +623,11 @@ impl Project {
         };
         jig_scan::bump_epoch();
         let mut marks = Marks::default();
-        self.mark(&mut marks)?;
+        self.mark(&mut marks, &mut memory)?;
+        self.keep_bases_of_records(&mut marks);
         let blobs = self.store.blobs();
         for hash in candidates.difference(&marks.roots) {
-            let _ = std::fs::remove_file(blobs.get_path(hash));
+            blobs.remove_loose(hash);
         }
         blobs.forget_usage();
         Ok(())
@@ -464,11 +643,41 @@ impl Project {
             .collect()
     }
 
+    /// The contents a repack leaves loose: those of the tips, where folders are made and can share
+    /// their blocks with the store. A server that only hosts packs them.
+    fn tip_cache(&self, siblings: &[Arc<Project>]) -> Result<HashSet<Hash>> {
+        let trunks = || std::iter::once(self).chain(siblings.iter().map(Arc::as_ref));
+        let mut shares = false;
+        for trunk in trunks() {
+            if let Some(card) = trunk.list_cards()?.first()
+                && let Some(work) = Path::new(&card.path).parent()
+            {
+                shares = self.store.blobs().reflinks_into(work);
+                break;
+            }
+        }
+        let mut hashes = HashSet::new();
+        if !shares {
+            return Ok(hashes);
+        }
+        for trunk in trunks() {
+            let (_, manifest) = trunk.store.tip_manifest_shared()?;
+            hashes.extend(
+                manifest
+                    .entries
+                    .values()
+                    .filter(|e| matches!(e.kind, jig_types::EntryKind::File { .. }))
+                    .map(|e| e.hash),
+            );
+        }
+        Ok(hashes)
+    }
+
     /// `gc(options)`: removes what nothing references.
     pub fn gc(&self, o: &GcOptions) -> Result<Value> {
         let started = Instant::now();
         // A collection that panicked must not keep the project from being collected again.
-        let _one = match self.family.collecting.try_lock() {
+        let mut memory = match self.family.collecting.try_lock() {
             Ok(one) => one,
             Err(TryLockError::Poisoned(one)) => one.into_inner(),
             Err(TryLockError::WouldBlock) => {
@@ -522,7 +731,9 @@ impl Project {
             jig_scan::bump_epoch();
         }
         let mut marks = Marks::default();
-        self.mark(&mut marks)?;
+        self.mark(&mut marks, &mut memory)?;
+
+        self.keep_bases_of_records(&mut marks);
 
         // 3. What nothing refers to. A verifier round in progress holds trees nobody else refers to
         // (the candidates of its search): what was written since it began is kept.
@@ -531,11 +742,17 @@ impl Project {
             None => o.grace,
         };
         let grace = grace_now();
+        let tip_cache = self.tip_cache(&siblings)?;
+        let (mut cache_files, mut cache_bytes) = (0u64, 0u64);
         let (mut total, mut kept) = (0u64, 0u64);
         let mut candidates: Vec<(Hash, PathBuf, u64)> = Vec::new();
         let blobs = self.store.root_dir().join("blobs");
         for (hash, path) in loose_blobs(&blobs)? {
             total += 1;
+            if tip_cache.contains(&hash) {
+                cache_files += 1;
+                cache_bytes += std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+            }
             if marks.roots.contains(&hash) || !older_than(&path, grace) {
                 kept += 1;
                 continue;
@@ -556,7 +773,8 @@ impl Project {
                 grace,
                 max_depth: o.max_depth,
                 is_live: &live,
-                hints: &marks.hints,
+                keep_loose: &|h| tip_cache.contains(h),
+                hints: &memory.hints,
                 dry_run: o.dry_run,
                 max_loose_bytes: o.batch_bytes,
                 keep_old_packs: !o.merge,
@@ -564,6 +782,16 @@ impl Project {
             })?);
         }
         probe(Stage::Packed);
+        // What arrived while marking and packing is looked into before the gate closes: inside it
+        // only what arrived since this pass is left.
+        if !o.dry_run {
+            self.mark(&mut marks, &mut memory)?;
+            // The swap's slow parts, too.
+            blobs_api.sync()?;
+            if let Some(p) = prepared.as_mut() {
+                blobs_api.repack_load(p);
+            }
+        }
 
         // 5. Stale verifier and batch folders, the swap and the deletions, a little at a time.
         let mut folders_removed = Vec::new();
@@ -590,7 +818,8 @@ impl Project {
                 let held = Instant::now();
                 probe(Stage::Closed);
                 jig_scan::bump_epoch();
-                self.mark(&mut marks)?;
+                self.mark(&mut marks, &mut memory)?;
+                self.keep_bases_of_records(&mut marks);
                 let wanted = |h: &Hash| marks.roots.contains(h) || blobs_api.barrier_holds(h);
                 if first {
                     for (id, card_path) in self.stale_folder_cards(stale_age) {
@@ -616,21 +845,31 @@ impl Project {
                     first = false;
                 }
                 let grace = grace_now();
+                let slice = Instant::now();
                 let end = candidates.len().min(next + CHUNK);
-                for (hash, path, size) in &candidates[next..end] {
+                while next < end {
+                    let (hash, path, size) = &candidates[next];
+                    next += 1;
                     if wanted(hash) || !older_than(path, grace) {
                         kept += 1;
-                        continue;
-                    }
-                    if std::fs::remove_file(path).is_ok() {
+                    } else if std::fs::remove_file(path).is_ok() {
                         removed += 1;
                         bytes += size;
                     }
+                    if slice.elapsed() >= SLICE {
+                        break;
+                    }
                 }
-                next = end;
                 let mut done = next == candidates.len();
                 if done && let Some(p) = prepared.as_mut() {
-                    done = blobs_api.repack_remove(p, CHUNK)?;
+                    let mut steps = CHUNK / STEP;
+                    loop {
+                        done = blobs_api.repack_remove(p, STEP)?;
+                        steps -= 1;
+                        if done || steps == 0 || slice.elapsed() >= SLICE {
+                            break;
+                        }
+                    }
                 }
                 probe(Stage::Opening);
                 drop(closed);
@@ -640,13 +879,21 @@ impl Project {
                 if done {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Some(p) = prepared.as_mut() {
+                blobs_api.repack_retire(p);
             }
             blobs_api.forget_usage();
         }
         for dir in trash {
             let _ = std::fs::remove_dir_all(dir);
         }
+        // What nothing refers to any more is forgotten.
+        let Memory {
+            manifests, logged, ..
+        } = &mut *memory;
+        manifests.retain(|hash, _| marks.expanded.contains(hash) || logged.contains(hash));
 
         let unreferenced: Vec<u64> = blobs_api
             .packed_stored()
@@ -659,6 +906,8 @@ impl Project {
             GcState {
                 last_unix_ms: now_ms(),
                 unreferenced_bytes,
+                tip_cache_files: cache_files,
+                tip_cache_bytes: cache_bytes,
             }
             .write(self.store.root_dir())?;
             self.apply_quota();
@@ -674,6 +923,7 @@ impl Project {
             "project": self.name,
             "dry_run": o.dry_run,
             "blobs_total": total,
+            "tip_cache": {"files": cache_files, "bytes": cache_bytes},
             "blobs_kept": kept,
             "blobs_removed": removed,
             "bytes_removed": bytes,
@@ -783,4 +1033,101 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].to_hex(), a);
     }
+
+    fn tree(store: &jig_store::Store, files: usize) -> Manifest {
+        let mut m = Manifest::new();
+        for i in 0..files {
+            let text = format!("f{i}");
+            m.entries.insert(
+                jig_types::RelPath::new(&text).unwrap(),
+                jig_types::Entry {
+                    mode: None,
+                    kind: jig_types::EntryKind::File { executable: false },
+                    hash: store.put_bytes(text.as_bytes()).unwrap(),
+                    size: text.len() as u64,
+                },
+            );
+        }
+        m
+    }
+
+    /// A project whose only history is `photos` photos of a folder, each with one file changed.
+    fn with_photos(
+        files: usize,
+        photos: usize,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Project, Vec<Hash>) {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = jig_store::Store::create(home.path(), "p").unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        let base = tree(&project.store, files);
+        let manifests: Vec<Hash> = (0..photos)
+            .map(|v| {
+                let mut m = base.clone();
+                let text = format!("v{v}");
+                let entry = m
+                    .entries
+                    .get_mut(&jig_types::RelPath::new("f0").unwrap())
+                    .unwrap();
+                entry.hash = project.store.put_bytes(text.as_bytes()).unwrap();
+                entry.size = text.len() as u64;
+                project.store.put_manifest(&m).unwrap()
+            })
+            .collect();
+        project.store.sync_blobs().unwrap();
+        let names: String = manifests
+            .iter()
+            .map(|h| format!("{}\n", h.to_hex()))
+            .collect();
+        std::fs::write(project.cards_dir().join("p-01.held"), names).unwrap();
+        (home, work, project, manifests)
+    }
+
+    #[test]
+    fn a_later_collection_reads_only_the_manifests_it_has_not_seen_and_none_inside_the_gate() {
+        let (_h, _w, project, manifests) = with_photos(20, 30);
+        let read = || lock(&project.family.collecting).read;
+        let options = GcOptions {
+            grace: Duration::ZERO,
+            ..GcOptions::default()
+        };
+        let first = project.gc(&options).unwrap();
+        assert_eq!(read(), 30);
+        let second = project.gc(&options).unwrap();
+        assert_eq!(read(), 30, "nothing new to read");
+        assert_eq!(first["roots"], second["roots"]);
+        assert_eq!(second["blobs_removed"], 0, "{second}");
+        for hash in &manifests {
+            assert!(project.store.blobs().size_of(hash).is_some());
+        }
+        // A photo that goes away takes what only it named.
+        let kept: String = manifests[1..]
+            .iter()
+            .map(|h| format!("{}\n", h.to_hex()))
+            .collect();
+        std::fs::write(project.cards_dir().join("p-01.held"), kept).unwrap();
+        let third = project.gc(&options).unwrap();
+        assert_eq!(
+            third["blobs_removed"], 2,
+            "its manifest and its version of f0: {third}"
+        );
+    }
+
+    /// `JIG_PHOTOS=2000 cargo test -p jig-server --lib gc_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn gc_cost_with_history() {
+        let many: usize = std::env::var("JIG_PHOTOS").map_or(2000, |n| n.parse().unwrap());
+        let (_h, _w, project, _) = with_photos(2000, many);
+        for run in ["first", "second", "third"] {
+            let out = project.gc(&GcOptions::default()).unwrap();
+            println!(
+                "gc {run}: median ms {} blocked_ms {}",
+                out["ms"], out["blocked_ms"]
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+mod scale_tests;

@@ -11,9 +11,11 @@
 //! * `push`: only `main`, only fast-forwards over the head `list` showed. `jigd` replays the new
 //!   commits as `land`s (`git_push`); a refusal travels back as the reason Git prints.
 
+use crate::git_remote_export::PATIENCE;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -55,12 +57,37 @@ fn one_line(text: &str) -> String {
     crate::term::line(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Asks again while the answer says to come back: a busy server is waited for, as `git export`
+/// waits for it.
+fn waiting(
+    mut ask: impl FnMut() -> Result<Value, String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Value, String> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let response = ask()?;
+        match response["error"]["details"]["retry_after_s"].as_u64() {
+            Some(after) if waited < PATIENCE => {
+                let pause = Duration::from_secs(after.clamp(1, 120));
+                crate::err("el servidor está ocupado: se vuelve a pedir\n");
+                wait(pause);
+                waited += pause;
+            }
+            _ => return Ok(response),
+        }
+    }
+}
+
 impl Helper {
     fn call(&self, op: &str, args: Value) -> Result<Value, String> {
-        let response = self
-            .client
-            .call(&new_request_id(), op, args)
-            .map_err(|u| format!("no se pudo hablar con jigd: {}", u.0))?;
+        let response = waiting(
+            || {
+                self.client
+                    .call(&new_request_id(), op, args.clone())
+                    .map_err(|u| format!("no se pudo hablar con jigd: {}", u.0))
+            },
+            std::thread::sleep,
+        )?;
         if response["ok"] == true {
             Ok(response["result"].clone())
         } else {
@@ -280,6 +307,20 @@ pub fn run(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_server_is_asked_again_until_it_answers() {
+        let busy = json!({"ok": false, "error": {"code": "Busy",
+            "details": {"reason": "bundle_busy", "retry_after_s": 5}}});
+        let mut replies = vec![json!({"ok": true}), busy.clone(), busy.clone()];
+        let mut waited = Vec::new();
+        let answer = waiting(|| Ok(replies.pop().unwrap()), |pause| waited.push(pause));
+        assert_eq!(answer.unwrap()["ok"], true);
+        assert_eq!(waited, [Duration::from_secs(5); 2]);
+        // And not for ever.
+        let answer = waiting(|| Ok(busy.clone()), |_| {});
+        assert_eq!(answer.unwrap()["error"]["code"], "Busy");
+    }
 
     #[test]
     fn a_push_says_which_commit_entered_untested() {

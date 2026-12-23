@@ -29,7 +29,7 @@ use crate::gitbridge::{
 use crate::gitcaps::{
     SCRATCH, attempt_file, check_refused, check_unpacked, note_attempt, settle_attempt, store_blob,
 };
-use crate::inline_land::{InlineFile, check_sent, edited};
+use crate::inline_land::{InlineFile, applied, check_sent_keeping};
 use crate::landfilter::{ImportScreen, check_deadline};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
@@ -816,6 +816,7 @@ impl Server {
         });
         let mut excluded = Vec::new();
         let mut listed = std::collections::HashSet::new();
+        let mut watched = Watched::of(&tree);
         for commit in commits {
             check_deadline(Some(deadline))?;
             let wrap = |e: JigError| not_entered(&commit.sha, 0, e);
@@ -879,7 +880,8 @@ impl Server {
             }
             let mut next = None;
             if !files.is_empty() {
-                let mut after = edited(store, &tree, &files).map_err(wrap)?;
+                let mut after = applied(store, &tree, &files).map_err(wrap)?;
+                Watched::check_clashes(&after, &files).map_err(wrap)?;
                 if let Some(screen) = screen.as_mut() {
                     let sent: Vec<_> = (files.iter())
                         .filter_map(|f| after.get(&f.path).map(|e| (f.path.clone(), e.size)))
@@ -911,8 +913,10 @@ impl Server {
                 next = (!files.is_empty()).then_some(after);
             }
             if let Some(next) = next {
-                self.check_commit_of(args, project, &cfg, &tree, &next, &files, &commit)
-                    .map_err(wrap)?;
+                self.check_commit_of(
+                    args, project, &cfg, &mut watched, &tree, &next, &files, &commit,
+                )
+                .map_err(wrap)?;
                 // About what the manifest of this tree takes on disk.
                 let manifest_bytes: u64 = next
                     .entries
@@ -941,16 +945,17 @@ impl Server {
         args: &Args<'_>,
         project: &Project,
         cfg: &crate::config::ProjectConfig,
+        watched: &mut Watched,
         old: &Manifest,
         next: &Manifest,
         files: &[InlineFile],
         commit: &Header,
     ) -> Result<()> {
-        check_sent(project, next, files)?;
-        next.check_new_names(old)?;
+        check_sent_keeping(project, next, files, &mut watched.rules)?;
         let mine = diff(old, next);
+        watched.check_names(old, next, &mine)?;
         crate::landfilter::screen(&project.store, &cfg.land, project.widens_filter(), &mine)?;
-        project.check_land_size(old, &mine)?;
+        check_land_size(project, old, &mine)?;
         crate::land::guard_mass_delete(
             &mine,
             old.len(),
@@ -983,6 +988,10 @@ impl Server {
     ) -> Result<Value> {
         // Every commit is made ready first; then all enter at once, or none does.
         let changing = steps.iter().filter(|s| !s.files.is_empty()).count();
+        // Many at once go one at a time, not as jobs that each hold whole trees.
+        if changing > 1 && self.enters_without_gate(project)? {
+            return self.land_chain(args, project, tip, head, &steps, deadline, keep_author);
+        }
         let mut group = Group {
             id: (changing > 1).then(crate::batch::next_group),
             ..Group::default()
@@ -1004,29 +1013,7 @@ impl Server {
             crate::writer::Writer::current()
                 .check_token()
                 .map_err(wrap)?;
-            let parsed = capped_message(&commit.message).0;
-            let motive = match parsed.motive.is_empty() {
-                true => "(sin mensaje)".to_string(),
-                false => parsed.motive,
-            };
-            let mut origin = GitOrigin {
-                merged,
-                commit: commit.sha.clone(),
-                author: commit.author.clone(),
-                committer: commit.committer.clone(),
-                message: commit.message.clone(),
-                claimed: None,
-            };
-            // Whose author is who uploads: what Git says of it is kept as said.
-            if keep_author {
-                origin.claimed = Some(crate::gitbridge::claimed(&origin));
-            }
-            let extras = LandExtras {
-                git: Some(origin),
-                record_task: Some("subida desde git".into()),
-                keep_author,
-                ..LandExtras::default()
-            };
+            let (extras, motive) = step_extras(&commit, merged, keep_author);
             let place = group.jobs.len();
             // The same commit over the same change: sent again, it does not enter twice.
             let at = tip.0 + place as u64;
@@ -1095,6 +1082,38 @@ impl Server {
         )
     }
 }
+
+/// What a commit of a history says of its `@N`: the card and the motive.
+fn step_extras(commit: &Header, merged: Vec<String>, keep_author: bool) -> (LandExtras, String) {
+    let parsed = capped_message(&commit.message).0;
+    let motive = match parsed.motive.is_empty() {
+        true => "(sin mensaje)".to_string(),
+        false => parsed.motive,
+    };
+    let mut origin = GitOrigin {
+        merged,
+        commit: commit.sha.clone(),
+        author: commit.author.clone(),
+        committer: commit.committer.clone(),
+        message: commit.message.clone(),
+        claimed: None,
+    };
+    // Whose author is who uploads: what Git says of it is kept as said.
+    if keep_author {
+        origin.claimed = Some(crate::gitbridge::claimed(&origin));
+    }
+    let extras = LandExtras {
+        git: Some(origin),
+        record_task: Some("subida desde git".into()),
+        keep_author,
+        ..LandExtras::default()
+    };
+    (extras, motive)
+}
+
+#[path = "history_land.rs"]
+mod chain;
+use chain::{Watched, check_land_size};
 
 #[cfg(test)]
 mod tests {
@@ -1440,6 +1459,92 @@ mod tests {
             "{apart}"
         );
         assert_eq!(fx.tip("p"), 5);
+    }
+
+    /// Another change that enters `path` while a history is about to be written.
+    fn land_before_the_commit(path: &'static str) {
+        crate::batch::tests::BEFORE_COMMIT.set(Some(Box::new(move |p: &Project| {
+            let (tip, before) = p.store.tip_manifest_shared().unwrap();
+            let mut next = (*before).clone();
+            let entry = jig_types::Entry {
+                kind: jig_types::EntryKind::File { executable: false },
+                hash: p.store.put_bytes(b"ajeno\n").unwrap(),
+                size: 6,
+                mode: None,
+            };
+            next.entries.insert(RelPath::new(path).unwrap(), entry);
+            let record = crate::batch::tests::record(&p.store, tip.0 + 1, &before, &next);
+            p.store.append_all(std::slice::from_ref(&record)).unwrap();
+        })));
+    }
+
+    #[test]
+    fn the_trees_of_a_history_are_kept_as_what_each_one_changes() {
+        let fx = fixture();
+        for n in 0..300 {
+            write(&fx, &format!("f{n}.txt"), "igual\n");
+        }
+        save(&fx, "muchos");
+        for n in 0..120 {
+            fx.commit("f7.txt", &format!("{n}\n"));
+        }
+        assert_eq!(fx.upload("p", "main", true)["ok"], true);
+        let project = fx.server.project("p").unwrap();
+        assert_eq!(fx.tip("p"), 121);
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        for n in 0..120 {
+            fx.commit("f8.txt", &format!("{n}\n"));
+        }
+        let added = fx.upload("p", &format!("{}..main", head.trim()), false);
+        assert_eq!(added["result"]["commits"], 120, "{added}");
+        // Each tree is a record over the one before, naming the one file it changes; a chain that
+        // fills up starts again with a whole one.
+        let store = &project.store;
+        let mut whole = 0;
+        for tx in 122..=fx.tip("p") {
+            let manifest = store.record(TxId(tx)).unwrap().manifest;
+            let (contents, base) = store.blobs().manifest_refs(&manifest).unwrap().unwrap();
+            match base {
+                Some(base) => {
+                    assert_eq!(base, store.record(TxId(tx - 1)).unwrap().manifest, "@{tx}");
+                    assert_eq!(contents.len(), 1, "@{tx}");
+                }
+                None => whole += 1,
+            }
+            // Every tree reads back.
+            let tree = store.manifest(TxId(tx)).unwrap();
+            assert_eq!(tree.entries.len(), 300, "@{tx}");
+        }
+        assert!(whole <= 1, "{whole} whole manifests");
+    }
+
+    #[test]
+    fn a_history_enters_over_what_landed_meanwhile_unless_it_wrote_the_same_path() {
+        let fx = fixture();
+        fx.commit("a.txt", "a\n");
+        assert_eq!(fx.upload("p", "main", true)["ok"], true);
+        let tip = fx.tip("p");
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        fx.commit("b.txt", "b\n");
+        fx.commit("c.txt", "c\n");
+        land_before_the_commit("otro.txt");
+        let added = fx.upload("p", &format!("{}..main", head.trim()), false);
+        assert_eq!(added["result"]["tx"], tip + 3, "{added}");
+        assert_eq!(added["result"]["entered"][0]["tx"], tip + 2, "{added}");
+
+        // A project of its own: what entered on top is in the tree of the first one now.
+        assert_eq!(fx.upload("q", "main", true)["ok"], true);
+        let tip = fx.tip("q");
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        fx.commit("d.txt", "d\n");
+        fx.commit("e.txt", "e\n");
+        land_before_the_commit("e.txt");
+        let refused = fx.upload("q", &format!("{}..main", head.trim()), false);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "non_fast_forward",
+            "{refused}"
+        );
+        assert_eq!(fx.tip("q"), tip + 1);
     }
 
     #[test]

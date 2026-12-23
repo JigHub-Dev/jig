@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -49,6 +49,8 @@ pub struct BlobStore {
     /// The write barrier of a collection: the contents somebody stored or found present while it ran.
     barrier_on: AtomicBool,
     barrier: Mutex<HashSet<Hash>>,
+    /// By device: whether a file there can share its blocks with one of the store.
+    reflinks: Mutex<HashMap<u64, bool>>,
     /// The most bytes the store may take (`u64::MAX`: no limit).
     ceiling: AtomicU64,
     /// Room held by [`Reservation`]s.
@@ -175,6 +177,7 @@ impl BlobStore {
             loose_usage: Mutex::new(None),
             barrier_on: AtomicBool::new(false),
             barrier: Mutex::new(HashSet::new()),
+            reflinks: Mutex::default(),
             ceiling: AtomicU64::new(u64::MAX),
             reserved: AtomicU64::new(0),
             entry_min: AtomicU64::new(0),
@@ -322,6 +325,7 @@ impl BlobStore {
     fn measure_loose(&self) -> (u64, u64) {
         self.list_loose(Duration::ZERO)
             .iter()
+            .chain(&self.list_records(Duration::ZERO))
             .fold((0, 0), |(n, bytes), (_, _, size, _)| (n + 1, bytes + size))
     }
 
@@ -356,7 +360,7 @@ impl BlobStore {
         locked(&self.barrier).contains(hash)
     }
 
-    fn touched(&self, hash: &Hash) {
+    pub(crate) fn touched(&self, hash: &Hash) {
         if self.barrier_on.load(Ordering::SeqCst) {
             locked(&self.barrier).insert(*hash);
         }
@@ -405,10 +409,9 @@ impl BlobStore {
     /// Whether the blob exists and has `size` bytes. A blob of the wrong length (a torn write) is
     /// not content that may be shared: storing the same content again replaces it.
     pub fn has_content(&self, hash: &Hash, size: u64) -> bool {
-        let found = match fs::symlink_metadata(self.get_path(hash)) {
-            Ok(m) => m.is_file() && m.len() == size,
-            Err(_) => self.packed_size(hash) == Some(size),
-        };
+        let loose =
+            fs::symlink_metadata(self.get_path(hash)).is_ok_and(|m| m.is_file() && m.len() == size);
+        let found = loose || self.packed_size(hash) == Some(size);
         if found {
             self.touched(hash);
         }
@@ -429,7 +432,8 @@ impl BlobStore {
     pub fn read(&self, hash: &Hash) -> Result<Vec<u8>> {
         match fs::read(self.get_path(hash)) {
             Ok(bytes) if Hash::of(&bytes) == *hash => Ok(bytes),
-            Ok(_) => Err(damaged(hash)),
+            // The loose file of a packed blob is only a cache.
+            Ok(_) => self.read_packed(hash)?.ok_or_else(|| damaged(hash)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self
                 .read_packed(hash)?
                 .ok_or_else(|| JigError::not_found(format!("blob {hash} does not exist"))),
@@ -591,6 +595,11 @@ impl BlobStore {
                 dirs.push(d);
             }
         }
+        // A shard of records is one level deeper: its own entry is flushed too.
+        let records = self.root.join(crate::manifests::DIR);
+        if dirs.iter().any(|d| d.parent() == Some(records.as_path())) {
+            dirs.push(&records);
+        }
         for d in dirs {
             jig_fs::fsync_submit(&fs::File::open(d)?)?;
         }
@@ -608,6 +617,17 @@ impl BlobStore {
 
     /// Moves a finished temporary file to its final name and queues it for the next [`BlobStore::sync`].
     fn publish(&self, tmp: &Path, hash: &Hash, charged: bool) -> Result<()> {
+        self.publish_at(tmp, &self.get_path(hash), hash, charged)
+    }
+
+    /// [`BlobStore::publish`] to `dest`, where the blob of `hash` is kept.
+    pub(crate) fn publish_at(
+        &self,
+        tmp: &Path,
+        dest: &Path,
+        hash: &Hash,
+        charged: bool,
+    ) -> Result<()> {
         // Before the rename: a power cut must not leave a content of zeros under its hash, which a
         // later `put` would take for stored (it looks at the length).
         jig_fs::fsync_submit(&fs::File::open(tmp)?)?;
@@ -625,7 +645,7 @@ impl BlobStore {
                 *bytes += size;
             }
         }
-        let dest = self.get_path(hash);
+        let dest = dest.to_path_buf();
         if let Some(dir) = dest.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -649,7 +669,7 @@ impl BlobStore {
         Ok(())
     }
 
-    fn tmp_path(&self) -> PathBuf {
+    pub(crate) fn tmp_path(&self) -> PathBuf {
         self.tmp.join(format!(
             "{}-{}",
             std::process::id(),
@@ -674,6 +694,80 @@ impl BlobStore {
         if Hash(*hasher.finalize().as_bytes()) != *hash {
             return Err(damaged(hash));
         }
+        Ok(())
+    }
+
+    /// Whether there is a loose file to read the blob from. A damaged one that a pack also holds is
+    /// removed: the pack is the copy that counts.
+    pub(crate) fn sound_loose(&self, hash: &Hash) -> Result<bool> {
+        let path = self.get_path(hash);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        match self.check_loose(hash) {
+            Ok(()) => Ok(true),
+            Err(e) if e.code == ErrorCode::Corrupt && self.packed_contains(hash) => {
+                fs::remove_file(&path)?;
+                self.forget_usage();
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a file of this store can share its blocks with one in `dir` (asked once per
+    /// filesystem).
+    pub fn reflinks_into(&self, dir: &Path) -> bool {
+        let Ok(dev) = fs::metadata(dir).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
+            return false;
+        };
+        if let Some(&known) = locked(&self.reflinks).get(&dev) {
+            return known;
+        }
+        let src = self.tmp_path();
+        let dst = dir.join(format!(
+            ".probe.jig-tmp.{}.{}",
+            std::process::id(),
+            self.counter.fetch_add(1, Ordering::Relaxed)
+        ));
+        let shares = fs::write(&src, b"probe")
+            .and_then(|()| jig_fs::clone_file(&src, &dst))
+            .is_ok();
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&dst);
+        locked(&self.reflinks).insert(dev, shares);
+        shares
+    }
+
+    /// Writes the loose copy of a packed blob. It is a cache: it is not charged to the quota's room
+    /// nor queued for [`BlobStore::sync`], as the pack already holds the content durably.
+    pub(crate) fn cache_loose(&self, hash: &Hash, bytes: &[u8], mtime_ns: i64) -> Result<()> {
+        let tmp = self.tmp_path();
+        let dest = self.get_path(hash);
+        let written = (|| -> Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o444)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            jig_fs::fsync_submit(&f)?;
+            let at = std::time::UNIX_EPOCH
+                + Duration::from_nanos(u64::try_from(mtime_ns).unwrap_or_default());
+            f.set_modified(at)?;
+            drop(f);
+            if let Some(dir) = dest.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::rename(&tmp, &dest)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&tmp);
+        written?;
+        self.forget_usage();
+        self.touched(hash);
         Ok(())
     }
 

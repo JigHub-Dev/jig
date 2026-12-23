@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use jig_core::diff;
@@ -85,7 +85,7 @@ const REMEMBERED_OPS: [&str; 10] = [
 /// `approval_diff`: `approval` takes `diff: true` and answers the held change as a diff.
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 15] = [
+pub const CAPABILITIES: [&str; 16] = [
     "land_files_base",
     "blob_put",
     "revert",
@@ -101,6 +101,7 @@ pub const CAPABILITIES: [&str; 15] = [
     "approval_diff",
     "approvals_all_trunks",
     "history_upload",
+    "history_pack",
 ];
 
 const SELF_RECORDING_OPS: [&str; 9] = [
@@ -214,6 +215,7 @@ pub const OPERATIONS: &[&str] = &[
     "history_base",
     "history_missing",
     "history_put",
+    "history_pack",
     "history_apply",
     "remote_clone",
     "trunk_tree",
@@ -1343,7 +1345,11 @@ impl Server {
         }
         // One request id never runs twice at once: a second arrival waits for the first and then
         // finds its stored result.
-        self.with_request_lock(request_id, || {
+        // An apply to a project that exists takes minutes: its retry is not held meanwhile, a proxy
+        // or an older `jig` gives up on it first. It is told to come back.
+        let patience = (op == "history_apply" && args.get("new") != Some(&json!(true)))
+            .then_some(self.applies.wait);
+        self.with_request_lock(request_id, patience, || {
             if !remembered {
                 return self.dispatch(request_id, op, &Args(args));
             }
@@ -1365,14 +1371,31 @@ impl Server {
         })
     }
 
-    fn with_request_lock<T>(&self, request_id: &str, f: impl FnOnce() -> T) -> T {
+    /// Runs `f` while no other request with this id does; with `patience`, waits no longer than that
+    /// for the other one and says it is busy.
+    fn with_request_lock(
+        &self,
+        request_id: &str,
+        patience: Option<Duration>,
+        f: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
         let slot = {
             let mut map = lock(&self.inflight);
             Arc::clone(map.entry(request_id.to_string()).or_default())
         };
-        let outcome = {
-            let _turn = lock(&slot);
-            f()
+        let until = patience.map(|patience| Instant::now() + patience);
+        let outcome = loop {
+            let _turn = match (slot.try_lock(), until) {
+                (Ok(turn), _) => turn,
+                (Err(TryLockError::Poisoned(turn)), _) => turn.into_inner(),
+                (Err(TryLockError::WouldBlock), None) => lock(&slot),
+                (Err(TryLockError::WouldBlock), Some(until)) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                (Err(TryLockError::WouldBlock), Some(_)) => break Err(crate::gitcaps::apply_busy()),
+            };
+            break f();
         };
         let mut map = lock(&self.inflight);
         // The map and this call hold one reference each; any more means another request waits.
@@ -1523,6 +1546,7 @@ impl Server {
         match op {
             "ping" => Ok(json!({
                 "capabilities": CAPABILITIES,
+                "history_pack_max_bytes": crate::history::PACK_MAX_BYTES,
                 "version": env!("CARGO_PKG_VERSION"),
                 "built_from": option_env!("JIG_BUILD_TX"),
                 "pid": std::process::id(),
@@ -1582,6 +1606,7 @@ impl Server {
             "history_base" => self.history_base(args),
             "history_missing" => self.history_missing(args),
             "history_put" => self.history_put(args),
+            "history_pack" => self.history_pack(args),
             "history_apply" => self.history_apply(request_id, args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
@@ -1589,13 +1614,31 @@ impl Server {
             "trunk_blobs" => self.trunk_blobs(args),
             "git_mirror" => self.git_capped(|| {
                 let project = self.project(args.str("project")?)?;
+                // Every record of the project is loaded, by whoever may only read it: one at a
+                // time, as the bundles are built. What only says where the mirror is does not wait.
+                let loads = args.0["known_of"].is_array() || args.flag("sync");
+                let _turn = loads
+                    .then(|| crate::gitbundle::turn(crate::gitbundle::TURN_WAIT))
+                    .transpose()?;
+                #[cfg(feature = "test-rig")]
+                let _load = loads.then(|| crate::rig::mirror_load(&self.home));
                 match args.0["known_of"].as_array() {
                     Some(shas) => project
                         .git_common(&shas.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
                     None => project.git_mirror(args.flag("sync")),
                 }
             }),
-            "git_index" => self.project(args.str("project")?)?.git_index_op(args),
+            "git_index" => {
+                let project = self.project(args.str("project")?)?;
+                // Looking an origin up loads every record too.
+                let loads = args.0.get("origin").is_some_and(|v| !v.is_null());
+                let _turn = loads
+                    .then(|| crate::gitbundle::turn(crate::gitbundle::TURN_WAIT))
+                    .transpose()?;
+                #[cfg(feature = "test-rig")]
+                let _load = loads.then(|| crate::rig::mirror_load(&self.home));
+                project.git_index_op(args)
+            }
             "git_bundle" => self.git_capped(|| {
                 self.project(args.str("project")?)?.git_bundle(
                     args.opt_u64("base")?,

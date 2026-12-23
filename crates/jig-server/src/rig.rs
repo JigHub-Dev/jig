@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -11,8 +12,87 @@ use crate::util::lock;
 
 static ANSWERS: Mutex<Option<HashMap<(PathBuf, String), Value>>> = Mutex::new(None);
 static RECEIVED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+static STALLS: Mutex<Vec<(PathBuf, Duration, Duration)>> = Mutex::new(Vec::new());
+static STALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// By server: how long each load of the Git mirror lasts longer, how many run and the most at once.
+static LOADS: Mutex<Option<HashMap<PathBuf, (Duration, u64, u64)>>> = Mutex::new(None);
+
+static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// One `git_mirror` loading what it needs, until this is dropped.
+pub(crate) struct Load(PathBuf);
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if let Some(load) = lock(&LOADS).get_or_insert_default().get_mut(&self.0) {
+            load.1 -= 1;
+        }
+    }
+}
+
+pub(crate) fn mirror_load(home: &Path) -> Load {
+    lock(&LOADED).push(home.to_path_buf());
+    let each = {
+        let mut loads = lock(&LOADS);
+        let load = (loads.get_or_insert_default().entry(home.to_path_buf())).or_default();
+        load.1 += 1;
+        load.2 = load.2.max(load.1);
+        load.0
+    };
+    std::thread::sleep(each);
+    Load(home.to_path_buf())
+}
+
+/// The turn of an apply, taken until this is dropped.
+pub struct ApplyTurn<'a> {
+    _slot: crate::gitcaps::ApplySlot<'a>,
+}
 
 impl Server {
+    /// Takes the turn of an apply, as an upload being applied for long would.
+    pub fn hold_apply_turn(&self) -> ApplyTurn<'_> {
+        let slot = self.applies.enter("test-rig", &self.intake);
+        ApplyTurn {
+            _slot: slot.unwrap_or_else(|e| panic!("the turn is taken: {e}")),
+        }
+    }
+
+    /// The next apply lasts `during` longer, and its answer leaves `after` it has finished.
+    pub fn stall_apply(&self, during: Duration, after: Duration) {
+        lock(&STALLS).push((self.home().to_path_buf(), during, after));
+    }
+
+    /// Whether an apply is, or was, held by [`Server::stall_apply`].
+    pub fn apply_stalled(&self) -> bool {
+        lock(&STALLED).iter().any(|home| home == self.home())
+    }
+
+    /// From now on every `git_mirror` that loads something lasts `each` longer.
+    pub fn slow_mirror_loads(&self, each: Duration) {
+        let mut loads = lock(&LOADS);
+        let load = (loads
+            .get_or_insert_default()
+            .entry(self.home().to_path_buf()))
+        .or_default();
+        load.0 = each;
+    }
+
+    /// How many requests of this process wait for the turn of the Git mirrors.
+    pub fn turn_waiting(&self) -> usize {
+        crate::gitbundle::waiting()
+    }
+
+    /// How many loads there have been.
+    pub fn mirror_loads(&self) -> usize {
+        lock(&LOADED).iter().filter(|h| *h == self.home()).count()
+    }
+
+    /// The most `git_mirror` that were ever loading at once.
+    pub fn mirror_loads_peak(&self) -> u64 {
+        let loads = lock(&LOADS);
+        (loads.as_ref().and_then(|l| l.get(self.home()))).map_or(0, |l| l.2)
+    }
+
     /// Every request this server was given, as it came.
     pub fn received(&self) -> Vec<String> {
         lock(&RECEIVED)
@@ -32,6 +112,19 @@ impl Server {
             None => answers.remove(&key),
         };
     }
+}
+
+/// Holds the apply that has its turn; answers how long to hold its answer once it has finished.
+pub(crate) fn stall(home: &Path) -> Duration {
+    let mut stalls = lock(&STALLS);
+    let Some(at) = stalls.iter().position(|(h, ..)| h == home) else {
+        return Duration::ZERO;
+    };
+    let (home, during, after) = stalls.remove(at);
+    drop(stalls);
+    lock(&STALLED).push(home);
+    std::thread::sleep(during);
+    after
 }
 
 pub(crate) fn rigged(home: &Path, request: &Value) -> Option<Value> {

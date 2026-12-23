@@ -791,7 +791,7 @@ impl FolderCtx<'_> {
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 28] = [
+const SERVER_ONLY: [&str; 29] = [
     // The queue its runners take work from is the server's.
     "job_submit",
     "job_status",
@@ -800,6 +800,7 @@ const SERVER_ONLY: [&str; 28] = [
     "history_base",
     "history_missing",
     "history_put",
+    "history_pack",
     "history_apply",
     // A copy keeps no history: what it would write of it would be made up.
     "git_bundle",

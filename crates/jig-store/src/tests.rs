@@ -369,7 +369,7 @@ fn missing_manifest_blob_is_corrupt() {
     let (home, store) = setup();
     append_n(&store, 3);
     let hash = store.record(TxId(2)).unwrap().manifest;
-    let blob = store.get_path(&hash);
+    let blob = record_path(&store, &hash);
     drop(store);
     std::fs::remove_file(blob).unwrap();
     assert_eq!(
@@ -383,13 +383,18 @@ fn corrupted_manifest_blob_is_detected_on_read() {
     let (_h, store) = setup();
     append_n(&store, 1);
     let hash = store.record(TxId(1)).unwrap().manifest;
-    let blob = store.get_path(&hash);
+    let blob = record_path(&store, &hash);
     std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::write(&blob, b"{\"entries\":{}}").unwrap();
     assert_eq!(
         store.manifest(TxId(1)).unwrap_err().code,
         ErrorCode::Corrupt
     );
+}
+
+/// Where the record of a manifest is while it is loose.
+fn record_path(store: &Store, hash: &Hash) -> PathBuf {
+    crate::manifests::record_path(&store.root_dir().join("blobs"), hash)
 }
 
 fn blob_files(store: &Store) -> Vec<PathBuf> {
@@ -724,7 +729,7 @@ fn reopening_rejects_a_tip_whose_manifest_blob_is_wrong() {
     let (home, store) = setup();
     append_n(&store, 2);
     let tip_manifest = store.record(TxId(2)).unwrap().manifest;
-    let path = store.get_path(&tip_manifest);
+    let path = record_path(&store, &tip_manifest);
     drop(store);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::write(&path, b"").unwrap();
@@ -735,20 +740,19 @@ fn reopening_rejects_a_tip_whose_manifest_blob_is_wrong() {
 }
 
 #[test]
-fn an_older_manifest_with_wrong_content_is_corrupt_when_read() {
+fn a_damaged_manifest_under_the_tip_is_corrupt_on_reopen() {
     let (home, store) = setup();
     append_n(&store, 2);
     let old = store.record(TxId(1)).unwrap().manifest;
-    let path = store.get_path(&old);
+    let path = record_path(&store, &old);
     drop(store);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::write(&path, b"{}").unwrap();
-    let store = Store::open(home.path(), "demo").unwrap();
+    // The tip is kept as its changes over that one, so reopening reads it and says so at once.
     assert_eq!(
-        store.manifest(TxId(1)).unwrap_err().code,
+        Store::open(home.path(), "demo").unwrap_err().code,
         ErrorCode::Corrupt
     );
-    assert!(store.manifest(TxId(2)).is_ok());
 }
 
 #[test]

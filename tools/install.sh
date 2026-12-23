@@ -11,8 +11,8 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='305'
-JIG_DEFAULT_BASE='https://github.com/commonriskpro/jig/releases/download'
+JIG_DEFAULT_VERSION='306'
+JIG_DEFAULT_BASE='https://github.com/jighub-dev/jig/releases/download'
 
 # The oldest glibc the Linux package runs on.
 JIG_GLIBC_MIN=2.39
@@ -54,7 +54,7 @@ no_package() {
     printf 'jig: %s\n' "$*" >&2
     cat >&2 <<'SOURCE'
 Para compilarlo desde el código (hace falta rustup y un compilador de C):
-  git clone https://github.com/commonriskpro/jig && cd jig
+  git clone https://github.com/jighub-dev/jig && cd jig
   cargo build --release -p jig -p jigd
   mkdir -p ~/.jig/bin && cp target/release/jig target/release/jigd ~/.jig/bin/
 SOURCE

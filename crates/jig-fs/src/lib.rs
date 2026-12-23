@@ -23,7 +23,9 @@ mod sys;
 
 pub use atomic::{WriteOptions, write_atomic};
 pub use childcaps::{ChildCaps, ChildScope};
-pub use clone::{CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals};
+pub use clone::{
+    CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals, count_copied,
+};
 #[cfg(target_os = "linux")]
 pub use confine::{Confine, confine_command, landlock_abi};
 pub use heap::{limit_heap_arenas, trim_heap};

@@ -286,7 +286,7 @@ impl Store {
         let raw = std::fs::read(self.root.join("project.json"))?;
         let info: ProjectInfo = serde_json::from_slice(&raw)
             .map_err(|e| JigError::corrupt(format!("project.json: {e}")))?;
-        if info.format_version >= FORMAT_VERSION_TRUNKS {
+        if self.past_first_trunk(info.format_version)? {
             return Ok(false);
         }
         std::fs::create_dir_all(dir)?;
@@ -299,6 +299,16 @@ impl Store {
             },
         )?;
         Ok(true)
+    }
+
+    /// Whether the project has had an extra trunk. Format 3 says so by itself; a later one does not.
+    pub fn has_had_trunks(&self) -> Result<bool> {
+        self.past_first_trunk(self.format_version_on_disk()?)
+    }
+
+    fn past_first_trunk(&self, version: u32) -> Result<bool> {
+        Ok(version == FORMAT_VERSION_TRUNKS
+            || (version > FORMAT_VERSION_TRUNKS && !self.trunk_metas()?.is_empty()))
     }
 
     /// The `format_version` `project.json` holds now.

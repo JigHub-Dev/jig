@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -30,30 +31,66 @@ const KEPT: usize = 4;
 /// The name of the reference a bundle carries.
 const REF: &str = "refs/heads/main";
 
-/// One bundle at a time: two requests for the same one must not write it together.
+/// One bundle at a time: two requests for the same one must not write it together. `git_mirror`
+/// takes the same turn for what loads every record.
 static BUILDING: Mutex<()> = Mutex::new(());
 /// The longest a request waits for that turn before it is told to come back.
-const TURN_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const TURN_WAIT: Duration = Duration::from_secs(10);
 const COME_BACK_S: u64 = 5;
 
+/// The most requests waiting for that turn: each holds a thread, also when its caller has gone.
+const QUEUE: usize = 8;
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
 /// The turn, which lasts one request: a caller that stops asking for pieces holds nothing.
-fn turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
+pub(crate) fn turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
     let until = Instant::now() + wait;
+    let busy = || {
+        JigError::new(
+            ErrorCode::Busy,
+            "el servidor está preparando otra descarga (van de una en una): espera y reintenta",
+        )
+        .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S}))
+    };
+    let mut queued = None;
     loop {
         match BUILDING.try_lock() {
             Ok(held) => return Ok(held),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                if queued.is_none() {
+                    let place = Queued::take().ok_or_else(busy)?;
+                    queued = Some(place);
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(TryLockError::WouldBlock) => {
-                return Err(JigError::new(
-                    ErrorCode::Busy,
-                    "el servidor está preparando otra descarga (van de una en una): espera y reintenta",
-                )
-                .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S})));
-            }
+            Err(TryLockError::WouldBlock) => return Err(busy()),
         }
+    }
+}
+
+/// How many wait for the turn now.
+#[cfg(feature = "test-rig")]
+pub(crate) fn waiting() -> usize {
+    WAITING.load(Ordering::SeqCst)
+}
+
+/// A place in the line for the turn, until it is dropped.
+struct Queued;
+
+impl Queued {
+    fn take() -> Option<Queued> {
+        if WAITING.fetch_add(1, Ordering::SeqCst) < QUEUE {
+            return Some(Queued);
+        }
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -44,7 +44,11 @@ fn only_project_json_is_saved_before_the_first_trunk() {
     );
     assert_eq!(std::fs::read_dir(&first).unwrap().count(), 1);
 
-    store.mark_trunks_allowed().unwrap();
+    // The first manifest already raised the format past the one of trunks: what tells is that
+    // there is one.
+    store
+        .create_trunk(&meta("v1", 1), &origin_of(&store, 1))
+        .unwrap();
     let second = dir.path().join("second");
     assert!(!store.save_info_before_trunks(&second).unwrap());
     assert!(!second.exists());
@@ -54,7 +58,10 @@ fn only_project_json_is_saved_before_the_first_trunk() {
 fn a_trunk_starts_from_a_change_shares_the_blobs_and_has_a_log_of_its_own() {
     let (home, store) = setup();
     append_n(&store, 4);
-    assert_eq!(store.format_version_on_disk().unwrap(), 1);
+    assert_eq!(
+        store.format_version_on_disk().unwrap(),
+        crate::FORMAT_VERSION_ZSTD
+    );
     let before = std::fs::read(log_path(home.path())).unwrap();
     let blobs_before = count_blobs(&store);
 
@@ -63,7 +70,7 @@ fn a_trunk_starts_from_a_change_shares_the_blobs_and_has_a_log_of_its_own() {
         .unwrap();
     assert_eq!(
         store.format_version_on_disk().unwrap(),
-        FORMAT_VERSION_TRUNKS
+        crate::FORMAT_VERSION_ZSTD
     );
     assert_eq!(v1.trunk(), "v1");
     assert_eq!(v1.tip(), TxId(1));
@@ -236,6 +243,6 @@ fn a_backup_keeps_every_trunk_and_a_restore_gives_them_back() {
     assert_eq!(v1.read(&private).unwrap(), b"solo v1\n");
     assert_eq!(
         again.format_version_on_disk().unwrap(),
-        FORMAT_VERSION_TRUNKS
+        crate::FORMAT_VERSION_ZSTD
     );
 }

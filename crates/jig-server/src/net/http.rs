@@ -857,7 +857,7 @@ async fn api(
     // what applies a write needs a token that is still good.
     let uploads = matches!(
         prepared.op.as_str(),
-        "blob_put" | "git_bundle_put" | "history_put"
+        "blob_put" | "git_bundle_put" | "history_put" | "history_pack"
     );
     if class != Some(Class::Read)
         && !uploads
@@ -908,7 +908,12 @@ async fn api(
     // A pending upload of a new project is counted like a copy: per person.
     if matches!(
         prepared.op.as_str(),
-        "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put" | "history_apply"
+        "git_bundle_put"
+            | "git_bundle_apply"
+            | "history_missing"
+            | "history_put"
+            | "history_pack"
+            | "history_apply"
     ) {
         request["caller"]["upload"] = serde_json::json!(person_of(&who));
     }

@@ -115,6 +115,7 @@ fn pack_all(store: &Store) {
             hints: &hints,
             dry_run: false,
             max_loose_bytes: None,
+            keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
         })
@@ -174,7 +175,11 @@ fn what_one_project_collects_never_reaches_the_other() {
     all_blobs_read(&reopened);
     // And the other way: the copy unlinks one of its blobs; the origin keeps it.
     let h = reopened.records(1..).unwrap()[0].manifest;
-    std::fs::remove_file(dst.get_path(&h)).unwrap();
+    let record = |store: &Store| crate::manifests::record_path(&store.root_dir().join("blobs"), &h);
+    let packed = !record(&reopened).exists();
+    if !packed {
+        std::fs::remove_file(record(&dst)).unwrap();
+    }
     assert!(reopened.read(&h).is_ok());
 }
 
@@ -232,7 +237,7 @@ fn a_whole_copy_shares_the_packs_and_reads_from_them() {
     assert!(report.packs_shared >= 1, "{report:?}");
     assert_eq!(report.packed_rebuilt, 0);
     all_blobs_read(&dst);
-    assert_eq!(dst.info().format_version, crate::FORMAT_VERSION_PACKS);
+    assert_eq!(dst.info().format_version, crate::FORMAT_VERSION_ZSTD);
     drop(dst);
     let reopened = Store::open(home.path(), "derivado").unwrap();
     all_blobs_read(&reopened);

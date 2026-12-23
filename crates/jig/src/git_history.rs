@@ -20,6 +20,22 @@ pub(crate) struct History {
     /// Every file version the commits bring, oldest first: path, Git object (empty when the commit
     /// removes it), whether it is a link, and the commit.
     pub(crate) files: Vec<(String, String, bool, String)>,
+    /// Of the trees and blobs (by Git name): where and when each first appears.
+    pub(crate) before: HashMap<String, Before>,
+}
+
+pub(crate) struct Before {
+    /// The order it appears in, oldest first.
+    pub(crate) seq: usize,
+    pub(crate) path: String,
+}
+
+fn note_before(before: &mut HashMap<String, Before>, new: &str, path: &str) {
+    let seq = before.len();
+    before.entry(new.to_string()).or_insert_with(|| Before {
+        seq,
+        path: path.to_string(),
+    });
 }
 
 /// Whether the security rules block `path`, as they would in a `land`.
@@ -188,6 +204,7 @@ pub(crate) fn convert(
     let mut file = String::new();
     let mut files = Vec::new();
     let mut versions = BTreeSet::new();
+    let mut earlier = HashMap::new();
     for commit in commits {
         let (hash, tree, parent) = objects.commit(commit)?;
         if !alone && parent.as_deref() != before.as_ref().map(|(c, _)| c.as_str()) {
@@ -196,6 +213,7 @@ pub(crate) fn convert(
         let mut trees = BTreeSet::new();
         let mut blobs = BTreeMap::new();
         trees.insert(objects.take(&tree, "tree")?);
+        note_before(&mut earlier, &tree, "");
         if let Some((_, old)) = &before {
             trees.insert(objects.take(old, "tree")?);
         }
@@ -222,6 +240,9 @@ pub(crate) fn convert(
             let [old_mode, new_mode, old, new, _] = fields[..] else {
                 continue;
             };
+            if !matches!(new_mode, "000000" | "160000") {
+                note_before(&mut earlier, new, path);
+            }
             if old_mode == "040000" {
                 trees.insert(objects.take(old, "tree")?);
             }
@@ -260,5 +281,6 @@ pub(crate) fn convert(
         file,
         objects: objects.sent,
         files,
+        before: earlier,
     }))
 }

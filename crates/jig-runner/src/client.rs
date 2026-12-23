@@ -37,9 +37,22 @@ fn patience(op: &str, args: &Value) -> Duration {
     // piece of a download waits for the whole bundle to be written.
     let work = if matches!(op, "git_bundle_apply" | "git_bundle") {
         Duration::from_secs(3600)
+    } else if op == "history_apply" {
+        // The proxy in front of a hosted server waits this long; past it the request is asked again
+        // and the server answers what it already did.
+        Duration::from_secs(540)
     } else {
         Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0))
     };
+    // Only in a debug build: a test makes a short wait of it.
+    #[cfg(debug_assertions)]
+    if op == "history_apply"
+        && let Some(ms) = std::env::var("JIG_TEST_APPLY_PATIENCE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
     SLACK + work
 }
 
@@ -173,6 +186,20 @@ async fn open(
     address: &str,
     request: Request<Full<Bytes>>,
 ) -> Result<(SendRequest<Full<Bytes>>, Response<Incoming>)> {
+    let mut sender = connect(tls, host, address).await?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| fail(cut(host)))?;
+    Ok((sender, response))
+}
+
+/// Opens a connection to the server.
+async fn connect(
+    tls: &TlsConnector,
+    host: &str,
+    address: &str,
+) -> Result<SendRequest<Full<Bytes>>> {
     let name =
         ServerName::try_from(host.to_string()).map_err(|_| fail("nombre de servidor inválido"))?;
     let tcp = TcpStream::connect(address)
@@ -185,15 +212,11 @@ async fn open(
             format!("no se pudo abrir una conexión segura con {host}")
         })
     })?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| fail(cut(host)))?;
     tokio::spawn(conn);
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|_| fail(cut(host)))?;
-    Ok((sender, response))
+    Ok(sender)
 }
 
 /// The largest answer of an outbox that is read.
@@ -286,6 +309,61 @@ fn exchange_with_tip(
     })
 }
 
+/// An open connection and the engine that drives it.
+struct Kept {
+    runtime: tokio::runtime::Runtime,
+    sender: SendRequest<Full<Bytes>>,
+}
+
+/// The most connections kept between requests.
+const KEPT: usize = 4;
+
+impl Kept {
+    fn open(tls: &TlsConnector, host: &str, address: &str, limit: Duration) -> Result<Kept> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
+        let sender = runtime.block_on(async {
+            tokio::time::timeout(limit, connect(tls, host, address))
+                .await
+                .map_err(|_| fail("tiempo agotado hablando con el servidor"))?
+        })?;
+        Ok(Kept { runtime, sender })
+    }
+
+    /// One request and its answer over this connection.
+    fn send(
+        &mut self,
+        host: &str,
+        request: Request<Full<Bytes>>,
+        limit: Duration,
+    ) -> Result<(u16, Option<String>, Vec<u8>)> {
+        let sender = &mut self.sender;
+        self.runtime.block_on(async {
+            let answered = async {
+                sender.ready().await.map_err(|_| fail(cut(host)))?;
+                let response = sender
+                    .send_request(request)
+                    .await
+                    .map_err(|_| fail(cut(host)))?;
+                let status = response.status().as_u16();
+                let tip = tip_of(&response);
+                let body = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|_| fail(cut(host)))?
+                    .to_bytes();
+                Ok((status, tip, body.to_vec()))
+            };
+            tokio::time::timeout(limit, answered)
+                .await
+                .map_err(|_| fail("tiempo agotado hablando con el servidor"))?
+        })
+    }
+}
+
 /// Where the server is and who this runner is.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -312,6 +390,8 @@ pub struct Client {
     anonymous: bool,
     /// Where the trunk tips the server announces are kept (the session's directory).
     tips: Option<PathBuf>,
+    /// Connections left open by earlier requests, for the next ones.
+    kept: std::sync::Mutex<Vec<Kept>>,
 }
 
 impl Client {
@@ -354,6 +434,7 @@ impl Client {
             session: None,
             anonymous: false,
             tips: None,
+            kept: Default::default(),
         })
     }
 
@@ -621,19 +702,22 @@ impl Client {
         let path = format!("/v1/{op}");
         let limit = patience(op, &args);
         let body = json!({"id": id, "op": op, "args": args}).to_string();
-        let request = Request::post(path.as_str())
-            .header(header::HOST, self.authority.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, "jig");
-        let request = self
-            .signed(request, "POST", &format!("{}{path}", self.endpoint.url))?
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| fail(format!("petición inválida: {e}")))?;
-        let (status, tip, bytes) =
-            exchange_with_tip(&self.tls, &self.host, &self.address, request, limit)?;
+        let body = Bytes::from(body);
+        // Signed each time it is sent: a proof is good once.
+        let build = || {
+            let request = Request::post(path.as_str())
+                .header(header::HOST, self.authority.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, "jig");
+            self.signed(request, "POST", &format!("{}{path}", self.endpoint.url))?
+                .body(Full::new(body.clone()))
+                .map_err(|e| fail(format!("petición inválida: {e}")))
+        };
+        let (status, tip, bytes) = self.send_kept(&build, limit)?;
         self.note_tip(tip.as_deref());
         // A limit in front of the server may answer 429 in its own words.
         let parsed = serde_json::from_slice(&bytes).or_else(|e| match status {
+            413 => Ok(Value::Null),
             429 => Ok(json!({"ok": false, "error": {"code": "Busy",
                 "message": "demasiadas peticiones: espera y reintenta",
                 "details": {"reason": "too_many", "retry_after_s": 5}}})),
@@ -653,7 +737,46 @@ impl Client {
                 )));
             }
         };
+        // Whoever answers 413 (a proxy in its own words too), the caller can tell and send less.
+        if status == 413 {
+            return Ok((
+                status,
+                json!({"ok": false, "error": {"code": "InvalidArgument",
+                "message": "la petición supera el tamaño máximo",
+                "details": {"reason": "body_too_large"}}}),
+            ));
+        }
         Ok((status, reply))
+    }
+
+    /// Sends over a kept connection, or a new one. One the server closed meanwhile is replaced:
+    /// the request carries the same id, so it is not done twice.
+    fn send_kept(
+        &self,
+        build: &dyn Fn() -> Result<Request<Full<Bytes>>>,
+        limit: Duration,
+    ) -> Result<(u16, Option<String>, Vec<u8>)> {
+        let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        loop {
+            let (mut connection, reused) = match kept() {
+                Some(connection) => (connection, true),
+                None => (
+                    Kept::open(&self.tls, &self.host, &self.address, limit)?,
+                    false,
+                ),
+            };
+            match connection.send(&self.host, build()?, limit) {
+                Ok(answer) => {
+                    let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                    if kept.len() < KEPT {
+                        kept.push(connection);
+                    }
+                    return Ok(answer);
+                }
+                Err(_) if reused => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -665,6 +788,7 @@ mod patience_tests {
     fn a_large_upload_is_waited_for() {
         let of = |op: &str| patience(op, &json!({}));
         assert_eq!(of("status"), SLACK);
+        assert_eq!(of("history_apply"), Duration::from_secs(600));
         assert!(of("git_bundle_apply") >= Duration::from_secs(1800));
         assert!(of("git_bundle") >= Duration::from_secs(1800));
     }

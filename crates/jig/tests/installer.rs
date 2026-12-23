@@ -56,7 +56,7 @@ fn refused(system: System, getconf: &str, ldd: &str, says: &[&str]) {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     let source = [
-        "git clone https://github.com/commonriskpro/jig && cd jig",
+        "git clone https://github.com/jighub-dev/jig && cd jig",
         "cargo build --release -p jig -p jigd",
         "cp target/release/jig target/release/jigd ~/.jig/bin/",
     ];

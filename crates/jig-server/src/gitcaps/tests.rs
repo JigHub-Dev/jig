@@ -133,22 +133,20 @@ fn a_file_bigger_than_what_is_held_in_memory_arrives_whole() {
 }
 
 #[test]
-fn applies_over_the_limit_are_told_to_retry_and_keep_their_upload() {
-    let fx = fixture();
+fn an_apply_whose_turn_does_not_come_is_told_to_retry_and_keeps_its_upload() {
+    let mut fx = fixture();
+    fx.server.applies.wait = Duration::from_millis(100);
     let owner = |who: &str| Hash::of(who.as_bytes()).to_hex()[..32].to_string();
     put_new(&fx, "ana", "p", b"no soy un bundle", true);
-    let intake = fx.server.intake.clone();
-    let mine = fx.server.applies.enter(&owner("ana"), &intake).unwrap();
+    let held = fx
+        .server
+        .applies
+        .enter(&owner("eva"), &fx.server.intake)
+        .unwrap();
     let busy = apply_new(&fx, "ana", "p", b"no soy un bundle");
     assert_eq!(busy["error"]["code"], "Busy", "{busy}");
     assert_eq!(reason(&busy), "apply_busy", "{busy}");
-    drop(mine);
-
-    let _eva = fx.server.applies.enter(&owner("eva"), &intake).unwrap();
-    let luz = fx.server.applies.enter(&owner("luz"), &intake).unwrap();
-    let full = apply_new(&fx, "ana", "p", b"no soy un bundle");
-    assert_eq!(reason(&full), "apply_busy", "{full}");
-    drop(luz);
+    drop(held);
     // It is still there, and now it is opened.
     let opened = apply_new(&fx, "ana", "p", b"no soy un bundle");
     assert_eq!(reason(&opened), "bad_bundle", "{opened}");
@@ -322,4 +320,47 @@ fn a_bundle_that_keeps_killing_the_server_is_refused_up_front() {
     std::fs::write(&marker, "running 2").unwrap();
     put_new(&fx, "ana", "p", bytes, true);
     assert_eq!(reason(&apply_new(&fx, "ana", "p", bytes)), "upload_refused");
+}
+
+/// One history at a time on the whole server: the others wait for their turn, and then go in.
+#[test]
+fn an_apply_waits_its_turn_while_lands_go_on() {
+    let fx = fixture();
+    let owner = |who: &str| Hash::of(who.as_bytes()).to_hex()[..32].to_string();
+    for (who, project) in [("ana", "p"), ("ana", "q"), ("eva", "r")] {
+        put_new(&fx, who, project, b"no soy un bundle", true);
+    }
+    fx.ok("project_create", json!({"project": "otro"}));
+    let held = fx
+        .server
+        .applies
+        .enter(&owner("luz"), &fx.server.intake)
+        .unwrap();
+    std::thread::scope(|s| {
+        let fx = &fx;
+        let waiting: Vec<_> = [("ana", "p"), ("ana", "q"), ("eva", "r")]
+            .map(|(who, project)| {
+                s.spawn(move || apply_new(fx, who, project, b"no soy un bundle"))
+            })
+            .into_iter()
+            .collect();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(waiting.iter().all(|w| !w.is_finished()), "they did not wait");
+        // A `land` on a project of its own does not wait for them.
+        let started = std::time::Instant::now();
+        fx.ok(
+            "land",
+            json!({"project": "otro", "motive": "mientras", "agent": "ana",
+                   "files": [{"path": "a.txt", "content": "sigue\n"}]}),
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(waiting.iter().all(|w| !w.is_finished()), "they did not wait");
+        drop(held);
+        // Each one is opened in its turn (and found to be no bundle).
+        for reply in waiting {
+            let reply = reply.join().unwrap();
+            assert_eq!(reason(&reply), "bad_bundle", "{reply}");
+        }
+    });
+    assert_eq!(fx.server.applies.peak(), 1, "two applies at once");
 }

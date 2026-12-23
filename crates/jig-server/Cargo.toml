@@ -22,6 +22,7 @@ jig-types.workspace = true
 jig-fs.workspace = true
 jig-git.workspace = true
 jig-store.workspace = true
+zstd.workspace = true
 jig-scan.workspace = true
 jig-core.workspace = true
 jig-dash.workspace = true

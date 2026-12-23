@@ -357,6 +357,10 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
             ],
         ),
         (
+            "history_pack",
+            vec![json!({"new": false, "data": ""})],
+        ),
+        (
             "history_apply",
             vec![json!({"hash": "{H}"}), json!({"new": true, "hash": "{H}"})],
         ),

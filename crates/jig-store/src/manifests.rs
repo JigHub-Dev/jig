@@ -1,0 +1,452 @@
+//! Where the manifest records of [`crate::mlist`] live: loose in `blobs/manifests/ab/<rest>` as they
+//! are written, later inside packs. A record is found under the BLAKE3 of the canonical JSON it
+//! keeps, so to everything else a manifest is still a blob that reads as that JSON.
+//!
+//! A manifest written whole as JSON (before format 4) stays as it is and can be the base of a record.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use jig_types::{Change, ChangeOp, Entry, Hash, JigError, Manifest, RelPath};
+
+use crate::blobs::BlobStore;
+use crate::cache::ByteLru;
+use crate::mlist;
+use crate::pack::{Cache, PackSet, read_in};
+
+type Result<T> = std::result::Result<T, JigError>;
+
+/// The folder of the loose records, beside the content shards.
+pub(crate) const DIR: &str = "manifests";
+
+pub(crate) type Parsed = ByteLru<(PathBuf, Hash), Manifest>;
+
+pub(crate) fn record_path(blobs: &Path, hash: &Hash) -> PathBuf {
+    let hex = hash.to_hex();
+    blobs.join(DIR).join(&hex[..2]).join(&hex[2..])
+}
+
+/// The header of the loose record of `hash`, reading no more than that.
+pub(crate) fn loose_header(blobs: &Path, hash: &Hash) -> Option<mlist::Header> {
+    let file = fs::File::open(record_path(blobs, hash)).ok()?;
+    let mut head = Vec::with_capacity(mlist::HEADER_MAX);
+    file.take(mlist::HEADER_MAX as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    mlist::header(&head).ok()
+}
+
+/// Every loose record below `blobs`: hash, path, length on disk and time written.
+pub(crate) fn list_records_in(blobs: &Path) -> Vec<(Hash, PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    for shard in fs::read_dir(blobs.join(DIR)).into_iter().flatten().flatten() {
+        let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        for file in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+            let Some(rest) = file.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(hash) = Hash::from_hex(&format!("{prefix}{rest}")) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else { continue };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if meta.is_file() {
+                out.push((hash, file.path(), meta.len(), modified));
+            }
+        }
+    }
+    out
+}
+
+/// Where the records and the whole manifests under them are looked for.
+pub(crate) struct Source<'a> {
+    /// The `blobs/` folder.
+    pub root: &'a Path,
+    /// The packs, searched in order.
+    pub sets: &'a [&'a PackSet],
+    pub cache: &'a Mutex<Cache>,
+}
+
+impl Source<'_> {
+    /// The record of `hash`, loose or packed.
+    pub(crate) fn record(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        match fs::read(record_path(self.root, hash)) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for set in self.sets {
+            if let Some(record) = set.manifest_record(hash)? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A manifest kept as its whole JSON.
+    fn whole(&self, hash: &Hash) -> Result<Manifest> {
+        let hex = hash.to_hex();
+        let mut bytes = match fs::read(self.root.join(&hex[..2]).join(&hex[2..])) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        for set in self.sets {
+            if bytes.is_none() {
+                bytes = read_in(set, self.cache, hash)?;
+            }
+        }
+        let bytes = bytes.ok_or_else(|| {
+            JigError::corrupt(format!("the base manifest {hash} is not stored"))
+        })?;
+        if Hash::of(&bytes) != *hash {
+            return Err(JigError::corrupt(format!(
+                "blob {hash} does not match its hash"
+            )));
+        }
+        Manifest::from_bytes(&bytes)
+    }
+
+    /// [`Source::rebuild`] as a check, keeping the tree in `parsed` for the records on top of it.
+    pub(crate) fn check_into(&self, hash: &Hash, parsed: &Parsed) -> Result<()> {
+        let (tree, _) = self
+            .rebuild(hash, parsed)?
+            .ok_or_else(|| JigError::corrupt(format!("manifest {hash} is not stored")))?;
+        let weight = crate::manifest_weight(&tree);
+        let project = self.root.parent().unwrap_or(self.root);
+        parsed.insert((project.to_path_buf(), *hash), Arc::new(tree), weight);
+        Ok(())
+    }
+
+    /// The tree and the canonical JSON of the record `hash`, checked against its name; `None` when
+    /// no record keeps it. `parsed` spares the links below one it already holds.
+    pub(crate) fn rebuild(
+        &self,
+        hash: &Hash,
+        parsed: &Parsed,
+    ) -> Result<Option<(Manifest, Vec<u8>)>> {
+        let Some(top) = self.record(hash)? else {
+            return Ok(None);
+        };
+        let project = self.root.parent().unwrap_or(self.root);
+        let head = mlist::header(&top)?;
+        let mut chain = vec![top];
+        let mut next = head.base;
+        let mut entries = loop {
+            let Some(base) = next else {
+                break Default::default();
+            };
+            if let Some(held) = parsed.get(&(project.to_path_buf(), base)) {
+                break held.entries.clone();
+            }
+            let Some(record) = self.record(&base)? else {
+                break self.whole(&base)?.entries;
+            };
+            if chain.len() > usize::from(u8::MAX) {
+                return Err(JigError::corrupt(format!(
+                    "manifest {hash}: chain of records too long"
+                )));
+            }
+            next = mlist::header(&record)?.base;
+            chain.push(record);
+        };
+        for record in chain.iter().rev() {
+            mlist::apply(record, &mut entries)?;
+        }
+        let tree = Manifest::from_entries(entries)?;
+        let bytes = tree.canonical_bytes();
+        if bytes.len() as u64 != head.size || Hash::of(&bytes) != *hash {
+            return Err(JigError::corrupt(format!(
+                "manifest {hash} does not match its hash (rebuilt from its records)"
+            )));
+        }
+        Ok(Some((tree, bytes)))
+    }
+}
+
+/// The manifests of consecutive changes, each written from what it changes. The canonical JSON is
+/// put together from the piece of each entry, serialised once, so the name of a manifest costs
+/// hashing it and not building it.
+pub struct ManifestChain {
+    /// The last link and the depth of its record.
+    pub(crate) last: Option<(Hash, u8)>,
+    pieces: std::collections::BTreeMap<RelPath, Box<[u8]>>,
+    json: Vec<u8>,
+}
+
+fn piece(path: &RelPath, entry: &Entry) -> Result<Box<[u8]>> {
+    let bad = |e: serde_json::Error| JigError::invalid(format!("manifest: {e}"));
+    let mut out = serde_json::to_vec(path).map_err(bad)?;
+    out.push(b':');
+    serde_json::to_writer(&mut out, entry).map_err(bad)?;
+    Ok(out.into_boxed_slice())
+}
+
+impl ManifestChain {
+    /// A chain that goes on from `last`, whose tree is `tree` without redundant directories.
+    pub(crate) fn new(last: Option<(Hash, u8)>, tree: &Manifest) -> Result<ManifestChain> {
+        let pieces = (tree.entries.iter())
+            .map(|(path, entry)| Ok((path.clone(), piece(path, entry)?)))
+            .collect::<Result<_>>()?;
+        Ok(ManifestChain {
+            last,
+            pieces,
+            json: Vec::new(),
+        })
+    }
+
+    /// The canonical hash and length after `changes`.
+    fn name(&mut self, changes: &[Change]) -> Result<(Hash, u64)> {
+        for change in changes {
+            match &change.op {
+                ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => {
+                    self.pieces.insert(change.path.clone(), piece(&change.path, e)?);
+                }
+                ChangeOp::Delete(_) => {
+                    self.pieces.remove(&change.path);
+                }
+            }
+        }
+        self.json.clear();
+        self.json.extend_from_slice(b"{\"entries\":{");
+        for (i, piece) in self.pieces.values().enumerate() {
+            if i > 0 {
+                self.json.push(b',');
+            }
+            self.json.extend_from_slice(piece);
+        }
+        self.json.extend_from_slice(b"}}");
+        Ok((Hash::of(&self.json), self.json.len() as u64))
+    }
+}
+
+impl BlobStore {
+    fn project_dir(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
+    /// The tree of a manifest kept as records, its logical hash checked and the parsed tree left in
+    /// the process cache; `None` when it is kept whole or not at all.
+    pub(crate) fn rebuild_manifest(&self, hash: &Hash) -> Result<Option<(Arc<Manifest>, Vec<u8>)>> {
+        let set = self.packs_snapshot();
+        let source = Source {
+            root: &self.root,
+            sets: &[&set],
+            cache: &self.cache,
+        };
+        let Some((tree, bytes)) = source.rebuild(hash, &crate::MANIFESTS)? else {
+            return Ok(None);
+        };
+        let tree = Arc::new(tree);
+        let key = (self.project_dir().to_path_buf(), *hash);
+        crate::MANIFESTS.insert(key, Arc::clone(&tree), crate::manifest_weight(&tree));
+        Ok(Some((tree, bytes)))
+    }
+
+    /// The record of a manifest, loose or packed.
+    pub(crate) fn manifest_record(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let set = self.packs_snapshot();
+        Source {
+            root: &self.root,
+            sets: &[&set],
+            cache: &self.cache,
+        }
+        .record(hash)
+    }
+
+    /// The tree and depth a record can be written against; `None` when `base` is not to be had.
+    fn base_of(&self, base: &Hash) -> Option<(Arc<Manifest>, u8)> {
+        let depth = match self.manifest_record(base).ok()? {
+            Some(record) => mlist::header(&record).ok()?.depth,
+            None => 0,
+        };
+        let key = (self.project_dir().to_path_buf(), *base);
+        let tree = match crate::MANIFESTS.get(&key) {
+            Some(tree) if self.contains(base) => tree,
+            _ if depth > 0 || self.manifest_record(base).ok()?.is_some() => {
+                self.rebuild_manifest(base).ok()??.0
+            }
+            _ => Arc::new(Manifest::from_bytes(&self.read(base).ok()?).ok()?),
+        };
+        Some((tree, depth))
+    }
+
+    /// Whether the manifest is stored and whole: storing it again has nothing to do.
+    fn keeps_manifest(&self, hash: &Hash, size: u64) -> bool {
+        if !self.has_content(hash, size) || self.check_loose(hash).is_err() {
+            return false;
+        }
+        match fs::read(record_path(&self.root, hash)) {
+            Ok(record) => mlist::check(&record)
+                .is_ok_and(|h| h.base.is_none_or(|base| self.contains(&base))),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Verifies a record built elsewhere (its base must be stored already) and stores it as it
+    /// came, under `hash`; returns the tree it keeps.
+    pub(crate) fn put_record(
+        &self,
+        hash: &Hash,
+        record: &[u8],
+        charged: bool,
+    ) -> Result<Arc<Manifest>> {
+        let (base, depth) = mlist::manifest_record_base(record)?;
+        let (tree, under) = match base {
+            Some(base) => self
+                .base_of(&base)
+                .ok_or_else(|| JigError::not_found(format!("manifest {base} is not stored")))?,
+            None => Default::default(),
+        };
+        if base.is_some() && usize::from(depth) != usize::from(under) + 1 {
+            return Err(JigError::invalid(format!(
+                "manifest record {hash}: depth {depth} over a base of depth {under}"
+            )));
+        }
+        let tree = Arc::new(mlist::manifest_from_record(record, &tree, hash)?);
+        let size = mlist::header(record)?.size;
+        if !self.keeps_manifest(hash, size) {
+            self.write_record(hash, record, charged)?;
+        }
+        Ok(tree)
+    }
+
+    fn write_record(&self, hash: &Hash, record: &[u8], charged: bool) -> Result<()> {
+        let dest = record_path(&self.root, hash);
+        let tmp = self.tmp_path();
+        let finish = || -> Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o444)
+                .open(&tmp)?;
+            file.write_all(record)?;
+            drop(file);
+            self.publish_at(&tmp, &dest, hash, charged)
+        };
+        let result = finish();
+        let _ = fs::remove_file(&tmp);
+        result
+    }
+
+    /// Stores `tree` as its changes against `base`, a manifest this store holds (whole when there is
+    /// none, or every [`mlist::FULL_EVERY`] links), and returns the hash of its canonical JSON.
+    pub(crate) fn put_manifest(
+        &self,
+        tree: &Manifest,
+        base: Option<&Hash>,
+        charged: bool,
+    ) -> Result<Hash> {
+        let bytes = tree.canonical_bytes();
+        let hash = Hash::of(&bytes);
+        let size = bytes.len() as u64;
+        if self.keeps_manifest(&hash, size) {
+            return Ok(hash);
+        }
+        let base = base
+            .filter(|b| **b != hash)
+            .and_then(|b| Some((*b, self.base_of(b)?)));
+        let record = mlist::encode(
+            tree,
+            size,
+            base.as_ref().map(|(h, (t, d))| (*h, t.as_ref(), *d)),
+        )?;
+        self.write_record(&hash, &record, charged)?;
+        Ok(hash)
+    }
+
+    /// The next link of `chain`: `tree`, which `changes` make of the one before it.
+    pub(crate) fn put_link(
+        &self,
+        chain: &mut ManifestChain,
+        tree: &Manifest,
+        changes: &[Change],
+    ) -> Result<Hash> {
+        let (hash, size) = chain.name(changes)?;
+        let depth = if self.keeps_manifest(&hash, size) {
+            self.manifest_depth(&hash)?
+        } else {
+            let base = chain.last.filter(|(base, _)| *base != hash);
+            let record = mlist::encode_changes(tree, size, base, changes)?;
+            self.write_record(&hash, &record, false)?;
+            mlist::header(&record)?.depth
+        };
+        chain.last = Some((hash, depth));
+        Ok(hash)
+    }
+
+    /// The manifest `hash` is kept against, when it is a record that has one.
+    pub(crate) fn manifest_base(&self, hash: &Hash) -> Result<Option<Hash>> {
+        match self.manifest_record(hash)? {
+            Some(record) => Ok(mlist::header(&record)?.base),
+            None => Ok(None),
+        }
+    }
+
+    /// The depth of the record of `hash`: 0 for one kept whole.
+    pub(crate) fn manifest_depth(&self, hash: &Hash) -> Result<u8> {
+        match self.manifest_record(hash)? {
+            Some(record) => Ok(mlist::header(&record)?.depth),
+            None => Ok(0),
+        }
+    }
+
+    /// See [`crate::Store::manifest_entry`].
+    pub(crate) fn manifest_entry(&self, hash: &Hash, path: &RelPath) -> Result<Option<Entry>> {
+        let mut at = *hash;
+        for _ in 0..=u8::MAX {
+            let Some(record) = self.manifest_record(&at)? else {
+                let whole = Manifest::from_bytes(&self.read(&at)?)?;
+                return Ok(whole.entries.get(path).copied());
+            };
+            if let Some(found) = mlist::find(&record, path)? {
+                return Ok(found);
+            }
+            match mlist::header(&record)?.base {
+                Some(base) => at = base,
+                None => return Ok(None),
+            }
+        }
+        Err(JigError::corrupt(format!(
+            "manifest {hash}: chain of records too long"
+        )))
+    }
+
+    /// Deletes the loose copy of `hash`, content or manifest record.
+    pub fn remove_loose(&self, hash: &Hash) {
+        let _ = fs::remove_file(self.get_path(hash));
+        let _ = fs::remove_file(record_path(&self.root, hash));
+    }
+
+    /// The loose records written at least `grace` ago: hash, path, length on disk and time.
+    pub fn list_records(&self, grace: Duration) -> Vec<(Hash, PathBuf, u64, i64)> {
+        let now = SystemTime::now();
+        let ns = |at: SystemTime| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as i64)
+        };
+        list_records_in(&self.root)
+            .into_iter()
+            .filter(|(_, _, _, at)| now.duration_since(*at).unwrap_or_default() >= grace)
+            .map(|(hash, path, len, at)| (hash, path, len, ns(at)))
+            .collect()
+    }
+
+    /// What a manifest refers to when it is kept as a record: the contents it sets and the base
+    /// under it, whose own references count too. `None` when it is not a record.
+    pub fn manifest_refs(&self, hash: &Hash) -> Result<Option<(Vec<Hash>, Option<Hash>)>> {
+        let Some(record) = self.manifest_record(hash)? else {
+            return Ok(None);
+        };
+        let contents = mlist::contents(&record)?;
+        Ok(Some((contents, mlist::header(&record)?.base)))
+    }
+}

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use jig_types::{ErrorCode, Hash};
 
+use crate::pack::{Entry, PACK_MAGIC, PACK_MAGIC_V1, encode_idx};
 use crate::{BlobStore, RepackOptions};
 
 fn lcg(seed: &mut u64) -> u8 {
@@ -44,6 +45,7 @@ fn opts<'a>(
         hints,
         dry_run: false,
         max_loose_bytes: None,
+        keep_loose: &|_| false,
         keep_old_packs: false,
         cache_bytes: usize::MAX,
     }
@@ -113,12 +115,10 @@ fn repack_reads_back_identically_and_saves_space() {
     drop(store);
     let store = BlobStore::open(dir.path()).unwrap();
     assert_eq!(store.read(&hashes[29]).unwrap(), vs[29]);
-    assert!(
-        store
-            .repack(&opts(&hints, &live, 50))
-            .unwrap()
-            .nothing_to_do
-    );
+    // Where the disk shares blocks, `copy_to` above left a loose copy, which this removes.
+    let again = store.repack(&opts(&hints, &live, 50)).unwrap();
+    assert_eq!(again.loose_packed, 0, "{again:?}");
+    assert!(again.nothing_to_do || again.loose_removed == 1, "{again:?}");
     let check = store.verify_packs();
     assert!(check.problems.is_empty(), "{check:?}");
     assert_eq!(check.objects, 32);
@@ -360,7 +360,7 @@ fn a_project_with_packs_is_marked_version_2_and_still_opens() {
         &std::fs::read(crate::project_dir(home.path(), "p").join("project.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(info.format_version, crate::FORMAT_VERSION_PACKS);
+    assert_eq!(info.format_version, crate::FORMAT_VERSION_ZSTD);
     let again = crate::Store::open(home.path(), "p").unwrap();
     assert_eq!(again.read(&a).unwrap(), random(4_000, 1));
 }
@@ -381,6 +381,7 @@ fn a_batched_repack_keeps_the_old_packs_and_takes_the_oldest_first() {
         hints: &hints,
         dry_run: false,
         max_loose_bytes: Some(8000),
+        keep_loose: &|_| false,
         keep_old_packs: true,
         cache_bytes: 1 << 20,
     };
@@ -418,6 +419,7 @@ fn a_prepared_repack_removes_nothing_until_it_is_swapped_in() {
         hints: &hints,
         dry_run: false,
         max_loose_bytes: None,
+        keep_loose: &|_| false,
         keep_old_packs: false,
         cache_bytes: 1 << 20,
     };
@@ -429,7 +431,326 @@ fn a_prepared_repack_removes_nothing_until_it_is_swapped_in() {
     assert!(store.barrier_holds(&hash));
     store.repack_swap(&mut prepared, false).unwrap();
     assert!(store.repack_remove(&mut prepared, 1).unwrap());
+    store.repack_retire(&mut prepared);
     store.stop_barrier();
     assert!(!store.get_path(&hash).is_file());
     assert_eq!(store.read(&hash).unwrap(), [7; 4000]);
+}
+
+/// Text that zstd shrinks a lot and that no other `seed` shares much with.
+fn text(n: usize, seed: u64) -> Vec<u8> {
+    (0..)
+        .flat_map(|i| format!("fn item_{seed}_{i}() -> u64 {{ {seed} + {i} }}\n").into_bytes())
+        .take(n)
+        .collect()
+}
+
+/// A record written by hand: what it claims to be and the payload as it goes to disk.
+struct Raw {
+    hash: Hash,
+    kind: u8,
+    size: u64,
+    depth: u8,
+    base: Hash,
+    payload: Vec<u8>,
+}
+
+impl Raw {
+    fn full(content: &[u8]) -> Raw {
+        Raw {
+            hash: Hash::of(content),
+            kind: 0,
+            size: content.len() as u64,
+            depth: 0,
+            base: Hash([0; 32]),
+            payload: content.to_vec(),
+        }
+    }
+}
+
+/// Writes a pack and its index into `dir/packs`, exactly as `records` say.
+fn hand_pack(dir: &std::path::Path, magic: &[u8; 8], records: &[Raw]) {
+    let mut pack = magic.to_vec();
+    let mut entries = Vec::new();
+    for r in records {
+        let offset = pack.len() as u64;
+        pack.push(r.kind);
+        pack.extend_from_slice(&r.size.to_le_bytes());
+        pack.extend_from_slice(&(r.payload.len() as u64).to_le_bytes());
+        if r.depth > 0 {
+            pack.extend_from_slice(&r.base.0);
+        }
+        pack.extend_from_slice(&r.payload);
+        entries.push((
+            r.hash,
+            Entry {
+                offset,
+                size: r.size,
+                stored: r.payload.len() as u64,
+                mtime_ns: 1,
+                depth: r.depth,
+                base: r.base,
+            },
+        ));
+    }
+    let hash = Hash::of(&pack);
+    let packs = dir.join("packs");
+    std::fs::create_dir_all(&packs).unwrap();
+    let name = &hash.to_hex()[..16];
+    std::fs::write(packs.join(format!("{name}.pack")), &pack).unwrap();
+    let idx = encode_idx(pack.len() as u64, &hash, &entries);
+    std::fs::write(packs.join(format!("{name}.idx")), idx).unwrap();
+}
+
+fn assert_reads(store: &BlobStore, contents: &[Vec<u8>]) {
+    for v in contents {
+        let h = Hash::of(v);
+        assert_eq!(&store.read(&h).unwrap(), v);
+        let mid = v.len() / 2;
+        for off in [0, mid, v.len() - 11] {
+            let end = (off + 4_000).min(v.len());
+            assert_eq!(
+                store.read_range(&h, off as u64, 4_000).unwrap(),
+                v[off..end]
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_records_and_deltas_are_compressed_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let first = text(200_000, 1);
+    let mut second = first.clone();
+    // A change large and regular enough that the delta itself compresses.
+    second.splice(50_000..50_000, text(20_000, 2));
+    let contents = vec![first, second];
+    let hashes: Vec<Hash> = contents
+        .iter()
+        .map(|v| store.put_bytes(v).unwrap())
+        .collect();
+    store.sync().unwrap();
+    let live = |_: &Hash| true;
+    let r = store
+        .repack(&opts(&chain_hints(&hashes), &live, 50))
+        .unwrap();
+    assert_eq!((r.fulls, r.deltas), (1, 1), "{r:?}");
+    assert!(r.pack_bytes < r.content_bytes / 4, "{r:?}");
+    let stored: u64 = store.packed_stored().iter().map(|(_, n)| n).sum();
+    assert!(stored < 60_000, "{stored}");
+    assert_eq!(store.pack_stats().content_bytes, r.content_bytes);
+    assert_reads(&store, &contents);
+    assert!(store.verify_packs().problems.is_empty());
+}
+
+#[test]
+fn what_does_not_shrink_stays_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    // Random (small and past the probe) and tiny.
+    let contents = [random(5_000, 1), random(300_000, 2), vec![b'a'; 100]];
+    for v in &contents {
+        store.put_bytes(v).unwrap();
+    }
+    store.sync().unwrap();
+    let live = |_: &Hash| true;
+    let hints = HashMap::new();
+    store.repack(&opts(&hints, &live, 50)).unwrap();
+    for (h, stored) in store.packed_stored() {
+        assert_eq!(stored, store.size_of(&h).unwrap());
+    }
+}
+
+#[test]
+fn an_old_pack_is_read_and_a_merge_compresses_it_even_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = text(60_000, 1);
+    let mut second = first.clone();
+    second[30_000..30_005].copy_from_slice(b"EDIT!");
+    let delta = crate::delta::encode(&first, &second, second.len() / 2).unwrap();
+    let records = [
+        Raw::full(&first),
+        Raw {
+            kind: 1,
+            depth: 1,
+            base: Hash::of(&first),
+            payload: delta,
+            hash: Hash::of(&second),
+            size: second.len() as u64,
+        },
+    ];
+    hand_pack(dir.path(), PACK_MAGIC_V1, &records);
+    let contents = [first, second];
+    let store = BlobStore::open(dir.path()).unwrap();
+    assert_reads(&store, &contents);
+    let before = store.pack_stats().pack_bytes;
+
+    let live = |_: &Hash| true;
+    let hints = HashMap::new();
+    let o = opts(&hints, &live, 50);
+    // Stopped after the new pack is published and before the old one goes.
+    store.repack_prepare(&o).unwrap();
+    drop(store);
+    let store = BlobStore::open(dir.path()).unwrap();
+    assert_eq!(store.pack_stats().packs, 2);
+    assert_reads(&store, &contents);
+    store.repack(&o).unwrap();
+    assert_eq!(store.pack_stats().packs, 1);
+    assert!(store.pack_stats().pack_bytes < before / 4);
+    assert_reads(&store, &contents);
+    assert!(store.verify_packs().problems.is_empty());
+    assert!(store.repack(&o).unwrap().nothing_to_do);
+}
+
+#[test]
+fn a_record_that_would_inflate_past_its_size_is_corrupt() {
+    let zstd = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).unwrap();
+    let base = text(4_000, 1);
+    let zeros = vec![0u8; 8 << 20];
+    let lying = |name: &[u8], kind, size, depth, payload| Raw {
+        hash: Hash::of(name),
+        kind,
+        size,
+        depth,
+        base: if depth > 0 {
+            Hash::of(&base)
+        } else {
+            Hash([0; 32])
+        },
+        payload,
+    };
+    let mut huge_target = Vec::new();
+    // base_len 4000, target_len 2^35.
+    huge_target.extend_from_slice(&[0xa0, 0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]);
+    let records = [
+        Raw::full(&base),
+        lying(b"bomb", 2, 1_000, 0, zstd(&zeros)),
+        lying(b"short", 2, 1_000, 0, zstd(&zeros[..999])),
+        lying(b"announces", 2, 1 << 40, 0, zstd(&zeros)),
+        lying(b"garbage", 2, 1_000, 0, random(200, 3)),
+        lying(b"unknown bit", 0x80, 200, 0, random(200, 4)),
+        lying(b"big delta", 3, 1_000, 1, zstd(&zeros[..501])),
+        lying(b"huge target", 1, 1_000, 1, huge_target),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    hand_pack(dir.path(), PACK_MAGIC, &records);
+    let store = BlobStore::open(dir.path()).unwrap();
+    assert_eq!(store.read(&Hash::of(&base)).unwrap(), base);
+    for r in &records[1..] {
+        assert_eq!(store.read(&r.hash).unwrap_err().code, ErrorCode::Corrupt);
+    }
+
+    // The old format has no compressed records.
+    let dir = tempfile::tempdir().unwrap();
+    let records = [lying(b"old", 2, 4_000, 0, zstd(&base))];
+    hand_pack(dir.path(), PACK_MAGIC_V1, &records);
+    let store = BlobStore::open(dir.path()).unwrap();
+    let e = store.read(&records[0].hash).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Corrupt);
+}
+
+#[test]
+fn a_record_built_alone_rebuilds_and_matches_what_a_pack_holds() {
+    let first = text(60_000, 1);
+    let mut second = first.clone();
+    second[30_000..30_005].copy_from_slice(b"EDIT!");
+    let mut encoder = crate::RecordEncoder::new().unwrap();
+    let whole = encoder.encode(&first, None).unwrap();
+    let base = Hash::of(&first);
+    let delta = encoder.encode(&second, Some((base, &first))).unwrap();
+    assert!(whole.zstd && whole.base.is_none());
+    assert_eq!(delta.base, Some(base));
+    assert_eq!(whole.rebuild(None).unwrap(), first);
+    assert_eq!(delta.rebuild(Some(&first)).unwrap(), second);
+    assert!(delta.rebuild(None).is_err());
+    let lying = crate::Record {
+        size: 10,
+        ..whole.clone()
+    };
+    assert_eq!(lying.rebuild(None).unwrap_err().code, ErrorCode::Corrupt);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    store.put_bytes(&first).unwrap();
+    store.sync().unwrap();
+    let live = |_: &Hash| true;
+    let hints = HashMap::new();
+    store.repack(&opts(&hints, &live, 50)).unwrap();
+    assert_eq!(store.packed_stored(), [(base, whole.payload.len() as u64)]);
+}
+
+#[test]
+fn a_series_keeps_client_records_and_a_tiny_one_leaves_no_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let mut encoder = crate::RecordEncoder::new().unwrap();
+    for n in 0..200 {
+        let content = text(2_000, n);
+        let record = encoder.encode(&content, None).unwrap();
+        let mut series = store.series().unwrap();
+        series
+            .add_record(Hash::of(&content), record, content.clone())
+            .unwrap();
+        series.publish().unwrap();
+        assert_eq!(store.read(&Hash::of(&content)).unwrap(), content);
+    }
+    assert_eq!(store.pack_stats().packs, 0);
+
+    let versions: Vec<Vec<u8>> = (0..70).map(|n| text(20_000 + n * 50, 7)).collect();
+    let mut series = store.series().unwrap();
+    for (i, v) in versions.iter().enumerate() {
+        let base = i.checked_sub(1).map(|p| &versions[p]);
+        let record = encoder
+            .encode(v, base.map(|b| (Hash::of(b), b.as_slice())))
+            .unwrap();
+        series.add_record(Hash::of(v), record, v.clone()).unwrap();
+    }
+    series.publish().unwrap();
+    assert_eq!(store.pack_stats().packs, 1);
+    assert_reads(&store, &versions);
+    assert!(store.verify_packs().problems.is_empty());
+}
+
+#[test]
+fn a_series_packs_what_is_loose_and_removes_the_loose_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let mut encoder = crate::RecordEncoder::new().unwrap();
+    let contents: Vec<Vec<u8>> = (0..70).map(|n| text(2_000, n)).collect();
+    let mut series = store.series().unwrap();
+    for v in &contents {
+        let hash = store.put_bytes(v).unwrap();
+        let record = encoder.encode(v, None).unwrap();
+        series.add_record(hash, record, v.clone()).unwrap();
+    }
+    series.publish().unwrap();
+    assert_eq!(loose_count(&store), 0);
+    assert_eq!(store.pack_stats().objects, 70);
+    for v in &contents {
+        assert_eq!(&store.read(&Hash::of(v)).unwrap(), v);
+    }
+}
+
+#[test]
+fn a_record_whose_frame_asks_for_a_large_window_is_refused() {
+    // A header declaring a window of 2^27 and one raw last block of 4 bytes.
+    let wide = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 0x21, 0x00, 0x00, b'a', b'b', b'c', b'd',
+    ];
+    let record = |payload: &[u8]| crate::Record {
+        base: None,
+        size: 4,
+        zstd: true,
+        payload: payload.to_vec(),
+    };
+    assert_eq!(
+        record(&wide).rebuild(None).unwrap_err().code,
+        ErrorCode::Corrupt
+    );
+    let mut narrow = wide;
+    narrow[5] = 0x80; // 2^26
+    assert_eq!(record(&narrow).rebuild(None).unwrap(), b"abcd");
+    let twice = [narrow, narrow].concat();
+    assert!(record(&twice).rebuild(None).is_err());
 }

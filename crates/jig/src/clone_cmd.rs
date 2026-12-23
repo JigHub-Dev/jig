@@ -15,7 +15,7 @@ use crate::client::{Client, SERVER_FILE, new_request_id};
 use crate::discover::default_home;
 
 const USAGE: &str = "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
-En una terminal y sin JIG_AGENT, además deja ./<proyecto> (o <carpeta>) como enlace a una carpeta de trabajo lista.";
+Con <carpeta>, la deja como enlace a una carpeta de trabajo lista; sin ella, ./<proyecto>, solo en una terminal y sin JIG_AGENT.";
 /// Added to the path of a URL with several segments to ask which project it is.
 const DISCOVERY: &str = "/.well-known/jig-project";
 
@@ -101,7 +101,7 @@ fn start(args: &[String]) -> Result<()> {
             other if target.is_none() && !other.starts_with('-') => {
                 target = Some(other.trim_end_matches('/').to_string());
             }
-            other if named.is_none() && !other.starts_with('-') && crate::link::for_people() => {
+            other if named.is_none() && !other.starts_with('-') => {
                 named = Some(other.to_string());
             }
             other => {
@@ -125,7 +125,7 @@ fn start(args: &[String]) -> Result<()> {
         path
     };
     // Before anything is made: what is already there is never touched.
-    let link = if no_link || !crate::link::for_people() {
+    let link = if no_link || (named.is_none() && !crate::link::for_people()) {
         None
     } else {
         let name = named.as_deref().unwrap_or(&project);

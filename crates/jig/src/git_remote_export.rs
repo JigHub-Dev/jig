@@ -29,10 +29,10 @@ impl From<String> for Stop {
 }
 
 /// The longest one piece is asked for while the server says it is busy.
-const PATIENCE: Duration = Duration::from_secs(1800);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(1800);
 
 /// Asks until the answer is not "come back later", waiting what the server says.
-fn patient(
+pub(crate) fn patient(
     mut ask: impl FnMut() -> Result<Value, Fail>,
     mut wait: impl FnMut(&str, Duration),
 ) -> Result<Value, Fail> {

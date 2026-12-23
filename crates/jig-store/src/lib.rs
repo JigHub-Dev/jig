@@ -12,18 +12,22 @@ mod cache;
 mod copy;
 mod delta;
 mod log;
+mod manifests;
+mod mlist;
 mod origin;
 mod pack;
+mod record;
 mod runners;
 mod server_exec;
 mod trunks;
+mod zframe;
 
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use jig_types::{ErrorCode, Hash, JigError, Manifest, TxId, TxRecord};
+use jig_types::{Entry, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRecord};
 
 pub use backup::{
     BACKUP_PREFIX, BackupManifest, BackupOptions, BackupProgress, BackupReport, MANIFEST_NAME,
@@ -35,13 +39,19 @@ pub use blobs::{BlobUsage, Reservation, Trial};
 pub use cache::ByteLru;
 pub use copy::{CopyOptions, CopyReport};
 pub use log::Recovery;
+pub use manifests::ManifestChain;
+pub use mlist::{
+    FULL_EVERY, ManifestBase, ManifestRecord, manifest_from_record, manifest_name, manifest_record,
+    manifest_record_base,
+};
 pub use origin::{
     DEFAULT_TRUNK, ORIGIN_FILE, ORIGIN_FORMAT, OriginInfo, ShareMode, TxMap, ancestry, derivatives,
     read_origin, shares_store_with, write_origin,
 };
 pub use pack::{
-    DEFAULT_MAX_DEPTH, PackCheck, PackStats, PreparedRepack, RepackOptions, RepackReport,
+    DEFAULT_MAX_DEPTH, PackCheck, PackStats, PreparedRepack, RepackOptions, RepackReport, Series,
 };
+pub use record::{Record, RecordEncoder};
 pub use runners::{read_revoked, revoked_file, seen_file, write_revoked};
 pub use server_exec::{
     SERVER_EXEC_FILE, ServerExecMigration, allow_server_exec_where_unset,
@@ -62,6 +72,10 @@ pub const FORMAT_VERSION_PACKS: u32 = 2;
 /// The version a project gets when its first extra trunk is created (P1): an older `jigd`, which
 /// does not know trunks, refuses to open it instead of serving only the first one. It also allows packs.
 pub const FORMAT_VERSION_TRUNKS: u32 = 3;
+
+/// The version a project gets when its first pack of compressed records (`JIGPACK2`) is written: an
+/// older `jigd`, which cannot read them, refuses to open it. It also allows packs and trunks.
+pub const FORMAT_VERSION_ZSTD: u32 = 4;
 
 /// Contents of `project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,10 +433,10 @@ impl Store {
             .map_err(|e| JigError::corrupt(format!("project.json of {name}: {e}")))?;
         if !matches!(
             info.format_version,
-            FORMAT_VERSION | FORMAT_VERSION_PACKS | FORMAT_VERSION_TRUNKS
+            FORMAT_VERSION | FORMAT_VERSION_PACKS | FORMAT_VERSION_TRUNKS | FORMAT_VERSION_ZSTD
         ) {
             return Err(JigError::corrupt(format!(
-                "project {name} has format version {}, expected {FORMAT_VERSION}, {FORMAT_VERSION_PACKS} or {FORMAT_VERSION_TRUNKS}",
+                "project {name} has format version {}, expected {FORMAT_VERSION} to {FORMAT_VERSION_ZSTD}",
                 info.format_version
             )));
         }
@@ -475,16 +489,16 @@ impl Store {
         &self.trunk
     }
 
-    /// Records in `project.json` that this project may hold packs (version 2), durably. Call it before
+    /// Records in `project.json` that this project may hold packs (version 4), durably. Call it before
     /// the first pack is written; a no-op when already recorded.
     pub fn mark_packs_allowed(&self) -> Result<()> {
         let raw = std::fs::read(self.root.join("project.json"))?;
         let mut info: ProjectInfo = serde_json::from_slice(&raw)
             .map_err(|e| JigError::corrupt(format!("project.json: {e}")))?;
-        if info.format_version >= FORMAT_VERSION_PACKS {
+        if info.format_version >= FORMAT_VERSION_ZSTD {
             return Ok(());
         }
-        info.format_version = FORMAT_VERSION_PACKS;
+        info.format_version = FORMAT_VERSION_ZSTD;
         jig_fs::write_atomic(
             &self.root.join("project.json"),
             &serde_json::to_vec_pretty(&info)?,
@@ -538,23 +552,117 @@ impl Store {
         self.blobs.put_bytes(bytes)
     }
 
-    /// Validates a manifest and stores its canonical bytes as a blob; the result equals `manifest.hash()`.
+    /// Validates a manifest and stores it, as its changes against the tip's; the result equals
+    /// `manifest.hash()`.
     pub fn put_manifest(&self, manifest: &Manifest) -> Result<Hash> {
         manifest.validate()?;
-        self.blobs.put_metadata(&manifest.canonical_bytes())
+        self.keep_manifest(manifest, None, false)
+    }
+
+    /// Like [`Store::put_manifest`] for a tree that follows `previous`, a stored manifest that
+    /// enters the trunk together with it.
+    pub fn put_manifest_after(&self, previous: &Hash, manifest: &Manifest) -> Result<Hash> {
+        manifest.validate()?;
+        self.keep_manifest(manifest, Some(*previous), false)
+    }
+
+    /// Starts the manifests of a history that follows `previous`, whose tree is `tree`.
+    pub fn manifest_chain(
+        &self,
+        previous: Option<&Hash>,
+        tree: &Manifest,
+    ) -> Result<ManifestChain> {
+        // A `jigd` that does not know manifest records must refuse the project from now on.
+        self.mark_packs_allowed()?;
+        let last = match previous {
+            Some(hash) => Some((*hash, self.blobs.manifest_depth(hash)?)),
+            None => None,
+        };
+        ManifestChain::new(last, tree)
+    }
+
+    /// Stores `tree`, which `changes` (in path order) make of the last link of `chain`, at the cost
+    /// of the change and of hashing it. The caller has checked what changed, and ends with
+    /// [`Store::close_chain`].
+    pub fn put_in_chain(
+        &self,
+        chain: &mut ManifestChain,
+        tree: &Manifest,
+        changes: &[jig_types::Change],
+    ) -> Result<Hash> {
+        self.blobs.put_link(chain, tree, changes)
+    }
+
+    /// The whole check, once, of the tree a chain ends in: it is valid, and what was stored for the
+    /// last link rebuilds it, byte for byte.
+    pub fn close_chain(&self, chain: &ManifestChain, tree: &Manifest) -> Result<()> {
+        tree.validate()?;
+        let Some((hash, _)) = chain.last else {
+            return Ok(());
+        };
+        let kept = self.read_manifest(&hash)?;
+        if kept != *tree || manifest_name(tree)?.0 != hash {
+            return Err(JigError::corrupt(format!(
+                "manifest {hash} does not keep the tree it was written for"
+            )));
+        }
+        Ok(())
+    }
+
+    fn keep_manifest(
+        &self,
+        manifest: &Manifest,
+        previous: Option<Hash>,
+        charged: bool,
+    ) -> Result<Hash> {
+        // A `jigd` that does not know manifest records must refuse the project from now on.
+        self.mark_packs_allowed()?;
+        let base = match previous {
+            Some(hash) => Some(hash),
+            None if self.tip().0 > 0 => Some(self.record(self.tip())?.manifest),
+            None => None,
+        };
+        self.blobs.put_manifest(manifest, base.as_ref(), charged)
+    }
+
+    /// Takes a manifest record a client built ([`manifest_record`]): rebuilds its tree over its
+    /// base, which must be stored already, checks it is `hash` and keeps the record as it came,
+    /// counted against the ceiling.
+    pub fn put_manifest_record(
+        &self,
+        hash: &Hash,
+        record: &[u8],
+    ) -> Result<std::sync::Arc<Manifest>> {
+        self.mark_packs_allowed()?;
+        let tree = self.blobs.put_record(hash, record, true)?;
+        let key = (self.root.clone(), *hash);
+        MANIFESTS.insert(key, std::sync::Arc::clone(&tree), manifest_weight(&tree));
+        Ok(tree)
+    }
+
+    /// The depth of the record of the manifest `hash` (0 when kept whole): what a client needs,
+    /// with its tree, to write records that follow it.
+    pub fn manifest_depth(&self, hash: &Hash) -> Result<u8> {
+        self.blobs.manifest_depth(hash)
+    }
+
+    /// The entry at `path` in the manifest `hash`, reading only the records down to the first that
+    /// names it: each is checked against its own checksum, not the manifest against its hash.
+    pub fn manifest_entry(&self, hash: &Hash, path: &RelPath) -> Result<Option<Entry>> {
+        self.blobs.manifest_entry(hash, path)
     }
 
     /// Like [`Store::put_manifest`], counted against the ceiling like content: for what brings in a
     /// whole history or tree, where the manifests can weigh more than the files.
     pub fn put_manifest_charged(&self, manifest: &Manifest) -> Result<Hash> {
         manifest.validate()?;
-        self.blobs.put_bytes(&manifest.canonical_bytes())
+        self.keep_manifest(manifest, None, true)
     }
 
     /// Like [`Store::put_manifest`] for a manifest the caller just built through a validating
     /// constructor (a scan does): it does not validate again.
     pub fn put_manifest_valid(&self, manifest: &Manifest) -> Result<Hash> {
-        self.blobs.put_metadata(&manifest.canonical_bytes())
+        self.keep_manifest(manifest, None, false)
     }
 
     /// Whether a blob exists.
@@ -586,6 +694,9 @@ impl Store {
     pub fn read_manifest(&self, hash: &Hash) -> Result<Manifest> {
         self.manifest_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((tree, _)) = self.blobs.rebuild_manifest(hash)? {
+            return Ok(std::sync::Arc::unwrap_or_clone(tree));
+        }
         Manifest::from_bytes(&self.blobs.read_verified(hash)?)
     }
 
@@ -762,7 +873,20 @@ impl Store {
     pub fn append_all(&self, records: &[TxRecord]) -> Result<()> {
         let held = self.blobs.trunk_entries(&self.trunk);
         let appended = self
-            .admit_all(records)
+            .admit_all(records, false)
+            .and_then(|()| self.log.append_all(records));
+        if appended.is_err() {
+            self.blobs.set_trunk_entries(&self.trunk, held);
+        }
+        appended
+    }
+
+    /// [`Store::append_all`] for a history whose caller held each tree against the one before:
+    /// the trees are not read again, so it costs the same however long the history is.
+    pub fn append_history(&self, records: &[TxRecord]) -> Result<()> {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let appended = self
+            .admit_all(records, true)
             .and_then(|()| self.log.append_all(records));
         if appended.is_err() {
             self.blobs.set_trunk_entries(&self.trunk, held);
@@ -771,7 +895,7 @@ impl Store {
     }
 
     /// The checks of [`Store::append`] for each record, counting what the ones before it add.
-    fn admit_all(&self, records: &[TxRecord]) -> Result<()> {
+    fn admit_all(&self, records: &[TxRecord], names_checked: bool) -> Result<()> {
         let mut before: Option<Manifest> = None;
         for record in records {
             if !self.blobs.contains(&record.manifest) {
@@ -783,15 +907,17 @@ impl Store {
             if let Some(guard) = &self.guard {
                 (guard.0)(record)?;
             }
-            let previous = match before.take() {
-                Some(previous) => previous,
-                None => self.manifest(self.tip())?,
-            };
-            let next = self.read_manifest(&record.manifest)?;
-            if next.has_questionable_names() {
-                next.check_new_names(&previous)?;
+            if !names_checked {
+                let previous = match before.take() {
+                    Some(previous) => previous,
+                    None => self.manifest(self.tip())?,
+                };
+                let next = self.read_manifest(&record.manifest)?;
+                if next.has_questionable_names() {
+                    next.check_new_names(&previous)?;
+                }
+                before = Some(next);
             }
-            before = Some(next);
             let entries = self.entries_after(record)?;
             self.blobs.set_trunk_entries(&self.trunk, entries);
         }
@@ -889,6 +1015,9 @@ mod trunk_tests;
 
 #[cfg(test)]
 mod copy_tests;
+
+#[cfg(test)]
+mod manifest_tests;
 
 #[cfg(test)]
 mod pack_tests;

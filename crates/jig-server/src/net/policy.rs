@@ -437,6 +437,7 @@ pub(crate) fn prepare(
             | "git_bundle_put"
             | "git_bundle_apply"
             | "history_put"
+            | "history_pack"
             | "history_apply"
     ) {
         map.insert("over_network".into(), json!(true));

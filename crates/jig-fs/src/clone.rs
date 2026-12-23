@@ -50,6 +50,14 @@ fn record(stats: CloneStats) {
     COPIED.fetch_add(stats.copied, Ordering::Relaxed);
 }
 
+/// Counts a file whose bytes were written out instead of cloned, for [`clone_totals`].
+pub fn count_copied() {
+    record(CloneStats {
+        cloned: 0,
+        copied: 1,
+    });
+}
+
 /// Clones a regular file with copy-on-write (macOS `clonefile`, not following a symlink source; Linux
 /// `FICLONE`, which needs btrfs, XFS with reflinks or another filesystem that supports it).
 ///

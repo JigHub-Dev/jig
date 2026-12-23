@@ -47,11 +47,12 @@ use std::time::{Duration, Instant};
 use jig_types::{ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
 use serde::{Deserialize, Serialize};
 
+use crate::manifests::{self, Parsed, Source, loose_header};
 use crate::pack::{Cache, PackSet, read_in};
 use crate::runners::record_files;
 use crate::{
-    FORMAT_VERSION, FORMAT_VERSION_PACKS, FORMAT_VERSION_TRUNKS, ProjectInfo, Store, list_projects,
-    log, now_ms, project_dir, read_revoked, revoked_file, write_revoked,
+    FORMAT_VERSION, FORMAT_VERSION_PACKS, FORMAT_VERSION_TRUNKS, FORMAT_VERSION_ZSTD, ProjectInfo,
+    Store, list_projects, log, now_ms, project_dir, read_revoked, revoked_file, write_revoked,
 };
 
 type Result<T> = std::result::Result<T, JigError>;
@@ -344,6 +345,8 @@ struct BlobView {
     root: PathBuf,
     packs: PackSet,
     cache: Mutex<Cache>,
+    /// Manifests already rebuilt: the next in the log is one record from the one before.
+    parsed: Parsed,
 }
 
 impl BlobView {
@@ -352,6 +355,15 @@ impl BlobView {
             root: root.to_path_buf(),
             packs: PackSet::load(&root.join("packs"), None),
             cache: Mutex::new(Cache::new(192 << 20)),
+            parsed: Parsed::new(64 << 20),
+        }
+    }
+
+    fn source<'a>(&'a self, sets: &'a [&'a PackSet]) -> Source<'a> {
+        Source {
+            root: &self.root,
+            sets,
+            cache: &self.cache,
         }
     }
 
@@ -363,18 +375,26 @@ impl BlobView {
     fn has_content(&self, hash: &Hash, size: u64) -> bool {
         match fs::symlink_metadata(self.path(hash)) {
             Ok(m) => m.is_file() && m.len() == size,
-            Err(_) => self.packs.map.get(hash).map(|(_, e)| e.size) == Some(size),
+            Err(_) => match loose_header(&self.root, hash) {
+                Some(header) => header.size == size,
+                None => self.packs.map.get(hash).map(|(_, e)| e.size) == Some(size),
+            },
         }
     }
 
     fn has(&self, hash: &Hash) -> bool {
-        fs::symlink_metadata(self.path(hash)).is_ok() || self.packs.map.contains_key(hash)
+        fs::symlink_metadata(self.path(hash)).is_ok()
+            || loose_header(&self.root, hash).is_some()
+            || self.packs.map.contains_key(hash)
     }
 
     fn read_verified(&self, hash: &Hash) -> Result<Vec<u8>> {
         let bytes = match fs::read(self.path(hash)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((_, bytes)) = self.manifest(hash)? {
+                    return Ok(bytes);
+                }
                 read_in(&self.packs, &self.cache, hash)?
                     .ok_or_else(|| JigError::not_found(format!("blob {hash} is missing")))?
             }
@@ -386,6 +406,21 @@ impl BlobView {
             )));
         }
         Ok(bytes)
+    }
+
+    /// The tree and JSON of a manifest kept as a record, checked against its hash, and kept for
+    /// the ones that rest on it.
+    fn manifest(&self, hash: &Hash) -> Result<Option<(Manifest, Vec<u8>)>> {
+        let Some((tree, bytes)) = self.source(&[&self.packs]).rebuild(hash, &self.parsed)? else {
+            return Ok(None);
+        };
+        let project = self.root.parent().unwrap_or(&self.root);
+        self.parsed.insert(
+            (project.to_path_buf(), *hash),
+            Arc::new(tree.clone()),
+            crate::manifest_weight(&tree),
+        );
+        Ok(Some((tree, bytes)))
     }
 }
 
@@ -521,6 +556,60 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
                 c,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// A record written after the log was pinned can reach the copy while the manifest it is kept
+/// against, older than it, was listed before it existed. Copies those too: every record of a backup
+/// must rebuild, the ones no pinned record names included.
+fn complete_bases(src: &Path, dst: &Path, c: &mut Counts) -> Result<()> {
+    let mut view = BlobView::open(dst);
+    let mut next: Vec<Hash> = manifests::list_records_in(dst)
+        .into_iter()
+        .map(|(hash, ..)| hash)
+        .chain(view.packs.map.keys().copied())
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(hash) = next.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        let record = match fs::read(manifests::record_path(dst, &hash)) {
+            Ok(record) => record,
+            Err(e) if is_not_found(&e) => match view.packs.manifest_record(&hash)? {
+                Some(record) => record,
+                None => continue,
+            },
+            Err(e) => return Err(e.into()),
+        };
+        let Some(base) = crate::mlist::header(&record)?.base else {
+            continue;
+        };
+        if !view.has(&base) {
+            let hex = base.to_hex();
+            let plain = Path::new(&hex[..2]).join(&hex[2..]);
+            for relative in [
+                plain,
+                manifests::record_path(Path::new(""), &base),
+            ] {
+                let (from, to) = (src.join(&relative), dst.join(&relative));
+                if !from.is_file() {
+                    continue;
+                }
+                if let Some(dir) = to.parent().filter(|d| !d.exists()) {
+                    fs::create_dir_all(dir)?;
+                    c.dirs.push(dir.to_path_buf());
+                }
+                copy_one(&from, &to, true, c)?;
+            }
+        }
+        if !view.has(&base) {
+            // It went into a pack meanwhile.
+            copy_blobs(src, dst, true, c)?;
+            view = BlobView::open(dst);
+        }
+        next.push(base);
     }
     Ok(())
 }
@@ -773,10 +862,10 @@ fn check_closure(
         if let Some(p) = progress {
             p.manifests_checked.fetch_add(1, Ordering::Relaxed);
         }
-        let manifest = match blobs
-            .read_verified(&record.manifest)
-            .and_then(|bytes| Manifest::from_bytes(&bytes))
-        {
+        let manifest = match blobs.manifest(&record.manifest).and_then(|found| match found {
+            Some((tree, _)) => Ok(tree),
+            None => Manifest::from_bytes(&blobs.read_verified(&record.manifest)?),
+        }) {
             Ok(m) => m,
             Err(e) => {
                 note(
@@ -814,7 +903,7 @@ fn list_loose_blobs(root: &Path, report: &mut VerifyReport, name: &str) -> Vec<(
         let prefix = dir.file_name().to_string_lossy().into_owned();
         let is_prefix = prefix.len() == 2 && prefix.chars().all(|c| c.is_ascii_hexdigit());
         if !is_prefix {
-            if prefix.starts_with('.') || prefix == "packs" {
+            if prefix.starts_with('.') || prefix == "packs" || prefix == manifests::DIR {
                 continue;
             }
             report.problem(format!(
@@ -914,8 +1003,13 @@ fn verify_packs(view: &BlobView, deep: bool, report: &mut VerifyReport, name: &s
     let mut objects: Vec<_> = view.packs.map.iter().collect();
     objects.sort_by_key(|(_, (pack, e))| (*pack, e.offset));
     for (hash, (_, entry)) in objects {
-        match read_in(&view.packs, &cache, hash) {
-            Ok(Some(_)) => {
+        let read = match view.packs.manifest_record(hash) {
+            Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
+            Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(Some(())) => {
                 report.hashed += 1;
                 report.hashed_bytes += entry.size;
             }
@@ -1005,7 +1099,8 @@ fn verify_project(
             if info.name == *name
                 && (info.format_version == FORMAT_VERSION
                     || info.format_version == FORMAT_VERSION_PACKS
-                    || info.format_version == FORMAT_VERSION_TRUNKS) => {}
+                    || info.format_version == FORMAT_VERSION_TRUNKS
+                    || info.format_version == FORMAT_VERSION_ZSTD) => {}
         Ok(info) => report.problem(format!(
             "{name}: project.json dice «{}» versión de formato {}",
             info.name, info.format_version
@@ -1106,6 +1201,16 @@ fn verify_project(
     if deep {
         let files = list_loose_blobs(&blobs_root, report, name);
         let (bytes, bad) = hash_blobs(&files, threads());
+        for (hash, _, _, _) in manifests::list_records_in(&blobs_root) {
+            match view.manifest(&hash) {
+                Ok(Some((_, bytes))) => {
+                    report.hashed += 1;
+                    report.hashed_bytes += bytes.len() as u64;
+                }
+                Ok(None) => {}
+                Err(e) => report.problem(format!("{name}: el manifiesto {hash}: {}", e.message)),
+            }
+        }
         report.hashed += files.len() as u64 - bad.len() as u64;
         report.hashed_bytes += bytes;
         for b in bad {
@@ -1283,6 +1388,7 @@ fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<
             missing.join("; ")
         )));
     }
+    complete_bases(&src.join("blobs"), &blobs_dst, c)?;
     let (mut blobs, mut blob_bytes) = (0u64, 0u64);
     count_blobs(&blobs_dst, &mut blobs, &mut blob_bytes);
     blobs += packed.0;
@@ -1309,6 +1415,10 @@ fn count_blobs(root: &Path, blobs: &mut u64, bytes: &mut u64) {
     for dir in rd.flatten() {
         let name = dir.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name == "packs" {
+            continue;
+        }
+        if name == manifests::DIR {
+            count_blobs(&dir.path(), blobs, bytes);
             continue;
         }
         let Ok(files) = fs::read_dir(dir.path()) else {

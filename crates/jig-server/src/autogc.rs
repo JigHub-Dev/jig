@@ -164,8 +164,11 @@ impl Server {
             if project.is_retired() {
                 continue;
             }
-            let usage = project.store.blobs().usage();
-            let recorded = GcState::read(project.store.root_dir()).last_unix_ms;
+            let mut usage = project.store.blobs().usage();
+            let state = GcState::read(project.store.root_dir());
+            usage.loose_count = usage.loose_count.saturating_sub(state.tip_cache_files);
+            usage.loose_bytes = usage.loose_bytes.saturating_sub(state.tip_cache_bytes);
+            let recorded = state.last_unix_ms;
             let since = match rounds.last.get(&project.name) {
                 Some(at) => at.elapsed(),
                 None if recorded > 0 => Duration::from_millis(now_ms().saturating_sub(recorded)),
@@ -210,7 +213,8 @@ impl Server {
         let _ = std::thread::Builder::new()
             .name("jig-autogc".into())
             .spawn(move || {
-                jig_fs::lower_thread_priority();
+                // Not at a lower priority: requests wait for this thread while it holds the gate, and
+                // on a loaded machine a low one holds it for seconds.
                 let mut rounds = Rounds::new();
                 loop {
                     std::thread::sleep(Duration::from_secs(cfg.check_every_s.max(1)));
@@ -345,6 +349,15 @@ mod tests {
         let server = Arc::new(server);
         let project = server.all_projects().remove(0);
         let mut land = lander(Arc::clone(&server), "between".into());
+        // With folders the tip stays loose: the fixture's contents leave it, to be packed.
+        let task = json!({"project": "demo", "task": "rewrite", "agent": "rewrite"});
+        let started = call(&server, "start", task);
+        let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        for i in 0..1500 {
+            std::fs::write(path.join(format!("f{i}.txt")), format!("nuevo {i}\n")).unwrap();
+        }
+        let args = json!({"folder": started["folder"], "agent": "rewrite", "motive": "m"});
+        assert_eq!(call(&server, "land", args)["landed"], true);
         // (loose files, processor time) at the closing in progress, and what each closing did.
         let holds = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Duration)>::new()));
         let landed = std::rc::Rc::new(std::cell::Cell::new(0));

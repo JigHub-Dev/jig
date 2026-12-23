@@ -87,7 +87,9 @@ fn all_manifests(store: &Store) -> Vec<Manifest> {
 
 fn blob_files(project: &Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    for dir in fs::read_dir(project.join("blobs")).unwrap().flatten() {
+    let blobs = project.join("blobs");
+    let dirs = |root: PathBuf| fs::read_dir(root).into_iter().flatten().flatten();
+    for dir in dirs(blobs.clone()).chain(dirs(blobs.join("manifests"))) {
         if dir.file_name().to_string_lossy().len() != 2 {
             continue;
         }
@@ -429,6 +431,7 @@ fn repack(store: &Store) {
             hints: &hints,
             dry_run: false,
             max_loose_bytes: None,
+            keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
         })
@@ -468,7 +471,7 @@ fn packs_are_copied_verified_and_restored() {
     let new_home = target.path().join("h");
     restore(&report.dir, &new_home, &RestoreOptions::default()).unwrap();
     let again = Store::open(&new_home, "demo").unwrap();
-    assert_eq!(again.info().format_version, crate::FORMAT_VERSION_PACKS);
+    assert_eq!(again.info().format_version, crate::FORMAT_VERSION_ZSTD);
     for id in 1..=8 {
         assert_eq!(
             again.manifest(TxId(id)).unwrap(),

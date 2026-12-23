@@ -99,7 +99,7 @@ pub struct Family {
     /// across its trunks, so two trunks never hand out the same one.
     pub(crate) alloc: std::sync::Mutex<()>,
     /// Held by the one collection (`gc`) of the project at a time: its trunks share the contents.
-    pub(crate) collecting: std::sync::Mutex<()>,
+    pub(crate) collecting: std::sync::Mutex<crate::gc::Memory>,
     /// What queued changes of any trunk rely on, which `gc` must not delete.
     pub(crate) pins: crate::gc::Pins,
     members: RwLock<BTreeMap<String, Weak<Project>>>,
@@ -110,7 +110,7 @@ impl Family {
         Family {
             name: name.to_string(),
             alloc: std::sync::Mutex::new(()),
-            collecting: std::sync::Mutex::new(()),
+            collecting: Default::default(),
             pins: crate::gc::Pins::default(),
             members: RwLock::new(BTreeMap::new()),
         }
@@ -700,12 +700,12 @@ impl Server {
         }))
     }
 
-    /// The full copy of a project that has no extra trunk yet; `None` when it already has format 3.
+    /// The full copy of a project that has no extra trunk yet; `None` when it already had one.
     fn copy_before_first_trunk(&self, root: &Project) -> Result<Option<String>> {
         // One copy at a time: they share the destination, whose lock refuses a second one.
         static COPYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _turn = lock(&COPYING);
-        if root.store.format_version_on_disk()? >= jig_store::FORMAT_VERSION_TRUNKS {
+        if root.store.has_had_trunks()? {
             return Ok(None);
         }
         let dest = self.home.join("backups-before-trunks");
@@ -733,9 +733,9 @@ impl Server {
     }
 
     /// What `trunks` says with `plan`: the copy the first trunk will take, and how far it is when it
-    /// is running. `null` once the project has format 3.
+    /// is running. `null` once the project has had a trunk.
     fn first_trunk_copy(&self, root: &Project) -> Result<Value> {
-        if root.store.format_version_on_disk()? >= jig_store::FORMAT_VERSION_TRUNKS {
+        if root.store.has_had_trunks()? {
             return Ok(Value::Null);
         }
         let key = (self.home.clone(), root.base_name().to_string());
@@ -848,7 +848,7 @@ impl Project {
 
 /// Operations about the project as a whole or about the trunks themselves: a `trunk` argument means
 /// nothing to them (or is theirs to read), so the request is not pointed at an instance.
-const NOT_ROUTED: [&str; 35] = [
+const NOT_ROUTED: [&str; 36] = [
     // Jobs come only from the main trunk, and the operations say so.
     "task_list",
     "job_submit",
@@ -859,6 +859,7 @@ const NOT_ROUTED: [&str; 35] = [
     "history_base",
     "history_missing",
     "history_put",
+    "history_pack",
     "history_apply",
     "notices",
     "notice_claim",
@@ -1059,6 +1060,7 @@ impl Server {
                 | "git_bundle_apply"
                 | "history_missing"
                 | "history_put"
+                | "history_pack"
                 | "history_apply"
                 | "project_create"
                 | "project_delete"

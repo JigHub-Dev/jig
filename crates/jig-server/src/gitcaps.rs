@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_fs::{ChildCaps, ChildScope};
@@ -102,9 +102,44 @@ fn explain(e: JigError, intake: &Intake, expired: bool) -> JigError {
         .with_details(json!({"reason": "git_limit", "limit": limit}))
 }
 
-/// The uploads being applied, by identity.
+/// The longest an apply waits for its turn before it is told to come back (`apply_busy`). Short: an
+/// apply takes minutes, a proxy cuts a request held that long, and `jig` asks again by itself.
+const TURN_WAIT: Duration = Duration::from_secs(5);
+/// The most applies waiting at once: each holds a thread and a place among the requests in flight,
+/// which the rest of the server needs.
+const TURN_QUEUE: u64 = 8;
+
+/// What an apply that cannot start yet is told: `jig` asks again by itself.
+pub(crate) fn apply_busy() -> JigError {
+    let mut e = busy("ocupado, reintenta: ya se está aplicando otra subida");
+    e.details = json!({"reason": "apply_busy"});
+    e
+}
+
+/// The uploads being applied, by identity, and those waiting for their turn.
+pub(crate) struct Applies {
+    running: Mutex<Running>,
+    freed: Condvar,
+    pub(crate) wait: Duration,
+}
+
 #[derive(Default)]
-pub(crate) struct Applies(Mutex<HashMap<String, u64>>);
+struct Running {
+    by_owner: HashMap<String, u64>,
+    waiting: u64,
+    #[cfg(test)]
+    peak: u64,
+}
+
+impl Default for Applies {
+    fn default() -> Applies {
+        Applies {
+            running: Mutex::default(),
+            freed: Condvar::new(),
+            wait: TURN_WAIT,
+        }
+    }
+}
 
 /// One of them, until it is dropped.
 pub(crate) struct ApplySlot<'a> {
@@ -113,34 +148,59 @@ pub(crate) struct ApplySlot<'a> {
 }
 
 impl Applies {
-    /// Takes a place for `owner`, or says it is busy (a limit of 0 is no limit).
+    /// Takes a place for `owner`, waiting for one when there is none (a limit of 0 is no limit);
+    /// says it is busy when the wait is over or too many are waiting already.
     pub(crate) fn enter(&self, owner: &str, intake: &Intake) -> Result<ApplySlot<'_>> {
-        let mut running = lock(&self.0);
-        let mine = running.get(owner).copied().unwrap_or(0);
-        let all: u64 = running.values().sum();
         let over = |held: u64, max: u64| max > 0 && held >= max;
-        if over(mine, intake.apply_per_identity) || over(all, intake.apply_max) {
-            let mut e = busy("ocupado, reintenta: ya se está aplicando otra subida");
-            e.details = json!({"reason": "apply_busy"});
-            return Err(e);
+        let full = |r: &mut Running| {
+            over(
+                r.by_owner.get(owner).copied().unwrap_or(0),
+                intake.apply_per_identity,
+            ) || over(r.by_owner.values().sum(), intake.apply_max)
+        };
+        let mut running = lock(&self.running);
+        if full(&mut running) && running.waiting < TURN_QUEUE {
+            running.waiting += 1;
+            running = self
+                .freed
+                .wait_timeout_while(running, self.wait, full)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            running.waiting -= 1;
         }
-        running.insert(owner.to_string(), mine + 1);
+        if full(&mut running) {
+            return Err(apply_busy());
+        }
+        *running.by_owner.entry(owner.to_string()).or_insert(0) += 1;
+        #[cfg(test)]
+        {
+            running.peak = running.peak.max(running.by_owner.values().sum());
+        }
         Ok(ApplySlot {
             applies: self,
             owner: owner.to_string(),
         })
     }
+
+    /// The most that were ever being applied at once.
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> u64 {
+        lock(&self.running).peak
+    }
 }
 
 impl Drop for ApplySlot<'_> {
     fn drop(&mut self) {
-        let mut running = lock(&self.applies.0);
-        if let Some(n) = running.get_mut(&self.owner) {
+        let mut running = lock(&self.applies.running);
+        if let Some(n) = running.by_owner.get_mut(&self.owner) {
             *n -= 1;
             if *n == 0 {
-                running.remove(&self.owner);
+                running.by_owner.remove(&self.owner);
             }
         }
+        drop(running);
+        // All of them: who may go depends on whose place was freed.
+        self.applies.freed.notify_all();
     }
 }
 

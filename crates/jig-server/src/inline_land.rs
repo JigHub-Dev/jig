@@ -269,6 +269,13 @@ impl InlineFile {
 
 /// `base` with the files applied.
 pub(crate) fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manifest> {
+    let next = applied(store, base, files)?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// [`edited`] without the check of the whole tree, for who asks it of what changed.
+pub(crate) fn applied(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manifest> {
     let mut next = base.clone();
     // Deletions first, so that a file may become a directory (or the other way round).
     for f in files.iter().filter(|f| f.content.is_none()) {
@@ -310,7 +317,6 @@ pub(crate) fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Re
         );
     }
     next.prune_dirs();
-    next.validate()?;
     Ok(next)
 }
 
@@ -408,7 +414,7 @@ impl Sides {
 }
 
 /// Refuses, before anything is written, the new content that does not fit in the quota.
-fn refuse_over_quota(project: &Project, files: &[InlineFile]) -> Result<()> {
+pub(crate) fn refuse_over_quota(project: &Project, files: &[InlineFile]) -> Result<()> {
     let new_bytes: u64 = files
         .iter()
         .filter_map(|f| f.content.as_ref())
@@ -424,13 +430,30 @@ fn refuse_over_quota(project: &Project, files: &[InlineFile]) -> Result<()> {
 /// What the scan of a folder holding `tree` would refuse or leave out of the sent files: a path the
 /// security rules block, or one the rules of the project ignore.
 pub(crate) fn check_sent(project: &Project, tree: &Manifest, files: &[InlineFile]) -> Result<()> {
+    check_sent_keeping(project, tree, files, &mut None)
+}
+
+/// [`check_sent`] for one tree after another: the rules are read again only when a sent file is
+/// one of them.
+pub(crate) fn check_sent_keeping(
+    project: &Project,
+    tree: &Manifest,
+    files: &[InlineFile],
+    kept: &mut Option<TreeRules>,
+) -> Result<()> {
     // Before any path is matched against a rule.
     for f in files.iter().filter(|f| f.content.is_some()) {
         jig_types::check_path_bounds(f.path.as_str())?;
     }
-    let mut rules = TreeRules::of_tree(tree, |entry| {
-        project.store.blobs().read_verified(&entry.hash)
-    })?;
+    if files.iter().any(|f| jig_scan::RULE_FILES.contains(&f.path.file_name())) {
+        *kept = None;
+    }
+    let rules = match kept {
+        Some(rules) => rules,
+        None => kept.insert(TreeRules::of_tree(tree, |entry| {
+            project.store.blobs().read_verified(&entry.hash)
+        })?),
+    };
     let (mut blocked, mut ignored) = (Vec::new(), Vec::new());
     for f in files.iter().filter(|f| f.content.is_some()) {
         if rules.is_ignored(&f.path) {

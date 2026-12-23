@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jig_runner::client::{Client, Endpoint, Key};
@@ -58,6 +58,17 @@ struct Proxy {
     mode: AtomicU64,
     /// With `CUT_LATE`, the `@N` the server must reach before the answer is thrown away.
     until: AtomicU64,
+    /// The connections that are open, to be cut by [`Proxy::cut`].
+    open: Mutex<Vec<TcpStream>>,
+}
+
+impl Proxy {
+    /// Closes every connection there is now, whatever it waits for.
+    fn cut(&self) {
+        for client in self.open.lock().unwrap().drain(..) {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 /// Forwards `front` to `back`, cutting big requests as `proxy` says.
@@ -73,10 +84,18 @@ fn forward(front: TcpListener, back: String, proxy: Arc<Proxy>, server: Arc<Serv
             {
                 continue;
             }
-            let upstream = TcpStream::connect(&back).unwrap();
+            // A `jigd` that was killed answers nothing until it is back.
+            let Ok(upstream) = TcpStream::connect(&back) else {
+                continue;
+            };
+            (proxy.open.lock().unwrap()).push(client.try_clone().unwrap());
             let sent = Arc::new(AtomicU64::new(0));
-            let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            let (mut from, to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
             let (count, mode) = (Arc::clone(&sent), Arc::clone(&proxy));
+            let mut pass = late(
+                to.try_clone().unwrap(),
+                UP_BYTES_PER_S.load(Ordering::SeqCst),
+            );
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 while let Ok(n @ 1..) = from.read(&mut buf) {
@@ -84,14 +103,17 @@ fn forward(front: TcpListener, back: String, proxy: Arc<Proxy>, server: Arc<Serv
                     if mode.mode.load(Ordering::SeqCst) == CUT_EARLY && total > BIG {
                         break;
                     }
-                    if to.write_all(&buf[..n]).is_err() {
+                    if !pass(&buf[..n]) {
                         break;
                     }
                 }
                 let _ = from.shutdown(Shutdown::Both);
-                let _ = to.shutdown(Shutdown::Both);
+                if DELAY_MS.load(Ordering::SeqCst) == 0 {
+                    let _ = to.shutdown(Shutdown::Both);
+                }
             });
-            let (mut from, mut to) = (upstream, client);
+            let (mut from, to) = (upstream, client);
+            let mut pass = late(to.try_clone().unwrap(), 0);
             let (mode, server) = (Arc::clone(&proxy), Arc::clone(&server));
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -107,15 +129,49 @@ fn forward(front: TcpListener, back: String, proxy: Arc<Proxy>, server: Arc<Serv
                         }
                         break;
                     }
-                    if to.write_all(&buf[..n]).is_err() {
+                    if !pass(&buf[..n]) {
                         break;
                     }
                 }
                 let _ = from.shutdown(Shutdown::Both);
-                let _ = to.shutdown(Shutdown::Both);
+                if DELAY_MS.load(Ordering::SeqCst) == 0 {
+                    let _ = to.shutdown(Shutdown::Both);
+                }
             });
         }
     });
+}
+
+/// One way of the proxy's delay, for the measurement; 0 everywhere else.
+static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// The most that goes up a second through the delayed proxy; 0, no limit.
+static UP_BYTES_PER_S: AtomicU64 = AtomicU64::new(0);
+
+/// A writer to `to` that delays what it is given, without holding who gives it.
+fn late(to: TcpStream, rate: u64) -> impl FnMut(&[u8]) -> bool + Send {
+    let delay = Duration::from_millis(DELAY_MS.load(Ordering::SeqCst));
+    let mut direct = to.try_clone().unwrap();
+    let queue = (!delay.is_zero()).then(|| {
+        let (queue, waiting) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        let mut to = to;
+        std::thread::spawn(move || {
+            while let Ok((due, bytes)) = waiting.recv() {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if to.write_all(&bytes).is_err() {
+                    break;
+                }
+                if rate > 0 {
+                    std::thread::sleep(Duration::from_secs_f64(bytes.len() as f64 / rate as f64));
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        });
+        queue
+    });
+    move |bytes: &[u8]| match &queue {
+        None => direct.write_all(bytes).is_ok(),
+        Some(queue) => queue.send((Instant::now() + delay, bytes.to_vec())).is_ok(),
+    }
 }
 
 fn tip(server: &Server) -> u64 {
@@ -184,6 +240,7 @@ fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
     let proxy = Arc::new(Proxy {
         mode: AtomicU64::new(OPEN),
         until: AtomicU64::new(0),
+        open: Mutex::default(),
     });
     forward(
         front,
@@ -362,6 +419,10 @@ impl Machine {
                 command.env_remove("JIG_TOKEN_FILE");
             }
             command.env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"));
+        }
+        let patience = APPLY_PATIENCE_MS.with(std::cell::Cell::get);
+        if patience > 0 {
+            command.env("JIG_TEST_APPLY_PATIENCE_MS", patience.to_string());
         }
         let o = command.output().unwrap();
         Out {
@@ -3286,6 +3347,75 @@ fn no_request_of_an_upload_passes_three_mebibytes() {
     assert!(largest.unwrap() <= 3 * 1024 * 1024, "{largest:?}");
 }
 
+/// To a project that exists, contents go in lots (`history_pack`): one too big to fit a request,
+/// a file or a tree, goes in parts instead.
+#[test]
+fn a_huge_file_and_a_huge_tree_keep_every_request_under_three_mebibytes() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("h");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(repo.path(), "a.txt", "a\n");
+    git_in(repo.path(), &["add", "-A"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(
+        repo.path(),
+        &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+    );
+    let source = repo.path().to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "enorme"];
+    args.extend(["git", "upload", source]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+
+    // 10 MiB that do not compress, and a tree of 100,000 entries whose names do not either.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let noise: Vec<u8> = (0..(10 << 20) / 8)
+        .flat_map(|_| random().to_le_bytes())
+        .collect();
+    let mut stream = b"commit refs/heads/main\ncommitter Ana <ana@example.com> 1800000000 +0000\n\
+        data 1\nc\nfrom refs/heads/main^0\n"
+        .to_vec();
+    stream.extend(format!("M 100644 inline ruido.bin\ndata {}\n", noise.len()).bytes());
+    stream.extend(noise);
+    stream.push(b'\n');
+    for n in 0..100_000 {
+        let text = format!("{n}\n");
+        let path = format!("d/{:016x}{:016x}", random(), random());
+        stream.extend(format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len()).bytes());
+    }
+    let mut import = std::process::Command::new("git")
+        .current_dir(repo.path())
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut import.stdin.take().unwrap(), &stream).unwrap();
+    assert!(import.wait().unwrap().success());
+
+    // Whether the server takes so many files at once is another matter: the requests are what
+    // counts, and that all of them were sent.
+    let said = ana.jig(&cloud, ana.scratch.path(), &args);
+    let received = cloud.server.received();
+    let of = |op: &str| {
+        let op = format!("\"op\":\"{op}\"");
+        received.iter().filter(|r| r.contains(&op)).count()
+    };
+    assert_eq!(of("history_apply"), 2, "{}", said.text);
+    assert!(
+        of("history_pack") > 0 && of("history_put") > 3,
+        "{}",
+        said.text
+    );
+    let largest = received.iter().map(String::len).max();
+    assert!(largest.unwrap() <= 3 * 1024 * 1024, "{largest:?}");
+}
+
 /// `JIG_OLD_JIGD`: a released `jigd` to run with `[net]`; none, nothing to do.
 #[test]
 fn the_new_cli_over_https_against_an_old_jigd() {
@@ -3402,4 +3532,690 @@ fn a_copy_of_a_left_out_secret_is_named_and_still_goes() {
         said.contains("copia.txt se ha subido y es idéntico a .env"),
         "{said}"
     );
+}
+
+/// The server applies one history at a time: two uploads at once both go in, the second after its
+/// turn, and a `land` of another project does not wait for them.
+#[test]
+fn two_uploads_at_once_both_enter_while_another_project_lands() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let folder = beto.start(&cloud, "mientras");
+    let repo_of = |name: &str| {
+        let repo = temp("r");
+        git_in(repo.path(), &["init", "-q", "-b", "main"]);
+        let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        for n in 0..5 {
+            write(
+                repo.path(),
+                &format!("{name}{n}.txt"),
+                &format!("{name} {n}\n"),
+            );
+            git_in(repo.path(), &["add", "-A"]);
+            git_in(
+                repo.path(),
+                &[&who[..], &["commit", "-q", "-m", name]].concat(),
+            );
+        }
+        repo
+    };
+    let (one, two) = (repo_of("uno"), repo_of("dos"));
+    let (cloud, ana) = (&cloud, &ana);
+    let upload = |project: &str, repo: &Path| {
+        let source = repo.to_str().unwrap();
+        let mut args = vec!["--server", &cloud.url, "--project", project];
+        args.extend(["git", "upload", source]);
+        ana.jig(cloud, ana.scratch.path(), &args)
+    };
+    // An apply that lasts longer than any one request waits: both uploads ask again until it ends.
+    let long = cloud.server.hold_apply_turn();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| upload("uno", one.path()));
+        let second = s.spawn(|| upload("dos", two.path()));
+        write(&folder, "mientras.txt", "sigue\n");
+        beto.must(cloud, &folder, &["land", "mientras"]);
+        std::thread::sleep(Duration::from_secs(40));
+        assert!(!first.is_finished() && !second.is_finished());
+        drop(long);
+        for done in [first, second] {
+            let out = done.join().unwrap();
+            assert!(out.ok, "{}", out.text);
+            assert!(out.text.contains("esperando turno"), "{}", out.text);
+        }
+    });
+}
+
+/// A script has no terminal: a folder it names is still where the clone ends up.
+#[test]
+fn a_clone_without_a_terminal_takes_the_folder_it_is_given() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let target = format!("{}/demo", cloud.url);
+    let text = ana.must(&cloud, ana.scratch.path(), &["clone", &target, "aqui"]);
+    let folder = ana.scratch.path().join("aqui");
+    assert!(folder.join(".jig/folder.json").is_file(), "{text}");
+}
+
+#[test]
+fn an_upload_cut_before_it_applied_sends_nothing_again() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("r");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    for n in 0..20 {
+        write(repo.path(), &format!("f{n}.txt"), &format!("{n}\n"));
+    }
+    git_in(repo.path(), &["add", "-A"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(
+        repo.path(),
+        &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+    );
+    let source = repo.path().to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "cortada"];
+    args.extend(["git", "upload", source]);
+    let puts = || {
+        let received = cloud.server.received();
+        received
+            .iter()
+            .filter(|r| r.contains("\"history_put\""))
+            .count()
+    };
+    let cut = json!({"ok": false, "error": {"code": "Io", "message": "se cortó"}});
+    cloud.server.rig("history_apply", Some(cut));
+    let first = ana.jig(&cloud, ana.scratch.path(), &args);
+    assert!(!first.ok, "{}", first.text);
+    let sent = puts();
+    assert!(sent > 20, "{sent}");
+    cloud.server.rig("history_apply", None);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    assert_eq!(puts(), sent, "what already arrived is not sent again");
+}
+
+#[test]
+fn an_upload_to_a_project_that_exists_travels_in_lots_within_the_announced_size() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    for project in ["lotes", "chicos", "viejos"] {
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": project}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let repo = temp("p");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = || {
+        git_in(repo.path(), &["add", "-A"]);
+        let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        git_in(
+            repo.path(),
+            &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+        );
+    };
+    // Text that does not compress to nothing, so that a small cap splits it.
+    let text = |n: u64| -> String {
+        (0..200)
+            .map(|i| format!("{:x}\n", (n * 1000 + i).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect()
+    };
+    for n in 0..300 {
+        write(repo.path(), &format!("f{n}.txt"), &text(n));
+    }
+    commit();
+    let source = repo.path().to_str().unwrap();
+    let sent = |op: &str| -> Vec<usize> {
+        let op = format!("\"op\":\"{op}\"");
+        let received = cloud.server.received();
+        received
+            .iter()
+            .filter(|r| r.contains(&op))
+            .map(String::len)
+            .collect()
+    };
+    let upload = |project: &str| {
+        let mut args = vec!["--server", &cloud.url, "--project", project];
+        args.extend(["git", "upload", source]);
+        ana.must(&cloud, ana.scratch.path(), &args)
+    };
+    upload("lotes");
+    assert_eq!(sent("history_put"), Vec::<usize>::new());
+    let first = sent("history_pack").len();
+    assert!((1..=4).contains(&first), "{first}");
+    // What comes after: only what the server lacks, the new version as a delta. A lot of records
+    // and a lot of trees and commits.
+    write(repo.path(), "f7.txt", &format!("{}otra\n", text(7)));
+    commit();
+    upload("lotes");
+    let after = sent("history_pack");
+    assert_eq!(after.len(), first + 2, "{after:?}");
+    assert!(after[first..].iter().all(|n| *n < 40_000), "{after:?}");
+    assert_eq!(files_under(&cloud._home.path().join("uploads")), 0);
+
+    let ping = |capabilities: Value, max: u64| {
+        let result = json!({"capabilities": capabilities, "history_pack_max_bytes": max});
+        cloud
+            .server
+            .rig("ping", Some(json!({"ok": true, "result": result})));
+    };
+    ping(json!(["history_upload", "history_pack"]), 100_000);
+    let before = sent("history_pack").len();
+    upload("chicos");
+    let small = sent("history_pack");
+    assert!(small.len() > before + 4, "{small:?}");
+    assert!(small[before..].iter().all(|n| *n <= 100_000), "{small:?}");
+    // A server without the operation: one content after another, as before.
+    ping(json!(["history_upload"]), 0);
+    upload("viejos");
+    assert!(sent("history_put").len() > 300);
+    assert_eq!(sent("history_pack").len(), small.len());
+}
+
+/// The KiB under `dir`.
+fn disk(dir: &Path) -> u64 {
+    let du = Command::new("du").arg("-sk").arg(dir).output().unwrap();
+    let text = String::from_utf8_lossy(&du.stdout);
+    text.split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// One request to the `jigd` of `home` over its socket.
+fn over_socket(home: &Path, request: &Value) -> Value {
+    let socket = std::os::unix::net::UnixStream::connect(home.join("jigd.sock")).unwrap();
+    (&socket)
+        .write_all(format!("{request}\n").as_bytes())
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(&socket), &mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// `JIG_MEASURE_REPO` uploaded by this client to the `jigd` of `JIG_MEASURE_JIGD`, at 100 ms of
+/// round trip and 4 MB/s up. `JIG_MEASURE_UPLOADS` uploads at once, each to its project, while a
+/// third project is asked for its log. `JIG_MEASURE_KILL=1`: `jigd` is killed with -9 while it
+/// applies, started again, and the store must be as before. Without them, nothing to do.
+#[test]
+fn a_real_upload_is_measured_on_a_slow_link() {
+    let (Some(repo), Some(jigd)) = (
+        std::env::var_os("JIG_MEASURE_REPO"),
+        std::env::var_os("JIG_MEASURE_JIGD"),
+    ) else {
+        return;
+    };
+    let uploads: usize = std::env::var("JIG_MEASURE_UPLOADS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    let kill = std::env::var_os("JIG_MEASURE_KILL").is_some();
+    let mut cloud = cloud();
+    let (home, work) = (temp("mh"), temp("mw"));
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    cloud.url = format!("https://{}", front.local_addr().unwrap());
+    let (dir, url) = (cloud.cfg.path().display(), &cloud.url);
+    std::fs::write(
+        home.path().join("jigd.toml"),
+        format!(
+            "[net]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"{dir}/cert.pem\"\ntls_key = \"{dir}/key.pem\"\n\
+             public_url = \"{url}\"\n\n[auth.issuers.main]\niss = \"{ISS}\"\naudience = \"{url}\"\n\
+             jwks = \"file://{dir}/jwks.json\"\nmax_lifetime_s = 3600\n\n[intake]\napply_per_identity = 2\n"
+        ),
+    )
+    .unwrap();
+    let start = || {
+        let server = Command::new(&jigd)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--work")
+            .arg(work.path())
+            .spawn()
+            .unwrap();
+        for _ in 0..600 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server
+    };
+    let mut server = start();
+    let names: Vec<String> = (0..uploads).map(|n| format!("medida{n}")).collect();
+    for name in names.iter().map(String::as_str).chain(["otro"]) {
+        let request = json!({"id": "c", "op": "project_create", "args": {"project": name}});
+        let reply = over_socket(home.path(), &request);
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    DELAY_MS.store(50, Ordering::SeqCst);
+    UP_BYTES_PER_S.store(4_000_000, Ordering::SeqCst);
+    forward(
+        front,
+        format!("127.0.0.1:{port}"),
+        Arc::clone(&cloud.proxy),
+        Arc::clone(&cloud.server),
+    );
+    let pid = server.id().to_string();
+    let done = Arc::new(AtomicU64::new(0));
+    let watch = {
+        let (done, pid, dir) = (Arc::clone(&done), pid.clone(), home.path().to_path_buf());
+        std::thread::spawn(move || {
+            // Peak RSS (KiB), peak disk (KiB), slowest log of the other project (ms).
+            let (mut rss, mut most, mut slow, mut turn) = (0u64, 0u64, 0u64, 0u64);
+            while done.load(Ordering::SeqCst) == 0 {
+                let ps = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
+                let now = ps.ok().and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                });
+                rss = rss.max(now.unwrap_or(0));
+                if now.is_some() {
+                    let asked = Instant::now();
+                    over_socket(
+                        &dir,
+                        &json!({"id": "p", "op": "log", "args": {"project": "otro"}}),
+                    );
+                    slow = slow.max(asked.elapsed().as_millis() as u64);
+                }
+                if turn % 25 == 0 {
+                    most = most.max(disk(&dir));
+                }
+                turn += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            (rss, most, slow)
+        })
+    };
+    let ana = uploader_of(&cloud);
+    let repo = Path::new(&repo).to_str().unwrap().to_string();
+    let upload = |name: &str| {
+        let started = Instant::now();
+        let mut args = vec!["--server", &cloud.url, "--project", name, "git", "upload"];
+        args.push(&repo);
+        let said = ana.jig(&cloud, ana.scratch.path(), &args);
+        let lines: Vec<&str> = said.text.lines().rev().take(3).collect();
+        eprintln!(
+            "MEDIDA subida {name}: {:.1} s, ok={}\n{}",
+            started.elapsed().as_secs_f64(),
+            said.ok,
+            lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+        said.ok
+    };
+    if kill {
+        // Killed some seconds after the last piece arrived: in the middle of the apply.
+        let after: u64 = std::env::var("JIG_MEASURE_KILL").unwrap().parse().unwrap();
+        let blobs = home.path().join("projects").join(&names[0]).join("blobs");
+        std::thread::scope(|scope| {
+            let going = scope.spawn(|| upload(&names[0]));
+            while !going.is_finished() && files_under(&home.path().join("uploads")) < 70_000 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            std::thread::sleep(Duration::from_secs(after));
+            server.kill().unwrap();
+            server.wait().unwrap();
+            eprintln!("MEDIDA matado con {} blobs", files_under(&blobs));
+            assert!(!going.join().unwrap(), "it ended before the kill");
+        });
+        let project = home.path().join("projects").join(&names[0]);
+        eprintln!("MEDIDA tras matar, proyecto {} MiB", disk(&project) / 1024);
+        server = start();
+        let gc = json!({"id": "g", "op": "gc", "args": {"project": &names[0], "grace_s": 0}});
+        let reply = over_socket(home.path(), &gc);
+        eprintln!(
+            "MEDIDA tras matar y gc sin gracia, proyecto {} MiB ({})",
+            disk(&project) / 1024,
+            reply["result"]["blobs_removed"]
+        );
+        let log = json!({"id": "l", "op": "log", "args": {"project": &names[0]}});
+        let reply = over_socket(home.path(), &log);
+        eprintln!("MEDIDA tras matar, log: {reply}");
+        assert_eq!(reply["ok"], true);
+        assert!(
+            !upload(&names[0]),
+            "the upload that took it down is refused"
+        );
+        assert!(upload(&names[0]), "sent again, it enters");
+        let reply = over_socket(home.path(), &log);
+        eprintln!("MEDIDA tras repetir: {}", &reply.to_string()[..300]);
+    } else {
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| upload(name));
+            }
+        });
+    }
+    done.store(1, Ordering::SeqCst);
+    let (rss, most, slow) = watch.join().unwrap();
+    let after = disk(home.path());
+    let request = json!({"id": "g", "op": "gc", "args": {"project": &names[0]}});
+    let reply = over_socket(home.path(), &request);
+    eprintln!("MEDIDA gc: {reply}");
+    eprintln!(
+        "MEDIDA jigd pico {} MiB; disco pico {} MiB, tras el apply {} MiB, tras gc {} MiB; log de otro, lo peor {slow} ms",
+        rss / 1024,
+        most / 1024,
+        after / 1024,
+        disk(home.path()) / 1024
+    );
+    server.kill().unwrap();
+    server.wait().unwrap();
+    DELAY_MS.store(0, Ordering::SeqCst);
+    UP_BYTES_PER_S.store(0, Ordering::SeqCst);
+}
+
+/// Alone (`--ignored`): it slows every connection of the test binary.
+#[test]
+#[ignore = "slows the proxy of every test"]
+fn a_token_renewed_in_its_file_during_an_upload_is_the_one_sent_next() {
+    let cloud = cloud_configured(true, "leeway_s = 0\n");
+    let ana = uploader_of(&cloud);
+    let repo = temp("t");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    for n in 0..40 {
+        write(repo.path(), &format!("f{n}.txt"), &format!("{n}\n"));
+    }
+    git_in(repo.path(), &["add", "-A"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(
+        repo.path(),
+        &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+    );
+    let key = Key::load_or_create(&ana.replica_dir(&cloud).join("dpop.key")).unwrap();
+    let mint = |life: u64| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cloud.issuer.jws(
+            &json!({"alg": "Ed25519", "typ": "at+jwt", "kid": "k1"}),
+            &json!({"iss": ISS, "aud": cloud.url, "sub": "ana", "client_id": "jig",
+                "scope": "all:read all:land all:create", "human": "ana",
+                "jti": format!("t{life}"), "iat": now, "exp": now + life,
+                "cnf": {"jkt": key.thumbprint()}}),
+        )
+    };
+    DELAY_MS.store(100, Ordering::SeqCst);
+    std::fs::write(&ana.token, mint(4)).unwrap();
+    let fresh = mint(3600);
+    let file = ana.token.clone();
+    let renewer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(file, fresh).unwrap();
+    });
+    let started = Instant::now();
+    let mut args = vec!["--server", &cloud.url, "--project", "larga"];
+    args.extend(["git", "upload", repo.path().to_str().unwrap()]);
+    let said = ana.jig(&cloud, ana.scratch.path(), &args);
+    renewer.join().unwrap();
+    DELAY_MS.store(0, Ordering::SeqCst);
+    assert!(said.ok, "{}", said.text);
+    assert!(
+        started.elapsed() > Duration::from_secs(6),
+        "it outlived the first token"
+    );
+}
+
+thread_local! {
+    /// How long the `jig` of this test waits for `history_apply`; 0, as long as it does.
+    static APPLY_PATIENCE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The wait of the `jig` released before this (a minute) made short: still longer than the five
+/// seconds a retry waits for its turn.
+const SHORT_PATIENCE_MS: u64 = 8_000;
+
+/// A project uploaded once and a repository with one commit more to upload to it.
+fn grown_upload(cloud: &Cloud, ana: &Machine) -> (TempDir, u64) {
+    let repo = temp("r");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    commit_file(repo.path(), "a.txt");
+    upload_lento(cloud, ana, repo.path());
+    let before = tip_of(cloud, "lento");
+    commit_file(repo.path(), "b.txt");
+    (repo, before)
+}
+
+fn commit_file(repo: &Path, name: &str) {
+    write(repo, name, &format!("{name}\n"));
+    git_in(repo, &["add", "-A"]);
+    let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+    git_in(repo, &[&who[..], &["commit", "-q", "-m", name]].concat());
+}
+
+fn upload_lento(cloud: &Cloud, ana: &Machine, repo: &Path) -> String {
+    let source = repo.to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "lento"];
+    args.extend(["git", "upload", source]);
+    ana.must(cloud, ana.scratch.path(), &args)
+}
+
+fn tip_of(cloud: &Cloud, project: &str) -> u64 {
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "tip", "op": "log", "args": {"project": project}}));
+    reply["result"]["tip"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{reply}"))
+}
+
+fn entered_once(cloud: &Cloud, said: &str, before: u64) {
+    assert!(!said.contains("unknown_blob"), "{said}");
+    assert_eq!(tip_of(cloud, "lento"), before + 1, "{said}");
+}
+
+/// A client that stops waiting while the history is being applied asks again, waits its turn and is
+/// told what the first request did.
+#[test]
+fn an_apply_longer_than_the_client_waits_ends_well() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let (repo, before) = grown_upload(&cloud, &ana);
+    APPLY_PATIENCE_MS.with(|p| p.set(SHORT_PATIENCE_MS));
+    // Longer than all the requests of one id wait for together (seven, of eight seconds).
+    cloud
+        .server
+        .stall_apply(Duration::from_secs(75), Duration::ZERO);
+    let said = upload_lento(&cloud, &ana, repo.path());
+    entered_once(&cloud, &said, before);
+}
+
+/// The same when the retry comes after the first request finished; asked once more, the same upload
+/// is answered the same and another history, identity or project is refused.
+#[test]
+fn a_retry_after_the_apply_finished_is_answered_the_same() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let (repo, before) = grown_upload(&cloud, &ana);
+    APPLY_PATIENCE_MS.with(|p| p.set(SHORT_PATIENCE_MS));
+    cloud
+        .server
+        .stall_apply(Duration::ZERO, Duration::from_secs(12));
+    let said = upload_lento(&cloud, &ana, repo.path());
+    entered_once(&cloud, &said, before);
+
+    let asked: Value = cloud
+        .server
+        .received()
+        .iter()
+        .filter(|r| r.contains("\"op\":\"history_apply\""))
+        .map(|r| serde_json::from_str(r).unwrap())
+        .last()
+        .unwrap();
+    let ask = |id: &str, change: &dyn Fn(&mut Value)| {
+        let mut request = asked.clone();
+        request["id"] = json!(id);
+        change(&mut request);
+        cloud.server.handle_value(request)
+    };
+    let again = ask("otra-vez", &|_| {});
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["result"]["tx"], before + 1, "{again}");
+    assert_eq!(again["result"]["commits"], 1, "{again}");
+    let other = jig_types::Hash::of(b"otra historia").to_hex();
+    for refused in [
+        ask("otra-historia", &|r| r["args"]["hash"] = json!(other)),
+        ask("otra-identidad", &|r| {
+            r["caller"]["id"] = json!("eve");
+            r["caller"]["upload"] = json!("eve");
+        }),
+        ask("otro-proyecto", &|r| r["args"]["project"] = json!("demo")),
+    ] {
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
+    assert_eq!(tip_of(&cloud, "lento"), before + 1);
+}
+
+/// A proxy that closes the connection while the history is being applied changes nothing.
+#[test]
+fn a_connection_cut_while_applying_ends_well() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let (repo, before) = grown_upload(&cloud, &ana);
+    cloud
+        .server
+        .stall_apply(Duration::from_secs(12), Duration::ZERO);
+    let said = std::thread::scope(|s| {
+        let upload = s.spawn(|| upload_lento(&cloud, &ana, repo.path()));
+        let started = Instant::now();
+        while !cloud.server.apply_stalled() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        cloud.proxy.cut();
+        upload.join().unwrap()
+    });
+    entered_once(&cloud, &said, before);
+}
+
+/// `git_mirror` loads every record of a project anyone may read: they load one at a time, as the
+/// bundles are built, and the others are told to come back.
+#[test]
+fn many_git_mirrors_at_once_load_one_at_a_time() {
+    let cloud = cloud();
+    let server = &cloud.server;
+    let ask = |id: String, args: Value| {
+        server.handle_value(json!({"id": id, "op": "git_mirror", "args": args}))
+    };
+    // Six of three seconds: the last ones wait longer than the ten a turn is waited for.
+    server.slow_mirror_loads(Duration::from_secs(3));
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "a.txt", "a\n");
+    let made = server.handle_value(
+        json!({"id": "o", "op": "import", "args": {"project": "otro", "dir": other.path()}}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let turned_away = std::thread::scope(|s| {
+        let all: Vec<_> = (0..6)
+            .map(|n| {
+                let ask = &ask;
+                s.spawn(move || {
+                    let args = if n % 2 == 0 {
+                        json!({"project": "demo", "sync": true})
+                    } else {
+                        json!({"project": "demo", "known_of": ["0".repeat(40)]})
+                    };
+                    let mut turned_away = 0;
+                    for attempt in 0..20 {
+                        let reply = ask(format!("m{n}-{attempt}"), args.clone());
+                        if reply["ok"] == true {
+                            return turned_away;
+                        }
+                        // Busy is what the network answers 429.
+                        assert_eq!(reply["error"]["code"], "Busy", "{reply}");
+                        assert_eq!(
+                            reply["error"]["details"]["reason"], "bundle_busy",
+                            "{reply}"
+                        );
+                        turned_away += 1;
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    panic!("never served");
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        // A land of another project, and what only reads where the mirror is, do not wait.
+        let started = Instant::now();
+        let folder = server.handle_value(
+            json!({"id": "s", "op": "start", "args": {"project": "otro", "task": "t", "agent": "a"}}),
+        );
+        assert_eq!(folder["ok"], true, "{folder}");
+        write(
+            Path::new(folder["result"]["path"].as_str().unwrap()),
+            "b.txt",
+            "b\n",
+        );
+        let landed = server.handle_value(json!({"id": "l", "op": "land", "args": {
+            "folder": folder["result"]["folder"], "agent": "a", "motive": "m"}}));
+        assert_eq!(landed["ok"], true, "{landed}");
+        let looked = ask("look".into(), json!({"project": "demo"}));
+        assert_eq!(looked["ok"], true, "{looked}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        all.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
+    });
+    assert_eq!(server.mirror_loads_peak(), 1);
+    assert!(turned_away > 0);
+}
+
+/// Callers that hang up at once leave their request running: still one load at a time, a short line
+/// behind it, and whoever finds it full is told so at once.
+#[test]
+fn callers_that_hang_up_do_not_pile_loads_up() {
+    let cloud = cloud();
+    let server = &cloud.server;
+    server.slow_mirror_loads(Duration::from_millis(700));
+    // What a caller that disconnects leaves behind: the request runs on, with nobody waiting for
+    // it (the network front runs it on a blocking thread, which dropping the connection leaves be).
+    for n in 0..30 {
+        let server = Arc::clone(server);
+        std::thread::spawn(move || {
+            let (op, args) = match n % 2 {
+                0 => (
+                    "git_mirror",
+                    json!({"project": "demo", "known_of": ["0".repeat(40)]}),
+                ),
+                _ => ("git_index", json!({"project": "demo", "origin": "0000000"})),
+            };
+            server.handle_value(json!({"id": format!("h{n}"), "op": op, "args": args}));
+        });
+    }
+    let filling = Instant::now();
+    while server.turn_waiting() < 8 {
+        assert!(
+            filling.elapsed() < Duration::from_secs(5),
+            "{}",
+            server.turn_waiting()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The line is full: the answer does not wait for a turn.
+    let asked = Instant::now();
+    let full = server.handle_value(json!({"id": "f", "op": "git_mirror",
+        "args": {"project": "demo", "sync": true}}));
+    assert_eq!(full["error"]["details"]["reason"], "bundle_busy", "{full}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    // Once what was in line has run, the turn is free again.
+    std::thread::sleep(Duration::from_secs(9));
+    let later = server.handle_value(json!({"id": "g", "op": "git_mirror",
+        "args": {"project": "demo", "sync": true}}));
+    assert_eq!(later["ok"], true, "{later}");
+    assert_eq!(server.mirror_loads_peak(), 1);
+    assert!(server.mirror_loads() <= 11, "{}", server.mirror_loads());
 }

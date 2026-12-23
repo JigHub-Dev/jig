@@ -1097,7 +1097,12 @@ impl Project {
         let mut previous = c.tip_manifest;
         for tree in &trees {
             changes.push(diff(previous, tree));
-            hashes.push(self.store.put_manifest(tree)?);
+            // Each enters after the one before, so it is kept as its changes against it.
+            let hash = match hashes.last() {
+                Some(before) => self.store.put_manifest_after(before, tree)?,
+                None => self.store.put_manifest(tree)?,
+            };
+            hashes.push(hash);
             previous = tree;
         }
         self.store.sync_blobs()?;
@@ -1367,6 +1372,64 @@ impl Project {
         Ok(Pass::Done)
     }
 
+    /// Writes a history worked out on the tip before its first record, all of it at once. `Some`
+    /// with the tip there is now, and nothing written, if something else entered.
+    pub(crate) fn commit_chain(&self, records: &[TxRecord]) -> Result<Option<TxId>> {
+        let writer = crate::writer::Writer::current();
+        writer.admit(&self.home, self.base_name(), self.trunk())?;
+        writer.admit_paths((records.iter()).flat_map(|r| r.changes.iter().map(|c| &c.path)))?;
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_COMMIT.take() {
+            hook(self);
+        }
+        let _critical = lock(&self.commit);
+        if self.is_retired() {
+            return Err(busy("el proyecto se está borrando: no entra nada"));
+        }
+        let tip = self.store.tip();
+        if records.first().is_some_and(|r| r.parent != tip) {
+            return Ok(Some(tip));
+        }
+        self.store.append_history(records)?;
+        Ok(None)
+    }
+
+    /// Tells that the records of [`Project::commit_chain`] entered.
+    pub(crate) fn announce_chain(&self, records: &[TxRecord], batch_id: u64) {
+        let Some(first) = records.first() else {
+            return;
+        };
+        let (size, first) = (records.len(), first.id.0);
+        self.ext.event(json!({
+            "event": "batch",
+            "project": self.name,
+            "size": size,
+            "first_tx": first,
+            "last_tx": first + size as u64 - 1,
+            "checks": 0,
+            "runs": 0,
+            "culprit_search": false,
+        }));
+        for record in records {
+            self.emit(
+                "land_entered",
+                json!({
+                    "tx": record.id.0,
+                    "folder": "",
+                    "agent": record.author.agent,
+                    "model": record.author.model,
+                    "task": record.task,
+                    "batch_id": batch_id,
+                    "batch_size": size,
+                    "first_tx": first,
+                    "checked": false,
+                }),
+            );
+        }
+        self.verify_notify();
+        self.search_notify();
+    }
+
     /// The path of the batch folder.
     pub(crate) fn batch_dir(&self) -> std::path::PathBuf {
         self.work_default.join(&self.name).join(BATCH_DIR)
@@ -1422,7 +1485,7 @@ fn overlaps(jobs: &[Job], members: &[Member], zones: &[Zone]) -> Vec<Vec<Overlap
 
 /// The author as the record keeps it. A folder card or a held change saved before the daemon's name
 /// was reserved may still carry it.
-fn recorded_author(author: &Author) -> Author {
+pub(crate) fn recorded_author(author: &Author) -> Author {
     let mut author = author.clone();
     if crate::caller::names_the_daemon(&author.agent) {
         author.agent = "agent".into();
@@ -1431,7 +1494,7 @@ fn recorded_author(author: &Author) -> Author {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jig_types::{EntryKind, TxRecord};
     use std::cell::Cell;
@@ -1443,7 +1506,7 @@ mod tests {
     // Per thread: the batch is led by the thread that submits. A global hook would be taken by
     // whichever test of the binary lands next, on its own project.
     thread_local! {
-        pub(super) static BEFORE_COMMIT: Cell<Option<Hook>> = const { Cell::new(None) };
+        pub(crate) static BEFORE_COMMIT: Cell<Option<Hook>> = const { Cell::new(None) };
     }
 
     fn file(store: &jig_store::Store, text: &str) -> Entry {
@@ -1463,7 +1526,12 @@ mod tests {
         m
     }
 
-    fn record(store: &jig_store::Store, id: u64, from: &Manifest, to: &Manifest) -> TxRecord {
+    pub(crate) fn record(
+        store: &jig_store::Store,
+        id: u64,
+        from: &Manifest,
+        to: &Manifest,
+    ) -> TxRecord {
         TxRecord {
             by_verifier: false,
             id: TxId(id),

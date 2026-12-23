@@ -257,7 +257,7 @@ mod tests {
         // Skips the guard: only for copies and for projects nobody can open yet.
         assert_eq!(
             files(["append", "_unsynced("].concat()),
-            ["gitbridge.rs", "replica.rs"]
+            ["gc/scale_tests.rs", "gitbridge.rs", "replica.rs"]
         );
         assert_eq!(
             files(["store", ".append("].concat()),

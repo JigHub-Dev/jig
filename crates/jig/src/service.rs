@@ -187,7 +187,7 @@ pub fn render_unit(spec: &Spec) -> String {
     format!(
         "[Unit]
 Description=jig server (jigd)
-Documentation=https://github.com/commonriskpro/jig
+Documentation=https://github.com/jighub-dev/jig
 
 [Service]
 Type=simple

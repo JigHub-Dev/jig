@@ -202,7 +202,7 @@ impl Default for DeleteBackups {
 }
 
 /// The bytes of the files below `dir`, links not followed.
-fn bytes_below(dir: &Path) -> u64 {
+pub(crate) fn bytes_below(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };

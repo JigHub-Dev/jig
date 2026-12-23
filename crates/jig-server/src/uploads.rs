@@ -77,6 +77,11 @@ fn sweep_all(home: &Path) {
         }
         last.insert(home.to_path_buf(), now);
     }
+    sweep_expired(home);
+}
+
+/// Drops the expired uploads of every project now.
+pub(crate) fn sweep_expired(home: &Path) {
     for entry in std::fs::read_dir(home.join("uploads"))
         .into_iter()
         .flatten()
@@ -247,7 +252,7 @@ impl Part {
             return Ok(json!({"stored": false, "next": have.max(end)}));
         }
         file.set_len(end)?;
-        if Hash::of(&std::fs::read(&part)?) != self.hash {
+        if Hash::of_reader(std::fs::File::open(&part)?)? != self.hash {
             std::fs::remove_file(&part)?;
             return Err(JigError::invalid(
                 "lo subido no coincide con su hash: súbelo de nuevo desde 0",

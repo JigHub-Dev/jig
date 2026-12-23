@@ -644,8 +644,12 @@ impl FolderCtx<'_> {
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 15] = [
+const SERVER_ONLY: [&str; 18] = [
     "git_bundle_apply",
+    // A copy keeps no history: what it would write of it would be made up.
+    "git_bundle",
+    "git_export",
+    "git_mirror",
     "graft",
     "trunk_create",
     "trunk_close",
@@ -700,6 +704,9 @@ impl Server {
                 ),
                 "project_group" => {
                     format!(": jig --server {url} project group {name} [<grupo>]")
+                }
+                "git_export" | "git_mirror" | "git_bundle" => {
+                    format!(": jig --server {url} --project {name} git export <carpeta>")
                 }
                 _ => String::new(),
             };

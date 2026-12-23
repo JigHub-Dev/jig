@@ -7,7 +7,7 @@
 //!   author, committer and message of its commit in `dossier.git`, so the outgoing mirror writes the
 //!   same commits back (same SHAs along a linear history).
 //! * `git_mirror` / `git_push`: what `git-remote-jig` asks of the server. The mirror the server keeps in
-//!   `<home>/git-mirror/<project>.git` is what `git fetch jig::<project>` reads; `git push` replays
+//!   `<project dir>/git-mirror/<project>.git` is what `git fetch jig::<project>` reads; `git push` replays
 //!   the commits the client has beyond the trunk as ordinary `land`s from a folder of its own, so
 //!   they go through union, `check` and the verifier like anyone else's change.
 //!
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jig_git::{
     CatFile, Header, IDENT_EMAIL_MAX, IDENT_NAME_MAX, LOG_FORMAT, MAX_TOKEN_BYTES, MirrorOpts,
@@ -34,6 +34,7 @@ use jig_types::{
 use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, ProjectConfig};
+use crate::gitcaps::{check_trees, store_blob};
 use crate::landfilter::{ImportScreen, check_deadline};
 use crate::project::Project;
 use crate::usage::TreeCaps;
@@ -221,6 +222,8 @@ struct Contents {
     stored: HashMap<String, (Hash, u64)>,
     /// How the source spells the files it has at this point of its history.
     names: Spellings,
+    /// Where a big content waits on its way to the store.
+    spill: PathBuf,
 }
 
 /// The error of one commit of an import, with its details.
@@ -288,8 +291,7 @@ fn apply_raw(
         let (hash, size) = match contents.stored.get(&raw.new_sha) {
             Some(known) => *known,
             None => {
-                let bytes = contents.cat.read(&raw.new_sha)?;
-                let known = (store.put_bytes(&bytes)?, bytes.len() as u64);
+                let known = store_blob(store, &mut contents.cat, &raw.new_sha, &contents.spill)?;
                 contents.stored.insert(raw.new_sha.clone(), known);
                 known
             }
@@ -443,6 +445,8 @@ pub(crate) fn import_history(
         1
     };
     progress(0, total);
+    // Before anything writes its trees out.
+    check_trees(&|| git(Some(repo)), &tip_sha, history, caps, deadline)?;
     let mut merged = if history {
         merged_commits(repo, &tip_sha)?
     } else {
@@ -502,6 +506,7 @@ pub(crate) fn import_history(
         cat,
         stored: HashMap::new(),
         names: Spellings::default(),
+        spill: repo.to_path_buf(),
     };
     let mut manifest = Manifest::new();
     let mut report = Report {
@@ -716,18 +721,19 @@ pub(crate) fn import_history(
 // ---- the mirror for `git-remote-jig` ----
 
 impl Project {
-    /// Brings the server's bare mirror of the trunk up to date: `(path, head sha, tip)`.
-    pub(crate) fn mirror_dir(&self) -> PathBuf {
-        self.home
-            .join("git-mirror")
-            .join(format!("{}.git", self.name))
+    /// Where the mirrors of the project's trunks and their bundles live: inside the store, counted
+    /// against its quota and gone with it.
+    pub(crate) fn mirrors(&self) -> PathBuf {
+        self.store.root_dir().join("git-mirror")
     }
 
+    pub(crate) fn mirror_dir(&self) -> PathBuf {
+        self.mirrors().join(format!("{}.git", self.name))
+    }
+
+    /// Brings the server's bare mirror of the trunk up to date: `(path, head sha, tip)`.
     pub(crate) fn mirror_sync(&self) -> Result<(PathBuf, String, u64)> {
-        let dir = self
-            .home
-            .join("git-mirror")
-            .join(format!("{}.git", self.name));
+        let dir = self.mirror_dir();
         let tip = self.store.tip();
         if tip.0 == 0 {
             return Err(JigError::invalid(
@@ -856,6 +862,14 @@ impl Project {
             ))
             .with_details(json!({"reason": "too_many_commits", "max": max, "count": count})));
         }
+        // Before anything writes their trees out.
+        check_trees(
+            &|| git_in(Some(repo)),
+            &format!("{base}..{sha}"),
+            true,
+            self.tree_caps,
+            Instant::now() + Duration::from_secs(3600),
+        )?;
         // The commits to enter, oldest first, with the changes from the previous one.
         let mut log = git_in(Some(repo));
         log.args([

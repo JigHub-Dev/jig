@@ -210,6 +210,8 @@ struct Lease {
 struct Entry {
     job: NewJob,
     lease: Option<Lease>,
+    /// The `(runner, token)` of the last lease taken back from a runner that lost access.
+    withdrawn: Option<(String, String)>,
     losses: u32,
     result: Option<Box<JobResult>>,
     /// Runners it checks: only an executor other than each of them may take it.
@@ -602,13 +604,17 @@ impl Queue {
         let mut s = self.lock();
         s.next += 1;
         let excluded = s.named(&excluded);
-        let id = format!("J{}", s.next);
+        // Unguessable: nobody learns from a number how many jobs there are, or which may exist.
+        // The counter only stands in when the system gives no randomness.
+        let id = crate::client::random_id()
+            .map_or_else(|_| format!("J{}", s.next), |random| format!("J{random}"));
         job.spec.job_id = id.clone();
         s.jobs.insert(
             id.clone(),
             Entry {
                 job,
                 lease: None,
+                withdrawn: None,
                 losses: 0,
                 result: None,
                 excluded,
@@ -699,6 +705,21 @@ impl Queue {
         }
         s.touch(runner, now_ms);
         Ok(false)
+    }
+
+    /// The project of `job_id`, to decide who may hear of it.
+    pub fn project_of(&self, job_id: &str) -> Option<String> {
+        let s = self.lock();
+        s.jobs.get(job_id).map(|e| e.job.spec.project.clone())
+    }
+
+    /// Whether `runner` had the lease `token` of `job_id` until it was taken back.
+    pub fn withdrawn_from(&self, runner: &str, job_id: &str, token: &str) -> bool {
+        self.lock().jobs.get(job_id).is_some_and(|e| {
+            e.withdrawn
+                .as_ref()
+                .is_some_and(|(r, t)| r == runner && t == token)
+        })
     }
 
     /// The job a runner holds: what it may download.
@@ -812,7 +833,10 @@ impl Queue {
         let mut s = self.lock();
         let mut back = 0;
         for entry in s.jobs.values_mut() {
-            if entry.job.spec.project == project && entry.lease.take().is_some() {
+            if entry.job.spec.project == project
+                && let Some(lease) = entry.lease.take()
+            {
+                entry.withdrawn = Some((lease.runner, lease.token));
                 back += 1;
             }
         }
@@ -839,7 +863,7 @@ impl Queue {
         for entry in s.jobs.values_mut() {
             let held = entry.lease.as_ref();
             if held.is_some_and(|l| is_named(&l.runner, key)) && lost(&entry.job.spec.project) {
-                entry.lease = None;
+                entry.withdrawn = entry.lease.take().map(|l| (l.runner, l.token));
             }
         }
         drop(s);

@@ -596,7 +596,7 @@ impl BlobStore {
                 missing.len(),
                 first.display()
             ))
-            .server_path(&first));
+            .server_path(first));
         }
         Ok(())
     }

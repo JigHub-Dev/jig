@@ -227,13 +227,16 @@ fn run(args: &[String]) -> u8 {
             .ok()
             .filter(|u| !u.is_empty() && folder.is_none())
     });
-    // An upload writes the trunk, which only the server does: from a folder of a clone it goes to the
-    // server the clone came from.
-    let upload = matches!(cli.command, Command::GitUpload { .. });
+    // An upload writes the trunk and the history is only the server's: from a folder of a clone both
+    // go to the server the clone came from.
+    let upstream = matches!(
+        cli.command,
+        Command::GitUpload { .. } | Command::GitExport { .. }
+    );
     let server = server.or_else(|| {
         let project = (cli.project.as_deref()).or(folder.as_ref().map(|f| f.project.as_str()));
         saved_server(&home)
-            .filter(|_| upload && project.is_some_and(|p| clone_cmd::cloned(&home, Some(p))))
+            .filter(|_| upstream && project.is_some_and(|p| clone_cmd::cloned(&home, Some(p))))
     });
     // A project cloned from that server is served here, by the `jigd` of the server's home; anything
     // else goes to the server itself. What only the server decides goes to it even for a clone.
@@ -243,6 +246,7 @@ fn run(args: &[String]) -> u8 {
             | Command::RunnerAllow { .. }
             | Command::Derive(derive_cmd::DeriveCmd::Group { .. })
             | Command::GitUpload { .. }
+            | Command::GitExport { .. }
     );
     let (mut home, mut socket, mut remote) = (home, socket, None);
     if let Some(url) = server {

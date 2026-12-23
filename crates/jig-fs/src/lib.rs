@@ -4,6 +4,7 @@
 //! On other platforms the same API compiles with portable fallbacks (copy, `fsync`).
 
 mod atomic;
+mod childcaps;
 mod clone;
 #[cfg(target_os = "linux")]
 mod confine;
@@ -20,6 +21,7 @@ mod socket;
 mod sys;
 
 pub use atomic::{WriteOptions, write_atomic};
+pub use childcaps::{ChildCaps, ChildScope};
 pub use clone::{CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals};
 #[cfg(target_os = "linux")]
 pub use confine::{Confine, confine_command, landlock_abi};

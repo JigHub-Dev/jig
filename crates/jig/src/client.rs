@@ -115,7 +115,8 @@ impl Client {
         }
         let line = format!("{}\n", json!({"id": id, "op": op, "args": &args}));
         let mut last = String::from("sin respuesta");
-        for attempt in 0..ATTEMPTS {
+        let attempts = jig_runner::remote::attempts_of(op).min(ATTEMPTS);
+        for attempt in 0..attempts {
             match self.try_once(&line) {
                 Ok(response) => {
                     // The server is there: hand over the stumbles it could not see (see `cuts_local`).
@@ -124,7 +125,9 @@ impl Client {
                 }
                 Err(e) => last = e,
             }
-            std::thread::sleep(Duration::from_millis(150 * u64::from(attempt + 1)));
+            if attempt + 1 < attempts {
+                std::thread::sleep(jig_runner::remote::pause_after(op, attempt + 1));
+            }
         }
         crate::cuts_local::record(&self.home, op, &args, "Unavailable", &last);
         Err(Unavailable(last))

@@ -207,15 +207,34 @@ impl Remote {
                     continue;
                 }
                 Ok((status, reply)) if status != 429 => return Ok(reply),
-                Ok((_, reply)) if attempt == ATTEMPTS => return Ok(reply),
+                Ok((_, reply)) if attempt >= attempts_of(op) => return Ok(reply),
                 Ok(_) => {}
-                Err(e) if attempt == ATTEMPTS || e.details["reason"] == "login_revoked" => {
+                Err(e) if attempt >= attempts_of(op) || e.details["reason"] == "login_revoked" => {
                     return Err(e);
                 }
                 Err(_) => {}
             }
-            std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+            std::thread::sleep(pause_after(op, attempt));
         }
+    }
+}
+
+/// How many times `op` is sent while it gets no answer. Applying an uploaded history may be what
+/// took the server down: it is not insisted on.
+pub fn attempts_of(op: &str) -> u32 {
+    if op == "git_bundle_apply" {
+        3
+    } else {
+        ATTEMPTS
+    }
+}
+
+/// How long to wait after the attempt number `attempt` (from 1) of `op`.
+pub fn pause_after(op: &str, attempt: u32) -> Duration {
+    if op == "git_bundle_apply" {
+        Duration::from_secs(2 * u64::from(attempt) * u64::from(attempt))
+    } else {
+        Duration::from_millis(150 * u64::from(attempt))
     }
 }
 
@@ -234,6 +253,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_upload_that_gets_no_answer_is_tried_a_few_times_further_apart() {
+        assert_eq!(attempts_of("git_bundle_apply"), 3);
+        assert_eq!(attempts_of("status"), ATTEMPTS);
+        assert!(pause_after("git_bundle_apply", 2) > pause_after("git_bundle_apply", 1));
+        assert!(pause_after("git_bundle_apply", 1) >= Duration::from_secs(1));
+    }
 
     /// A token source whose tokens have the scope from the number `good` on; records the ids sent.
     fn run(renewed: &AtomicBool, good: u32) -> (Value, Vec<String>, u32) {

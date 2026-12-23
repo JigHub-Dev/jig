@@ -150,6 +150,12 @@ Con `new`: la historia de primer padre entra como `@1..@N` por el mismo camino q
 
 Sin `new`: solo avance directo (`non_fast_forward`) desde el espejo del tronco o desde la confirmación de la que salió la punta. Un proyecto creado vacío (`@1` sin archivos) admite una historia entera, desde `@2`. Cada confirmación entra como un `land`: zonas, filtro de código fuente, rutas bloqueadas e ignoradas, freno de borrado masivo, tamaño de un land, topes de entradas, cambios y confirmaciones (`push_commits`), mensajes e identidades, cuota y `import_timeout_s`. **Antes de la primera se comprueban todas**: un rechazo no deja nada; lo que pediría aprobación se rechaza (`needs_approval`). Lo que solo se sabe al entrar (un `check`, un choque con un cambio simultáneo, el servidor que se detiene) deja dentro las confirmaciones anteriores, enteras, y el mensaje dice cuántas: repetir la subida sigue desde ahí. Responde `{project, tx, commits, head, up_to_date, entered[]}`. El bundle se borra al aplicarse; tras un rechazo espera hasta caducar (`unknown_bundle` si ya no está).
 
+Cuántas a la vez: `apply_per_identity` (1) por identidad y `apply_max` (2) en total; de más es `Busy`, `details.reason = "apply_busy"`, y la subida se conserva. `jig git upload` reintenta solo, con pausas de 1 a 30 s, hasta 15 minutos. Sin respuesta (el servidor se cayó), lo manda 3 veces como mucho.
+
+Antes de que `git` escriba ninguna ruta, el servidor cuenta los árboles de cada confirmación leyendo una sola vez cada árbol distinto: una historia cuyo árbol pasa de `entries_per_commit`, de `files_per_project` o de 128 niveles se rechaza sin expandirla (también en `git_import` y `git_push`). Una subida que pasa un tope queda anotada en `<hogar>/git-refused/` y durante `[intake] refused_upload_s` (3600; `0`: nunca) se rechaza de entrada (`upload_refused`, `details.cause`), igual que una que estaba aplicándose las dos últimas veces que el servidor murió (`cause: server_died`).
+
+Antes de guardar nada se miden los contenidos de la historia: un archivo de más de `git_blob_max_mb` es `file_too_large` (`details.path`, `size`, `max`), y todos los distintos juntos no pasan de lo que queda de cuota ni de `import_max_mb` (`QuotaExceeded`, `unpacked_too_large`). El bundle y los contenidos se leen a trozos.
+
 ### `remote_clone`
 `url`, `project`. Solo por el socket: es lo que hace `jig clone`. Deja en este hogar una copia del proyecto del servidor (el árbol de su punta, bajo los mismos `@N`) o la pone al día. En una copia, `land` envía el cambio al servidor, `start` y `sync` traen antes lo que entró, `log`, `show`, `diff`, `cat`, `tree`, `blame` y `why` (sin `folder`) los responde el servidor, y lo que escribe o juzga el tronco responde `Unsupported`.
 
@@ -217,6 +223,15 @@ Con `base: "@N"` se une en tres vías contra la punta, como una carpeta que se q
 | Entradas del árbol de una confirmación | `[intake] entries_per_commit` (200 000) | `import`, `git_import`, `project_create`, `git_push` | `too_many_entries` |
 | Entradas cambiadas (añadidas, modificadas o borradas respecto del padre), sumadas entre todas las confirmaciones | `[intake] changes_per_import` (5 000 000) | `git_import`, `git_push` | `too_many_changes_total` |
 | Confirmaciones de un push | `[intake] push_commits` (10 000) | `git_push` | `too_many_commits` |
+| Subidas de Git aplicándose | `[intake] apply_per_identity` (1) y `apply_max` (2); `0`: sin tope | `git_bundle_apply` | `apply_busy` |
+| Bundle que ya pasó un tope | `[intake] refused_upload_s` (3600 s) | `git_bundle_apply` | `upload_refused` |
+| Un archivo de una historia subida | `[intake] git_blob_max_mb` (64 MiB) | `git_bundle_apply` | `file_too_large` |
+| Memoria de cada `git` | `[intake] git_memory_mb` (400 MiB; `RLIMIT_AS` en Linux, `GIT_ALLOC_LIMIT` en todas partes) | las operaciones de la lista de abajo | `git_limit` (`limit: memory`) |
+| CPU de cada `git` | `[intake] git_cpu_s` (600 s) | igual | `git_limit` (`cpu`) |
+| Archivo más grande que escribe cada `git` | `[intake] git_file_mb` (2048 MiB) | igual | `git_limit` (`file_size`) |
+| Reloj de toda la petición | `[intake] import_timeout_s` (1800 s) | igual | `git_limit` (`time`) |
+
+Los topes de `git` valen para todo lo que `jigd` arranca al atender `git_bundle_apply`, `git_bundle`, `git_import`, `git_push` y `git_mirror`, con un solo hilo y cachés pequeñas, y en Linux con `oom_score_adj` = `[intake] git_oom_score_adj` (900), para que ante falta de memoria caiga `git` y no `jigd`. Los valores por defecto están pensados para un `jigd` con `MemoryMax=1664M`. Al arrancar se borra lo que dejó un servidor muerto en `<hogar>/git-bundle` y las subidas caducadas.
 
 `[intake] import_timeout_s` se mira también dentro de cada confirmación, no solo entre una y otra. Los manifiestos cuentan en la cuota del proyecto, como los contenidos: en `import`, `git_import` y `project_create` al guardarse, y en `git_push` antes de cada confirmación (también las que solo borran, que en un proyecto lleno se rechazan con `QuotaExceeded`). Un `land` que solo borra sigue entrando aunque el proyecto esté lleno. En un `git_push` un tope de entradas o de reglas de una confirmación deja dentro las anteriores, y el error dice cuántas. Los topes de reglas y de rutas son fijos. Una ruta se juzga mientras se lee de Git: una historia con una ruta añadida o modificada de más de 128 niveles (o de 4096 bytes, o un nombre de 255) no se importa; `git_import` la rechaza nombrando la confirmación y la ruta (se puede reescribir la historia, o importar `history: false` si la punta ya no la tiene). Un archivo de ignorar de entre 64 KiB y 1 MiB, que antes se dejaba a un lado, ahora hace fallar la foto: hay que reducirlo. El presupuesto de reglas se mira también sobre el árbol que resulta de unir un `land`, y `apply` (traer el tronco a una carpeta) lo mira antes de escribir o borrar nada.
 
@@ -520,6 +535,8 @@ el usuario del runner.
 
 ### `runner_heartbeat`
 `job_id`, `lease`. Renueva el arrendamiento (60 s): `{lease_s, cancel}`; `cancel: true` si el trabajo se canceló. `Gone` (`lease_lost`) si ya es de otro. Sin latido el trabajo vuelve a la cola; a la tercera pérdida termina sin señal (no culpa ni revierte). Un latido no alarga el plazo del trabajo: pasado el límite de sus comandos más 5 minutos desde que se tomó, se le quita a ese runner (no lo recibe otra vez), va a otro o al servidor y lo que conteste después se rechaza (`lease_lost`). Además ese runner no recibe ningún trabajo durante 10 minutos, el doble cada vez que se repite (hasta que termine uno a tiempo); `runner_list` se lo dice a quien administra (`overdue`, `cooldown_until_ms`).
+
+Quien no puede servir el proyecto de un trabajo recibe de él la misma respuesta que de uno que no existe (`cancel: true`). Los `job_id` son aleatorios.
 
 ### `job_tree`
 `job_id`, `lease`. `{manifest}`: el árbol completo del trabajo arrendado.

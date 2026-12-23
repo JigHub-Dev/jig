@@ -364,6 +364,8 @@ pub struct Server {
     pub(crate) trust_own_org_runners: bool,
     /// `[intake]` of `jigd.toml`.
     pub(crate) intake: crate::usage::Intake,
+    /// The uploads being applied now.
+    pub(crate) applies: crate::gitcaps::Applies,
     /// Port and token of the board once it is on (contract F5 §2.1).
     dash: Mutex<Option<(u16, String)>>,
     /// This server as an `Arc`, set once it serves (the board needs one).
@@ -495,6 +497,7 @@ impl Server {
             trust_own_org_runners: policy.trust_own_org_runners,
             unconfined: policy.unconfined,
             intake: policy.intake,
+            applies: Default::default(),
             dash: Mutex::new(None),
             me: OnceLock::new(),
             started: AtomicBool::new(false),
@@ -506,6 +509,7 @@ impl Server {
         };
         server.load_revoked_runners()?;
         let staged = clean_staging(home)?;
+        crate::gitcaps::clean_leftovers(home);
         let pruned = ledger::prune(home, LEDGER_TTL);
         server.log_event(
             json!({"event": "start", "staging_removed": staged, "ledger_pruned": pruned}),
@@ -1331,7 +1335,7 @@ impl Server {
             "project_create" => self.project_create(request_id, args),
             "import_status" => self.import_status(args),
             "project_delete" => self.project_delete(args),
-            "git_import" => self.git_import(request_id, args),
+            "git_import" => self.git_capped(|| self.git_import(request_id, args)),
             "blob_missing" => self.blob_missing(args),
             "blob_put" => self.blob_put(args),
             "git_bundle_put" => self.git_bundle_put(args),
@@ -1340,17 +1344,20 @@ impl Server {
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),
             "trunk_blobs" => self.trunk_blobs(args),
-            "git_mirror" => self
-                .project(args.str("project")?)?
-                .git_mirror(args.flag("sync")),
+            "git_mirror" => self.git_capped(|| {
+                self.project(args.str("project")?)?
+                    .git_mirror(args.flag("sync"))
+            }),
             "git_index" => self.project(args.str("project")?)?.git_index_op(args),
-            "git_bundle" => self.project(args.str("project")?)?.git_bundle(
-                args.opt_u64("base")?,
-                args.opt_u64("tip")?,
-                args.opt_u64("offset")?.unwrap_or(0),
-                args.opt_u64("length")?,
-            ),
-            "git_push" if args.flag("pull") => {
+            "git_bundle" => self.git_capped(|| {
+                self.project(args.str("project")?)?.git_bundle(
+                    args.opt_u64("base")?,
+                    args.opt_u64("tip")?,
+                    args.opt_u64("offset")?.unwrap_or(0),
+                    args.opt_u64("length")?,
+                )
+            }),
+            "git_push" if args.flag("pull") => self.git_capped(|| {
                 // `jig git pull`: the client fetched into a repository on this machine.
                 if args.flag("over_network") {
                     return Err(JigError::invalid(
@@ -1362,8 +1369,8 @@ impl Server {
                     args.str("sha")?,
                     args.flag("dry_run"),
                 )
-            }
-            "git_push" => {
+            }),
+            "git_push" => self.git_capped(|| {
                 let project = self.project(args.str("project")?)?;
                 let (gitdir, sha, base) =
                     (args.str("gitdir")?, args.str("sha")?, args.str("base")?);
@@ -1372,7 +1379,7 @@ impl Server {
                 } else {
                     project.git_push(gitdir, sha, base)
                 }
-            }
+            }),
             "start" => {
                 let project = self.project(args.str("project")?)?;
                 let responsible = crate::caller::responsible_of(args)?;

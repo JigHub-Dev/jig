@@ -11,7 +11,7 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='301'
+JIG_DEFAULT_VERSION='302'
 JIG_DEFAULT_BASE='https://github.com/commonriskpro/jig/releases/download'
 
 say() { printf '%s\n' "$*"; }

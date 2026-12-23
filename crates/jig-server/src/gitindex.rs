@@ -1,4 +1,4 @@
-//! Which Git commit is each `@N` (petition P4.7). The server's bare mirror (`<home>/git-mirror/<project>.git`)
+//! Which Git commit is each `@N` (petition P4.7). The server's bare mirror (`<project dir>/git-mirror/<project>.git`)
 //! is linear and deterministic: commit number `n` of `main` is `@n`, so the index `@N -> commit` is the
 //! mirror itself, read in pages. `<project>.state.json` beside it remembers how far the mirror got and
 //! when, so reading the state never exports anything: a change that entered after the last export is
@@ -26,9 +26,7 @@ struct MirrorState {
 
 impl Project {
     fn mirror_state_path(&self) -> PathBuf {
-        self.home
-            .join("git-mirror")
-            .join(format!("{}.state.json", self.name))
+        self.mirrors().join(format!("{}.state.json", self.name))
     }
 
     /// Notes that the mirror now holds `@1..=tx` and ends at commit `head`.

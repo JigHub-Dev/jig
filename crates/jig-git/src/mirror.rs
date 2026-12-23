@@ -62,6 +62,7 @@ pub fn git(dir: Option<&Path>) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    crate::confine::limit(&mut cmd);
     cmd
 }
 
@@ -97,12 +98,14 @@ pub fn run_git(mut cmd: Command, what: &str) -> Result<String> {
         )
     })?;
     if !out.status.success() {
+        let signal = std::os::unix::process::ExitStatusExt::signal(&out.status);
         let said = git_err(
             what,
             &format!(
-                "{}{}",
+                "{}{}{}",
                 String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
+                String::from_utf8_lossy(&out.stdout),
+                signal.map_or_else(String::new, |n| format!(" (git died of signal {n})"))
             ),
         );
         return Err(on_command(said, &cmd));

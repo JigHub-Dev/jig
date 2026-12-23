@@ -44,6 +44,22 @@ pub struct Intake {
     pub changes_per_import: u64,
     /// Commits one `git_push` may bring.
     pub push_commits: u64,
+    /// Megabytes of memory each `git` started for a request may use.
+    pub git_memory_mb: u64,
+    /// Seconds of CPU each of them may use.
+    pub git_cpu_s: u64,
+    /// Megabytes the biggest file one of them writes may have.
+    pub git_file_mb: u64,
+    /// How willing the Linux out-of-memory killer is to pick one of them before jigd (0 to 1000).
+    pub git_oom_score_adj: i32,
+    /// Megabytes one file of an uploaded Git history may have.
+    pub git_blob_max_mb: u64,
+    /// Uploads one identity may have being applied at once (0: no limit).
+    pub apply_per_identity: u64,
+    /// Uploads being applied at once, of everybody (0: no limit).
+    pub apply_max: u64,
+    /// Seconds a bundle that went over a limit is refused up front (0: never).
+    pub refused_upload_s: u64,
     /// `[net] import_allow_private`: whether `git_import` from the network may reach addresses that
     /// are not public.
     #[serde(skip)]
@@ -79,6 +95,8 @@ pub(crate) struct TreeCaps {
     pub per_commit: u64,
     pub total_changes: u64,
     pub push_commits: u64,
+    /// `[quota] files_per_project` (0: no limit).
+    pub files: u64,
 }
 
 impl TreeCaps {
@@ -127,6 +145,15 @@ impl Default for Intake {
             entries_per_commit: 200_000,
             changes_per_import: 5_000_000,
             push_commits: 10_000,
+            // Sized for a jigd held to 1664 MiB: two applies with one git each leave room for it.
+            git_memory_mb: 400,
+            git_cpu_s: 600,
+            git_file_mb: 2048,
+            git_oom_score_adj: 900,
+            git_blob_max_mb: 64,
+            apply_per_identity: 1,
+            apply_max: 2,
+            refused_upload_s: 3600,
             import_allow_private: false,
             quota: EntryQuota::default(),
         }
@@ -144,6 +171,7 @@ impl Intake {
             per_commit: self.entries_per_commit,
             total_changes: self.changes_per_import,
             push_commits: self.push_commits,
+            files: self.quota.files_per_project,
         }
     }
 
@@ -279,12 +307,13 @@ impl Project {
     }
 
     /// What counts against the quota: the contents on disk that are not known to be garbage, the
-    /// uploads that wait for their `land` and the minimum of every entry.
+    /// uploads that wait for their `land`, the Git mirrors and the minimum of every entry.
     fn used_bytes(&self) -> u64 {
         let (usage, unreferenced) = self.disk();
         (usage.loose_bytes + usage.pack_bytes)
             .saturating_sub(unreferenced)
             .saturating_add(crate::uploads::waiting_bytes(&self.home, self))
+            .saturating_add(crate::lifecycle::bytes_below(&self.mirrors()))
             .saturating_add(self.store.blobs().entry_charge())
     }
 
@@ -353,6 +382,7 @@ impl Project {
             "unreferenced_bytes": unreferenced,
             "recoverable_bytes": usage.loose_bytes + unreferenced,
             "upload_bytes": crate::uploads::waiting_bytes(&self.home, self),
+            "mirror_bytes": crate::lifecycle::bytes_below(&self.mirrors()),
             "changes": tip,
             "tip_bytes": tip_bytes,
             "entries": self.store.blobs().entries(),

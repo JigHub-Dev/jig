@@ -485,15 +485,28 @@ impl RunnerHost for Server {
     fn heartbeat(&self, who: &RunnerId, l: Lease<'_>) -> Result<Beat> {
         let who = identity(who);
         // Allowed first, renewed after. A job that is gone, or no longer its, is told by the renewal.
-        if let Ok((job, _)) = self
+        let mut job_id = l.job_id;
+        match self
             .runners
             .leased(&who.holder, l.job_id, l.token, now_ms())
         {
-            self.authorize_holder(&who, &job.project, l.job_id, l.token)?;
+            Ok((job, _)) => self.authorize_holder(&who, &job.project, l.job_id, l.token)?,
+            // One of a project the runner may not serve answers as one that does not exist.
+            Err(_) => {
+                // Who held it until it was taken away is told that it lost it.
+                if !self.runners.withdrawn_from(&who.holder, l.job_id, l.token)
+                    && self
+                        .runners
+                        .project_of(l.job_id)
+                        .is_some_and(|project| self.authorize_runner(&who, &project).is_err())
+                {
+                    job_id = "";
+                }
+            }
         }
         let cancel = self
             .runners
-            .heartbeat(&who.holder, l.job_id, l.token, now_ms())?;
+            .heartbeat(&who.holder, job_id, l.token, now_ms())?;
         Ok(Beat {
             lease_s: self.runners.lease_ms() / 1000,
             cancel,

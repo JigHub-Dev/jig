@@ -986,6 +986,42 @@ fn a_job_nobody_finishes_is_taken_back() {
     assert_eq!(late["error"]["details"]["reason"], "lease_lost", "{late}");
 }
 
+/// A runner with no rights over a project learns nothing of its jobs from a heartbeat.
+#[test]
+fn a_heartbeat_says_the_same_of_a_foreign_job_and_of_one_that_does_not_exist() {
+    let lab = Lab::custom(true, "cargo", "timeout_s = 600\n");
+    lab.ok(
+        "import",
+        json!({"project": "two", "dir": lab._dirs[2].path(), "template": true}),
+    );
+    let allow = json!({"project": "two", "id": "runner:two", "issuer": ISS});
+    lab.ok("runner_allow", allow);
+    lab.claim(0);
+    lab.ok("verify_now", json!({"project": "demo"}));
+    let held = lab.job();
+    let id = held["job"]["job_id"].as_str().unwrap().to_string();
+    let mine_key = lab.key.thumbprint();
+    let beat = |sub: &str, job: &str, lease: &str| {
+        let jkt = if sub == "runner:mini" {
+            &mine_key
+        } else {
+            "otra"
+        };
+        lab.server
+            .handle_value(json!({"id": "", "op": "runner_heartbeat",
+                "args": {"job_id": job, "lease": lease},
+                "runner": {"sub": sub, "jkt": jkt, "scopes": ["all:run"], "issuer": ISS}}))
+            .to_string()
+    };
+    let foreign = beat("runner:two", &id, "x");
+    let invented = beat("runner:two", "Jinventado", "x");
+    assert_eq!(foreign, invented);
+    // Job ids do not count up.
+    assert!(id.len() > 16, "{id}");
+    let mine = beat("runner:mini", &id, held["lease"].as_str().unwrap());
+    assert!(mine.contains(r#""cancel":false"#), "{mine}");
+}
+
 /// The result of a full battery that passed on the job of `claimed`, signed with `key`.
 fn signed_pass(key: &Key, claimed: &Value) -> String {
     let job = &claimed["job"];

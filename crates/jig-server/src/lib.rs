@@ -35,6 +35,7 @@ mod gate;
 mod gc;
 mod gitbridge;
 mod gitbundle;
+mod gitcaps;
 mod gitindex;
 mod gitupload;
 mod graft;

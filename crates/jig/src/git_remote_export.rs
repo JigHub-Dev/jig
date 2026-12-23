@@ -2,6 +2,7 @@
 //! (`git_bundle`) and this machine's `git` writes the repository `jigd` would have written.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine;
 use jig_types::{Hash, RelPath};
@@ -24,6 +25,30 @@ enum Stop {
 impl From<String> for Stop {
     fn from(message: String) -> Stop {
         Stop::Here(message, EXIT_OTHER)
+    }
+}
+
+/// The longest one piece is asked for while the server says it is busy.
+const PATIENCE: Duration = Duration::from_secs(1800);
+
+/// Asks until the answer is not "come back later", waiting what the server says.
+fn patient(
+    mut ask: impl FnMut() -> Result<Value, Fail>,
+    mut wait: impl FnMut(&str, Duration),
+) -> Result<Value, Fail> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match ask() {
+            Err(Fail::Server { error, response }) if waited < PATIENCE => {
+                let Some(after) = error["details"]["retry_after_s"].as_u64() else {
+                    return Err(Fail::Server { error, response });
+                };
+                let pause = Duration::from_secs(after.clamp(1, 120));
+                wait(error["message"].as_str().unwrap_or("ocupado"), pause);
+                waited += pause;
+            }
+            other => return other,
+        }
     }
 }
 
@@ -59,7 +84,11 @@ fn look(dest: &Path) -> Result<Found, Stop> {
             head: None,
         });
     }
-    let head = git(dest, &["rev-parse", "-q", "--verify", "refs/heads/main^{commit}"]).ok();
+    let head = git(
+        dest,
+        &["rev-parse", "-q", "--verify", "refs/heads/main^{commit}"],
+    )
+    .ok();
     let done = match &head {
         Some(sha) => git(dest, &["rev-list", "--count", sha])?
             .parse()
@@ -92,7 +121,10 @@ impl App {
                 code
             }
             Err(Stop::Server(Fail::Server { error, response })) => {
-                let reason = error["details"]["reason"].as_str().unwrap_or("").to_string();
+                let reason = error["details"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
                 let why = match reason.as_str() {
                     "private_paths" | "private_content" => reason.as_str(),
                     "access" | "scope" => "sin acceso",
@@ -136,8 +168,16 @@ impl App {
             return Err("el remoto no puede empezar por '-'".to_string().into());
         }
         let found = look(dest)?;
+        // A busy server is waited for, and the same piece is asked again: what arrived stays.
         let ask = |args: Value| -> Result<Value, Stop> {
-            let reply = self.request("git_bundle", args).map_err(Stop::Server)?;
+            let reply = patient(
+                || self.request("git_bundle", args.clone()),
+                |why, wait| {
+                    err(&format!("jig git export: {}\n", term::line(why)));
+                    std::thread::sleep(wait);
+                },
+            )
+            .map_err(Stop::Server)?;
             Ok(reply["result"].clone())
         };
         let first = ask(json!({"project": project, "base": found.done}))?;
@@ -164,21 +204,23 @@ impl App {
         let size = first["size"].as_u64().unwrap_or(0);
         let mut bytes = Vec::new();
         let mut piece = first.clone();
-        while size > 0 {
-            let content = piece["content_base64"].as_str().unwrap_or("");
-            let got = base64::engine::general_purpose::STANDARD
-                .decode(content)
-                .map_err(|e| format!("un trozo de la descarga no se entiende: {e}"))?;
-            let stuck = got.is_empty();
-            bytes.extend(got);
-            if piece["eof"] == true || stuck {
-                break;
-            }
-            piece = ask(json!({
-                "project": project, "base": found.done, "tip": tip, "offset": bytes.len(),
-            }))?;
-            if piece["hash"] != first["hash"] {
-                break;
+        if size > 0 {
+            loop {
+                let content = piece["content_base64"].as_str().unwrap_or("");
+                let got = base64::engine::general_purpose::STANDARD
+                    .decode(content)
+                    .map_err(|e| format!("un trozo de la descarga no se entiende: {e}"))?;
+                let stuck = got.is_empty();
+                bytes.extend(got);
+                if piece["eof"] == true || stuck {
+                    break;
+                }
+                piece = ask(json!({
+                    "project": project, "base": found.done, "tip": tip, "offset": bytes.len(),
+                }))?;
+                if piece["hash"] != first["hash"] {
+                    break;
+                }
             }
         }
         if size > 0
@@ -262,7 +304,10 @@ impl App {
             }
         }
         if let Some(remote) = push {
-            git(dest, &["push", "-q", "--", remote, &format!("{MAIN}:{MAIN}")])?;
+            git(
+                dest,
+                &["push", "-q", "--", remote, &format!("{MAIN}:{MAIN}")],
+            )?;
         }
         Ok(json!({
             "project": project,
@@ -275,5 +320,23 @@ impl App {
             "pushed": push,
             "markers": tagged,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_server_is_waited_for_and_asked_again() {
+        let busy = || Fail::Server {
+            error: json!({"code": "Busy", "message": "ocupado", "details": {"retry_after_s": 7}}),
+            response: Value::Null,
+        };
+        let mut answers = vec![Ok(json!({"ok": true})), Err(busy()), Err(busy())];
+        let mut waits = Vec::new();
+        let reply = patient(|| answers.pop().unwrap(), |_, d| waits.push(d.as_secs()));
+        assert!(reply.is_ok());
+        assert_eq!(waits, [7, 7]);
     }
 }

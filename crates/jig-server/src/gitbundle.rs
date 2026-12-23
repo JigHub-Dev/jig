@@ -9,7 +9,8 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use jig_core::Glob;
@@ -31,6 +32,30 @@ const REF: &str = "refs/heads/main";
 
 /// One bundle at a time: two requests for the same one must not write it together.
 static BUILDING: Mutex<()> = Mutex::new(());
+/// The longest a request waits for that turn before it is told to come back.
+const TURN_WAIT: Duration = Duration::from_secs(10);
+const COME_BACK_S: u64 = 5;
+
+/// The turn, which lasts one request: a caller that stops asking for pieces holds nothing.
+fn turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
+    let until = Instant::now() + wait;
+    loop {
+        match BUILDING.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(JigError::new(
+                    ErrorCode::Busy,
+                    "el servidor está preparando otra descarga (van de una en una): espera y reintenta",
+                )
+                .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S})));
+            }
+        }
+    }
+}
 
 impl Project {
     /// `git_bundle(project, base?, tip?, offset?, length?)`: a piece of the bundle of
@@ -43,7 +68,7 @@ impl Project {
         offset: u64,
         length: Option<u64>,
     ) -> Result<Value> {
-        let _turn = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = turn(TURN_WAIT)?;
         let synced = match tip {
             Some(_) => None,
             None => Some(self.mirror_sync()?),
@@ -237,19 +262,20 @@ fn commit_at(dir: &Path, head: &str, back: u64) -> Result<String> {
 
 /// Writes the bundle of `@base+1..=@upto` from the mirror `dir`, whose `main` is at `head` (`@upto`),
 /// and returns what is kept beside it.
-fn build(
-    dir: &Path,
-    file: &Path,
-    head: &str,
-    base: u64,
-    upto: u64,
-    rules: &str,
-) -> Result<Value> {
+fn build(dir: &Path, file: &Path, head: &str, base: u64, upto: u64, rules: &str) -> Result<Value> {
     let base_commit = match base {
         0 => None,
         _ => Some(commit_at(dir, head, upto - base)?),
     };
     let part: PathBuf = file.with_extension("part");
+    // A test makes the preparation slow by writing the milliseconds beside the bundles.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::fs::read_to_string(file.with_file_name("test-delay-ms"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     let mut cmd = git(Some(dir));
     // One thread: the same history gives the same bytes.
     cmd.args(["-c", "pack.threads=1", "bundle", "create", "--quiet"])
@@ -269,7 +295,7 @@ fn build(
             "el tronco avanzó mientras se preparaba la descarga: vuelve a pedirla",
         ));
     }
-    let hash = Hash::of(&std::fs::read(&part)?).to_hex();
+    let hash = Hash::of_reader(std::fs::File::open(&part)?)?.to_hex();
     std::fs::rename(&part, file)?;
     Ok(json!({"rules": rules, "hash": hash, "head_commit": head, "base_commit": base_commit}))
 }
@@ -290,5 +316,30 @@ fn prune(kept: &Path) {
     for (_, path) in old.into_iter().take(drop) {
         let _ = std::fs::remove_file(path.with_extension("json"));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_export_waits_a_bounded_time_and_is_told_why() {
+        let held = turn(Duration::ZERO).unwrap();
+        let refused = std::thread::scope(|s| {
+            s.spawn(|| turn(Duration::from_millis(60)).map(|_| ()))
+                .join()
+                .unwrap()
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy);
+        assert_eq!(refused.details["retry_after_s"], COME_BACK_S);
+        assert!(
+            refused.message.contains("otra descarga"),
+            "{}",
+            refused.message
+        );
+        drop(held);
+        drop(turn(Duration::from_secs(5)).unwrap());
     }
 }

@@ -66,13 +66,47 @@ impl CatFile {
     }
 
     pub fn read(&mut self, sha: &str) -> Result<Vec<u8>> {
+        let size = self.ask(sha, "blob")?;
+        let mut bytes = vec![0u8; size + 1];
+        self.out.read_exact(&mut bytes)?;
+        bytes.pop();
+        Ok(bytes)
+    }
+
+    /// The raw bytes of the tree `sha`, within the same limit as the blobs.
+    pub fn read_tree(&mut self, sha: &str) -> Result<Vec<u8>> {
+        let size = self.ask(sha, "tree")?;
+        let mut bytes = vec![0u8; size + 1];
+        self.out.read_exact(&mut bytes)?;
+        bytes.pop();
+        Ok(bytes)
+    }
+
+    /// Writes the blob into `out` a piece at a time and says how long it is.
+    pub fn copy(&mut self, sha: &str, out: &mut dyn Write) -> Result<u64> {
+        let size = self.ask(sha, "blob")? as u64;
+        if std::io::copy(&mut (&mut self.out).take(size), out)? != size {
+            return Err(git_err(
+                "cat-file",
+                &format!("el objeto {sha} llegó cortado"),
+            ));
+        }
+        self.out.read_exact(&mut [0u8])?;
+        Ok(size)
+    }
+
+    /// Asks for the object of kind `wanted` and reads the line that says its size.
+    fn ask(&mut self, sha: &str, wanted: &str) -> Result<usize> {
         writeln!(self.stdin, "{sha}")?;
         self.stdin.flush()?;
         let mut header = String::new();
         self.out.read_line(&mut header)?;
         let mut parts = header.split_whitespace();
         let (_, kind, size) = (parts.next(), parts.next(), parts.next());
-        let (Some("blob"), Some(size)) = (kind, size.and_then(|s| s.parse::<usize>().ok())) else {
+        let (true, Some(size)) = (
+            kind == Some(wanted),
+            size.and_then(|s| s.parse::<usize>().ok()),
+        ) else {
             return Err(git_err(
                 "cat-file",
                 &format!(
@@ -94,10 +128,56 @@ impl CatFile {
             ));
         }
         self.left -= size as u64;
-        let mut bytes = vec![0u8; size + 1];
-        self.out.read_exact(&mut bytes)?;
-        bytes.pop();
-        Ok(bytes)
+        Ok(size)
+    }
+}
+
+/// `git cat-file --batch-check`: the sizes of objects, without their contents.
+pub struct CatSizes {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+}
+
+impl CatSizes {
+    pub fn open_with(mut cmd: Command) -> Result<CatSizes> {
+        cmd.arg("cat-file")
+            .arg("--batch-check")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| git_err("cat-file", &format!("no se pudo ejecutar git ({e})")))?;
+        let stdin = child.stdin.take().expect("stdin was piped");
+        let out = BufReader::new(child.stdout.take().expect("stdout was piped"));
+        Ok(CatSizes { child, stdin, out })
+    }
+
+    /// The bytes of the blob `sha`.
+    pub fn size(&mut self, sha: &str) -> Result<u64> {
+        writeln!(self.stdin, "{sha}")?;
+        self.stdin.flush()?;
+        let mut header = String::new();
+        self.out.read_line(&mut header)?;
+        let mut parts = header.split_whitespace().skip(1);
+        match (parts.next(), parts.next().and_then(|s| s.parse().ok())) {
+            (Some("blob"), Some(size)) => Ok(size),
+            _ => Err(git_err(
+                "cat-file",
+                &format!(
+                    "el objeto {sha} no es un archivo legible: {}",
+                    header.trim()
+                ),
+            )),
+        }
+    }
+}
+
+impl Drop for CatSizes {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

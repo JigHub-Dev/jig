@@ -71,7 +71,10 @@ fn a_bundle_read_in_pieces_clones_and_a_later_one_brings_only_what_is_new() {
     let full = out.path().join("full.bundle");
     let first = download(&d, None, 100, &full);
     assert_eq!(first["tip"], 1);
-    git(out.path(), &["clone", "-q", "-b", "main", "full.bundle", "c"]);
+    git(
+        out.path(),
+        &["clone", "-q", "-b", "main", "full.bundle", "c"],
+    );
     let clone = out.path().join("c");
     let mirror = d.ok("git_mirror", json!({"project": "p"}));
     assert_eq!(git(&clone, &["rev-parse", "HEAD"]), mirror["head_commit"]);
@@ -87,7 +90,10 @@ fn a_bundle_read_in_pieces_clones_and_a_later_one_brings_only_what_is_new() {
     assert_eq!(git(&clone, &["rev-list", "--count", "HEAD"]), "2");
 
     let none = d.ok("git_bundle", json!({"project": "p", "base": 2}));
-    assert_eq!((none["size"].as_u64(), none["eof"].as_bool()), (Some(0), Some(true)));
+    assert_eq!(
+        (none["size"].as_u64(), none["eof"].as_bool()),
+        (Some(0), Some(true))
+    );
     d.err("git_bundle", json!({"project": "p", "base": 3}));
 }
 
@@ -109,7 +115,11 @@ fn a_path_that_was_private_at_its_change_keeps_the_history_inside() {
     let refused = d.err("git_bundle", json!({"project": "p"}));
     assert_eq!(refused["details"]["reason"], "private_paths", "{refused}");
 
-    land(&d, &[("jig.toml", "[export]\nprivate = []\n")], "sin reglas");
+    land(
+        &d,
+        &[("jig.toml", "[export]\nprivate = []\n")],
+        "sin reglas",
+    );
     let still = d.err("git_bundle", json!({"project": "p"}));
     assert_eq!(still["details"]["reason"], "private_paths", "{still}");
     // What entered before is still downloadable.
@@ -123,8 +133,22 @@ fn content_rules_added_after_a_bundle_was_built_apply_to_it() {
     d.import("p", p.path(), false);
     d.ok("git_bundle", json!({"project": "p"}));
     write(d.home.path(), "export-scan/p.txt", "secreto\n");
-    for args in [json!({"project": "p"}), json!({"project": "p", "tip": 1, "offset": 10})] {
+    for args in [
+        json!({"project": "p"}),
+        json!({"project": "p", "tip": 1, "offset": 10}),
+    ] {
         let refused = d.err("git_bundle", args);
         assert_eq!(refused["details"]["reason"], "private_content", "{refused}");
     }
+}
+
+#[test]
+fn a_reader_that_stops_asking_holds_up_nobody() {
+    let d = Daemon::launch();
+    let p = synthetic_project(&[("a.txt", "uno\n")]);
+    d.import("p", p.path(), false);
+    let stalled = d.ok("git_bundle", json!({"project": "p", "length": 10}));
+    assert_eq!(stalled["eof"], false);
+    let out = tempfile::tempdir().unwrap();
+    download(&d, None, 100, &out.path().join("otra.bundle"));
 }

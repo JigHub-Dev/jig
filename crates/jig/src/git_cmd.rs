@@ -8,6 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -341,6 +342,7 @@ impl App {
         loop {
             let to = bytes.len().min(offset + UPLOAD_PART);
             let part = json!({"project": project, "hash": hash, "offset": offset, "new": new,
+                "size": bytes.len(),
                 "data": STANDARD.encode(&bytes[offset..to]), "last": to == bytes.len()});
             match self.request("git_bundle_put", part) {
                 Ok(r) if r["result"]["stored"] == true => break,
@@ -349,9 +351,20 @@ impl App {
                 Err(fail) => return self.report(fail),
             }
         }
-        let response = self.request(
-            "git_bundle_apply",
-            json!({"project": project, "hash": hash, "new": new, "allow_mass_delete": allow_mass_delete}),
+        let apply = json!({"project": project, "hash": hash, "new": new, "allow_mass_delete": allow_mass_delete});
+        let response = retry_while_busy(
+            || self.request("git_bundle_apply", apply.clone()),
+            |response| {
+                matches!(response, Err(Fail::Server { error, .. })
+                    if error["details"]["reason"] == "apply_busy")
+            },
+            |pause| {
+                err(&format!(
+                    "el servidor está ocupado con otra subida: reintento en {} s\n",
+                    pause.as_secs()
+                ));
+                std::thread::sleep(pause);
+            },
         );
         self.finish(response, uploaded)
     }
@@ -687,6 +700,29 @@ fn write_private(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The most an upload waits, all the pauses together, for the server to have room for it.
+const BUSY_WAIT: Duration = Duration::from_secs(900);
+
+/// `call` until `busy` no longer says so of its answer, with pauses that double up to half a
+/// minute; after [`BUSY_WAIT`] the last answer stands.
+fn retry_while_busy<T>(
+    mut call: impl FnMut() -> T,
+    busy: impl Fn(&T) -> bool,
+    mut wait: impl FnMut(Duration),
+) -> T {
+    let mut waited = Duration::ZERO;
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let answer = call();
+        if !busy(&answer) || waited + pause > BUSY_WAIT {
+            return answer;
+        }
+        wait(pause);
+        waited += pause;
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{redact, remote_url};
@@ -705,5 +741,25 @@ mod tests {
         assert!(remote_url("--upload-pack=x").is_err());
         assert!(remote_url("ext::sh -c x").is_err());
         assert!(remote_url("origin").is_err());
+    }
+
+    #[test]
+    fn a_busy_upload_is_tried_again_until_it_enters() {
+        let mut answers = ["busy", "busy", "done"].into_iter();
+        let mut pauses = Vec::new();
+        let answer = super::retry_while_busy(
+            || answers.next().unwrap(),
+            |a| *a == "busy",
+            |p| pauses.push(p.as_secs()),
+        );
+        assert_eq!((answer, pauses), ("done", vec![1, 2]));
+    }
+
+    #[test]
+    fn a_server_that_stays_busy_is_given_up_on() {
+        let mut waited = std::time::Duration::ZERO;
+        let answer = super::retry_while_busy(|| "busy", |_| true, |p| waited += p);
+        assert_eq!(answer, "busy");
+        assert!(waited <= super::BUSY_WAIT && waited.as_secs() > 600);
     }
 }

@@ -32,8 +32,9 @@ const SLACK: Duration = Duration::from_secs(60);
 
 /// How long the answer to `op` is waited for.
 fn patience(op: &str, args: &Value) -> Duration {
-    // An uploaded history is checked and entered commit by commit before the answer.
-    let work = if op == "git_bundle_apply" {
+    // An uploaded history is checked and entered commit by commit before the answer, and the first
+    // piece of a download waits for the whole bundle to be written.
+    let work = if matches!(op, "git_bundle_apply" | "git_bundle") {
         Duration::from_secs(3600)
     } else {
         Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0))
@@ -503,8 +504,15 @@ impl Client {
         let (status, tip, bytes) =
             exchange_with_tip(&self.tls, &self.host, &self.address, request, limit)?;
         self.note_tip(tip.as_deref());
-        let reply: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| {
+        // A limit in front of the server may answer 429 in its own words.
+        let parsed = serde_json::from_slice(&bytes).or_else(|e| match status {
+            429 => Ok(json!({"ok": false, "error": {"code": "Busy",
+                "message": "demasiadas peticiones: espera y reintenta",
+                "details": {"reason": "too_many", "retry_after_s": 5}}})),
+            _ => Err(e),
+        });
+        let reply: Value = parsed
+            .map_err(|_: serde_json::Error| {
                 fail(format!(
                     "{} respondió algo que no es de jig (código {status}): comprueba la dirección o inténtalo más tarde",
                     self.authority
@@ -523,5 +531,6 @@ mod patience_tests {
         let of = |op: &str| patience(op, &json!({}));
         assert_eq!(of("status"), SLACK);
         assert!(of("git_bundle_apply") >= Duration::from_secs(1800));
+        assert!(of("git_bundle") >= Duration::from_secs(1800));
     }
 }

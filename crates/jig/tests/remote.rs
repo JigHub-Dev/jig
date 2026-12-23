@@ -1649,10 +1649,30 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
 }
 
 fn land_in_store(cloud: &Cloud, files: Value) {
-    let reply = cloud.server.handle_value(json!({"id": "l", "op": "land", "args": {
-        "project": "demo", "motive": "cambio", "agent": "eva", "files": files,
-    }}));
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "l", "op": "land", "args": {
+            "project": "demo", "motive": "cambio", "agent": "eva", "files": files,
+        }}));
     assert_eq!(reply["ok"], true, "{reply}");
+}
+
+/// A copy keeps no history: asked from one of its folders, the history comes from the server.
+#[test]
+fn git_export_from_a_folder_of_a_clone_writes_the_history_of_the_server() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "a");
+    let out = ana.scratch.path().join("desde-la-copia");
+    ana.must(&cloud, &folder, &["git", "export", out.to_str().unwrap()]);
+    let head = cloud
+        .server
+        .handle_value(json!({"id": "m", "op": "git_mirror", "args": {"project": "demo"}}));
+    assert_eq!(
+        git_in(&out, &["rev-parse", "HEAD"]),
+        head["result"]["head_commit"]
+    );
 }
 
 #[test]
@@ -1803,4 +1823,72 @@ fn a_remote_export_is_the_history_that_was_uploaded_also_after_a_clone() {
     let done = export(&ana, ana.scratch.path(), true, &dest);
     assert!(!done.ok, "{}", done.text);
     assert!(!dest.exists());
+}
+
+#[test]
+fn an_export_that_takes_over_a_minute_to_prepare_is_waited_for() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let kept = cloud
+        ._home
+        .path()
+        .join("projects/demo/git-mirror/demo.git/jig-bundles");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("test-delay-ms"), "65000").unwrap();
+    let out = ana.scratch.path().join("lento");
+    let server = ["--server", cloud.url.as_str(), "--project", "demo"];
+    let mut args = server.to_vec();
+    args.extend(["git", "export", out.to_str().unwrap()]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    assert_eq!(read(&out, "otro.txt"), "nada\n");
+}
+
+/// Slow (every commit is a change of the trunk): run with `--ignored`.
+#[test]
+#[ignore = "minutes"]
+fn a_history_of_3000_commits_goes_up_and_comes_back() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "g", "op": "project_create", "args": {"project": "grande"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:grande:read project:grande:land");
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let mut stream = String::new();
+    for n in 0..3000 {
+        let text = format!("{n}\n");
+        let message = format!("cambio {n}");
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter Ana <ana@example.com> {} +0000\ndata {}\n{message}\nM 100644 inline f{}.txt\ndata {}\n{text}\n",
+            1_600_000_000 + n,
+            message.len(),
+            n % 50,
+            text.len(),
+        ));
+    }
+    let mut import = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut import.stdin.take().unwrap(), stream.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+    git_in(repo.path(), &["reset", "-q", "--hard"]);
+    let server = ["--server", cloud.url.as_str(), "--project", "grande"];
+    let mut args = server.to_vec();
+    args.extend(["git", "upload", repo.path().to_str().unwrap()]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let out = ana.scratch.path().join("grande");
+    let mut args = server.to_vec();
+    args.extend(["git", "export", out.to_str().unwrap()]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let told = |at: &Path| git_in(at, &["log", "-3000", "--format=%T|%an|%ae|%at|%s"]);
+    assert_eq!(told(&out), told(repo.path()));
 }

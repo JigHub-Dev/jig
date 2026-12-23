@@ -8,8 +8,10 @@
 use std::collections::HashMap;
 use std::io::ErrorKind::NotFound;
 use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use jig_core::diff;
@@ -22,6 +24,9 @@ use crate::gc::Pinned;
 use crate::gitbridge::{
     EMPTY_TREE, MANIFEST_ENTRY_BYTES, capped_message, headers_in, not_entered, raws_of, safe_path,
 };
+use crate::gitcaps::{
+    SCRATCH, attempt_file, check_refused, check_unpacked, note_attempt, settle_attempt, store_blob,
+};
 use crate::inline_land::{InlineFile, check_sent, edited};
 use crate::landfilter::check_deadline;
 use crate::ledger::{self, LedgerEntry};
@@ -31,13 +36,15 @@ use crate::sources::GitSource;
 use crate::uploads::Part;
 use crate::util::{Args, Result};
 
+// For the tests of `gitcaps`.
+#[cfg(test)]
+pub(crate) use tests::{Fixture, apply_new, fixture, put_new};
+
 /// Where the bundles of projects that do not exist yet wait. No project's name starts with a dot.
 const NEW_UPLOADS: &str = ".new";
 /// How many times `[intake] land_max_mb` all the pending uploads of new projects may hold. Each
 /// identity has one of at most that size, so this is only a last backstop for the disk.
 const NEW_BACKSTOP: u64 = 32;
-/// The temporary repositories, under the home.
-const SCRATCH: &str = "git-bundle";
 
 fn refused(code: ErrorCode, reason: &str, message: impl Into<String>) -> JigError {
     JigError::new(code, message).with_details(json!({ "reason": reason }))
@@ -110,6 +117,17 @@ fn sealed(dir: Option<&Path>) -> Command {
     cmd
 }
 
+/// Refuses at its first part a bundle whose whole `size` is over `max`.
+fn check_size(args: &Args<'_>, max: u64) -> Result<()> {
+    match args.opt_u64("size")? {
+        Some(size) if size > max => Err(JigError::invalid(format!(
+            "lo que se sube pesa {size} bytes y el máximo por subida es {max} ([intake] land_max_mb de jigd.toml): no se ha subido nada"
+        ))
+        .with_details(json!({"reason": "land_too_large", "size": size, "max": max}))),
+        _ => Ok(()),
+    }
+}
+
 /// A bare repository of jig's own under `<home>/git-bundle`, removed when it is dropped. The ones a
 /// server that stopped left behind go after an hour.
 fn scratch(home: &Path) -> Result<tempfile::TempDir> {
@@ -143,8 +161,9 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
             format!("el bundle no se puede abrir: {why}"),
         )
     };
-    let said = tempfile::NamedTempFile::new()
-        .map_err(|e| JigError::from(e).server_path(std::env::temp_dir()))?;
+    // Under the home, so that it goes with the repository also when the server is killed.
+    let said =
+        tempfile::NamedTempFile::new_in(repo).map_err(|e| JigError::from(e).server_path(repo))?;
     let mut cmd = sealed(Some(repo));
     cmd.args(["bundle", "unbundle"])
         .arg(bundle)
@@ -165,7 +184,10 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
         std::thread::sleep(Duration::from_millis(20));
     };
     if !status.success() {
-        let why = std::fs::read_to_string(said.path()).unwrap_or_default();
+        let mut why = std::fs::read_to_string(said.path()).unwrap_or_default();
+        if let Some(signal) = status.signal() {
+            why.push_str(&format!(" (git died of signal {signal})"));
+        }
         return Err(bad(why.trim()).server_path(repo));
     }
     let mut heads = String::new();
@@ -186,6 +208,27 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
     Ok((name.to_string(), sha.trim().to_string()))
 }
 
+/// Puts the uploaded bundle at `dest`, a piece at a time, and whether it is whole there.
+fn fetch_bundle(
+    waiting: &Path,
+    project: Option<&Project>,
+    hash: &Hash,
+    dest: &Path,
+) -> Result<bool> {
+    match std::fs::copy(waiting, dest) {
+        Ok(_) => {}
+        Err(e) if e.kind() == NotFound => match project {
+            // Uploaded again after it was stored as a content.
+            Some(p) if p.store.blobs().contains(hash) => {
+                p.store.blobs().copy_to(hash, dest)?;
+            }
+            _ => return Ok(false),
+        },
+        Err(e) => return Err(e.into()),
+    }
+    Ok(Hash::of_reader(std::fs::File::open(dest)?)? == *hash)
+}
+
 /// The commits of an upload, checked and with their contents in the store.
 struct Step {
     commit: Header,
@@ -197,6 +240,8 @@ impl Server {
     /// project that exists it is a `blob_put`.
     pub(crate) fn git_bundle_put(&self, args: &Args<'_>) -> Result<Value> {
         if !args.flag("new") {
+            let project = self.project(args.str("project")?)?;
+            check_size(args, project.land_max.load(Ordering::Relaxed))?;
             return self.blob_put(args);
         }
         let name = args.str("project")?;
@@ -204,6 +249,7 @@ impl Server {
         let max = self.intake.land_max();
         if let Err(e) = self
             .refuse_existing(name)
+            .and_then(|()| check_size(args, max))
             .and_then(|()| part.check_max(max))
         {
             self.drop_new_upload(args);
@@ -248,7 +294,21 @@ impl Server {
     /// `git_bundle_apply(project, hash, new?, allow_mass_delete?)`. A refusal frees the place of the
     /// upload of a new project; a server that is busy, fails or stops keeps it to be applied again.
     pub(crate) fn git_bundle_apply(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
-        let outcome = self.apply_bundle(request_id, args);
+        let note = match (args.str("project"), args.str("hash")) {
+            (Ok(project), Ok(hash)) => Some(attempt_file(&self.home, project, hash)),
+            _ => None,
+        };
+        let ttl = self.intake.refused_upload_s;
+        let outcome = match note.as_deref().map(|note| check_refused(note, ttl)) {
+            Some(Err(refusal)) => Err(refusal),
+            _ => {
+                let outcome = self.git_capped(|| self.apply_bundle(request_id, args));
+                if let Some(note) = &note {
+                    settle_attempt(note, &outcome);
+                }
+                outcome
+            }
+        };
         if let Err(e) = &outcome
             && args.flag("new")
             && !matches!(e.code, ErrorCode::Busy | ErrorCode::Io)
@@ -280,6 +340,11 @@ impl Server {
             }
             self.refuse_existing(name)?;
         }
+        let _slot = self.applies.enter(&uploader(args), &self.intake)?;
+        note_attempt(
+            &attempt_file(&self.home, name, args.str("hash")?),
+            self.intake.refused_upload_s,
+        )?;
         let unknown = || {
             refused(
                 ErrorCode::NotFound,
@@ -299,25 +364,12 @@ impl Server {
                 .join(new_upload_name(&uploader(args), name, &hash)),
             Some(p) => crate::uploads::directory(&self.home, p).join(hash.to_hex()),
         };
-        let bytes = match std::fs::read(&waiting) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == NotFound => match &project {
-                // Uploaded again after it was stored as a content.
-                Some(p) if p.store.blobs().contains(&hash) => {
-                    p.store.blobs().read_verified(&hash)?
-                }
-                _ => return Err(unknown()),
-            },
-            Err(e) => return Err(e.into()),
-        };
-        if Hash::of(&bytes) != hash {
-            return Err(unknown());
-        }
         let deadline = Instant::now() + Duration::from_secs(self.intake.import_timeout_s);
         let repo = scratch(&self.home)?;
         let bundle = repo.path().join("upload.bundle");
-        std::fs::write(&bundle, &bytes)?;
-        drop(bytes);
+        if !fetch_bundle(&waiting, project.as_deref(), &hash, &bundle)? {
+            return Err(unknown());
+        }
         let response = match &project {
             None => self.import_bundle(request_id, args, repo.path(), &bundle, deadline)?,
             Some(p) => {
@@ -350,6 +402,19 @@ impl Server {
         let name = args.str("project")?;
         let (reference, sha) = unbundle(repo, bundle, deadline)?;
         std::fs::remove_file(bundle)?;
+        // The quota asked for, else the default one: the exact one is enforced while it is read.
+        let quota = args.0["quota_bytes"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .or_else(|| self.default_quota(args));
+        let import_max = self.intake.import_max();
+        check_unpacked(
+            &|| sealed(Some(repo)),
+            &sha,
+            &self.intake,
+            quota.map_or(import_max, |q| q.min(import_max)),
+            deadline,
+        )?;
         let branch = reference.strip_prefix("refs/heads/").unwrap_or("main");
         let full = format!("refs/heads/{branch}");
         for command in [
@@ -448,6 +513,13 @@ impl Server {
             ))
             .with_details(json!({"reason": "too_many_commits", "max": max, "count": count})));
         }
+        check_unpacked(
+            &|| sealed(Some(repo)),
+            &range,
+            &self.intake,
+            self.intake.import_max().min(project.quota_left()?),
+            deadline,
+        )?;
         let commits = headers_in(sealed(Some(repo)), &range, false)?;
         // `_pinned` keeps `gc` off the contents until the lands name them.
         let (steps, _pinned) =
@@ -535,13 +607,12 @@ impl Server {
                 let (hash, size) = match stored.get(&raw.new_sha) {
                     Some(known) => *known,
                     None => {
-                        let bytes = cat.read(&raw.new_sha).map_err(wrap)?;
-                        let hash = Hash::of(&bytes);
+                        let (hash, size) =
+                            store_blob(store, &mut cat, &raw.new_sha, repo).map_err(wrap)?;
                         // Kept from `gc` until the upload ends.
                         pinned.push(project.pin([hash]));
-                        store.put_bytes(&bytes).map_err(wrap)?;
-                        stored.insert(raw.new_sha.clone(), (hash, bytes.len() as u64));
-                        (hash, bytes.len() as u64)
+                        stored.insert(raw.new_sha.clone(), (hash, size));
+                        (hash, size)
                     }
                 };
                 files.push(InlineFile::stored(path, hash, size, &raw.new_mode));
@@ -673,15 +744,15 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    struct Fixture {
-        server: Server,
-        repo: tempfile::TempDir,
+    pub(crate) struct Fixture {
+        pub(crate) server: Server,
+        pub(crate) repo: tempfile::TempDir,
         _home: tempfile::TempDir,
         _work: tempfile::TempDir,
     }
 
     /// A server that only hosts, and an empty repository of the caller.
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let server = Server::open_with(
@@ -705,7 +776,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn git(&self, args: &[&str]) -> String {
+        pub(crate) fn git(&self, args: &[&str]) -> String {
             let out = Command::new("git")
                 .arg("-C")
                 .arg(self.repo.path())
@@ -733,19 +804,19 @@ mod tests {
             self.git(&["rev-parse", "HEAD"])
         }
 
-        fn call(&self, op: &str, args: Value) -> Value {
+        pub(crate) fn call(&self, op: &str, args: Value) -> Value {
             self.server
                 .handle_value(json!({"id": "", "op": op, "args": args}))
         }
 
-        fn ok(&self, op: &str, args: Value) -> Value {
+        pub(crate) fn ok(&self, op: &str, args: Value) -> Value {
             let reply = self.call(op, args);
             assert_eq!(reply["ok"], true, "{op}: {reply}");
             reply["result"].clone()
         }
 
         /// Bundles `range`, uploads it in two parts and applies it.
-        fn upload(&self, project: &str, range: &str, new: bool) -> Value {
+        pub(crate) fn upload(&self, project: &str, range: &str, new: bool) -> Value {
             let out = tempfile::tempdir().unwrap();
             let file = out.path().join("b");
             self.git(&["bundle", "create", "-q", file.to_str().unwrap(), range]);
@@ -765,7 +836,7 @@ mod tests {
             )
         }
 
-        fn tip(&self, project: &str) -> u64 {
+        pub(crate) fn tip(&self, project: &str) -> u64 {
             self.server.project(project).unwrap().store.tip().0
         }
     }
@@ -823,7 +894,13 @@ mod tests {
     }
 
     /// A whole upload of `bytes` for the new project `project`, as the network would say `who` it is.
-    fn put_new(fx: &Fixture, who: &str, project: &str, bytes: &[u8], last: bool) -> Value {
+    pub(crate) fn put_new(
+        fx: &Fixture,
+        who: &str,
+        project: &str,
+        bytes: &[u8],
+        last: bool,
+    ) -> Value {
         let args = json!({"project": project, "hash": Hash::of(bytes).to_hex(), "offset": 0,
                           "new": true, "data": STANDARD.encode(bytes), "last": last});
         fx.server
@@ -831,7 +908,7 @@ mod tests {
                                       "caller": {"id": "agente", "upload": who}}))
     }
 
-    fn apply_new(fx: &Fixture, who: &str, project: &str, bytes: &[u8]) -> Value {
+    pub(crate) fn apply_new(fx: &Fixture, who: &str, project: &str, bytes: &[u8]) -> Value {
         let args = json!({"project": project, "hash": Hash::of(bytes).to_hex(), "new": true});
         fx.server
             .handle_value(json!({"id": "", "op": "git_bundle_apply", "args": args,
@@ -929,7 +1006,8 @@ mod tests {
                    "data": STANDARD.encode(&bytes)}),
         );
         let apply = || {
-            fx.server.handle_value(json!({"id": "subida-1", "op": "git_bundle_apply",
+            fx.server
+                .handle_value(json!({"id": "subida-1", "op": "git_bundle_apply",
                                           "args": {"project": "p", "hash": hash, "new": false}}))
         };
         let (first, meanwhile) = std::thread::scope(|s| {

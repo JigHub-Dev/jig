@@ -1,4 +1,4 @@
-//! What a caller gets out of, or leaves in, a project that is not theirs (LA1–LA6).
+//! What a caller gets out of, or leaves in, a project that is not theirs (LA1–LA6 of the hosting's rehearsal).
 
 use serde_json::{Value, json};
 

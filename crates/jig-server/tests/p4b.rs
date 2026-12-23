@@ -168,7 +168,7 @@ fn the_index_of_the_git_mirror_never_invents_a_commit_and_matches_git() {
         (json!(0), json!(1))
     );
     assert!(
-        !d.home.path().join("git-mirror").exists(),
+        !d.home.path().join("projects/demo/git-mirror").exists(),
         "leer no exporta"
     );
     let idx = d.ok("git_index", json!({"project": "demo"}));

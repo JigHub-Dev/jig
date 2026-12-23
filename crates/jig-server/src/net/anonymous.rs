@@ -125,6 +125,9 @@ pub(super) async fn serve(
     if let Some(error) = response.get_mut("error") {
         sh.server.scrub(error);
     }
+    if let Some(result) = response.get_mut("result") {
+        sh.server.scrub_result(&prepared.op, result);
+    }
     let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
     // Public access is turned on project by project: with none public there is nothing to list, and
     // the answer is the one to a missing token, like everywhere else.

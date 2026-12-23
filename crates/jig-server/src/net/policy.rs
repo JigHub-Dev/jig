@@ -8,6 +8,7 @@ use super::auth::Principal;
 use super::config::Approvers;
 use super::scope::{self, Class, Where};
 use crate::caller::{Caller, Person};
+use crate::markers_ops::REF_KEYS;
 
 /// A request the network layer refuses itself, before or instead of asking the server.
 #[derive(Debug, Clone)]
@@ -179,6 +180,7 @@ pub(crate) fn prepare(
     };
     let class = scope::class_of_request(&op, &args)
         .ok_or_else(|| Refusal::invalid(format!("operación desconocida: {op}")))?;
+    drop_unreadable_lookups(who, &op, class, &mut args);
     // The scope is checked against one project and operations with a folder act on the folder's:
     // they must be the same, or a token of one project would reach another's folders.
     if let (Some(named), Some(folder)) = (str_arg(&args, "project"), project_of_folder(&args))
@@ -412,6 +414,13 @@ pub(crate) fn prepare(
         let whole = jig_net::scope::permits(&who.scopes, &[], Where::Global);
         map.insert("server_admin".into(), json!(whole));
     }
+    // What brings content in and is not above: the disk's cap asks who came by the network.
+    if matches!(
+        op.as_str(),
+        "land" | "blob_put" | "git_bundle_put" | "git_bundle_apply"
+    ) {
+        map.insert("over_network".into(), json!(true));
+    }
     if matches!(op.as_str(), "mark_move" | "mark_delete") {
         // Whether the token may touch a protected marker comes from its scopes, never from the body.
         map.insert(
@@ -454,6 +463,11 @@ pub(crate) fn prepare(
     }
     let folder = str_arg(&args, "folder").map(str::to_string);
     request.insert("args".into(), args);
+    // Read by `record_cut`: what one who may not write on a project says is not kept in it.
+    request.remove("writes_project");
+    if let Some(p) = &project {
+        request.insert("writes_project".into(), json!(may_write_on(who, p)));
+    }
     // What the token verified, under a name only the transport writes (`Server::execute` discards any
     // `caller` a client puts in `args`).
     let mut caller = caller_of(who).to_value();
@@ -517,9 +531,41 @@ pub(crate) fn needs_server_files(op: &str, args: &Value) -> bool {
     }
 }
 
+/// An operation of no project (`ping`, `projects`, the runners') and one that makes a project are not
+/// authorized on the one their arguments name: of one the caller may not read, nothing is looked up, or
+/// the refusal would tell it apart from one that does not exist.
+fn drop_unreadable_lookups(who: &Principal, op: &str, class: Class, args: &mut Value) {
+    let of_no_project =
+        matches!(op, "ping" | "projects" | "runner_revoke" | "token_revoke") || class == Class::Run;
+    if !(of_no_project || class == Class::Create)
+        || project_of(args).is_some_and(|p| scope::can_read(&who.scopes, &p))
+    {
+        return;
+    }
+    if let Some(map) = args.as_object_mut() {
+        map.remove("expect_project_id");
+        // `@name` lists its markers when it does not exist, and `v1@12` asks for its trunks.
+        for key in REF_KEYS.into_iter().chain(["trunk"]) {
+            map.remove(key);
+        }
+        // With no project there is nothing to resolve them in; a creation keeps the name it makes.
+        if of_no_project {
+            map.remove("project");
+            map.remove("folder");
+        }
+    }
+}
+
+/// Whether the token changes anything on `project`.
+fn may_write_on(who: &Principal, project: &str) -> bool {
+    let base = project.split('~').next().unwrap_or(project);
+    scope::writes_on(&who.scopes, base)
+}
+
 /// A report of stumbles over the network: who and which person come from the token. A token that does
 /// not reach the whole server reports to a project it reads: the one the request names, which then is
 /// that of every event, or else each event's own if the token reads it, and otherwise the first it does.
+/// An event is kept in a project only if the token may write on it.
 fn report_of_caller(who: &Principal, args: &mut Value) {
     let reads =
         |p: &str| scope::permits(&who.scopes, Class::Read, "cuts_report", Where::Project(p));
@@ -566,6 +612,13 @@ fn report_of_caller(who: &Principal, args: &mut Value) {
                     Some(p) => event.insert("project".into(), json!(p)),
                     None => event.remove("project"),
                 };
+            }
+            if event
+                .get("project")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !may_write_on(who, p))
+            {
+                event.remove("project");
             }
         }
     }
@@ -629,6 +682,43 @@ pub(crate) fn redact_event(scopes: &[String], event: &mut Value) {
         fields.remove("by");
     }
 }
+
+/// Of a copy whose origin the caller may not read, only that it is one: no name, no id, no `@N`.
+pub(crate) fn hide_private_origin(
+    op: &str,
+    who: &Principal,
+    is_public: &dyn Fn(&str) -> bool,
+    response: &mut Value,
+) {
+    let hide = |origin: &mut Value| {
+        let named = origin["project"].as_str();
+        if named.is_some_and(|p| !scope::can_read(&who.scopes, p) && !is_public(p)) {
+            *origin = json!({"private": true, "text": PRIVATE_ORIGIN});
+            return true;
+        }
+        false
+    };
+    let Some(result) = response.get_mut("result") else {
+        return;
+    };
+    match op {
+        "project_info" => {
+            if result.get_mut("origin").is_some_and(hide) {
+                result["derived_from"] = result["origin"].clone();
+            }
+        }
+        "projects" => {
+            if let Some(map) = result.get_mut("origins").and_then(Value::as_object_mut) {
+                for origin in map.values_mut() {
+                    hide(origin);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+const PRIVATE_ORIGIN: &str = "copia de un proyecto privado";
 
 /// Removes from an answer what a network caller must not learn or see: the server's own paths, and
 /// projects its token cannot read.
@@ -775,6 +865,17 @@ pub(crate) fn prepare_anonymous(
     {
         return Err(denied());
     }
+    // The list is of no project: whatever it names is not looked up (`drop_unreadable_lookups`).
+    if op == "projects"
+        && let Some(map) = args.as_object_mut()
+    {
+        for key in REF_KEYS
+            .into_iter()
+            .chain(["expect_project_id", "trunk", "project"])
+        {
+            map.remove(key);
+        }
+    }
     let project = str_arg(&args, "project").map(str::to_string);
     match (op.as_str(), &project) {
         ("projects", _) => {}
@@ -782,6 +883,8 @@ pub(crate) fn prepare_anonymous(
         _ => return Err(denied()),
     }
     request.insert("args".into(), args);
+    // A stranger writes on nothing.
+    request.insert("writes_project".into(), json!(false));
     Ok((
         Prepared {
             request: Value::Object(request),

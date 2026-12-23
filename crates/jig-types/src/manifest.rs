@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{ErrorCode, JigError};
 use crate::hash::Hash;
@@ -242,6 +243,57 @@ pub fn check_case_collisions<'a>(
         Some((a, b)) => Err(collision(a, b)),
         None => Ok(()),
     }
+}
+
+/// The spellings an outside source uses for the files it has, so that two of them that are one
+/// [`RelPath`] (they differ only in Unicode normalization) are refused instead of one replacing the
+/// other.
+#[derive(Debug, Default)]
+pub struct Spellings(HashMap<String, String>);
+
+impl Spellings {
+    /// Takes a file the source has under `raw`.
+    pub fn add(&mut self, raw: &str) -> Result<(), JigError> {
+        let key: String = raw.nfc().collect();
+        match self.0.get(&key) {
+            Some(had) if had != raw => Err(spelling_collision(had, raw)),
+            Some(_) => Ok(()),
+            None => {
+                self.0.insert(key, raw.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    /// The source no longer has the file `raw`.
+    pub fn remove(&mut self, raw: &str) {
+        let key: String = raw.nfc().collect();
+        if self.0.get(&key).is_some_and(|had| had == raw) {
+            self.0.remove(&key);
+        }
+    }
+}
+
+/// The refusal of two files whose paths are one once normalized.
+pub fn spelling_collision(a: &str, b: &str) -> JigError {
+    let form = |p: &str| {
+        if p.nfc().eq(p.chars()) {
+            "NFC"
+        } else if p.nfd().eq(p.chars()) {
+            "NFD"
+        } else {
+            "mezcla"
+        }
+    };
+    JigError::new(
+        ErrorCode::CaseCollision,
+        format!(
+            "{a:?} ({}) y {b:?} ({}) son la misma ruta para jig, solo cambia la normalización Unicode: borra o renombra una",
+            form(a),
+            form(b)
+        ),
+    )
+    .with_details(serde_json::json!({"reason": "unicode_normalization", "paths": [a, b]}))
 }
 
 impl Manifest {

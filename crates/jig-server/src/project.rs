@@ -357,6 +357,8 @@ impl Project {
         family: Arc<crate::trunks::Family>,
         closed: bool,
     ) -> Project {
+        let mut store = store;
+        store.guard_appends(|| crate::writer::Writer::current().admit());
         let settings = settings_cell(store.root_dir());
         {
             let _write = lock(&settings.write);

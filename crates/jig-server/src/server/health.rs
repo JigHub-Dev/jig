@@ -516,7 +516,8 @@ impl Server {
                     "crit",
                     format!("el proyecto {name} no abrió ({}): {}", e.code, e.message),
                 ));
-                json!({"name": name, "code": e.code, "message": e.message})
+                let said = json!({"name": name, "code": e.code, "message": e.message});
+                crate::server::kept_error(said, e)
             })
             .collect();
 

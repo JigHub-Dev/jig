@@ -958,6 +958,7 @@ impl Project {
             group: None,
             // A held `graft` without folder is judged against the tree it enters on.
             judge_exact: a.folder.is_empty() && a.dossier.graft.is_some(),
+            writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply,
         };
@@ -976,7 +977,8 @@ impl Project {
                 a.push("landed", "jigd", Some("el tronco ya tenía este contenido"));
                 self.save_approval(a)
             }
-            Err(e) if e.code == ErrorCode::Busy => Err(e),
+            // Nothing was judged: the same approval enters it when asked again.
+            Err(e) if matches!(e.code, ErrorCode::Busy | ErrorCode::Unauthenticated) => Err(e),
             Err(e) => {
                 // An approved change that now clashes goes through the resolver when the project has
                 // one on, like any other `land` (review: F3 and F5 were not connected).
@@ -996,11 +998,12 @@ impl Project {
                     }
                 }
                 a.state = ApprovalState::Blocked;
-                a.report = Some(json!({
+                let said = json!({
                     "code": e.code,
                     "message": e.message,
                     "details": e.details,
-                }));
+                });
+                a.report = Some(crate::server::kept_error(said, &e));
                 a.push("blocked", "jigd", Some(&e.message));
                 self.save_approval(a)
             }

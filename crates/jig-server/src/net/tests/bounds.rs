@@ -832,6 +832,121 @@ fn a_push_through_a_link_out_of_the_import_roots_is_refused() {
 }
 
 #[test]
+fn the_caps_of_a_request_and_of_a_project_hold_for_the_administrator_too() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    repository(&repo);
+    let fx = hosting(root.path());
+    let push = push_of_a_clone(&fx, &root.path().join("clone"));
+    let tip = || fx.server.project("demo").unwrap().store.tip().0;
+    let before = tip();
+    fx.local(
+        "project_quota",
+        json!({"project": "demo", "quota_bytes": 1}),
+    );
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        for (op, args) in [
+            (
+                "git_import",
+                json!({"project": "cloned", "repo": repo, "quota_bytes": 1}),
+            ),
+            (
+                "import",
+                json!({"project": "copied", "dir": repo, "quota_bytes": 1}),
+            ),
+            ("git_push", push),
+        ] {
+            let r = fx.call(&admin, true, op, args).await;
+            assert_eq!(r.json()["ok"], false, "{op}: {:?}", r.json());
+            assert_eq!(r.json()["error"]["code"], "QuotaExceeded", "{op}");
+        }
+    });
+    for name in ["cloned", "copied"] {
+        assert!(fx.server.project(name).is_err(), "{name}");
+    }
+    assert_eq!(tip(), before);
+}
+
+#[test]
+fn the_disk_cap_of_the_whole_server_holds_for_the_administrator_too() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    repository(&repo);
+    // The demo project, imported through the socket, already takes more than nothing.
+    let extra = format!(
+        "[server]\nhost_only = true\n[intake]\nimport_roots = [\"{}\"]\n[net.limits]\nprojects_total_quota_gb = 0",
+        root.path().display()
+    );
+    let fx = Fixture::start(&extra, "");
+    let push = push_of_a_clone(&fx, &root.path().join("clone"));
+    let tip = || fx.server.project("demo").unwrap().store.tip().0;
+    let before = tip();
+    let admin = Client::new("all:admin");
+    let hash = jig_types::Hash::of(b"x").to_hex();
+    let part = json!({"project": "demo", "hash": hash, "offset": 0, "data": "eA==", "last": true});
+    let mut bundle = part.clone();
+    bundle["project"] = json!("bundled");
+    bundle["new"] = json!(true);
+    let files = json!([{"path": "c.txt", "content": "c\n"}]);
+    runtime().block_on(async {
+        for (op, args) in [
+            ("git_import", json!({"project": "cloned", "repo": repo})),
+            ("import", json!({"project": "imported", "dir": repo})),
+            (
+                "project_create",
+                json!({"project": "created", "files": files}),
+            ),
+            ("project_copy", json!({"project": "demo", "as": "copied"})),
+            ("git_push", push),
+            ("blob_put", part),
+            ("git_bundle_put", bundle),
+            (
+                "land",
+                json!({"project": "demo", "motive": "m", "files": files}),
+            ),
+        ] {
+            let r = fx.call(&admin, true, op, args).await;
+            assert_eq!(r.json()["ok"], false, "{op}: {:?}", r.json());
+            assert_eq!(
+                r.json()["error"]["details"]["reason"],
+                "projects_total",
+                "{op}: {:?}",
+                r.json()
+            );
+        }
+        let delete = json!({"project": "demo", "motive": "m",
+            "files": [{"path": "src/a.rs", "delete": true}]});
+        let r = fx.call(&admin, true, "land", delete).await;
+        assert_eq!(r.json()["ok"], true, "{:?}", r.json());
+    });
+    assert_eq!(tip(), before + 1);
+}
+
+#[test]
+fn the_quotas_of_the_projects_do_not_fill_the_disk_cap_of_the_administrator() {
+    let fx = Fixture::start("[net.limits]\nprojects_total_quota_gb = 1", "");
+    let create = |name: &str| {
+        json!({"project": name, "quota_bytes": 2u64 << 30,
+            "files": [{"path": "a.txt", "content": "a\n"}]})
+    };
+    runtime().block_on(async {
+        // Two quotas of 2 GiB under a cap of 1 GiB: the disk holds a few bytes.
+        let admin = Client::new("all:admin");
+        for name in ["uno", "dos"] {
+            let r = fx.call(&admin, true, "project_create", create(name)).await;
+            assert_eq!(r.json()["ok"], true, "{name}: {:?}", r.json());
+        }
+        let args = json!({"project": "uno", "as": "copia"});
+        let r = fx.call(&admin, true, "project_copy", args).await;
+        assert_eq!(r.json()["ok"], true, "{:?}", r.json());
+        let user = Client::new("all:create all:read");
+        let r = fx.call(&user, true, "project_create", create("tres")).await;
+        assert_eq!(r.json()["error"]["details"]["reason"], "projects_total");
+    });
+}
+
+#[test]
 fn a_dry_run_leaves_its_content_to_gc() {
     let fx = Fixture::start("", "");
     let text = "contenido que primero solo se prueba\n";

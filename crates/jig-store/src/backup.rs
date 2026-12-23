@@ -562,7 +562,8 @@ fn list_of(home: &Path) -> Result<Option<BTreeSet<String>>> {
         Err(e) => Err(JigError::new(
             ErrorCode::Io,
             format!("no se puede leer {}: {e}", file.display()),
-        )),
+        )
+        .server_path(&file)),
     }
 }
 
@@ -580,7 +581,8 @@ fn source_revocations(
                 return Err(JigError::not_found(format!(
                     "--revoked-from {}: no es una carpeta",
                     from.display()
-                )));
+                ))
+                .server_path(from));
             }
             // The original still counts when it can be read.
             match list_of(source_home) {
@@ -590,8 +592,9 @@ fn source_revocations(
             (from, list_of(from)?)
         }
         None => {
-            let list = list_of(source_home).map_err(|e| {
-                JigError::new(
+            let list =
+                list_of(source_home).map_err(|e| {
+                    JigError::new(
                     e.code,
                     format!(
                         "el hogar de donde salió el respaldo, {}, puede tener revocaciones que el \
@@ -600,8 +603,8 @@ fn source_revocations(
                         source_home.display(),
                         e.message
                     ),
-                )
-            })?;
+                ).with_server_paths(&e).server_path(source_home)
+                })?;
             (source_home, list)
         }
     };
@@ -932,7 +935,8 @@ fn read_manifest_file(dir: &Path) -> Result<BackupManifest> {
         std::io::ErrorKind::NotFound => JigError::not_found(format!(
             "{} no es un respaldo completo (falta {MANIFEST_NAME})",
             dir.display()
-        )),
+        ))
+        .server_path(dir),
         _ => e.into(),
     })?;
     let manifest: BackupManifest = serde_json::from_slice(&raw)
@@ -1383,7 +1387,8 @@ pub fn backup_with_progress(
         return Err(JigError::not_found(format!(
             "{} no es un hogar de jig (no tiene projects/)",
             home.display()
-        )));
+        ))
+        .server_path(home));
     }
     let names = {
         let all = list_projects(home)?;
@@ -1414,7 +1419,8 @@ pub fn backup_with_progress(
         return Err(JigError::new(
             ErrorCode::Busy,
             format!("ya hay un respaldo corriendo hacia {}", dest.display()),
-        ));
+        )
+        .server_path(&dest));
     }
     remove_stale_partials(&dest);
 
@@ -1543,7 +1549,8 @@ pub fn restore(
                         "{} ya existe y no está vacío: restaurar nunca escribe sobre un hogar",
                         new_home.display()
                     ),
-                ));
+                )
+                .server_path(new_home));
             }
         }
         Err(e) if is_not_found(&e) => {}
@@ -1551,7 +1558,8 @@ pub fn restore(
             return Err(JigError::new(
                 ErrorCode::Conflict,
                 format!("{} ya existe y no es una carpeta", new_home.display()),
-            ));
+            )
+            .server_path(new_home));
         }
         Err(e) => return Err(e.into()),
     }

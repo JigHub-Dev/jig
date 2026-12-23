@@ -11,6 +11,7 @@ mod derive_cmd;
 mod discover;
 mod dossier_cmd;
 mod git_cmd;
+mod git_remote_export;
 mod help;
 mod hook_cmd;
 mod hook_install;
@@ -226,6 +227,14 @@ fn run(args: &[String]) -> u8 {
             .ok()
             .filter(|u| !u.is_empty() && folder.is_none())
     });
+    // An upload writes the trunk, which only the server does: from a folder of a clone it goes to the
+    // server the clone came from.
+    let upload = matches!(cli.command, Command::GitUpload { .. });
+    let server = server.or_else(|| {
+        let project = (cli.project.as_deref()).or(folder.as_ref().map(|f| f.project.as_str()));
+        saved_server(&home)
+            .filter(|_| upload && project.is_some_and(|p| clone_cmd::cloned(&home, Some(p))))
+    });
     // A project cloned from that server is served here, by the `jigd` of the server's home; anything
     // else goes to the server itself. What only the server decides goes to it even for a clone.
     let server_decides = matches!(
@@ -233,6 +242,7 @@ fn run(args: &[String]) -> u8 {
         Command::RunnerRevoke { .. }
             | Command::RunnerAllow { .. }
             | Command::Derive(derive_cmd::DeriveCmd::Group { .. })
+            | Command::GitUpload { .. }
     );
     let (mut home, mut socket, mut remote) = (home, socket, None);
     if let Some(url) = server {
@@ -1040,6 +1050,18 @@ impl App {
                 markers,
             } => self.with_project(|p| {
                 let abs = absolute(dest);
+                if self.client.remote.is_some() {
+                    // The server writes nothing of this machine: the history comes as a bundle.
+                    let local_only = *green
+                        || self.cli.include_private
+                        || self.cli.skip_export_scan
+                        || markers.as_deref().is_some_and(|m| m != "fixed");
+                    if local_only {
+                        err("jig git export contra un servidor remoto no admite --green, --markers all, --include-private ni --skip-export-scan.\n");
+                        return EXIT_USAGE;
+                    }
+                    return self.remote_git_export(p, tx.as_deref(), &abs, push.as_deref());
+                }
                 let r = self.request(
                     "git_export",
                     json!({"project": p, "tx": tx, "dest": abs, "green": green, "level": level, "push": push, "markers": markers, "include_private": self.cli.include_private, "skip_export_scan": self.cli.skip_export_scan}),

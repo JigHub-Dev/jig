@@ -975,7 +975,8 @@ impl Project {
             return Err(JigError::new(
                 ErrorCode::Conflict,
                 format!("{} ya existe y no es una carpeta de jig", path.display()),
-            ));
+            )
+            .server_path(&path));
         }
         let mut card = FolderCard {
             id: id.clone(),
@@ -1375,10 +1376,11 @@ impl Project {
                 .stuck
                 .take()
                 .map(|(tx, e)| {
-                    json!({
+                    let said = json!({
                         "code": "folder_not_updated",
                         "message": format!("la carpeta no se pudo poner al día con @{tx} (lo que ya entró sigue en el tronco) y se suelta igual: {}", e.message),
-                    })
+                    });
+                    crate::server::kept_error(said, &e)
                 })
                 .into_iter()
                 .collect();

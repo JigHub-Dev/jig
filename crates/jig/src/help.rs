@@ -587,6 +587,9 @@ Espejo Git de solo salida (una confirmación por cada @N del tronco):
   jig git export <dir>                  crea o pone al día un repositorio Git en <dir> (rama main); repetirlo solo añade los @N nuevos
   jig git export @N <dir>               solo hasta @N · --green[=full|fast]: solo hasta el último verde
   jig git export --push <remoto> <dir>  además empuja main con las credenciales de Git ya configuradas (nunca fuerza)
+  jig --server <url> --project <p> git export <dir>   lo mismo desde un servidor que no está clonado aquí: baja la historia y la
+                                        escribe en esta máquina; necesita leer el proyecto, y no sale si lleva rutas privadas
+                                        (private_paths) o rompe las reglas de contenido (private_content). Sin --green ni --markers all
 Cada confirmación lleva el motivo y los trailers Jig-Tx, Jig-Task, Jig-Agent, Jig-Model, Jig-Human, Jig-Manifest y Jig-Reverts. Es determinista:
 el mismo tronco da siempre los mismos SHA, así que se puede rehacer desde cero. Git solo guarda modos 644/755 y enlaces, y no guarda
 carpetas vacías: en el espejo no existen (jig export sí las conserva). No edites ni hagas commit en el espejo: jig es el origen.

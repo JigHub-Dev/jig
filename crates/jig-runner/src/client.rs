@@ -30,6 +30,17 @@ use tokio_rustls::TlsConnector;
 /// Time a request may take beyond what the server is asked to wait.
 const SLACK: Duration = Duration::from_secs(60);
 
+/// How long the answer to `op` is waited for.
+fn patience(op: &str, args: &Value) -> Duration {
+    // An uploaded history is checked and entered commit by commit before the answer.
+    let work = if op == "git_bundle_apply" {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0))
+    };
+    SLACK + work
+}
+
 fn fail(message: impl Into<String>) -> JigError {
     JigError::new(ErrorCode::Io, message)
 }
@@ -479,7 +490,7 @@ impl Client {
         let proof = self
             .key
             .dpop(&format!("{}{path}", self.endpoint.url), Some(&token))?;
-        let limit = SLACK + Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0));
+        let limit = patience(op, &args);
         let body = json!({"id": id, "op": op, "args": args}).to_string();
         let request = Request::post(path.as_str())
             .header(header::HOST, self.authority.as_str())
@@ -500,5 +511,17 @@ impl Client {
                 ))
             })?;
         Ok((status, reply))
+    }
+}
+
+#[cfg(test)]
+mod patience_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_upload_is_waited_for() {
+        let of = |op: &str| patience(op, &json!({}));
+        assert_eq!(of("status"), SLACK);
+        assert!(of("git_bundle_apply") >= Duration::from_secs(1800));
     }
 }

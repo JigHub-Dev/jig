@@ -2,8 +2,8 @@
 # Installer of the jig client: `jig` and the `jigd` it starts on demand, into ~/.jig/bin.
 # No service, no sudo, no change to shell files.
 #
-#   curl -fsSL https://raw.githubusercontent.com/commonriskpro/jig/main/tools/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/commonriskpro/jig/main/tools/install.sh | sh -s -- --update
+#   curl -fsSL https://example.com/install.sh | sh
+#   curl -fsSL https://example.com/install.sh | sh -s -- --update
 #
 # JIG_VERSION        transaction number of the version (default: the one written below)
 # JIG_DOWNLOAD_BASE  base URL of the packages (default: the one written below)
@@ -11,7 +11,7 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='300'
+JIG_DEFAULT_VERSION='301'
 JIG_DEFAULT_BASE='https://github.com/commonriskpro/jig/releases/download'
 
 say() { printf '%s\n' "$*"; }

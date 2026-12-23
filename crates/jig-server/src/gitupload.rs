@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use jig_core::diff;
 use jig_git::{CatFile, Header, git, git_err, run_git};
-use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, TxId};
+use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, Spellings, TxId};
 use serde_json::{Value, json};
 
 use crate::dossier::LandExtras;
@@ -24,6 +24,7 @@ use crate::gitbridge::{
 };
 use crate::inline_land::{InlineFile, check_sent, edited};
 use crate::landfilter::check_deadline;
+use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
 use crate::server::Server;
 use crate::sources::GitSource;
@@ -125,7 +126,7 @@ fn scratch(home: &Path) -> Result<tempfile::TempDir> {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    let repo = tempfile::tempdir_in(&root)?;
+    let repo = tempfile::tempdir_in(&root).map_err(|e| JigError::from(e).server_path(&root))?;
     let mut init = sealed(None);
     init.args(["init", "-q", "--bare", "--template="])
         .arg(repo.path());
@@ -142,7 +143,8 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
             format!("el bundle no se puede abrir: {why}"),
         )
     };
-    let said = tempfile::NamedTempFile::new()?;
+    let said = tempfile::NamedTempFile::new()
+        .map_err(|e| JigError::from(e).server_path(std::env::temp_dir()))?;
     let mut cmd = sealed(Some(repo));
     cmd.args(["bundle", "unbundle"])
         .arg(bundle)
@@ -164,7 +166,7 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
     };
     if !status.success() {
         let why = std::fs::read_to_string(said.path()).unwrap_or_default();
-        return Err(bad(why.trim()));
+        return Err(bad(why.trim()).server_path(repo));
     }
     let mut heads = String::new();
     if let Some(out) = child.stdout.take() {
@@ -260,6 +262,16 @@ impl Server {
         let name = args.str("project")?;
         let hash = Hash::from_hex(args.str("hash")?)?;
         let new = args.flag("new");
+        // The same request again, from a client that stopped waiting for the first one: the request
+        // lock made it wait, and it gets what that one did. A new project has its own record.
+        let asked = json!({"project": name, "hash": hash.to_hex()});
+        if !new
+            && !request_id.is_empty()
+            && let Some(entry) = ledger::lookup(&self.home, request_id)?
+            && entry.check.as_ref() == Some(&asked)
+        {
+            return Ok(entry.response);
+        }
         if new {
             if !request_id.is_empty()
                 && let Some(replayed) = self.replay_import(request_id, name)?
@@ -308,7 +320,18 @@ impl Server {
         drop(bytes);
         let response = match &project {
             None => self.import_bundle(request_id, args, repo.path(), &bundle, deadline)?,
-            Some(p) => self.append_bundle(args, p, repo.path(), &bundle, deadline)?,
+            Some(p) => {
+                let response = self.append_bundle(args, p, repo.path(), &bundle, deadline)?;
+                if !request_id.is_empty() {
+                    let entry = LedgerEntry {
+                        op: "git_bundle_apply".into(),
+                        response: response.clone(),
+                        check: Some(asked),
+                    };
+                    ledger::store(&self.home, request_id, &entry, true)?;
+                }
+                response
+            }
         };
         // After an interruption it is still there to be applied again.
         let _ = std::fs::remove_file(&waiting);
@@ -453,6 +476,18 @@ impl Server {
         let mut changed = 0u64;
         let mut prev = base.unwrap_or(EMPTY_TREE).to_string();
         let mut steps = Vec::new();
+        // How the history spells the files it has, from the commit it follows on.
+        let mut names = Spellings::default();
+        if let Some(base) = base {
+            let mut cmd = sealed(Some(repo));
+            cmd.args(["ls-tree", "-r", "-z", "--name-only", base]);
+            for path in run_git(cmd, "ls-tree")?
+                .split('\0')
+                .filter(|p| !p.is_empty())
+            {
+                names.add(path)?;
+            }
+        }
         for commit in commits {
             check_deadline(Some(deadline))?;
             let wrap = |e: JigError| not_entered(&commit.sha, 0, e);
@@ -471,6 +506,17 @@ impl Server {
             changed = changed.saturating_add(raws.len() as u64);
             caps.check_total(changed).map_err(wrap)?;
             let mut files = Vec::new();
+            // Deletions first: one commit may change how a name is spelled.
+            for raw in raws.iter().filter(|r| r.status == b'D') {
+                names.remove(&raw.path);
+            }
+            for raw in raws.iter().filter(|r| r.status != b'D') {
+                if raw.new_mode == "160000" {
+                    names.remove(&raw.path);
+                } else {
+                    names.add(&raw.path).map_err(wrap)?;
+                }
+            }
             for raw in &raws {
                 let path = safe_path(&raw.path).map_err(wrap)?;
                 // A submodule holds no entry.
@@ -511,6 +557,7 @@ impl Server {
                     .map(|p| p.as_str().len() as u64 + MANIFEST_ENTRY_BYTES)
                     .sum();
                 caps.check_commit(next.len() as u64)
+                    .and_then(|()| store.check_new_tree(&next))
                     .and_then(|()| project.check_quota_with(manifest_bytes))
                     .map_err(wrap)?;
                 tree = next;
@@ -863,5 +910,36 @@ mod tests {
         );
         assert_eq!(reply["error"]["details"]["reason"], "bad_bundle", "{reply}");
         assert!(fx.server.project("p").is_err());
+    }
+
+    /// A client that stops waiting sends the same request again: it gets what the first one did.
+    #[test]
+    fn sending_an_apply_again_with_its_id_answers_what_the_first_one_did() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        fx.commit("a.txt", "uno\n");
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("b");
+        fx.git(&["bundle", "create", "-q", file.to_str().unwrap(), "main"]);
+        let bytes = std::fs::read(file).unwrap();
+        let hash = Hash::of(&bytes).to_hex();
+        fx.ok(
+            "git_bundle_put",
+            json!({"project": "p", "hash": hash, "offset": 0, "last": true,
+                   "data": STANDARD.encode(&bytes)}),
+        );
+        let apply = || {
+            fx.server.handle_value(json!({"id": "subida-1", "op": "git_bundle_apply",
+                                          "args": {"project": "p", "hash": hash, "new": false}}))
+        };
+        let (first, meanwhile) = std::thread::scope(|s| {
+            let other = s.spawn(apply);
+            (apply(), other.join().unwrap())
+        });
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(meanwhile["result"], first["result"], "{meanwhile}");
+        let later = apply();
+        assert_eq!(later["result"], first["result"], "{later}");
+        assert_eq!(fx.tip("p"), 2);
     }
 }

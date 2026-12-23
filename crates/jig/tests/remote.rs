@@ -376,6 +376,90 @@ fn a_clone_warns_once_about_files_that_other_tools_run() {
     );
 }
 
+#[test]
+fn git_upload_on_a_machine_that_cloned_the_project_goes_to_the_server() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": "vacio"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:vacio:read project:vacio:land");
+    ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &["clone", &format!("{}/vacio", cloud.url)],
+    );
+    let repo = temp("g");
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ana")
+            .env("GIT_AUTHOR_EMAIL", "ana@example.com")
+            .env("GIT_COMMITTER_NAME", "Ana")
+            .env("GIT_COMMITTER_EMAIL", "ana@example.com")
+            .status()
+            .unwrap();
+        assert!(done.success(), "git {args:?}");
+    };
+    let commit = |name: &str| {
+        write(repo.path(), name, "uno\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", name]);
+    };
+    let server_tip = || {
+        let log = cloud
+            .server
+            .handle_value(json!({"id": "l", "op": "log", "args": {"project": "vacio"}}));
+        log["result"]["tip"].as_u64().unwrap()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    commit("a.txt");
+    let source = repo.path().to_str().unwrap();
+    ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "--project",
+            "vacio",
+            "git",
+            "upload",
+            source,
+        ],
+    );
+    assert_eq!(server_tip(), 2);
+    // And from a working folder of the clone, which names no server.
+    let text = ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "--project",
+            "vacio",
+            "--json",
+            "start",
+            "subir",
+        ],
+    );
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let folder = PathBuf::from(started["result"]["path"].as_str().unwrap());
+    commit("b.txt");
+    ana.must(&cloud, &folder, &["git", "upload", source]);
+    assert_eq!(server_tip(), 3);
+    ana.must(&cloud, &folder, &["sync"]);
+    assert_eq!(read(&folder, "b.txt"), "uno\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_output_of_a_command_the_server_named_is_escaped() {
@@ -1551,4 +1635,172 @@ fn the_tip_is_asked_cheaply_and_one_stream_covers_every_readable_project() {
     assert!(first.id.unwrap().starts_with("v3."));
     let data: Value = serde_json::from_str(&first.data).unwrap();
     assert_eq!(data["project"], "demo");
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn land_in_store(cloud: &Cloud, files: Value) {
+    let reply = cloud.server.handle_value(json!({"id": "l", "op": "land", "args": {
+        "project": "demo", "motive": "cambio", "agent": "eva", "files": files,
+    }}));
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+#[test]
+fn git_export_from_a_remote_server_writes_the_history_here_and_keeps_its_refusals() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let out = ana.scratch.path().join("espejo");
+    let dest = out.to_str().unwrap();
+    let export = [
+        "--server",
+        cloud.url.as_str(),
+        "--project",
+        "demo",
+        "git",
+        "export",
+        dest,
+    ];
+    let head = || {
+        cloud.server.handle_value(
+            json!({"id": "m", "op": "git_mirror", "args": {"project": "demo"}}),
+        )["result"]["head_commit"]
+            .clone()
+    };
+
+    ana.must(&cloud, ana.scratch.path(), &export);
+    assert_eq!(git_in(&out, &["rev-parse", "HEAD"]), head());
+    assert_eq!(read(&out, "otro.txt"), "nada\n");
+
+    land_in_store(&cloud, json!([{"path": "nuevo.txt", "content": "n\n"}]));
+    let text = ana.must(&cloud, ana.scratch.path(), &export);
+    assert!(text.contains("1 confirmaciones nuevas"), "{text}");
+    assert_eq!(git_in(&out, &["rev-parse", "HEAD"]), head());
+    assert_eq!(read(&out, "nuevo.txt"), "n\n");
+    ana.must(&cloud, ana.scratch.path(), &export);
+
+    land_in_store(
+        &cloud,
+        json!([
+            {"path": "jig.toml", "content": "[export]\nprivate = [\"secreto/**\"]\n"},
+            {"path": "secreto/x.txt", "content": "x\n"},
+        ]),
+    );
+    let refused = ana.jig(&cloud, ana.scratch.path(), &export);
+    assert!(
+        !refused.ok && refused.text.contains("private_paths"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(git_in(&out, &["rev-list", "--count", "HEAD"]), "2");
+
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:otro:read");
+    let other = ana.scratch.path().join("otro-espejo");
+    let mut args = export;
+    args[6] = other.to_str().unwrap();
+    let denied = ana.jig(&cloud, ana.scratch.path(), &args);
+    assert!(!denied.ok, "{}", denied.text);
+    assert!(!other.exists());
+}
+
+#[test]
+fn a_remote_export_is_the_history_that_was_uploaded_also_after_a_clone() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": "vacio"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:vacio:read project:vacio:land");
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    for (n, name) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
+        write(repo.path(), name, "uno\n");
+        git_in(repo.path(), &["add", "-A"]);
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["commit", "-q", "-m", &format!("cambio {n}")])
+            .env("GIT_AUTHOR_NAME", "Berta")
+            .env("GIT_AUTHOR_EMAIL", "berta@example.com")
+            .env("GIT_AUTHOR_DATE", format!("{} +0200", 1_600_000_000 + n))
+            .env("GIT_COMMITTER_NAME", "Berta")
+            .env("GIT_COMMITTER_EMAIL", "berta@example.com")
+            .env("GIT_COMMITTER_DATE", format!("{} +0200", 1_600_000_100 + n))
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+    // The commits of the source; the export keeps the empty first change of the project below them.
+    let told = |at: &Path| {
+        git_in(
+            at,
+            &["log", "-3", "--date=raw", "--format=%T|%an|%ae|%ad|%s"],
+        )
+    };
+    let server = ["--server", cloud.url.as_str(), "--project", "vacio"];
+    let export = |m: &Machine, cwd: &Path, named: bool, dest: &Path| {
+        let mut args = if named { server.to_vec() } else { Vec::new() };
+        args.extend(["git", "export", dest.to_str().unwrap()]);
+        m.jig(&cloud, cwd, &args)
+    };
+    let mut args = server.to_vec();
+    args.extend(["git", "upload", repo.path().to_str().unwrap()]);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let check = |named: bool, cwd: &Path, name: &str| {
+        let dest = ana.scratch.path().join(name);
+        let done = export(&ana, cwd, named, &dest);
+        assert!(done.ok, "{name}: {}", done.text);
+        assert_eq!(told(&dest), told(repo.path()), "{name}");
+    };
+    check(true, ana.scratch.path(), "sin-clon");
+    ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &["clone", &format!("{}/vacio", cloud.url)],
+    );
+    check(true, ana.scratch.path(), "tras-clonar");
+    let mut args = server.to_vec();
+    args.extend(["--json", "start", "mirar"]);
+    let text = ana.must(&cloud, ana.scratch.path(), &args);
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let folder = PathBuf::from(started["result"]["path"].as_str().unwrap());
+    check(false, &folder, "desde-la-carpeta");
+    // The copy's own server has no history to write.
+    let mirror = ana.jig(&cloud, &folder, &["git", "mirror"]);
+    assert!(
+        !mirror.ok && mirror.text.contains("copia de"),
+        "{}",
+        mirror.text
+    );
+    // A stranger, nobody and a token of something else get nothing, and nothing is written.
+    let eva = Machine::new(&cloud, "eva");
+    let nobody = Machine::new(&cloud, "nadie");
+    std::fs::write(&nobody.token, "no.es.token").unwrap();
+    for (who, machine) in [("ajena", &eva), ("anonima", &nobody)] {
+        let dest = machine.scratch.path().join(who);
+        let done = export(machine, machine.scratch.path(), true, &dest);
+        assert!(!done.ok, "{who}: {}", done.text);
+        assert!(!dest.exists(), "{who}");
+    }
+    ana.allow(&cloud, &key, "project:vacio:land:otro");
+    let dest = ana.scratch.path().join("sin-alcance");
+    let done = export(&ana, ana.scratch.path(), true, &dest);
+    assert!(!done.ok, "{}", done.text);
+    assert!(!dest.exists());
 }

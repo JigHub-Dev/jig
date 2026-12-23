@@ -72,6 +72,8 @@ pub(crate) struct Job {
     /// A `graft` without folder: whether what entered is exactly the change of the origin is judged
     /// against the tree it entered on, and written in its card.
     pub judge_exact: bool,
+    /// Who asked, for the append point: the batch may be led by another request's thread.
+    pub writer: crate::writer::Writer,
     pub enqueued: Instant,
     pub reply: Sender<Msg>,
 }
@@ -561,6 +563,7 @@ impl Project {
                         refused["code"] = json!(e.code);
                         refused["reason"] = e.details.get("reason").cloned().unwrap_or(Value::Null);
                         refused["message"] = json!(crate::dossier::brief(&e.message));
+                        refused = crate::server::kept_error(refused, e);
                         self.emit("land_rejected", refused);
                         if e.code == ErrorCode::Conflict {
                             let paths: Vec<Value> = e.details["conflicts"]
@@ -721,6 +724,11 @@ impl Project {
         let mut admitted = Vec::with_capacity(undecided.len());
         for i in undecided {
             let job = &jobs[i];
+            // Asked here too so that one refusal does not take its batch down with it.
+            if let Err(e) = job.writer.admit() {
+                batch.answer(i, Err(e));
+                continue;
+            }
             if let Err(e) = crate::land::check_unchanged(&self.store, &job.expect, tip) {
                 batch.answer(i, Err(e));
                 continue;
@@ -1243,13 +1251,23 @@ impl Project {
                 }
                 return Ok(Pass::TipMoved);
             }
-            for record in &records {
+            for (member, record) in c.members.iter().zip(&records) {
+                let _as = jobs[member.job].writer.clone().enter();
                 match self.store.append(record) {
                     Ok(()) => appended += 1,
                     Err(e) => {
                         failure = Some(e);
                         break;
                     }
+                }
+            }
+            // A token that lapsed since the admission: what did not enter is not remembered as if it had.
+            if failure
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::Unauthenticated)
+            {
+                for member in c.members.iter().skip(appended) {
+                    ledger::forget(&self.home, &jobs[member.job].request_id);
                 }
             }
         }
@@ -1487,6 +1505,7 @@ mod tests {
             dossier: Dossier::default(),
             group: None,
             judge_exact: false,
+            writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply: tx,
         };

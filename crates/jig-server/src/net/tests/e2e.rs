@@ -65,7 +65,11 @@ impl Client {
     }
 
     pub(super) fn token(&self, fx: &Fixture, ttl: u64) -> String {
-        let now = now_s();
+        self.token_at(fx, now_s(), ttl)
+    }
+
+    /// A token issued at `now` that lives `ttl` seconds.
+    fn token_at(&self, fx: &Fixture, now: u64, ttl: u64) -> String {
         let mut c = claims(now, PUBLIC, self.scope, Some(&self.key.thumbprint()));
         c["sub"] = json!(self.sub);
         c["exp"] = json!(now + ttl);
@@ -391,6 +395,88 @@ fn the_git_mirror_says_where_it_is_only_on_the_local_socket() {
             "{said}"
         );
         assert!(said["result"].get("path").is_none(), "{said}");
+    });
+}
+
+#[test]
+fn an_error_says_the_paths_of_the_server_only_on_the_local_socket() {
+    let fx = Fixture::start("", "");
+    let out = tempfile::Builder::new().prefix("x").tempdir().unwrap();
+    let dest = out.path().join("taken");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("other"), "x").unwrap();
+    let line = json!({"id": "e", "op": "export", "args": {"project": "demo", "dest": dest}});
+
+    let local = fx.server.handle_line(line.to_string().as_bytes());
+    let said = local["error"]["message"].as_str().unwrap();
+    assert!(said.contains(&dest.display().to_string()), "{local}");
+    assert!(local["error"].get("server_paths").is_none(), "{local}");
+
+    let mut leaving = fx.server.handle_value(line)["error"].clone();
+    fx.server.scrub(&mut leaving);
+    let name = out.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        leaving["message"],
+        format!("<tmp>/{name}/taken no está vacío"),
+        "{leaving}"
+    );
+    assert!(leaving.get("server_paths").is_none(), "{leaving}");
+}
+
+#[test]
+fn content_that_names_paths_of_the_server_crosses_the_network_byte_for_byte() {
+    let fx = Fixture::start("", "");
+    let me = Client::new("all:read");
+    let started = fx.local(
+        "start",
+        json!({"project": "demo", "task": "rutas", "agent": "agent-x"}),
+    );
+    let folder = started["folder"].as_str().unwrap().to_string();
+    let path = PathBuf::from(started["path"].as_str().unwrap());
+    let named = format!(
+        "{} {} {} /Users/ana/x /home/bo/y /tmp/z",
+        fx.home.path().display(),
+        fx.work_dir().display(),
+        std::env::temp_dir().display(),
+    );
+    let file = format!("zanahoria {named}\n");
+    let reason = format!("motivo {named}");
+    let notes = format!("nota del land {named}");
+    let note = format!("nota suelta {named}");
+    std::fs::write(path.join("rutas.txt"), &file).unwrap();
+    let tx = fx.local(
+        "land",
+        json!({"folder": folder, "motive": reason, "notes": notes, "agent": "agent-x"}),
+    )["tx"]
+        .as_u64()
+        .unwrap();
+    fx.local("note", json!({"project": "demo", "tx": tx, "text": note}));
+
+    let cat = json!({"project": "demo", "tx": tx, "path": "rutas.txt", "inline": true});
+    let show = json!({"project": "demo", "tx": tx, "diff": true});
+    let log = json!({"project": "demo"});
+    let search = json!({"project": "demo", "query": "zanahoria"});
+    // The first search builds the index; both sides are asked once it is there.
+    fx.local("search", search.clone());
+
+    runtime().block_on(async {
+        let said = fx.call(&me, true, "cat", cat.clone()).await.json();
+        assert_eq!(said["result"]["content"], file.as_str(), "{said}");
+
+        let said = fx.call(&me, true, "show", show).await.json();
+        let text = said.to_string();
+        for wanted in [file.trim_end(), &reason, &notes, &note] {
+            assert!(text.contains(wanted), "{wanted}: {text}");
+        }
+
+        let said = fx.call(&me, true, "log", log).await.json();
+        assert!(said.to_string().contains(&reason), "{said}");
+
+        let local = fx.local("search", search.clone());
+        let said = fx.call(&me, true, "search", search).await.json();
+        assert_eq!(said["result"]["code"], local["code"], "{said}");
+        assert_eq!(said["result"]["changes"], local["changes"], "{said}");
+        assert!(said.to_string().contains(&named), "{said}");
     });
 }
 
@@ -1505,6 +1591,110 @@ fn hosted_a_graft_without_a_folder_enters_holds_and_says_nothing_to_enter() {
             .json();
         assert_eq!(held["result"]["pending"], true, "{held}");
         assert_eq!(held["result"]["landed"], false);
+    });
+}
+
+/// Sends `op` with a token that lives `ttl` seconds, under the request id `id`.
+async fn call_living(
+    fx: &Fixture,
+    who: &Client,
+    ttl: u64,
+    op: &str,
+    args: Value,
+    id: &str,
+) -> Reply {
+    let token = who.token(fx, ttl);
+    let path = format!("/v1/{op}");
+    let proof = proof(
+        &who.key,
+        "POST",
+        &format!("{PUBLIC}{path}"),
+        &token,
+        now_s(),
+        &unique(),
+    );
+    let body = json!({"id": id, "op": op, "args": args}).to_string();
+    let request = Fixture::request("POST", &path, Some(&token), Some(&proof), body.into_bytes());
+    fx.exec(true, request).await
+}
+
+#[test]
+fn hosted_a_token_that_expires_before_the_append_enters_nothing_and_the_retry_enters_once() {
+    let fx = Fixture::start(HOSTED, "leeway_s = 0");
+    let me = Client::new("project:demo:land project:demo:read");
+    let land = json!({"project": "demo", "motive": "lento", "files": [{"path": "lento.txt", "content": "x\n"}]});
+    runtime().block_on(async {
+        // Held after the headers and the body were accepted, until the token is over.
+        let hold = crate::net::hold::Hold::of(&fx.server);
+        let (reply, ()) = tokio::join!(
+            call_living(&fx, &me, 2, "land", land.clone(), "lento"),
+            async {
+                tokio::task::spawn_blocking(move || {
+                    hold.arrived(1);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    hold.release();
+                })
+                .await
+                .unwrap();
+            }
+        );
+        let reply = reply.json();
+        assert_eq!(reply["error"]["code"], "Unauthenticated", "{reply}");
+        assert_eq!(reply["error"]["details"]["reason"], "token_expired");
+        // The same id with a new token: it enters, and asking once more adds nothing.
+        for _ in 0..2 {
+            let again = call_living(&fx, &me, 300, "land", land.clone(), "lento")
+                .await
+                .json();
+            assert_eq!(again["result"]["tx"], 2, "{again}");
+        }
+    });
+    assert_eq!(fx.local("log", json!({"project": "demo"}))["tip"], 2);
+}
+
+#[test]
+fn hosted_a_token_accepted_within_the_leeway_is_not_refused_later_for_it() {
+    let fx = Fixture::start(HOSTED, "leeway_s = 60");
+    let me = Client::new("project:demo:land project:demo:read");
+    // Its `exp` passed 10 s ago.
+    let token = me.token_at(&fx, now_s() - 100, 90);
+    let land = json!({"project": "demo", "motive": "holgura", "files": [{"path": "h.txt", "content": "x\n"}]});
+    let body = json!({"id": "holgura", "op": "land", "args": land}).to_string();
+    let proof = proof(
+        &me.key,
+        "POST",
+        &format!("{PUBLIC}/v1/land"),
+        &token,
+        now_s(),
+        &unique(),
+    );
+    let request = Fixture::request(
+        "POST",
+        "/v1/land",
+        Some(&token),
+        Some(&proof),
+        body.into_bytes(),
+    );
+    let reply = runtime().block_on(fx.exec(true, request)).json();
+    assert_eq!(reply["result"]["tx"], 2, "{reply}");
+}
+
+#[test]
+fn hosted_a_wait_for_events_ends_when_the_token_does() {
+    let fx = Fixture::start(HOSTED, "leeway_s = 0");
+    let me = Client::new("project:demo:read");
+    runtime().block_on(async {
+        let start = call_living(&fx, &me, 300, "events", json!({"project": "demo"}), "a")
+            .await
+            .json();
+        let after = start["result"]["cursor"].clone();
+        let asked = std::time::Instant::now();
+        let wait = json!({"project": "demo", "after": after, "wait_ms": 30_000});
+        let reply = call_living(&fx, &me, 2, "events", wait, "b").await.json();
+        assert!(asked.elapsed().as_secs() < 10, "{reply}");
+        assert_eq!(reply["result"]["reauth"], "token_expired", "{reply}");
+        assert_eq!(reply["result"]["events"], json!([]));
+        assert_eq!(reply["result"]["cursor"], after);
     });
 }
 

@@ -19,8 +19,8 @@ pub use dossier::{
 pub use error::{ErrorCode, JigError};
 pub use hash::Hash;
 pub use manifest::{
-    MAX_NAME_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH, Manifest, check_case_collisions,
-    check_path_bounds, merged_on_disk, same_key_pairs,
+    MAX_NAME_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH, Manifest, Spellings, check_case_collisions,
+    check_path_bounds, merged_on_disk, same_key_pairs, spelling_collision,
 };
 pub use model::{
     Author, Change, ChangeOp, Entry, EntryKind, FolderId, PhotoId, Responsible, ResponsibleKind,

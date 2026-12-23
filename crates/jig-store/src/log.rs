@@ -205,7 +205,8 @@ impl TrunkLog {
             return Err(JigError::new(
                 ErrorCode::Busy,
                 format!("trunk log {} is open in another process", path.display()),
-            ));
+            )
+            .server_path(path));
         }
         let len = file.metadata()?.len();
         let header = header_bytes();

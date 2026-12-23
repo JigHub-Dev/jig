@@ -23,7 +23,7 @@ const MIRROR_REMOTE: &str = "jig-mirror";
 const CHECK_REMOTE: &str = "jig-check";
 
 /// The person's `git` in `dir`: never a command-running protocol, never a prompt that would hang.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Process::new("git")
         .arg("-C")
         .arg(dir)

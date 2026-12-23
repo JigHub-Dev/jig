@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -53,6 +53,15 @@ pub struct BlobStore {
     ceiling: AtomicU64,
     /// Room held by [`Reservation`]s.
     reserved: AtomicU64,
+    /// What every entry of a trunk's tip takes of the ceiling (0: nothing).
+    entry_min: AtomicU64,
+    /// The most entries the open trunks may count together (`u64::MAX`: no limit).
+    entry_max: AtomicU64,
+    /// What each trunk that shares these blobs counts: every entry of the tip for `principal`, the
+    /// paths its origin did not have for the others.
+    entries: Mutex<BTreeMap<String, u64>>,
+    /// Closed trunks: they count for nothing.
+    closed_trunks: Mutex<BTreeSet<String>>,
     published: AtomicU64,
     flushed: AtomicU64,
 }
@@ -167,6 +176,10 @@ impl BlobStore {
             barrier: Mutex::new(HashSet::new()),
             ceiling: AtomicU64::new(u64::MAX),
             reserved: AtomicU64::new(0),
+            entry_min: AtomicU64::new(0),
+            entry_max: AtomicU64::new(u64::MAX),
+            entries: Mutex::default(),
+            closed_trunks: Mutex::default(),
             published: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
         })
@@ -200,6 +213,73 @@ impl BlobStore {
         self.ceiling.load(Ordering::SeqCst)
     }
 
+    /// What an entry costs under the ceiling and the most entries the project may hold (0: no
+    /// limit, for either).
+    pub fn set_entry_rules(&self, min_bytes: u64, max_entries: u64) {
+        self.entry_min.store(min_bytes, Ordering::SeqCst);
+        let max = if max_entries == 0 {
+            u64::MAX
+        } else {
+            max_entries
+        };
+        self.entry_max.store(max, Ordering::SeqCst);
+    }
+
+    /// The entries counted against `[quota]`, over all the open trunks.
+    pub fn entries(&self) -> u64 {
+        let closed = locked(&self.closed_trunks);
+        locked(&self.entries)
+            .iter()
+            .filter(|(trunk, _)| !closed.contains(*trunk))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    pub(crate) fn set_trunk_closed(&self, trunk: &str, closed: bool) {
+        let mut set = locked(&self.closed_trunks);
+        if closed {
+            set.insert(trunk.to_string());
+        } else {
+            set.remove(trunk);
+        }
+    }
+
+    /// What those entries take of the ceiling.
+    pub fn entry_charge(&self) -> u64 {
+        self.entries()
+            .saturating_mul(self.entry_min.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn trunk_entries(&self, trunk: &str) -> u64 {
+        locked(&self.entries).get(trunk).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_trunk_entries(&self, trunk: &str, count: u64) {
+        locked(&self.entries).insert(trunk.to_string(), count);
+    }
+
+    /// `QuotaExceeded` when the project cannot hold `added` entries more. Adding none always passes,
+    /// so a project already over a limit can still delete.
+    pub fn check_growth(&self, added: u64) -> Result<()> {
+        if added == 0 {
+            return Ok(());
+        }
+        let (held, max) = (self.entries(), self.entry_max.load(Ordering::SeqCst));
+        if held.saturating_add(added) > max {
+            return Err(JigError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "el proyecto tiene {held} archivos y este cambio suma {added}: el tope es {max} ([quota] files_per_project de jigd.toml)"
+                ),
+            )
+            .with_details(serde_json::json!({
+                "reason": "files_per_project", "files": held, "added": added, "max": max,
+            })));
+        }
+        let cost = added.saturating_mul(self.entry_min.load(Ordering::SeqCst));
+        self.room(&mut locked(&self.loose_usage), cost)
+    }
+
     /// Holds room for `bytes` that are kept outside the store for now (a staging area of uploads), so
     /// that nothing else takes it: checked and counted in one step, `QuotaExceeded` if it does not fit.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation<'_>> {
@@ -218,7 +298,8 @@ impl BlobStore {
         let (_, loose) = *cached.get_or_insert_with(|| self.measure_loose());
         let used = loose
             .saturating_add(self.pack_stats().pack_bytes)
-            .saturating_add(self.reserved.load(Ordering::SeqCst));
+            .saturating_add(self.reserved.load(Ordering::SeqCst))
+            .saturating_add(self.entry_charge());
         if used.saturating_add(bytes) <= ceiling {
             return Ok(());
         }
@@ -363,19 +444,19 @@ impl BlobStore {
     pub fn put_file_flagged(&self, src: &Path) -> Result<(Hash, bool)> {
         let st = jig_fs::lstat(src)?;
         if st.kind != FileKind::File {
-            return Err(JigError::invalid(format!(
-                "{} is not a regular file",
-                src.display()
-            )));
+            return Err(
+                JigError::invalid(format!("{} is not a regular file", src.display()))
+                    .server_path(src),
+            );
         }
         let tmp = self.tmp_path();
         jig_fs::clone_or_copy_file(src, &tmp)?;
         let finish = || -> Result<(Hash, bool)> {
             if jig_fs::lstat(&tmp)?.kind != FileKind::File {
-                return Err(JigError::invalid(format!(
-                    "{} is not a regular file",
-                    src.display()
-                )));
+                return Err(
+                    JigError::invalid(format!("{} is not a regular file", src.display()))
+                        .server_path(src),
+                );
             }
             let mut hasher = blake3::Hasher::new();
             hasher.update_reader(fs::File::open(&tmp)?)?;
@@ -514,7 +595,8 @@ impl BlobStore {
                 "{} blob(s) disappeared before they were flushed, for example {}",
                 missing.len(),
                 first.display()
-            )));
+            ))
+            .server_path(&first));
         }
         Ok(())
     }

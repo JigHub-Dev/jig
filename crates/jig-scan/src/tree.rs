@@ -20,13 +20,15 @@ pub fn clone_tree(template: &Path, dest: &Path, exclude: &[RelPath]) -> Result<(
         return Err(JigError::invalid(format!(
             "template {} is not a directory",
             template.display()
-        )));
+        ))
+        .server_path(template));
     }
     if std::fs::symlink_metadata(dest).is_ok() {
         return Err(JigError::new(
             ErrorCode::Conflict,
             format!("{} already exists", dest.display()),
-        ));
+        )
+        .server_path(dest));
     }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -37,6 +39,7 @@ pub fn clone_tree(template: &Path, dest: &Path, exclude: &[RelPath]) -> Result<(
                 ErrorCode::Conflict,
                 format!("{} already exists", dest.display()),
             )
+            .server_path(dest)
         } else {
             e.into()
         }

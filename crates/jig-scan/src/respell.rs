@@ -271,7 +271,7 @@ fn pass(root: &Path, mut names: Respelling, dry: bool) -> Result<()> {
                             "{} no lo dejó jig y ocupa el nombre que necesita para renombrar {old_path}/: muévelo fuera o bórralo y repite",
                             tmp.display()
                         ),
-                    ));
+                    ).server_path(&tmp));
                 }
                 if !dry {
                     std::fs::remove_dir_all(&tmp)?;
@@ -411,7 +411,7 @@ fn two_versions(shown: &str, a: &Path, b: &Path) -> JigError {
             a.display(),
             b.display()
         ),
-    )
+    ).server_path(a).server_path(b)
 }
 
 /// Whether `rel` and every directory on the way to it is a real directory (`""` is the root).

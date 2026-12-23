@@ -186,7 +186,9 @@ fn info_text(r: &Value) -> String {
             "privada"
         }
     );
-    if let Some(o) = r.get("origin").filter(|o| !o.is_null()) {
+    if let Some(o) = r.get("origin").filter(|o| o["private"] == true) {
+        text.push_str(&format!("Es {}.\n", s(o, "text")));
+    } else if let Some(o) = r.get("origin").filter(|o| !o.is_null()) {
         text.push_str(&format!(
             "Copia de {}:{} hasta @{} (los @N hasta ahí son los mismos cambios), por {}, modo {}.\n",
             s(o, "project"),

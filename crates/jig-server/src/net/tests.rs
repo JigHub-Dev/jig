@@ -22,6 +22,7 @@ mod caps;
 mod copies;
 mod e2e;
 mod jwks;
+mod lo_ajeno;
 mod public;
 mod server_exec;
 mod stream;

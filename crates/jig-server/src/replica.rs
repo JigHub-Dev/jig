@@ -562,7 +562,7 @@ impl FolderCtx<'_> {
                 ) || matches!(
                     // An upload that lost its place starts over the next time.
                     e.details["reason"].as_str(),
-                    Some("offset" | "hash_mismatch")
+                    Some("offset" | "hash_mismatch" | "token_expired")
                 ) =>
             {
                 let next = "repite jig land: se envía la misma petición y no entra dos veces";
@@ -767,6 +767,7 @@ impl Server {
             staged.dir().join(REPLICA_FILE),
             serde_json::to_vec_pretty(&replica)?,
         )?;
+        self.intake.apply_entry_rules(staged.blobs());
         first_copy(&self.home, &replica, &staged)?;
         // Its content comes from another server: born off.
         jig_store::write_server_exec(staged.dir(), false, false)?;

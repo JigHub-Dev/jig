@@ -69,6 +69,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "resolver_status" | "concerns" | "log" | "show" | "diff" | "cat" | "tree" | "blame"
         | "why" | "search" | "events" | "approvals" | "approval" | "approval_policy"
         | "zone_for" | "verify_status" | "photos" | "status" | "git_mirror" | "git_index"
+        | "git_bundle"
         | "markers" | "derivatives" | "project_info" | "project_copy" | "stats" | "cuts"
         | "cuts_report" | "trunks" | "import_status" | "usage" | "trunk_tree" | "trunk_records"
         | "trunk_blobs" => Class::Read,
@@ -189,6 +190,8 @@ pub(crate) fn read_cost(op: &str, args: &serde_json::Value) -> u32 {
         "log" if given("text") => 20,
         "log" if crate::dossier::logq::wants_query(&crate::util::Args(args)) => 10,
         "search" | "stats" => 10,
+        "git_bundle" if given("offset") => 4,
+        "git_bundle" => 10,
         "trunk_records" | "trunk_tree" | "trunk_blobs" => 4,
         "diff" | "why" | "blame" => anonymous_cost(op, args).unwrap_or(0),
         "show" if given("diff") => anonymous_cost(op, args).unwrap_or(0),

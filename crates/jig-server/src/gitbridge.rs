@@ -28,7 +28,7 @@ use jig_git::{
 use jig_store::Store;
 use jig_types::{
     Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, GitOrigin, Hash, JigError,
-    Manifest, RelPath, TxId, TxKind, TxRecord,
+    Manifest, RelPath, Spellings, TxId, TxKind, TxRecord,
     limits::{self, Truncated},
 };
 use serde_json::{Value, json};
@@ -219,6 +219,8 @@ struct Contents {
     cat: CatFile,
     /// Git object name to the stored blob and its size.
     stored: HashMap<String, (Hash, u64)>,
+    /// How the source spells the files it has at this point of its history.
+    names: Spellings,
 }
 
 /// The error of one commit of an import, with its details.
@@ -228,6 +230,7 @@ fn in_commit(sha: &str, id: TxId, e: JigError) -> JigError {
         e.code,
         format!("confirmación {short} ({id}): {}", e.message),
     )
+    .with_server_paths(&e)
     .with_details(e.details)
 }
 
@@ -255,6 +258,7 @@ fn apply_raw(
         let path = RelPath::new(&raw.path)?;
         touch(manifest, &path);
         manifest.entries.remove(&path);
+        contents.names.remove(&raw.path);
     }
     for raw in raws.iter().filter(|r| r.status != b'D') {
         check_deadline(screen.deadline)?;
@@ -266,6 +270,7 @@ fn apply_raw(
             "120000" => false,
             "160000" => {
                 manifest.entries.remove(&path);
+                contents.names.remove(&raw.path);
                 // Only the first few are told.
                 if skipped.len() < 10 {
                     skipped.push(raw.path.clone());
@@ -279,6 +284,7 @@ fn apply_raw(
                 )));
             }
         };
+        contents.names.add(&raw.path)?;
         let (hash, size) = match contents.stored.get(&raw.new_sha) {
             Some(known) => *known,
             None => {
@@ -345,7 +351,8 @@ fn resolve_commit(repo: &Path, branch: Option<&str>) -> Result<(String, String)>
             "{} no tiene main, master ni HEAD con confirmaciones",
             repo.display()
         ),
-    }))
+    })
+    .server_path(repo))
 }
 
 /// For each merge on the first-parent line of `tip`, the commits it brought in (those reachable from
@@ -494,6 +501,7 @@ pub(crate) fn import_history(
     let mut contents = Contents {
         cat,
         stored: HashMap::new(),
+        names: Spellings::default(),
     };
     let mut manifest = Manifest::new();
     let mut report = Report {
@@ -675,13 +683,14 @@ pub(crate) fn import_history(
     let stderr_text = stderr_reader.join().unwrap_or_default();
     streamed?;
     if !status.success() {
-        return Err(git_err("log", &stderr_text));
+        return Err(jig_git::on_command(git_err("log", &stderr_text), &log));
     }
     if report.commits == 0 {
         return Err(JigError::invalid(format!(
             "{} no tiene confirmaciones en {branch}",
             repo.display()
-        )));
+        ))
+        .server_path(repo));
     }
     ProjectConfig::from_manifest(store, &manifest)?.validate()?;
     store.sync_blobs()?;
@@ -1080,7 +1089,9 @@ pub(crate) fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
     if done > 0 {
         msg.push_str(&format!(" (las {done} anteriores sí entraron)"));
     }
-    JigError::new(e.code, msg).with_details(e.details)
+    JigError::new(e.code, msg)
+        .with_server_paths(&e)
+        .with_details(e.details)
 }
 
 /// Reads the headers of the commits of a push from `log` as they come. A message is never cut here:

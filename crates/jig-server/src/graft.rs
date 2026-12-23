@@ -434,6 +434,7 @@ impl Project {
         &self,
         merged: &Merged,
         allow_mass_delete: bool,
+        undo: bool,
     ) -> Result<Vec<Value>> {
         let settings = self.tip_config()?.land;
         let mut warnings = Vec::new();
@@ -447,8 +448,12 @@ impl Project {
         }
         let net: Vec<Change> = diff(&merged.tip_manifest, &merged.result);
         self.check_land_size(&merged.tip_manifest, &net)?;
-        if net.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
-            self.check_quota()?;
+        // Undoing is never refused for lack of quota.
+        if !undo {
+            self.store.check_new_entries(&net)?;
+            if net.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
+                self.check_quota()?;
+            }
         }
         crate::land::guard_mass_delete(
             &net,
@@ -478,7 +483,7 @@ impl Project {
                 None => Vec::new(),
             };
             let clashes_at = merged.clash.as_ref().map(|(from, _)| label(*from));
-            let warnings = self.graft_screen(&merged, req.allow_mass_delete)?;
+            let warnings = self.graft_screen(&merged, req.allow_mass_delete, false)?;
             let net = diff(&merged.tip_manifest, &merged.result);
             let reasons = self.hold_reasons(
                 &merged.tip_manifest,
@@ -659,6 +664,7 @@ impl Project {
                     dossier: self.graft_dossier(source, (from, to), req)?,
                     group,
                     judge_exact: true,
+                    writer: crate::writer::Writer::current(),
                     enqueued: Instant::now(),
                     reply,
                 },

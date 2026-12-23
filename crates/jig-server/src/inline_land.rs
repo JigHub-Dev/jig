@@ -510,6 +510,7 @@ fn preview(
     let settings = &cfg.land;
     let warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
     project.check_land_size(&old, &mine)?;
+    project.store.check_new_entries(&mine)?;
     if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
         project.check_quota()?;
     }
@@ -627,6 +628,7 @@ impl Server {
         let settings = &cfg.land;
         let warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
         project.check_land_size(&old, &mine)?;
+        project.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
             project.check_quota()?;
         }
@@ -735,6 +737,7 @@ impl Server {
             dossier,
             group: None,
             judge_exact: false,
+            writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply,
         };
@@ -1318,9 +1321,8 @@ mod tests {
     #[test]
     fn a_waiting_upload_counts_against_the_quota() {
         let fx = fixture(None);
-        let used = fx.ok("usage", "u", json!({"project": "demo"}))["bytes"]
-            .as_u64()
-            .unwrap();
+        let taken = fx.ok("usage", "u", json!({"project": "demo"}));
+        let used = taken["bytes"].as_u64().unwrap() + taken["entry_bytes"].as_u64().unwrap();
         fx.ok(
             "project_quota",
             "q",

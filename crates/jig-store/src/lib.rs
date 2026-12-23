@@ -162,6 +162,15 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// How many entries a tree of `held` has after `changes`.
+pub(crate) fn entries_after(held: u64, changes: &[jig_types::Change]) -> u64 {
+    changes.iter().fold(held, |n, change| match change.op {
+        jig_types::ChangeOp::Add(_) => n.saturating_add(1),
+        jig_types::ChangeOp::Delete(_) => n.saturating_sub(1),
+        jig_types::ChangeOp::Modify { .. } => n,
+    })
+}
+
 /// Directory of project `name` under `home`.
 pub fn project_dir(home: &Path, name: &str) -> PathBuf {
     home.join("projects").join(name)
@@ -225,9 +234,27 @@ pub struct Store {
     info: ProjectInfo,
     blobs: std::sync::Arc<BlobStore>,
     log: log::TrunkLog,
+    guard: Option<AppendGuard>,
+    /// The tree a trunk other than `principal` was born with (its `@1`), read once.
+    origin: std::sync::OnceLock<Manifest>,
+}
+
+/// Asked before every durable append, so that a server refuses a write whoever makes it.
+struct AppendGuard(Box<dyn Fn() -> Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for AppendGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppendGuard")
+    }
 }
 
 impl Store {
+    /// Makes [`Store::append`] ask `guard` first. [`Store::append_unsynced`], which only builds copies
+    /// and projects nobody can open yet, does not.
+    pub fn guard_appends(&mut self, guard: impl Fn() -> Result<()> + Send + Sync + 'static) {
+        self.guard = Some(AppendGuard(Box::new(guard)));
+    }
+
     /// Creates a new empty project `name` under `home`; `Conflict` if it already exists.
     pub fn create(home: &Path, name: &str) -> Result<Store> {
         Store::stage(home, name)?.publish()
@@ -353,6 +380,8 @@ impl Store {
             info,
             blobs: std::sync::Arc::new(blobs),
             log,
+            guard: None,
+            origin: Default::default(),
         };
         store.verify_tip()?;
         let mut store = store;
@@ -533,10 +562,75 @@ impl Store {
                 )));
             }
         }
+        let counted = self.counted(&manifest)?;
+        self.blobs.set_trunk_entries(&self.trunk, counted);
         Ok(())
     }
 
     // ---- trunk ----
+
+    /// Whether reverting `of` undoes a change, rather than bringing a reverted one back: an even
+    /// number of reversions lies under `of`.
+    pub fn reverting_undoes(&self, of: TxId) -> Result<bool> {
+        let (mut at, mut undoes) = (of, true);
+        while let jig_types::TxKind::Revert { of } = self.record(at)?.kind {
+            (at, undoes) = (of, !undoes);
+        }
+        Ok(undoes)
+    }
+
+    fn origin(&self) -> Result<&Manifest> {
+        if let Some(origin) = self.origin.get() {
+            return Ok(origin);
+        }
+        let read = self.manifest(TxId(1))?;
+        Ok(self.origin.get_or_init(|| read))
+    }
+
+    /// What `tree` as the tip of this trunk counts against `[quota]`: all of it for `principal`, the
+    /// paths its origin did not have for another trunk.
+    fn counted(&self, tree: &Manifest) -> Result<u64> {
+        if self.is_principal() {
+            return Ok(tree.len() as u64);
+        }
+        let origin = self.origin()?;
+        Ok(tree
+            .entries
+            .keys()
+            .filter(|path| !origin.entries.contains_key(*path))
+            .count() as u64)
+    }
+
+    /// [`Store::counted`] after `changes`, from what the trunk counts now.
+    fn counted_after(&self, changes: &[jig_types::Change]) -> Result<u64> {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        if self.is_principal() {
+            return Ok(entries_after(held, changes));
+        }
+        let origin = self.origin()?;
+        let new: Vec<_> = changes
+            .iter()
+            .filter(|c| !origin.entries.contains_key(&c.path))
+            .cloned()
+            .collect();
+        Ok(entries_after(held, &new))
+    }
+
+    /// `QuotaExceeded` when the project cannot hold what `changes` would add to this trunk.
+    pub fn check_new_entries(&self, changes: &[jig_types::Change]) -> Result<()> {
+        let added = self
+            .counted_after(changes)?
+            .saturating_sub(self.blobs.trunk_entries(&self.trunk));
+        self.blobs.check_growth(added)
+    }
+
+    /// Like [`Store::check_new_entries`] for a tree that would be the next tip.
+    pub fn check_new_tree(&self, next: &Manifest) -> Result<()> {
+        let added = self
+            .counted(next)?
+            .saturating_sub(self.blobs.trunk_entries(&self.trunk));
+        self.blobs.check_growth(added)
+    }
 
     /// The id of the last record (`@0` for an empty project).
     pub fn tip(&self) -> TxId {
@@ -557,11 +651,34 @@ impl Store {
             )));
         }
         // Every change enters here; what only copies history uses `append_unsynced`.
+        if let Some(guard) = &self.guard {
+            (guard.0)()?;
+        }
         if record.id.0 == self.tip().0 + 1 {
             let next = self.read_manifest(&record.manifest)?;
             self.check_new_names(&next, self.tip())?;
         }
-        self.log.append(record)
+        let entries = self.entries_after(record)?;
+        self.log.append(record)?;
+        self.blobs.set_trunk_entries(&self.trunk, entries);
+        Ok(())
+    }
+
+    /// What the trunk counts once `record` enters; refused when the project cannot hold what it
+    /// adds. A reversion that undoes a change always enters, also when it is what crosses a limit:
+    /// nobody is left with a broken change for lack of quota. One that puts a reverted change back is
+    /// an addition like any other.
+    fn entries_after(&self, record: &TxRecord) -> Result<u64> {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let after = self.counted_after(&record.changes)?;
+        let undo = match record.kind {
+            jig_types::TxKind::Revert { of } => record.by_verifier || self.reverting_undoes(of)?,
+            _ => false,
+        };
+        if !undo {
+            self.blobs.check_growth(after.saturating_sub(held))?;
+        }
+        Ok(after)
     }
 
     /// Refuses a tree to enter after `before` that adds a second spelling of a name, or a path too
@@ -583,7 +700,10 @@ impl Store {
                 record.manifest
             )));
         }
-        self.log.append_with(record, false)
+        let entries = self.entries_after(record)?;
+        self.log.append_with(record, false)?;
+        self.blobs.set_trunk_entries(&self.trunk, entries);
+        Ok(())
     }
 
     /// Flushes the records written with [`Store::append_unsynced`].

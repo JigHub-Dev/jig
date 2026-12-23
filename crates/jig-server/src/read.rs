@@ -269,7 +269,7 @@ impl Project {
 
     /// Like `refuse_content` for what a Git mirror up to `upto` carries: every content that was ever
     /// in the tree, each commit message and identity as written, and the names of `marks`.
-    fn refuse_history(&self, upto: TxId, marks: &[(String, u64)]) -> Result<Value> {
+    pub(crate) fn refuse_history(&self, upto: TxId, marks: &[(String, u64)]) -> Result<Value> {
         let Some(scan) = ExportScan::load(&self.home, &self.name)? else {
             return Ok(rules_report(&[], false, &BTreeSet::new()));
         };
@@ -366,7 +366,8 @@ impl Project {
                     return Err(JigError::new(
                         ErrorCode::Conflict,
                         format!("{} no está vacío", dest.display()),
-                    ));
+                    )
+                    .server_path(dest));
                 }
                 true
             }
@@ -475,7 +476,8 @@ impl Project {
                     return Err(JigError::new(
                         ErrorCode::Conflict,
                         format!("{} no está vacío", dest.display()),
-                    ));
+                    )
+                    .server_path(dest));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dest)?,
@@ -573,7 +575,8 @@ fn make_dirs(root: &Path, dir: &RelPath) -> Result<()> {
                     return Err(JigError::new(
                         ErrorCode::Conflict,
                         format!("{} no es una carpeta", at.display()),
-                    ));
+                    )
+                    .server_path(&at));
                 }
             }
             Err(e) => return Err(e.into()),

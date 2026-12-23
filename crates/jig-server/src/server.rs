@@ -187,6 +187,7 @@ pub const OPERATIONS: &[&str] = &[
     "import_status",
     "git_mirror",
     "git_index",
+    "git_bundle",
     "git_push",
     "git_export",
     "export",
@@ -375,6 +376,8 @@ pub struct Server {
     pub(crate) copies: crate::copy_slots::CopySlots,
     /// The places taken by projects being made (`[net.limits]` on what one identity owns).
     pub(crate) owner_slots: crate::owner_caps::OwnerSlots,
+    /// What the backups of deleted projects take, and since when that is known.
+    pub(crate) backup_bytes: Mutex<Option<(Instant, u64)>>,
     /// Set by the network listener, for `health`.
     pub(crate) dpop_clock: OnceLock<crate::net::dpop::ClockNotice>,
     started_ms: u64,
@@ -472,6 +475,7 @@ impl Server {
             imports: Default::default(),
             runners: Default::default(),
             owner_slots: Default::default(),
+            backup_bytes: Default::default(),
             net_limits: Default::default(),
             net_issuers: Default::default(),
             net_seen: Default::default(),
@@ -576,20 +580,53 @@ impl Server {
         Ok(server)
     }
 
-    /// Takes out of an error that leaves by the network where things are on this disk and what
-    /// its environment holds. A convenience only, as [`jig_runner::redact`] says.
-    pub fn scrub(&self, value: &mut Value) {
+    /// Makes an error that leaves by the network fit to leave: the paths it marked as this disk's
+    /// and the secrets of the environment are replaced, as [`jig_runner::redact`] says.
+    pub fn scrub(&self, error: &mut Value) {
+        let temp = std::env::temp_dir();
+        let roots = [
+            (self.home.as_path(), "<home>"),
+            (self.work_default.as_path(), "<project>"),
+            (temp.as_path(), "<tmp>"),
+        ];
+        jig_runner::redact::error(error, &roots);
+    }
+
+    /// [`Server::scrub`] for every error a successful answer or an event keeps: the objects that
+    /// [`kept_error`] marked. Nothing else of `value` is touched.
+    pub(crate) fn scrub_kept(&self, value: &mut Value) {
         match value {
-            Value::String(text) => {
-                let paths = [
-                    (self.home.as_path(), "<home>"),
-                    (self.work_default.as_path(), "<project>"),
-                ];
-                *text = jig_runner::redact::redact(text, &paths);
+            Value::Object(map) if map.contains_key(jig_runner::redact::SERVER_PATHS) => {
+                self.scrub(value);
             }
-            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.scrub(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_kept(v)),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_kept(v)),
             _ => {}
+        }
+    }
+
+    /// What the successful answer to `op` says of errors, made fit to leave by the network.
+    pub(crate) fn scrub_result(&self, op: &str, result: &mut Value) {
+        self.scrub_kept(result);
+        // Lists that are error messages written as plain text.
+        let (list, key) = match op {
+            "project_delete" => ("warnings", None),
+            "health" => ("problems", Some("text")),
+            _ => return,
+        };
+        for item in result
+            .get_mut(list)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let text = match key {
+                Some(key) => &mut item[key],
+                None => item,
+            };
+            let mut said = json!({"message": text.take()});
+            self.scrub(&mut said);
+            *text = said["message"].take();
         }
     }
 
@@ -694,6 +731,7 @@ impl Server {
         project.ext.policy = self.engine;
         project.ext.unconfined = self.unconfined.contains(project.base_name());
         project.tree_caps = self.intake.tree_caps();
+        self.intake.apply_entry_rules(project.store.blobs());
         project
             .land_max
             .store(self.intake.land_max(), Ordering::Relaxed);
@@ -872,13 +910,16 @@ impl Server {
         });
     }
 
-    /// Notes an error answered to a client.
+    /// Notes an error answered to a client. It is filed under the project it names only if the
+    /// caller may write there; the request log keeps the rest.
     fn record_cut(&self, request: &Value, e: &JigError) {
         let args = request.get("args");
         let text = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
         let folder = text("folder");
         let project =
             text("project").or_else(|| folder.and_then(|f| f.rsplit_once('-')).map(|p| p.0));
+        let project =
+            project.filter(|_| request.get("writes_project") != Some(&Value::Bool(false)));
         self.cuts.record(&crate::cuts::CutEvent {
             op: request
                 .get("op")
@@ -991,11 +1032,15 @@ impl Server {
             // Only the network transport, from a token with `run`, says who a runner is.
             map.remove("runner");
             map.remove("revoker");
+            map.remove("writes_project");
             if let Some(caller) = caller {
                 map.insert("caller".into(), caller.to_value());
             }
         }
-        self.handle_value(request)
+        let mut response = self.handle_value(request);
+        // Said over the socket as it is: the paths are of the caller's own disk.
+        jig_runner::redact::unmark(&mut response);
+        response
     }
 
     /// Handles one parsed request and returns the response object. Both the socket and the network
@@ -1241,6 +1286,7 @@ impl Server {
         if let Some(answer) = self.replica_gate(op, args)? {
             return Ok(answer);
         }
+        self.check_server_room(op, args)?;
         match op {
             "ping" => Ok(json!({
                 "capabilities": CAPABILITIES,
@@ -1298,6 +1344,12 @@ impl Server {
                 .project(args.str("project")?)?
                 .git_mirror(args.flag("sync")),
             "git_index" => self.project(args.str("project")?)?.git_index_op(args),
+            "git_bundle" => self.project(args.str("project")?)?.git_bundle(
+                args.opt_u64("base")?,
+                args.opt_u64("tip")?,
+                args.opt_u64("offset")?.unwrap_or(0),
+                args.opt_u64("length")?,
+            ),
             "git_push" if args.flag("pull") => {
                 // `jig git pull`: the client fetched into a repository on this machine.
                 if args.flag("over_network") {
@@ -1776,6 +1828,7 @@ impl Server {
             };
             Err(
                 JigError::invalid(format!("{what} no es de tu carpeta {}: {why}.", mine.id))
+                    .server_path(crate::net::agent_reads_file(&self.home, config))
                     .with_details(json!({"reason": "not_yours", "setting": "agent_reads"})),
             )
         };
@@ -1855,10 +1908,9 @@ impl Server {
             crate::sources::source_dir(&intake, dir, restricted)?
         };
         if !dir.is_dir() {
-            return Err(JigError::invalid(format!(
-                "{} no es una carpeta",
-                dir.display()
-            )));
+            return Err(
+                JigError::invalid(format!("{} no es una carpeta", dir.display())).server_path(&dir),
+            );
         }
         let staged = Store::stage(&self.home, name)?;
         let staging = staged.dir().to_path_buf();
@@ -2029,7 +2081,10 @@ impl Server {
                     crate::sources::GitSource::Dir(dir) => dir.display().to_string(),
                 };
                 e.message = e.message.replace(&copy.display().to_string(), &shown);
-                e
+                match repo {
+                    crate::sources::GitSource::Dir(_) => e.server_path(&shown),
+                    crate::sources::GitSource::Https { .. } => e,
+                }
             })
             .map(|done| (done, slot))
         });
@@ -2078,6 +2133,7 @@ impl Server {
             asked.map_or(default, |n| Some(n).filter(|n| *n > 0))
         };
         let max = self.intake.import_max();
+        self.intake.apply_entry_rules(staged.blobs());
         staged
             .blobs()
             .set_ceiling(Some(quota.map_or(max, |q| q.min(max))));
@@ -2448,7 +2504,24 @@ pub(crate) fn tx_arg(args: &Args<'_>) -> Result<Option<u64>> {
 }
 
 fn error_response(id: Value, e: &JigError) -> Value {
-    json!({"id": id, "ok": false, "error": e})
+    json!({"id": id, "ok": false, "error": error_value(e)})
+}
+
+/// `said`, an object with the `message` of `e`, to be kept inside a successful answer or an event:
+/// marked so that [`Server::scrub_kept`] finds it on the way out.
+pub(crate) fn kept_error(mut said: Value, e: &JigError) -> Value {
+    said[jig_runner::redact::SERVER_PATHS] = json!(e.server_paths);
+    said
+}
+
+/// An error with the paths it marked, for [`Server::scrub`] to take out. Every transport either
+/// scrubs it or drops them.
+pub(crate) fn error_value(e: &JigError) -> Value {
+    let mut value = json!(e);
+    if !e.server_paths.is_empty() {
+        value[jig_runner::redact::SERVER_PATHS] = json!(e.server_paths);
+    }
+    value
 }
 
 /// How long a refused peer may take to send what it is told it cannot ask, and how much of it is read.

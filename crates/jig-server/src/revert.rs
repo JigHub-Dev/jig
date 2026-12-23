@@ -217,7 +217,8 @@ impl Project {
                 clash: None,
             };
             let conflicts = self.revert_conflicts(of, &merged, &clashes);
-            let warnings = self.graft_screen(&merged, req.allow_mass_delete)?;
+            let undo = self.store.reverting_undoes(of)?;
+            let warnings = self.graft_screen(&merged, req.allow_mass_delete, undo)?;
             let net = diff(&merged.tip_manifest, &merged.result);
             let reasons = self.approval_reasons(&merged.tip_manifest, &merged.result, &net)?;
             let nothing = conflicts.is_empty() && net.is_empty();
@@ -358,6 +359,7 @@ impl Project {
             dossier: self.revert_dossier(req)?,
             group: None,
             judge_exact: false,
+            writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply,
         };

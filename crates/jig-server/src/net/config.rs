@@ -71,6 +71,10 @@ struct FileConfig {
     #[serde(default)]
     #[allow(dead_code)]
     intake: crate::usage::Intake,
+    /// Read by `load_intake`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    quota: crate::usage::EntryQuota,
     #[serde(default)]
     resolver: ResolverSection,
     #[serde(default)]

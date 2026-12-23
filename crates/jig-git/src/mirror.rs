@@ -41,6 +41,16 @@ pub fn git_err(what: &str, detail: &str) -> JigError {
     JigError::new(ErrorCode::Io, format!("git {what}: {}", detail.trim()))
 }
 
+/// `e` marked with the paths `cmd` was run on, which git may quote back.
+pub fn on_command(mut e: JigError, cmd: &Command) -> JigError {
+    let dir = cmd.get_current_dir().into_iter();
+    let args = cmd.get_args().map(Path::new);
+    for path in dir.chain(args).filter(|p| p.is_absolute()) {
+        e = e.server_path(path);
+    }
+    e
+}
+
 /// A `git` invocation that ignores any repository the environment points at.
 pub fn git(dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(git_binary());
@@ -87,14 +97,15 @@ pub fn run_git(mut cmd: Command, what: &str) -> Result<String> {
         )
     })?;
     if !out.status.success() {
-        return Err(git_err(
+        let said = git_err(
             what,
             &format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stderr),
                 String::from_utf8_lossy(&out.stdout)
             ),
-        ));
+        );
+        return Err(on_command(said, &cmd));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -336,7 +347,8 @@ fn open_or_init(dir: &Path, want_bare: bool) -> Result<bool> {
                         "{} no está vacío y no es un repositorio Git: usa una carpeta nueva",
                         dir.display()
                     ),
-                ));
+                )
+                .server_path(dir));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
@@ -418,7 +430,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
                     "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)",
                     dest.display()
                 ),
-            )
+            ).server_path(dest)
         };
         if n == 0 {
             return Err(foreign());
@@ -502,7 +514,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         let status = child.wait()?;
         let stderr_text = reader.join().unwrap_or_default();
         if !status.success() {
-            return Err(git_err("fast-import", &stderr_text));
+            return Err(git_err("fast-import", &stderr_text).server_path(dest));
         }
         streamed?;
         tip_sha = branch_tip(dest);
@@ -580,7 +592,10 @@ fn apply_marks(dest: &Path, upto: TxId, marks: &[(String, u64)]) -> Result<Vec<S
         .write_all(script.as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        return Err(git_err("update-ref", &String::from_utf8_lossy(&out.stderr)));
+        return Err(on_command(
+            git_err("update-ref", &String::from_utf8_lossy(&out.stderr)),
+            &cmd,
+        ));
     }
     Ok(written)
 }

@@ -240,10 +240,10 @@ pub(crate) fn git_source(
     let dir = source_dir(intake, Path::new(repo), restricted)?;
     let dot_git = dir.join(".git");
     if !dot_git.exists() && !dir.join("HEAD").is_file() {
-        return Err(JigError::not_found(format!(
-            "{} no es un repositorio de git",
-            dir.display()
-        )));
+        return Err(
+            JigError::not_found(format!("{} no es un repositorio de git", dir.display()))
+                .server_path(&dir),
+        );
     }
     if restricted {
         // Neither a `.git` that points elsewhere nor borrowed objects: they would leave the roots.
@@ -303,7 +303,8 @@ pub(crate) fn check_outside_tree(dir: &Path, max_file: u64) -> Result<()> {
                             "{} es un enlace que sale de la carpeta (o que no lleva a nada)",
                             path.display()
                         ),
-                    ));
+                    )
+                    .server_path(&path));
                 }
             } else if meta.is_dir() {
                 pending.push(path);
@@ -315,7 +316,8 @@ pub(crate) fn check_outside_tree(dir: &Path, max_file: u64) -> Result<()> {
                         path.display(),
                         meta.len()
                     ),
-                ));
+                )
+                .server_path(&path));
             }
         }
     }
@@ -412,7 +414,8 @@ pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
         return Err(JigError::not_found(format!(
             "{} no es un repositorio de git",
             git_dir.display()
-        )));
+        ))
+        .server_path(&git_dir));
     }
     for name in [
         "commondir",
@@ -471,7 +474,8 @@ pub(crate) fn borrow_objects(intake: &Intake, repo: &str) -> Result<OutsideRepo>
     let git_dir = foreign_git_dir(intake, repo)?;
     let outside = OutsideRepo {
         trust: trust_file(&git_dir)?,
-        shim: tempfile::tempdir()?,
+        shim: tempfile::tempdir()
+            .map_err(|e| JigError::from(e).server_path(std::env::temp_dir()))?,
     };
     let out = outside
         .git(None)
@@ -480,7 +484,9 @@ pub(crate) fn borrow_objects(intake: &Intake, repo: &str) -> Result<OutsideRepo>
         .output()
         .map_err(|e| git_err("init", &format!("no se pudo ejecutar git ({e})")))?;
     if !out.status.success() {
-        return Err(git_err("init", &String::from_utf8_lossy(&out.stderr)));
+        return Err(git_err("init", &String::from_utf8_lossy(&out.stderr))
+            .server_path(outside.path())
+            .server_path(&git_dir));
     }
     let info = outside.path().join("objects").join("info");
     std::fs::create_dir_all(&info)?;
@@ -534,7 +540,8 @@ fn trust_config(dir: &Path) -> Result<Vec<u8>> {
 /// [`trust_config`] in a file only this user reads, removed on drop.
 fn trust_file(dir: &Path) -> Result<tempfile::NamedTempFile> {
     let text = trust_config(dir)?;
-    let mut file = tempfile::NamedTempFile::new()?;
+    let mut file = tempfile::NamedTempFile::new()
+        .map_err(|e| JigError::from(e).server_path(std::env::temp_dir()))?;
     file.write_all(&text)?;
     Ok(file)
 }
@@ -656,7 +663,7 @@ pub(crate) fn clone_bare(
     };
     let text = reader.join().unwrap_or_default();
     if !status.success() {
-        return Err(git_err("clone", &text));
+        return Err(jig_git::on_command(git_err("clone", &text), &cmd));
     }
     Ok(())
 }

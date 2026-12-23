@@ -84,7 +84,8 @@ impl Imports {
                 Ok(_) => p.state = "done",
                 Err(e) => {
                     p.state = "failed";
-                    p.error = Some(json!({"code": e.code, "message": e.message}));
+                    let said = json!({"code": e.code, "message": e.message});
+                    p.error = Some(crate::server::kept_error(said, e));
                 }
             }
         }
@@ -331,7 +332,8 @@ fn remove_work_dir(root: &Path, key: &str) -> Result<()> {
         Ok(_) => Err(JigError::invalid(format!(
             "{} no es una carpeta (¿un enlace?): no se toca",
             dir.display()
-        ))),
+        ))
+        .server_path(&dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }

@@ -124,6 +124,8 @@ impl Server {
         let _owned = self.reserve_owner_caps(args, name, quota)?;
         let staged = Store::stage(&self.home, name)?;
         let staging = staged.dir().to_path_buf();
+        self.intake.apply_entry_rules(staged.blobs());
+        staged.blobs().set_ceiling(quota);
         let built = {
             source
                 .store

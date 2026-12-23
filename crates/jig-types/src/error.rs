@@ -36,6 +36,10 @@ pub enum ErrorCode {
     QuotaExceeded,
     /// The project behind the name is not the one the request expects (`expect_project_id`).
     ProjectMismatch,
+    /// The credentials stopped being good before the write was applied (`details.reason`:
+    /// `token_expired`, after which the same request goes again with a renewed token, or
+    /// `token_revoked`). Only over the network.
+    Unauthenticated,
     /// Stored data failed an integrity check.
     Corrupt,
     /// An operating-system I/O error.
@@ -62,6 +66,7 @@ impl ErrorCode {
             ErrorCode::TrunkLimit => "TrunkLimit",
             ErrorCode::QuotaExceeded => "QuotaExceeded",
             ErrorCode::ProjectMismatch => "ProjectMismatch",
+            ErrorCode::Unauthenticated => "Unauthenticated",
             ErrorCode::Corrupt => "Corrupt",
             ErrorCode::Io => "Io",
             ErrorCode::Internal => "Internal",
@@ -85,6 +90,11 @@ pub struct JigError {
     /// Structured context (`null` when there is none).
     #[serde(default)]
     pub details: serde_json::Value,
+    /// The paths of the server's disk written into `message` or `details`, exactly as written. What
+    /// leaves by the network has these replaced, and nothing else of the text. Not serialized with
+    /// the error: only the transports carry it, as far as the point that redacts.
+    #[serde(skip)]
+    pub server_paths: Vec<String>,
 }
 
 impl JigError {
@@ -94,7 +104,20 @@ impl JigError {
             code,
             message: message.into(),
             details: serde_json::Value::Null,
+            server_paths: Vec::new(),
         }
+    }
+
+    /// Adds the paths of `from`, for an error that quotes its message or details.
+    pub fn with_server_paths(mut self, from: &JigError) -> Self {
+        self.server_paths.extend_from_slice(&from.server_paths);
+        self
+    }
+
+    /// Records that `path`, a path of this disk, is written in the error.
+    pub fn server_path(mut self, path: impl AsRef<std::path::Path>) -> Self {
+        self.server_paths.push(path.as_ref().display().to_string());
+        self
     }
 
     /// Returns the error with `details` attached.
@@ -191,6 +214,7 @@ mod tests {
             ErrorCode::TrunkLimit,
             ErrorCode::QuotaExceeded,
             ErrorCode::ProjectMismatch,
+            ErrorCode::Unauthenticated,
             ErrorCode::Corrupt,
             ErrorCode::Io,
             ErrorCode::Internal,

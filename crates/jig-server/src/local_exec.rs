@@ -121,7 +121,7 @@ impl BatchGate for FolderGate {
                     Ok(done) => done,
                     // Its author gets the error; the rest of the batch goes on.
                     Err(e) if matches!(e.code, ErrorCode::CheckFailed | ErrorCode::Unsupported) => {
-                        return Ok(Err(e));
+                        return Ok(Err(e.server_path(ctx.path())));
                     }
                     Err(e) => return Err(e),
                 }
@@ -137,7 +137,9 @@ impl BatchGate for FolderGate {
                 let limit = cfg.check_timeout();
                 let out = ctx.run(command, cfg, Some(limit))?;
                 if !out.success() {
-                    return Ok(Err(check_failure(command, &out, limit)));
+                    return Ok(Err(
+                        check_failure(command, &out, limit).server_path(ctx.path())
+                    ));
                 }
                 seen.check = Some(jig_types::RanCommand {
                     command: command.to_string(),
@@ -150,7 +152,9 @@ impl BatchGate for FolderGate {
                 {
                     let out = ctx.run(command, cfg, Some(zone.timeout))?;
                     if !out.success() {
-                        return Ok(Err(zone_failure(zone, command, &out)));
+                        return Ok(Err(
+                            zone_failure(zone, command, &out).server_path(ctx.path())
+                        ));
                     }
                     seen.zones.push(jig_types::RanCommand {
                         command: zone.name.clone(),

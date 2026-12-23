@@ -34,6 +34,7 @@ mod folder_ops;
 mod gate;
 mod gc;
 mod gitbridge;
+mod gitbundle;
 mod gitindex;
 mod gitupload;
 mod graft;
@@ -80,6 +81,7 @@ mod usage;
 mod util;
 mod verify;
 mod verify_copy;
+mod writer;
 
 use jig_runner::{capture, shell as run};
 
@@ -100,4 +102,4 @@ pub use project::Project;
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, EngineConfig, OPERATIONS, SOCKET_NAME, Server,
 };
-pub use usage::{Intake, load_intake};
+pub use usage::{EntryQuota, Intake, load_intake};

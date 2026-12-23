@@ -144,7 +144,9 @@ impl Store {
 
     /// Rewrites the metadata of a trunk (closing it, marking the idle warning), durably.
     pub fn write_trunk_meta(&self, meta: &TrunkMeta) -> Result<()> {
-        write_meta(&trunk_dir(&self.root, &meta.name), meta)
+        write_meta(&trunk_dir(&self.root, &meta.name), meta)?;
+        self.blobs.set_trunk_closed(&meta.name, !meta.is_open());
+        Ok(())
     }
 
     /// Opens trunk `name` of this project, running recovery on its log. It shares this project's blobs.
@@ -177,7 +179,10 @@ impl Store {
             info,
             blobs: std::sync::Arc::clone(&self.blobs),
             log,
+            guard: None,
+            origin: Default::default(),
         };
+        self.blobs.set_trunk_closed(name, !meta.is_open());
         store.verify_tip()?;
         Ok(store)
     }

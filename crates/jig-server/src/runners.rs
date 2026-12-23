@@ -386,12 +386,24 @@ impl RunnerHost for Server {
 
     /// Through the same door as the socket: the activity log, the upkeep and the scrubbing of errors.
     fn run(&self, who: &RunnerId, op: &str, args: &Value, id: &Value) -> Value {
+        // A runner's operations are of no project: none its arguments name is looked up
+        // (`expect_project_id`, `@name`, the trunk), or a runner of one project would learn of another.
+        let mut args = args.clone();
+        if let Some(map) = args.as_object_mut() {
+            let lookups = ["project", "folder", "expect_project_id", "trunk"];
+            for key in crate::markers_ops::REF_KEYS.into_iter().chain(lookups) {
+                map.remove(key);
+            }
+        }
         let mut response = self.handle_value(json!({
             "id": id, "op": op, "args": args, "runner": who.to_value(),
             "caller": {"id": who.sub, "act_as": []},
         }));
         if let Some(error) = response.get_mut("error") {
             self.scrub(error);
+        }
+        if let Some(result) = response.get_mut("result") {
+            self.scrub_result(op, result);
         }
         response
     }

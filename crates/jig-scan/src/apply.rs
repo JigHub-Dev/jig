@@ -168,10 +168,10 @@ pub fn apply_with(
     options: ApplyOptions,
 ) -> Result<ApplyOutcome> {
     if lstat(folder)?.kind != FileKind::Dir {
-        return Err(JigError::invalid(format!(
-            "{} is not a directory",
-            folder.display()
-        )));
+        return Err(
+            JigError::invalid(format!("{} is not a directory", folder.display()))
+                .server_path(folder),
+        );
     }
     check_writable(folder, to)?;
     let deletes: Vec<(&RelPath, &Entry)> = from

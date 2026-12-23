@@ -89,11 +89,12 @@ struct DeleteLoss {
 /// count). Only files and symlinks count; empty directories are ignored.
 /// The warning of a change that entered while its folder could not take the trunk.
 fn folder_not_updated(tx: u64, e: &JigError) -> Value {
-    json!({
+    let said = json!({
         "code": "folder_not_updated",
         "message": format!("el cambio entró como @{tx}, pero la carpeta no se pudo poner al día: {}", e.message),
         "next": "arregla lo que dice y haz jig sync",
-    })
+    });
+    crate::server::kept_error(said, e)
 }
 
 fn mass_delete_loss(mine: &[Change]) -> DeleteLoss {
@@ -641,6 +642,7 @@ impl FolderCtx<'_> {
             &mine,
         )?);
         self.p.check_land_size(&base, &mine)?;
+        self.p.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
             self.p.check_quota()?;
         }
@@ -751,6 +753,7 @@ impl FolderCtx<'_> {
             dossier,
             group: None,
             judge_exact: false,
+            writer: crate::writer::Writer::current(),
             enqueued: Instant::now(),
             reply,
         };

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use jig_store::Trial;
 use jig_types::{Change, ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest};
@@ -47,6 +48,29 @@ pub struct Intake {
     /// are not public.
     #[serde(skip)]
     pub import_allow_private: bool,
+    /// `[quota]`, a table of its own.
+    #[serde(skip)]
+    pub quota: EntryQuota,
+}
+
+/// `[quota]` of `jigd.toml`: what a file costs a project besides its bytes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntryQuota {
+    /// Bytes of the project quota every entry (file, link, empty directory) of a trunk's tip takes
+    /// (0: none). Without it empty files are free.
+    pub entry_min_bytes: u64,
+    /// The most entries the tips of all the trunks of a project may hold together (0: no limit).
+    pub files_per_project: u64,
+}
+
+impl Default for EntryQuota {
+    fn default() -> EntryQuota {
+        EntryQuota {
+            entry_min_bytes: 256,
+            files_per_project: 1_000_000,
+        }
+    }
 }
 
 /// What bounds the trees and commits of an import or a push.
@@ -104,11 +128,17 @@ impl Default for Intake {
             changes_per_import: 5_000_000,
             push_commits: 10_000,
             import_allow_private: false,
+            quota: EntryQuota::default(),
         }
     }
 }
 
 impl Intake {
+    /// Puts `[quota]` on the contents of a project.
+    pub(crate) fn apply_entry_rules(&self, blobs: &jig_store::BlobStore) {
+        blobs.set_entry_rules(self.quota.entry_min_bytes, self.quota.files_per_project);
+    }
+
     pub(crate) fn tree_caps(&self) -> TreeCaps {
         TreeCaps {
             per_commit: self.entries_per_commit,
@@ -151,6 +181,8 @@ pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
         intake: Intake,
         #[serde(default)]
         net: Net,
+        #[serde(default)]
+        quota: EntryQuota,
     }
     #[derive(Deserialize, Default)]
     struct Net {
@@ -161,6 +193,7 @@ pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
         .map_err(|e| JigError::invalid(format!("jigd.toml [intake]: {}", e.message())))?;
     let mut intake = file.intake;
     intake.import_allow_private = file.net.import_allow_private;
+    intake.quota = file.quota;
     Ok(intake)
 }
 
@@ -245,6 +278,16 @@ impl Project {
             .set_ceiling(quota.map(|q| q.saturating_add(garbage)));
     }
 
+    /// What counts against the quota: the contents on disk that are not known to be garbage, the
+    /// uploads that wait for their `land` and the minimum of every entry.
+    fn used_bytes(&self) -> u64 {
+        let (usage, unreferenced) = self.disk();
+        (usage.loose_bytes + usage.pack_bytes)
+            .saturating_sub(unreferenced)
+            .saturating_add(crate::uploads::waiting_bytes(&self.home, self))
+            .saturating_add(self.store.blobs().entry_charge())
+    }
+
     /// `InvalidArgument` (`land_too_large`) when what `changes` adds over `base` is more than one
     /// `land` may bring.
     pub(crate) fn check_land_size(&self, base: &Manifest, changes: &[Change]) -> Result<()> {
@@ -312,6 +355,8 @@ impl Project {
             "upload_bytes": crate::uploads::waiting_bytes(&self.home, self),
             "changes": tip,
             "tip_bytes": tip_bytes,
+            "entries": self.store.blobs().entries(),
+            "entry_bytes": self.store.blobs().entry_charge(),
             "quota_bytes": self.quota_bytes()?,
         }))
     }
@@ -327,11 +372,7 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(u64::MAX);
         };
-        let (usage, unreferenced) = self.disk();
-        let used = (usage.loose_bytes + usage.pack_bytes)
-            .saturating_sub(unreferenced)
-            .saturating_add(crate::uploads::waiting_bytes(&self.home, self));
-        Ok(quota.saturating_sub(used))
+        Ok(quota.saturating_sub(self.used_bytes()))
     }
 
     /// Like [`Project::check_quota`] counting `extra` bytes about to be written. Uploads that wait
@@ -340,10 +381,7 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(());
         };
-        let (usage, unreferenced) = self.disk();
-        let used = (usage.loose_bytes + usage.pack_bytes)
-            .saturating_sub(unreferenced)
-            .saturating_add(crate::uploads::waiting_bytes(&self.home, self));
+        let used = self.used_bytes();
         if used.saturating_add(extra) <= quota {
             return Ok(());
         }
@@ -357,7 +395,73 @@ impl Project {
     }
 }
 
+/// How long the size of the backups of deleted projects is remembered.
+const BACKUP_BYTES_FOR: Duration = Duration::from_secs(60);
+
 impl Server {
+    /// The last defence of the disk: over the network, content does not enter once what the projects
+    /// and the backups of deleted ones take passes `[net.limits] projects_total_quota_gb`, whoever
+    /// asks, `all:admin` too. The size of what a `git_push` or an import brings is not known here: the
+    /// one that passes the cap enters and the next is refused. A change that only deletes passes.
+    pub(crate) fn check_server_room(&self, op: &str, args: &Args<'_>) -> Result<()> {
+        let Some(limits) = self.net_limits.get() else {
+            return Ok(());
+        };
+        if !args.flag("over_network") {
+            return Ok(());
+        }
+        // Base64 as bytes, near enough.
+        let decoded = |v: &Value| v.as_str().map_or(0, |s| s.len() as u64 / 4 * 3);
+        let incoming = match op {
+            "blob_put" | "git_bundle_put" => args.0.get("data").map_or(0, decoded),
+            "land" | "project_create" => match args.0.get("files").and_then(Value::as_array) {
+                Some(files) if !files.is_empty() && files.iter().all(|f| f["delete"] == true) => {
+                    return Ok(());
+                }
+                Some(files) => files
+                    .iter()
+                    .map(|f| {
+                        let text = f["content"].as_str().map_or(0, |s| s.len() as u64);
+                        text + decoded(&f["content_base64"])
+                    })
+                    .sum(),
+                None => 0,
+            },
+            "import" | "git_import" | "git_push" | "git_bundle_apply" | "project_copy" => 0,
+            _ => return Ok(()),
+        };
+        let cap = limits.projects_total_quota_gb.saturating_mul(1 << 30);
+        let held = self
+            .all_projects()
+            .iter()
+            .fold(self.backup_bytes()?, |sum, p| {
+                sum.saturating_add(p.used_bytes())
+            });
+        if held.saturating_add(incoming) <= cap {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            "este servidor no admite más contenido: borra algo o pídeselo a quien administra el servidor",
+        )
+        .with_details(json!({"reason": "projects_total"})))
+    }
+
+    fn backup_bytes(&self) -> Result<u64> {
+        let mut known = lock(&self.backup_bytes);
+        if let Some((at, bytes)) = *known
+            && at.elapsed() < BACKUP_BYTES_FOR
+        {
+            return Ok(bytes);
+        }
+        let bytes = crate::lifecycle::kept_backups(&self.home)?
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum();
+        *known = Some((Instant::now(), bytes));
+        Ok(bytes)
+    }
+
     /// `project_quota(project, quota_bytes?)`: sets the limit (`null` or 0 removes it); without the
     /// argument it only says what it is.
     pub(crate) fn project_quota(&self, args: &Args<'_>) -> Result<Value> {
@@ -468,6 +572,157 @@ mod tests {
         call(server, id, "usage", json!({"project": "demo"}))["result"]["bytes"]
             .as_u64()
             .unwrap()
+    }
+
+    fn entry_rules(entry_min_bytes: u64, files_per_project: u64) -> super::Intake {
+        super::Intake {
+            quota: super::EntryQuota {
+                entry_min_bytes,
+                files_per_project,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_files_take_quota_and_deleting_them_still_works() {
+        let (server, dirs) = demo();
+        drop(server);
+        // A dear entry, so that what the manifests weigh does not count in the margin.
+        let server = reopen(dirs[0].path(), dirs[1].path(), entry_rules(100_000, 0));
+        let demo = json!({"project": "demo"});
+        let before = call(&server, "u1", "usage", demo.clone())["result"].clone();
+        assert_eq!(before["entries"], 1, "{before}");
+        assert_eq!(before["entry_bytes"], 100_000, "{before}");
+        let quota = before["bytes"].as_u64().unwrap() + 250_000;
+        let args = json!({"project": "demo", "quota_bytes": quota});
+        assert_eq!(call(&server, "q", "project_quota", args)["ok"], true);
+
+        let (land, path) = start(&server, "s1", "ana");
+        for i in 0..20 {
+            std::fs::write(path.join(format!("vacio-{i}.txt")), "").unwrap();
+        }
+        let refused = call(&server, "l1", "land", land.clone());
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+
+        for i in 1..20 {
+            std::fs::remove_file(path.join(format!("vacio-{i}.txt"))).unwrap();
+        }
+        assert_eq!(call(&server, "l2", "land", land.clone())["ok"], true);
+        std::fs::remove_file(path.join("vacio-0.txt")).unwrap();
+        assert_eq!(call(&server, "l3", "land", land)["ok"], true);
+        let after = call(&server, "u2", "usage", demo)["result"].clone();
+        assert_eq!(after["entries"], 1, "{after}");
+    }
+
+    #[test]
+    fn a_project_over_the_file_cap_reads_and_deletes_but_does_not_add() {
+        let (server, dirs) = demo();
+        let (land, path) = start(&server, "s1", "ana");
+        std::fs::write(path.join("b.txt"), "").unwrap();
+        std::fs::write(path.join("c.txt"), "").unwrap();
+        assert_eq!(call(&server, "l1", "land", land)["ok"], true);
+        drop(server);
+
+        // Three files under a cap of two, as a project made before the cap.
+        let server = reopen(dirs[0].path(), dirs[1].path(), entry_rules(0, 2));
+        let (land, path) = start(&server, "s2", "eva");
+        std::fs::write(path.join("d.txt"), "").unwrap();
+        let refused = call(&server, "l2", "land", land.clone());
+        assert_eq!(
+            refused["error"]["details"]["reason"], "files_per_project",
+            "{refused}"
+        );
+        let demo = json!({"project": "demo"});
+        assert_eq!(call(&server, "log", "log", demo)["ok"], true);
+        std::fs::remove_file(path.join("d.txt")).unwrap();
+        std::fs::remove_file(path.join("b.txt")).unwrap();
+        let deleted = call(&server, "l3", "land", land);
+        assert_eq!(deleted["ok"], true, "{deleted}");
+
+        // At the cap (two files): undoing the deletion crosses it and enters all the same.
+        let args = json!({"project": "demo", "tx": deleted["result"]["tx"], "motive": "vuelve"});
+        let back = call(&server, "r", "revert", args);
+        assert_eq!(back["ok"], true, "{back}");
+
+        let files = json!([{"path": "1", "content": ""}, {"path": "2", "content": ""}, {"path": "3", "content": ""}]);
+        let args = json!({"project": "otro", "files": files});
+        let refused = call(&server, "p", "project_create", args);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "files_per_project",
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn bringing_a_reverted_change_back_is_held_to_the_cap() {
+        let (server, dirs) = demo();
+        let (land, path) = start(&server, "s1", "ana");
+        std::fs::write(path.join("b.txt"), "").unwrap();
+        let added = call(&server, "l1", "land", land)["result"]["tx"].clone();
+        let args = json!({"project": "demo", "tx": added, "motive": "fuera"});
+        let undone = call(&server, "r1", "revert", args);
+        assert_eq!(undone["ok"], true, "{undone}");
+        drop(server);
+
+        let server = reopen(dirs[0].path(), dirs[1].path(), entry_rules(0, 1));
+        let tx = undone["result"]["tx"].clone();
+        let args = json!({"project": "demo", "tx": tx, "motive": "otra vez"});
+        let refused = call(&server, "r2", "revert", args);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "files_per_project",
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn fifty_trunks_of_a_big_tree_count_only_what_each_adds() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        for i in 0..20_000 {
+            std::fs::write(src.path().join(format!("f{i}")), "").unwrap();
+        }
+        std::fs::write(src.path().join("jig.toml"), "[trunks]\nmax = 60\n").unwrap();
+        let server = reopen(home.path(), work.path(), entry_rules(256, 25_000));
+        let args = json!({"project": "demo", "dir": src.path(), "quota_bytes": 1 << 30});
+        assert_eq!(call(&server, "i", "import", args)["ok"], true);
+        for i in 0..50 {
+            let args = json!({"project": "demo", "name": format!("t{i}"), "purpose": "p"});
+            let made = call(&server, &format!("t{i}"), "trunk_create", args);
+            assert_eq!(made["ok"], true, "{made}");
+        }
+        let taken = usage(&server);
+        assert_eq!(taken["entries"], 20_001, "{taken}");
+        assert_eq!(taken["entry_bytes"], 20_001 * 256, "{taken}");
+
+        let files = json!([{"path": "nuevo", "content": ""}, {"path": "f0", "content": "x"}]);
+        let args = json!({"project": "demo", "trunk": "t0", "motive": "m", "files": files});
+        let landed = call(&server, "l", "land", args);
+        assert_eq!(landed["ok"], true, "{landed}");
+        assert_eq!(usage(&server)["entries"], 20_002);
+
+        let args = json!({"project": "demo", "name": "t0"});
+        assert_eq!(call(&server, "c", "trunk_close", args)["ok"], true);
+        assert_eq!(usage(&server)["entries"], 20_001);
+    }
+
+    #[test]
+    fn jigd_toml_sets_the_entry_quota() {
+        let home = tempfile::tempdir().unwrap();
+        let defaults = super::load_intake(home.path(), None).unwrap().quota;
+        assert_eq!(
+            (defaults.entry_min_bytes, defaults.files_per_project),
+            (256, 1_000_000)
+        );
+        let file = home.path().join(crate::util::NET_CONFIG_FILE);
+        std::fs::write(
+            file,
+            "[quota]\nentry_min_bytes = 0\nfiles_per_project = 5\n",
+        )
+        .unwrap();
+        let set = super::load_intake(home.path(), None).unwrap().quota;
+        assert_eq!((set.entry_min_bytes, set.files_per_project), (0, 5));
     }
 
     #[test]

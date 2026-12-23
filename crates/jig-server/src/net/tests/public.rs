@@ -238,6 +238,7 @@ fn p11_an_anonymous_reader_cannot_write_administer_or_see_what_the_swarm_does() 
             ("verify_now", json!({"project": "demo"})),
             ("export", json!({"project": "demo", "dest": "/tmp/x"})),
             ("git_export", json!({"project": "demo", "dest": "/tmp/x"})),
+            ("git_bundle", json!({"project": "demo"})),
             ("folders", json!({"project": "demo"})),
             ("board", json!({"project": "demo"})),
             ("approvals", json!({"project": "demo"})),

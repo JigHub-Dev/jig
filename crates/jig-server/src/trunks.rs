@@ -51,7 +51,7 @@ fn refuse_new_trunk(root: &Project, project_name: &str, name: &str) -> Result<()
         return Err(JigError::new(
             ErrorCode::TrunkLimit,
             format!(
-                "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido)",
+                "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido: [trunks] max de jig.toml)",
                 open.len() + 1
             ),
         )
@@ -59,6 +59,7 @@ fn refuse_new_trunk(root: &Project, project_name: &str, name: &str) -> Result<()
             "open": std::iter::once(PRINCIPAL.to_string()).chain(open.iter().map(|m| m.name.clone())).collect::<Vec<_>>(),
             "closable": open.iter().filter(|m| !m.keep).map(|m| m.name.clone()).collect::<Vec<_>>(),
             "max": max,
+            "reason": "trunks_max",
             "next": "jig trunk close <nombre> cierra un tronco que ya no uses; [trunks] max en jig.toml sube el límite",
         })));
     }

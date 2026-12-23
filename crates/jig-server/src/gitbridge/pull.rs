@@ -62,7 +62,10 @@ fn first_parent_line(mut cmd: std::process::Command, tip: &str) -> Result<Vec<Li
     ]);
     let out = cmd.output().map_err(|e| git_err("log", &e.to_string()))?;
     if !out.status.success() {
-        return Err(git_err("log", &String::from_utf8_lossy(&out.stderr)));
+        return Err(jig_git::on_command(
+            git_err("log", &String::from_utf8_lossy(&out.stderr)),
+            &cmd,
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')

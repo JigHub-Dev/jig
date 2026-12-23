@@ -190,9 +190,22 @@ impl Remote {
     /// busy: whatever entered the first time is answered again, not done again.
     pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
         let mut attempt = 0u32;
+        let mut renewals = 0;
         loop {
             attempt += 1;
+            let sent = self.client.token().ok();
             match self.client.request(id, op, args.clone()) {
+                // Only this request goes again: what was uploaded before it stays on the server.
+                Ok((_, reply))
+                    if token_expired(&reply)
+                        && renewals < MAX_RENEWALS
+                        && sent
+                            .as_deref()
+                            .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false)) =>
+                {
+                    renewals += 1;
+                    continue;
+                }
                 Ok((status, reply)) if status != 429 => return Ok(reply),
                 Ok((_, reply)) if attempt == ATTEMPTS => return Ok(reply),
                 Ok(_) => {}
@@ -205,6 +218,16 @@ impl Remote {
         }
     }
 }
+
+/// Whether `reply` says the token expired before the write was applied: nothing entered, and the
+/// same request goes again with a renewed one.
+fn token_expired(reply: &Value) -> bool {
+    reply["ok"] != true && reply["error"]["details"]["reason"] == "token_expired"
+}
+
+/// The most times one request renews an expired token: a server slower than a token lives would
+/// otherwise be asked for ever.
+const MAX_RENEWALS: u32 = 3;
 
 #[cfg(test)]
 mod tests {

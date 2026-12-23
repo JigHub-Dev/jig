@@ -8,7 +8,8 @@ mod repo;
 
 pub use message::{Parsed, parse_message};
 pub use mirror::{
-    CommitHead, MirrorOpts, commit_head, commit_message, export, export_to, git, git_err, run_git,
+    CommitHead, MirrorOpts, commit_head, commit_message, export, export_to, git, git_err,
+    on_command, run_git,
 };
 pub use repo::{
     CatFile, Header, IDENT_EMAIL_MAX, IDENT_NAME_MAX, LOG_FORMAT, MAX_TOKEN_BYTES, Raw,

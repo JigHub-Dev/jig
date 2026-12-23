@@ -1496,9 +1496,8 @@ impl Project {
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                             + 1;
                         let wait = error_wait(errors);
-                        self.vevent(
-                    json!({"phase": "error", "code": e.code, "message": clip(&e.message, 300), "errors": errors, "retry_in_s": wait.as_secs()}),
-                );
+                        let said = json!({"phase": "error", "code": e.code, "message": clip(&e.message, 300), "errors": errors, "retry_in_s": wait.as_secs()});
+                        self.vevent(crate::server::kept_error(said, &e));
                         self.clear_running();
                         wait
                     });

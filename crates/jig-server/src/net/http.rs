@@ -805,6 +805,41 @@ async fn api(
             "total_bytes": bytes(limits.projects_total_quota_gb),
         });
     }
+    // The body may have taken longer than the token. Parts of an upload stay as they arrived: only
+    // what applies a write needs a token that is still good.
+    let uploads = matches!(prepared.op.as_str(), "blob_put" | "git_bundle_put");
+    if class != Some(Class::Read)
+        && !uploads
+        && let Some(reason) = super::all_events::lapsed(&sh, &who)
+    {
+        let error = crate::writer::lapsed(reason);
+        sh.audit(Audit {
+            who: Some(&who),
+            op: &prepared.op,
+            project: prepared.project.as_deref(),
+            folder: prepared.folder.as_deref(),
+            result: "Unauthenticated",
+            status: 401,
+            reason: Some(&error.message),
+            stream: false,
+            anonymous: false,
+        });
+        let refusal =
+            Refusal::new(401, "Unauthenticated", &error.message).with_details(error.details);
+        return refuse(&refusal, id);
+    }
+    // A wait for events ends at the latest when the token does.
+    let mut wait_cut = false;
+    if prepared.op == "events" {
+        let until_ms = sh.auth.good_until(&who).saturating_mul(1000);
+        let left_ms = until_ms.saturating_sub(sh.now_ms());
+        let asked = prepared.request["args"]["wait_ms"].as_u64();
+        if asked.is_some_and(|ms| ms > left_ms) {
+            prepared.request["args"]["wait_ms"] = json!(left_ms);
+            wait_cut = true;
+        }
+    }
+    let waited = prepared.op == "events" && prepared.request["args"]["wait_ms"].is_u64();
     let server = Arc::clone(&sh.server);
     let mut request = prepared.request.clone();
     if prepared.op == "project_copy" {
@@ -825,18 +860,45 @@ async fn api(
         .cloned()
         .unwrap_or_default();
     let leave = Leave::from_flag(gone.0);
+    let (shared, token) = (Arc::clone(&sh), who.clone());
     let mut response = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         crate::net::hold::wait(&server);
-        leave.during(|| server.handle_value(request))
+        let check = move || super::all_events::lapsed(&shared, &token);
+        crate::writer::with_token(check, || leave.during(|| server.handle_value(request)))
     })
     .await
     .unwrap_or_else(|_| {
         Refusal::new(500, "Internal", "error interno al atender la petición").to_response(id)
     });
     policy::finish(&prepared, &who, &mut response);
+    let is_public = |name: &str| sh.server.project(name).is_ok_and(|p| p.is_public());
+    policy::hide_private_origin(&prepared.op, &who, &is_public, &mut response);
+    // What a wait found after the token stopped being good is not delivered: the same cursor asks
+    // for it again with a new one.
+    let lapsed = waited
+        .then(|| super::all_events::lapsed(&sh, &who))
+        .flatten();
+    if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
+        if let Some(reason) = lapsed {
+            result.insert("events".into(), json!([]));
+            result.insert("cursor".into(), prepared.request["args"]["after"].clone());
+            result.insert("more".into(), json!(true));
+            result.insert("reauth".into(), json!(reason));
+        } else if wait_cut
+            && result
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            result.insert("reauth".into(), json!("token_expired"));
+        }
+    }
     if let Some(error) = response.get_mut("error") {
         sh.server.scrub(error);
+    }
+    if let Some(result) = response.get_mut("result") {
+        sh.server.scrub_result(&prepared.op, result);
     }
     let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
     let code = response
@@ -1145,7 +1207,8 @@ async fn sse(
                 return;
             }
             // Short, so that a revoked token is seen without waiting for news.
-            let wait = keepalive.min(RECHECK_MS);
+            let left_ms = who.exp.saturating_mul(1000).saturating_sub(sh.now_ms());
+            let wait = keepalive.min(RECHECK_MS).min(left_ms);
             let p = Arc::clone(&project);
             let waiting = leave.clone();
             let page = tokio::task::spawn_blocking(move || {
@@ -1165,6 +1228,7 @@ async fn sse(
                     {
                         let mut event = event.clone();
                         policy::redact_event(&who.scopes, &mut event);
+                        sh.server.scrub_kept(&mut event);
                         let wanted = types.as_ref().is_none_or(|set| {
                             event
                                 .get("type")
@@ -1191,7 +1255,8 @@ async fn sse(
                     }
                 }
                 Ok(Err(e)) => {
-                    let data = json!({"code": e.code, "message": e.message, "details": e.details});
+                    let mut data = crate::server::error_value(&e);
+                    sh.server.scrub(&mut data);
                     send!(sse_event("error", &data));
                     return;
                 }

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use ignore::WalkBuilder;
 use jig_fs::{FileKind, Stat, lstat};
 use jig_store::Store;
-use jig_types::{Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, Result};
+use jig_types::{
+    Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, Result, spelling_collision,
+};
 
 use crate::cache::{CacheEntry, StatCache, WarmSlot};
 use crate::generated::Generated;
@@ -91,10 +93,10 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
     let walk_start = now_ns();
     let root = lstat(folder)?;
     if root.kind != FileKind::Dir {
-        return Err(JigError::invalid(format!(
-            "{} is not a directory",
-            folder.display()
-        )));
+        return Err(
+            JigError::invalid(format!("{} is not a directory", folder.display()))
+                .server_path(folder),
+        );
     }
 
     let old = match scan_warm(folder, store, cache)? {
@@ -172,6 +174,9 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
             acc.new_blobs.push(EntryKind::DIR_HASH);
         }
     }
+    if entries.len() < acc.wfiles.len() {
+        refuse_two_spellings(&acc)?;
+    }
     let manifest = build_manifest(entries)?;
     cache.replace(std::mem::take(&mut acc.next_cache));
     cache.warm = WarmSlot(if acc.warm_ok && acc.stats.skipped_special == 0 {
@@ -210,6 +215,8 @@ struct Acc {
     warm_ok: bool,
     /// New content this scan may still store.
     intake_left: u64,
+    /// The files the disk spells other than their path, as `(path, raw)`.
+    respelled: Vec<(String, String)>,
 }
 
 impl Default for Acc {
@@ -223,6 +230,7 @@ impl Default for Acc {
             wfiles: Vec::new(),
             wdirs: Vec::new(),
             pending: Vec::new(),
+            respelled: Vec::new(),
             warm_ok: true,
             intake_left: u64::MAX,
         }
@@ -276,6 +284,12 @@ impl Acc {
             .strip_prefix(folder)
             .map_err(|_| JigError::internal("walker returned a path outside the folder"))?;
         let rel = RelPath::from_path(rel_fs)?;
+        if let Some(raw) = rel_fs.to_str()
+            && raw != rel.as_str()
+        {
+            self.respelled
+                .push((rel.as_str().to_string(), raw.to_string()));
+        }
         match st.kind {
             FileKind::Dir => return Ok(()),
             FileKind::Other => {
@@ -566,6 +580,26 @@ pub(crate) fn build_manifest(entries: BTreeMap<RelPath, Entry>) -> Result<Manife
     Manifest::from_entries(entries)
 }
 
+/// Two files of the disk that are one path once normalized: neither is taken, rather than one.
+fn refuse_two_spellings(acc: &Acc) -> Result<()> {
+    let mut seen = HashSet::new();
+    let Some(twice) = acc.wfiles.iter().find(|f| !seen.insert(f.rel.as_str())) else {
+        return Ok(());
+    };
+    let path = twice.rel.as_str();
+    let mut raws: Vec<&str> = (acc.respelled.iter())
+        .filter(|(nfc, _)| nfc == path)
+        .map(|(_, raw)| raw.as_str())
+        .collect();
+    if raws.len() < 2 {
+        raws.push(path);
+    }
+    match raws[..] {
+        [a, b, ..] => Err(spelling_collision(a, b)),
+        _ => Ok(()),
+    }
+}
+
 fn blocked_error(blocked: &[RelPath]) -> JigError {
     let names: Vec<&str> = blocked.iter().map(RelPath::as_str).collect();
     JigError::new(
@@ -610,7 +644,8 @@ fn read_stable(store: &Store, path: &Path, mut before: Stat) -> Result<(Hash, St
     Err(JigError::new(
         ErrorCode::Busy,
         format!("{} keeps changing while it is read", path.display()),
-    ))
+    )
+    .server_path(path))
 }
 
 /// Builds the warm state of a scan that just finished, `None` if an ignore-rule file is too recent to

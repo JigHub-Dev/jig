@@ -405,6 +405,17 @@ impl Authenticator {
             .is_none_or(|i| i.revoked.contains_now(&who.jti))
     }
 
+    /// The first second (since the epoch) at which the token of `who` is refused on arrival: its
+    /// `exp` plus the `leeway_s` of its issuer.
+    pub fn good_until(&self, who: &Principal) -> u64 {
+        let leeway = self
+            .issuers
+            .iter()
+            .find(|i| i.cfg.name == who.issuer)
+            .map_or(0, |i| i.cfg.leeway_s);
+        who.exp.saturating_add(leeway)
+    }
+
     /// The most DPoP proofs remembered at once (`[net] max_dpop_proofs`).
     pub fn remember_at_most(&mut self, proofs: usize) {
         self.replay = Replay::new(proofs);

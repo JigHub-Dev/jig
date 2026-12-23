@@ -43,7 +43,7 @@ pub fn read_revoked(home: &Path) -> Result<BTreeSet<String>, JigError> {
                  levanta las revocaciones",
                 file.display()
             ),
-        )),
+        ).server_path(&file)),
     }
 }
 

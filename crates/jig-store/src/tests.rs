@@ -890,3 +890,19 @@ fn unsynced_appends_are_ordinary_records_once_the_log_is_flushed() {
     assert_eq!(reopened.tip(), TxId(5));
     assert_eq!(reopened.record(TxId(3)).unwrap().id, TxId(3));
 }
+
+#[test]
+fn a_manifest_read_twice_is_parsed_once() {
+    let (home, store) = setup();
+    append_n(&store, 2);
+    let (tip, first) = store.tip_manifest_shared().unwrap();
+    let again = store.manifest_at(tip).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    assert_eq!(*again, store.manifest(tip).unwrap());
+    // Opening leaves the tip's already parsed.
+    drop(store);
+    let store = Store::open(home.path(), "demo").unwrap();
+    let a = store.manifest_at(tip).unwrap();
+    let b = store.tip_manifest_shared().unwrap().1;
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+}

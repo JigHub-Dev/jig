@@ -1,0 +1,218 @@
+//! `[land]` clobber guard: a change that replaces most of an existing text file (someone "creating"
+//! a file whose name was already taken) is refused until the path is confirmed with `replace`.
+
+mod common;
+
+use common::{Daemon, synthetic_project, write};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// `n` distinct lines of code, indented, with braces between them.
+fn code(prefix: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("func {prefix}{i}() {{\n    return value_{prefix}_{i}\n}}\n"))
+        .collect()
+}
+
+fn setup(files: &[(&str, &str)]) -> (Daemon, tempfile::TempDir, String, PathBuf) {
+    let d = Daemon::launch();
+    let project = synthetic_project(&[]);
+    d.import("demo", project.path(), true);
+    let (author, path) = d.start("demo", "escribe", "ana");
+    for (file, content) in files {
+        write(&path, file, content);
+    }
+    d.ok("land", json!({"folder": author, "motive": "primero"}));
+    let (folder, dir) = d.start("demo", "segundo", "beto");
+    (d, project, folder, dir)
+}
+
+fn land(d: &Daemon, folder: &str) -> Value {
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "cambio", "clobber_guard": true}),
+    )
+}
+
+#[test]
+fn replacing_a_file_is_refused_until_it_is_confirmed() {
+    let old = code("Old", 80);
+    let (d, _p, folder, dir) = setup(&[("internal/identidad.go", &old)]);
+    let tip = d.tip("demo");
+    write(&dir, "internal/identidad.go", &code("New", 40));
+    let e = d.err(
+        "land",
+        json!({"folder": folder, "motive": "crea identidad", "clobber_guard": true}),
+    );
+    assert_eq!(e["code"], "Clobber", "{e}");
+    assert_eq!(e["details"]["reason"], "likely_clobber");
+    let file = &e["details"]["files"][0];
+    assert_eq!(file["path"], "internal/identidad.go");
+    assert_eq!(file["authors"][0]["agent"], "ana");
+    assert_eq!(file["authors"][0]["tx"], tip);
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("internal/identidad.go"), "{message}");
+    assert!(message.contains(&format!("@{tip} por ana")), "{message}");
+    assert!(
+        message.contains("--replace internal/identidad.go"),
+        "{message}"
+    );
+    assert_eq!(d.tip("demo"), tip);
+
+    // Confirming another path does not count.
+    let e = d.err(
+        "land",
+        json!({"folder": folder, "motive": "crea identidad", "clobber_guard": true, "replace": ["otro.go"]}),
+    );
+    assert_eq!(e["code"], "Clobber", "{e}");
+
+    let done = d.ok(
+        "land",
+        json!({"folder": folder, "motive": "crea identidad", "clobber_guard": true, "replace": ["internal/identidad.go"]}),
+    );
+    assert_eq!(done["landed"], true);
+}
+
+#[test]
+fn a_file_sent_inline_is_screened_too() {
+    let (d, _p, _folder, _dir) = setup(&[("a.go", &code("Old", 80))]);
+    let tip = d.tip("demo");
+    let args = json!({"project": "demo", "motive": "en línea", "agent": "beto", "clobber_guard": true,
+        "files": [{"path": "a.go", "content": code("New", 10)}]});
+    let e = d.err("land", args.clone());
+    assert_eq!(e["code"], "Clobber", "{e}");
+    assert_eq!(d.tip("demo"), tip);
+    let mut confirmed = args;
+    confirmed["replace"] = json!(["a.go"]);
+    assert_eq!(d.ok("land", confirmed)["landed"], true);
+}
+
+#[test]
+fn a_large_reorder_passes() {
+    let (d, _p, folder, dir) = setup(&[("list.go", &code("F", 120))]);
+    let reversed: String = (0..120)
+        .rev()
+        .map(|i| format!("func F{i}() {{\n    return value_F_{i}\n}}\n"))
+        .collect();
+    write(&dir, "list.go", &reversed);
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn whitespace_only_reformatting_passes() {
+    let old = code("F", 80);
+    let (d, _p, folder, dir) = setup(&[("fmt.go", &old)]);
+    write(
+        &dir,
+        "fmt.go",
+        &old.replace("    ", "\t").replace("() {", "()  {"),
+    );
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn a_rename_passes_also_over_an_existing_file() {
+    let a = code("A", 80);
+    let (d, _p, folder, dir) = setup(&[("a.go", &a), ("b.go", &code("B", 80))]);
+    std::fs::rename(dir.join("a.go"), dir.join("b.go")).unwrap();
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn lines_moved_to_another_file_of_the_change_are_not_removed() {
+    let (d, _p, folder, dir) = setup(&[("big.go", &code("F", 80))]);
+    write(&dir, "big.go", &code("F", 5));
+    let rest: String = (5..80)
+        .map(|i| format!("func F{i}() {{\n    return value_F_{i}\n}}\n"))
+        .collect();
+    write(&dir, "rest.go", &format!("// split out\n{rest}"));
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn removing_less_than_the_threshold_passes() {
+    let (d, _p, folder, dir) = setup(&[("small.txt", &code("F", 25))]);
+    write(&dir, "small.txt", "nothing left of it\n");
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn a_generated_file_passes() {
+    let marked = format!("// Code generated by x. DO NOT EDIT.\n{}", code("Old", 80));
+    let (d, _p, folder, dir) = setup(&[
+        ("gen.go", &marked),
+        ("api.pb.go", &code("Old", 80)),
+        ("Cargo.lock", &code("Old", 80)),
+    ]);
+    for path in ["gen.go", "api.pb.go", "Cargo.lock"] {
+        write(&dir, path, &code("New", 10));
+    }
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn braces_and_blank_lines_do_not_count_as_kept() {
+    let old: String = (0..80)
+        .map(|i| format!("x_{i} {{\n}}\n\n)\n}})\n"))
+        .collect();
+    let new: String = (0..80)
+        .map(|i| format!("y_{i} {{\n}}\n\n)\n}})\n"))
+        .collect();
+    let (d, _p, folder, dir) = setup(&[("t.go", &old)]);
+    write(&dir, "t.go", &new);
+    let e = d.err(
+        "land",
+        json!({"folder": folder, "motive": "m", "clobber_guard": true}),
+    );
+    assert_eq!(e["code"], "Clobber", "{e}");
+}
+
+#[test]
+fn the_thresholds_come_from_the_trunk_jig_toml() {
+    let (d, _p, folder, dir) = setup(&[("a.go", &code("Old", 80))]);
+    let toml = std::fs::read_to_string(dir.join("jig.toml")).unwrap_or_default();
+    write(
+        &dir,
+        "jig.toml",
+        &format!("{toml}\n[land]\nclobber_removed_lines = 1000\n"),
+    );
+    land(&d, &folder);
+    write(&dir, "a.go", &code("New", 40));
+    assert_eq!(land(&d, &folder)["landed"], true);
+}
+
+#[test]
+fn split_refuses_a_clobbering_group_and_takes_replace() {
+    let (d, _p, folder, dir) = setup(&[("a.go", &code("Old", 80))]);
+    let tip = d.tip("demo");
+    write(&dir, "note.txt", "note\n");
+    write(&dir, "a.go", &code("New", 40));
+    let mut args = json!({"folder": folder, "agent": "beto", "clobber_guard": true, "groups": [
+        {"paths": ["note.txt"], "motive": "nota"},
+        {"paths": ["a.go"], "motive": "reescribe a"},
+    ]});
+    let e = d.err("split", args.clone());
+    assert_eq!(e["code"], "Clobber", "{e}");
+    assert_eq!(e["details"]["files"][0]["path"], "a.go");
+    // Refused before anything entered, the first group included.
+    assert_eq!(d.tip("demo"), tip);
+    args["replace"] = json!(["a.go"]);
+    let done = d.ok("split", args);
+    assert_eq!(done["entered"].as_array().unwrap().len(), 2, "{done}");
+    assert_eq!(d.tip("demo"), tip + 2);
+}
+
+/// A client that does not declare it knows the brake (`jig` 302 and 303 read its refusal as a dead
+/// connection and send the same `land` for ever) is not braked.
+#[test]
+fn an_old_client_is_not_braked() {
+    let (d, _p, folder, dir) = setup(&[("a.go", &code("Old", 80)), ("b.go", &code("B", 80))]);
+    let tip = d.tip("demo");
+    write(&dir, "a.go", &code("New", 40));
+    let done = d.ok("land", json!({"folder": folder, "motive": "cambio"}));
+    assert_eq!(done["landed"], true);
+    let inline = json!({"project": "demo", "motive": "en línea", "agent": "beto",
+        "files": [{"path": "b.go", "content": code("New", 10)}]});
+    assert_eq!(d.ok("land", inline)["landed"], true);
+    assert_eq!(d.tip("demo"), tip + 2);
+}

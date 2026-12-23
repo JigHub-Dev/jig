@@ -143,7 +143,7 @@ fn the_board_reflects_what_each_folder_changed_and_the_notices_never_block() {
     assert_eq!(d.ok("sync", json!({"folder": f3}))["overlaps"], json!([]));
 
     // Releasing a folder takes it off the board and cools the zone.
-    d.ok("release", json!({"folder": f1}));
+    d.ok("release", json!({"folder": f1, "discard": true}));
     let board = d.ok("board", json!({"project": "demo"}));
     assert!(
         board["folders"]

@@ -5,6 +5,7 @@ use jig_scan::clone_tree;
 use jig_types::limits::{AGENT_PART_MAX, AGENT_PATH_MAX};
 use jig_types::{ChangeOp, ErrorCode, JigError, Manifest, PhotoId, RelPath, TxId, name_key};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -15,6 +16,46 @@ use crate::project::{FolderCtx, Project, TipState};
 use crate::rulemerge::{MergeKit, draft_config, joined_list, renumbered_list};
 use crate::usage::refused_for_room;
 use crate::util::{Result, busy, change_list, change_summary, lock, now_ms};
+
+const DRAFTS_KEPT: usize = 1024;
+
+/// How many files of the draft the refusal of a `release` names in its message.
+const UNLANDED_NAMED: usize = 10;
+
+fn unlanded(
+    folder: &str,
+    photo: u64,
+    held: &[&jig_types::Change],
+    draft: &[jig_types::Change],
+) -> JigError {
+    let named: Vec<&str> = held
+        .iter()
+        .take(UNLANDED_NAMED)
+        .map(|c| c.path.as_str())
+        .collect();
+    let more = match held.len() - named.len() {
+        0 => String::new(),
+        n => format!(" y {n} más"),
+    };
+    JigError::new(
+        ErrorCode::Unlanded,
+        format!(
+            "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard (con un jig anterior: jig discard --all y luego jig release)",
+            match held.len() {
+                1 => "1 archivo".to_string(),
+                n => format!("{n} archivos"),
+            },
+            named.join(", ")
+        ),
+    )
+    .with_details(json!({
+        "reason": "unlanded",
+        "folder": folder,
+        "photo": photo,
+        "unlanded": change_summary(draft, LIST_CAP),
+        "next": "jig land \"por qué\" o jig release --discard",
+    }))
+}
 
 /// How many times a `start` re-plans when the folder it chose disappears or changes under it.
 pub(crate) const START_ATTEMPTS: usize = 5;
@@ -68,6 +109,8 @@ pub(crate) struct Assignee<'a> {
     pub(crate) model: Option<&'a str>,
     pub(crate) human: Option<&'a str>,
     pub(crate) responsible: Option<&'a jig_types::Responsible>,
+    /// The folder is for one request of the server's (see `FolderCard::for_request_ms`).
+    pub(crate) for_request: bool,
 }
 
 /// `tree` without what is under the second spelling of each pair.
@@ -92,6 +135,7 @@ impl Assignee<'_> {
         card.responsible = self.responsible.cloned();
         card.agent_explicit = self.explicit;
         card.task_started_ms = Some(now_ms());
+        card.for_request_ms = self.for_request.then(now_ms);
     }
 }
 
@@ -452,7 +496,7 @@ impl FolderCtx<'_> {
         if self.card.id == crate::batch::BATCH_ID {
             std::fs::create_dir_all(&path)?;
             if jig_scan::check_writable(&path, &tip_manifest).is_err() {
-                tip_manifest = one_of_each(&tip_manifest);
+                tip_manifest = one_of_each(&tip_manifest).into();
             }
             // `clone_tree` wants to make it.
             let _ = std::fs::remove_dir(&path);
@@ -690,14 +734,25 @@ impl Project {
         let Some(last) = card.photos.last() else {
             return Ok(Vec::new());
         };
+        let key = (card.base, last.manifest);
+        if let Some(known) = lock(&self.drafts).get(&key) {
+            return Ok(known.to_vec());
+        }
         let base = self.store.read_manifest(&card.base)?;
         let photo = self.store.read_manifest(&last.manifest)?;
         // A scratch notes file (`nota.md`) is not work another agent could clash with: two agents
         // that both keep one at the root must not be told they are changing the same file.
-        Ok(draft(&base, &photo)
+        let changes: Vec<_> = draft(&base, &photo)
             .into_iter()
             .filter(|c| !is_scratch_notes(c.path.as_str()))
-            .collect())
+            .collect();
+        let mut drafts = lock(&self.drafts);
+        // Entries of photos no card holds any more are never asked for again: start over.
+        if drafts.len() >= DRAFTS_KEPT {
+            drafts.clear();
+        }
+        drafts.insert(key, Arc::new(changes.clone()));
+        Ok(changes)
     }
 
     /// `start(project, task, agent)`: the folder of this task, a free one reset to the tip, or a new one.
@@ -749,6 +804,19 @@ impl Project {
         human: Option<&str>,
         responsible: Option<&jig_types::Responsible>,
     ) -> Result<Value> {
+        self.start_marked(task, agent, model, human, responsible, false)
+    }
+
+    /// [`Project::start_as`]; with `for_request` the folder is one the server takes for its own work.
+    pub(crate) fn start_marked(
+        &self,
+        task: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        human: Option<&str>,
+        responsible: Option<&jig_types::Responsible>,
+        for_request: bool,
+    ) -> Result<Value> {
         self.ensure_open()?;
         let identity = agent.map(str::trim).filter(|a| !a.is_empty());
         if let Some(name) = identity {
@@ -775,7 +843,7 @@ impl Project {
             ))
             .with_details(json!({"reason": "identity_busy", "other_busy_folders": others, "next": "jig land \"por qué\" o jig release en esa carpeta"})));
         }
-        let mut started = self.start_core(task, agent, model, human, responsible)?;
+        let mut started = self.start_core(task, agent, model, human, responsible, for_request)?;
         if !others.is_empty() && started["status"] != "existing" && policy != "off" {
             started["other_busy_folders"] = Value::Array(others.clone());
             started["warnings"] = json!([{
@@ -827,6 +895,7 @@ impl Project {
         model: Option<&str>,
         human: Option<&str>,
         responsible: Option<&jig_types::Responsible>,
+        for_request: bool,
     ) -> Result<Value> {
         let task = task.trim();
         if task.is_empty() {
@@ -840,6 +909,7 @@ impl Project {
             model: model.map(str::trim).filter(|m| !m.is_empty()),
             human: human.map(str::trim).filter(|h| !h.is_empty()),
             responsible,
+            for_request,
         };
         for _ in 0..START_ATTEMPTS {
             match self.reserve(&who)? {
@@ -998,13 +1068,14 @@ impl Project {
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
+            for_request_ms: None,
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
         };
         who.write_to(&mut card);
         self.store.sync_blobs()?;
-        card.save(&self.cards_dir(), true)?;
+        card.save(&self.cards_dir())?;
         Ok(Reserved::Created(id, path))
     }
 
@@ -1092,7 +1163,17 @@ impl Project {
             let (tip, tip_manifest, cfg) = self.tip_state()?;
             let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
             let kit = MergeKit::new(&self.store, &cfg)?;
-            let seen = ctx.plan_photo(&photo.manifest, &tip_manifest)?;
+            // Resolved by hand and the trunk moved since: take in what does not touch the resolution.
+            let followed = if edited {
+                ctx.follow_trunk(&path, &photo.manifest, &base, &tip_manifest, &cfg)?
+            } else {
+                None
+            };
+            let mut current = photo.manifest.clone();
+            if let Some(entry) = followed {
+                current.entries.insert(path.clone(), entry);
+            }
+            let seen = ctx.plan_photo(&current, &tip_manifest)?;
             let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
             let was_marked = ctx.card.marked.iter().any(|m| m.path == path.as_str());
             if !merged.conflicts.iter().any(|c| c.path == path) && !was_marked {
@@ -1107,9 +1188,9 @@ impl Project {
                 ))
                 .with_details(json!({"reason": "not_marked", "path": path.as_str()})));
             }
-            if edited && seen.stale.contains(&path) {
+            if edited && seen.stale.contains(&path) && followed.is_none() {
                 return Err(JigError::invalid(format!(
-                    "el tronco volvió a cambiar {path} después de marcarlo: jig sync lo marca de nuevo contra lo último (tu edición queda dentro de las marcas)"
+                    "el tronco volvió a cambiar en {path}, después de marcarlo, lo que resolviste: jig sync lo marca de nuevo contra lo último (tu edición queda dentro de las marcas)"
                 ))
                 .with_details(json!({"reason": "stale_marks", "path": path.as_str()})));
             }
@@ -1160,7 +1241,7 @@ impl Project {
                 ))
                 .with_details(json!({"reason": "resolve_order", "path": path.as_str(), "first": other})));
             }
-            let mut after = photo.manifest.clone();
+            let mut after = current.clone();
             match resolution.folder {
                 FolderAction::Keep => {
                     // `--mine` over a file that still has marks: back to the folder's own lines.
@@ -1315,16 +1396,37 @@ impl Project {
     /// was released and given to another agent, and the request came again) changes nothing and
     /// answers that the caller's hold is over.
     pub fn release(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
-        self.release_as(folder, caller, false)
+        self.release_as(folder, caller, false, false)
+    }
+
+    /// `release` of a folder whose draft is not wanted any more: its photo stays in the card.
+    pub(crate) fn release_discarding(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+        self.release_with(folder, caller, true)
+    }
+
+    /// The `release` operation: `discard` says the draft is not wanted.
+    pub(crate) fn release_with(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        discard: bool,
+    ) -> Result<Value> {
+        self.release_as(folder, caller, false, discard)
     }
 
     /// `release` of a folder the server took for a request's own files (`land` with files, git
     /// push): nothing in it is anybody's work, so nothing keeps it busy.
     pub(crate) fn release_scratch(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
-        self.release_as(folder, caller, true)
+        self.release_as(folder, caller, true, true)
     }
 
-    fn release_as(&self, folder: &str, caller: Option<&str>, scratch: bool) -> Result<Value> {
+    fn release_as(
+        &self,
+        folder: &str,
+        caller: Option<&str>,
+        scratch: bool,
+        discard: bool,
+    ) -> Result<Value> {
         let trial = jig_store::Trial::new(false);
         let mut unsaved = false;
         let released = trial.run(|| self.with_folder_letting_go(folder, scratch, |ctx| {
@@ -1349,6 +1451,17 @@ impl Project {
                 Some(photo) => draft(&ctx.base()?, &photo.manifest),
                 None => Vec::new(),
             };
+            // A scratch notes file is not work: it does not keep a folder busy.
+            let held: Vec<_> = pending
+                .iter()
+                .filter(|c| !is_scratch_notes(c.path.as_str()))
+                .collect();
+            if let Some(photo) = &photo
+                && !discard
+                && !held.is_empty()
+            {
+                return Err(unlanded(&ctx.card.id, photo.id.0, &held, &pending));
+            }
             let (agent, task) = (ctx.card.agent.clone(), ctx.card.task.clone());
             let parent_folder = ctx.card.lineage.parent.clone();
             // A sub-agent's folder says goodbye with what it did: the card forgets it right after.
@@ -1732,6 +1845,54 @@ pub(crate) mod tests {
             .iter()
             .map(|c| c["path"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn listing_folders_again_reads_no_manifest_and_still_sees_a_new_edit() {
+        let s = setup();
+        s.project.photo(&s.folder, Some("a1"), "t").unwrap();
+        let first = s.project.folders().unwrap();
+        let read = s.project.store.manifest_reads();
+        let again = s.project.folders().unwrap();
+        assert_eq!(again["folders"], first["folders"]);
+        s.project.busy_zones("otra").unwrap();
+        assert_eq!(s.project.store.manifest_reads(), read);
+        std::fs::write(s.dir.join("otro.txt"), "nuevo\n").unwrap();
+        s.project.photo(&s.folder, Some("a1"), "t").unwrap();
+        assert_eq!(s.project.folders().unwrap()["folders"][0]["draft_total"], 2);
+    }
+
+    #[test]
+    fn release_of_unlanded_work_is_refused_until_it_is_discarded() {
+        let s = setup();
+        let edited = std::fs::read_to_string(s.dir.join("doc.txt")).unwrap();
+        let refused = s.project.release(&s.folder, Some("a1")).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unlanded);
+        assert!(refused.message.contains("doc.txt"), "{}", refused.message);
+        assert!(refused.message.contains("--discard"), "{}", refused.message);
+        assert_eq!(refused.details["unlanded"]["total"], 1);
+        let photos = s.project.photos(&s.folder).unwrap();
+        assert_eq!(
+            photos["photos"].as_array().unwrap().last().unwrap()["photo"],
+            refused.details["photo"]
+        );
+        assert_eq!(s.project.folders().unwrap()["folders"][0]["state"], "busy");
+        assert_eq!(
+            std::fs::read_to_string(s.dir.join("doc.txt")).unwrap(),
+            edited
+        );
+        let gone = s.project.release_discarding(&s.folder, Some("a1")).unwrap();
+        assert_eq!(gone["unlanded"]["total"], 1);
+        assert_eq!(s.project.folders().unwrap()["folders"][0]["state"], "free");
+    }
+
+    #[test]
+    fn release_of_a_folder_without_a_draft_needs_nothing_else() {
+        let s = setup();
+        std::fs::write(s.dir.join("doc.txt"), NINE).unwrap();
+        std::fs::write(s.dir.join("nota.md"), "apuntes\n").unwrap();
+        let gone = s.project.release(&s.folder, Some("a1")).unwrap();
+        assert_eq!(gone["folder"], s.folder.as_str());
     }
 
     #[test]

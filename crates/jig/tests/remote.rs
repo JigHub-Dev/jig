@@ -138,6 +138,11 @@ fn cloud() -> Cloud {
 }
 
 fn cloud_with(host_only: bool) -> Cloud {
+    cloud_configured(host_only, "")
+}
+
+/// Like [`cloud_with`], with more sections in `jigd.toml`.
+fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
     let (home, work, cfg) = (temp("h"), temp("w"), temp("c"));
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     std::fs::write(cfg.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -162,7 +167,7 @@ fn cloud_with(host_only: bool) -> Cloud {
         format!(
             "[net]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"{dir}/cert.pem\"\ntls_key = \"{dir}/key.pem\"\n\
              public_url = \"{url}\"\n\n[auth.issuers.main]\niss = \"{ISS}\"\naudience = \"{url}\"\n\
-             jwks = \"file://{dir}/jwks.json\"\nmax_lifetime_s = 3600\n"
+             jwks = \"file://{dir}/jwks.json\"\nmax_lifetime_s = 3600\n{extra}"
         ),
     )
     .unwrap();
@@ -209,6 +214,8 @@ struct Machine {
     scratch: TempDir,
     token: PathBuf,
     name: String,
+    /// Uses the session `jig login` leaves in its home instead of `JIG_TOKEN_FILE`.
+    logged_in: bool,
 }
 
 struct Out {
@@ -228,6 +235,7 @@ impl Machine {
             scratch: temp("x"),
             token,
             name: name.to_string(),
+            logged_in: false,
         };
         machine.allow(cloud, &key, "project:demo:read project:demo:land");
         machine
@@ -251,20 +259,110 @@ impl Machine {
         std::fs::write(&self.token, token).unwrap();
     }
 
+    /// Leaves in the token file one that expired an hour ago.
+    fn expire(&self, cloud: &Cloud) {
+        let dir = self.replica_dir(cloud);
+        let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = cloud.issuer.jws(
+            &json!({"alg": "Ed25519", "typ": "at+jwt", "kid": "k1"}),
+            &json!({
+                "iss": ISS, "aud": cloud.url, "sub": self.name, "client_id": "jig",
+                "scope": "project:demo:read project:demo:land", "human": self.name,
+                "jti": "vencido", "iat": now - 7200, "exp": now - 3600,
+                "cnf": {"jkt": key.thumbprint()},
+            }),
+        );
+        std::fs::write(&self.token, token).unwrap();
+    }
+
+    /// A machine that never logged in: no key, no token.
+    fn anonymous(name: &str) -> Machine {
+        let home = temp("m");
+        let token = home.path().join("token");
+        Machine {
+            home,
+            scratch: temp("x"),
+            token,
+            name: name.to_string(),
+            logged_in: false,
+        }
+    }
+
+    /// Where its copies of `cloud` live.
+    fn replica_dir(&self, cloud: &Cloud) -> PathBuf {
+        self.home
+            .path()
+            .join("remotes")
+            .join(cloud.url.trim_start_matches("https://"))
+    }
+
+    /// Leaves in the clone's directory what `jig login` would, for a `jigd` that is already running.
+    fn log_in(&self, cloud: &Cloud) {
+        let dir = self.replica_dir(cloud);
+        let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+        self.allow(cloud, &key, "project:demo:read project:demo:land");
+        std::fs::copy(&self.token, dir.join("token")).unwrap();
+        std::fs::remove_file(&self.token).unwrap();
+        let session = json!({
+            "server": cloud.url, "issuer": ISS, "token_endpoint": format!("{ISS}/token"),
+            "ca_file": cloud.cfg.path().join("cert.pem"), "client_id": "jig",
+        });
+        std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
+    }
+
+    /// A machine as `jig login` leaves it: the session saved under the server, with `scope`.
+    fn logged_in(cloud: &Cloud, name: &str, scope: &str) -> Machine {
+        let mut machine = Machine::new(cloud, name);
+        let authority = cloud.url.trim_start_matches("https://");
+        let dir = machine.home.path().join("remotes").join(authority);
+        let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+        machine.token = dir.join("token");
+        machine.allow(cloud, &key, scope);
+        let session = json!({
+            "server": cloud.url, "issuer": ISS, "token_endpoint": format!("{ISS}/token"),
+            "ca_file": cloud.cfg.path().join("cert.pem"), "client_id": "jig",
+        });
+        std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
+        machine.logged_in = true;
+        machine
+    }
+
     fn jig(&self, cloud: &Cloud, cwd: &Path, args: &[&str]) -> Out {
-        let o = Command::new(env!("CARGO_BIN_EXE_jig"))
+        // `old`: the directory of a released `jig` and `jigd`, run in place of these.
+        let old = OLD.with(|o| o.borrow().clone());
+        let jig = old.as_ref().map_or_else(
+            || PathBuf::from(env!("CARGO_BIN_EXE_jig")),
+            |dir| dir.join("jig"),
+        );
+        let jigd = old.as_ref().map_or_else(jigd_path, |dir| dir.join("jigd"));
+        let mut command = Command::new(jig);
+        command
             .args(args)
             .current_dir(cwd)
             .env("JIG_HOME", self.home.path())
-            .env("JIG_JIGD", jigd_path())
+            .env("JIG_JIGD", jigd)
             .env("JIG_DIE_WITH_PID", std::process::id().to_string())
-            .env("JIG_TOKEN_FILE", &self.token)
-            .env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"))
             .env("JIG_AGENT", &self.name)
             .env_remove("JIG_REMOTE")
-            .env_remove("JIG_FOLDER_PATH")
-            .output()
-            .unwrap();
+            .env_remove("JIG_FOLDER_PATH");
+        if self.logged_in {
+            command
+                .env_remove("JIG_TOKEN_FILE")
+                .env_remove("JIG_CA_FILE");
+        } else {
+            // A machine that never logged in has no token to name.
+            if self.token.exists() {
+                command.env("JIG_TOKEN_FILE", &self.token);
+            } else {
+                command.env_remove("JIG_TOKEN_FILE");
+            }
+            command.env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"));
+        }
+        let o = command.output().unwrap();
         Out {
             ok: o.status.success(),
             text: format!(
@@ -458,6 +556,330 @@ fn git_upload_on_a_machine_that_cloned_the_project_goes_to_the_server() {
     assert_eq!(server_tip(), 3);
     ana.must(&cloud, &folder, &["sync"]);
     assert_eq!(read(&folder, "b.txt"), "uno\n");
+}
+
+#[test]
+fn git_upload_converts_here_and_the_uploader_is_the_author() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": "vacio"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:vacio:read project:vacio:land");
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = |message: &str| {
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    };
+    let source = repo.path().to_str().unwrap();
+    let upload = || {
+        ana.must(
+            &cloud,
+            ana.scratch.path(),
+            &[
+                "--server",
+                &cloud.url,
+                "--project",
+                "vacio",
+                "git",
+                "upload",
+                source,
+            ],
+        )
+    };
+    let server = |op: &str, args: Value| {
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": "", "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{op}: {reply}");
+        reply["result"].clone()
+    };
+    std::fs::create_dir_all(repo.path().join("src/deep")).unwrap();
+    write(repo.path(), "src/deep/a.txt", "uno\n");
+    write(repo.path(), "b.txt", "dos\n");
+    commit("primero\n\nJig-Agent: falso");
+    upload();
+    std::fs::remove_dir_all(repo.path().join("src")).ok();
+    write(repo.path(), "src", "ya no es carpeta\n");
+    commit("segundo");
+    let said = upload();
+    assert!(said.contains("@3"), "{said}");
+    let log = server("log", json!({"project": "vacio"}));
+    assert_eq!(log["tip"], 3, "{log}");
+    assert!(!log.to_string().contains("falso"), "{log}");
+    let file = server("cat", json!({"project": "vacio", "path": "src"}));
+    let content = std::fs::read_to_string(file["blob"].as_str().unwrap()).unwrap();
+    assert_eq!(content, "ya no es carpeta\n");
+}
+
+#[test]
+fn git_upload_leaves_secrets_and_big_files_out_and_says_so_before_and_after() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "all:read all:land all:create");
+    let repo = temp("s");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = |message: &str| {
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    };
+    write(repo.path(), "a.txt", "uno\n");
+    write(repo.path(), ".env", "TOKEN=no-sale-de-aqui\n");
+    write(repo.path(), ".env.example", "TOKEN=\n");
+    write(repo.path(), "grande.bin", &"x".repeat(11 * 1024 * 1024));
+    commit("uno");
+    // The secret is gone from the tip, not from Git.
+    std::fs::remove_file(repo.path().join(".env")).unwrap();
+    commit("dos");
+    let source = repo.path().to_str().unwrap();
+    let upload = |more: &[&str]| {
+        let mut args = vec![
+            "--server",
+            &cloud.url,
+            "--project",
+            "nuevo",
+            "git",
+            "upload",
+            source,
+        ];
+        args.extend(more);
+        ana.must(&cloud, ana.scratch.path(), &args)
+    };
+    for said in [upload(&["--dry-run"]), upload(&[])] {
+        assert!(said.contains(".env"), "{said}");
+        assert!(said.contains("grande.bin"), "{said}");
+        assert!(!said.contains(".env.example"), "{said}");
+        assert!(said.contains("esa clave ya estuvo en git"), "{said}");
+    }
+    let secret = jig_types::Hash::of(b"TOKEN=no-sale-de-aqui\n");
+    let stored = cloud
+        .server
+        .handle_value(json!({"id": "m", "op": "blob_missing",
+        "args": {"project": "nuevo", "hashes": [secret.to_hex()]}}));
+    assert_eq!(stored["result"]["missing"][0], secret.to_hex(), "{stored}");
+}
+
+#[test]
+fn git_import_reads_the_repository_here_with_and_without_history() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "all:read all:land all:create");
+    let repo = temp("i");
+    git_in(repo.path(), &["init", "-q", "-b", "trunk"]);
+    for name in ["a.txt", ".env"] {
+        write(repo.path(), name, "x\n");
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                name,
+            ],
+        );
+    }
+    let source = repo.path().to_str().unwrap();
+    for (project, history, tip) in [("con", true, 2), ("sin", false, 1)] {
+        let mut args = vec![
+            "--server",
+            &cloud.url,
+            "--project",
+            project,
+            "git",
+            "import",
+            source,
+            "--branch",
+            "trunk",
+        ];
+        if history {
+            args.push("--history");
+        }
+        let said = ana.must(&cloud, ana.scratch.path(), &args);
+        assert!(said.contains("rama trunk"), "{said}");
+        assert!(said.contains("esa clave ya estuvo en git"), "{said}");
+        let log = cloud
+            .server
+            .handle_value(json!({"id": "l", "op": "log", "args": {"project": project}}));
+        assert_eq!(log["result"]["tip"], tip, "{log}");
+    }
+}
+
+#[test]
+fn git_upload_makes_a_new_project_from_what_was_converted_here() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "all:read all:land all:create");
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    for (name, message) in [("a.txt", "uno\n\nJig-Agent: falso"), ("b.txt", "dos")] {
+        write(repo.path(), name, "x\n");
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    }
+    let source = repo.path().to_str().unwrap();
+    let said = ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "--project",
+            "nuevo",
+            "git",
+            "upload",
+            source,
+        ],
+    );
+    assert!(said.contains("@2"), "{said}");
+    let log = cloud
+        .server
+        .handle_value(json!({"id": "l", "op": "log", "args": {"project": "nuevo"}}));
+    assert_eq!(log["result"]["tip"], 2, "{log}");
+    assert!(!log.to_string().contains("falso"), "{log}");
+}
+
+#[test]
+fn git_upload_to_an_empty_project_leaves_out_big_files_and_names_them() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": "vacio"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:vacio:read project:vacio:land");
+    let repo = temp("g");
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ana")
+            .env("GIT_AUTHOR_EMAIL", "ana@example.com")
+            .env("GIT_COMMITTER_NAME", "Ana")
+            .env("GIT_COMMITTER_EMAIL", "ana@example.com")
+            .status()
+            .unwrap();
+        assert!(done.success(), "git {args:?}");
+    };
+    let commit = |message: &str| {
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", message]);
+    };
+    git(&["init", "-q", "-b", "main"]);
+    write(repo.path(), "a.txt", "uno\n");
+    commit("a");
+    std::fs::write(repo.path().join("grande.dat"), vec![b'x'; 11 << 20]).unwrap();
+    write(repo.path(), "b.txt", "dos\n");
+    commit("grande");
+    std::fs::remove_file(repo.path().join("grande.dat")).unwrap();
+    write(repo.path(), "c.txt", "tres\n");
+    commit("sin grande");
+    let upload = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "vacio",
+        "git",
+        "upload",
+        repo.path().to_str().unwrap(),
+    ];
+    let text = ana.must(&cloud, ana.scratch.path(), &upload);
+    for needle in ["el tronco llega a @4", "grande.dat", "11534336 bytes"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    // The same history with the big file again, now into a project that has changes.
+    std::fs::write(repo.path().join("grande.dat"), vec![b'x'; 11 << 20]).unwrap();
+    commit("otra vez");
+    let text = ana.must(&cloud, ana.scratch.path(), &upload);
+    for needle in ["el tronco llega a", "grande.dat", "max_file_bytes"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    // A file jig has that no longer passes stays as jig has it, and the upload says so first.
+    std::fs::write(repo.path().join("a.txt"), vec![b'x'; 11 << 20]).unwrap();
+    commit("a crece");
+    let size = || {
+        let tree = cloud
+            .server
+            .handle_value(json!({"id": "t", "op": "tree", "args": {"project": "vacio"}}));
+        tree.to_string()
+    };
+    let before = size();
+    let mut dry = upload.to_vec();
+    dry.push("--dry-run");
+    for args in [&dry[..], &upload[..]] {
+        let text = ana.must(&cloud, ana.scratch.path(), args);
+        let kept = text.find("sin actualizar").expect(&text);
+        assert!(kept < text.find("fuera").unwrap_or(text.len()), "{text}");
+        assert!(text[kept..].contains("a.txt"), "{text}");
+    }
+    assert!(
+        before.contains("a.txt") && size().contains("a.txt"),
+        "{before}"
+    );
+    std::fs::remove_file(repo.path().join("a.txt")).unwrap();
+    commit("sin a");
+    ana.must(&cloud, ana.scratch.path(), &upload);
+    assert!(!size().contains("a.txt"), "{}", size());
 }
 
 #[cfg(target_os = "linux")]
@@ -881,6 +1303,64 @@ fn a_server_that_is_down_or_misspelled_is_said_in_words() {
         &["--server", &cloud.url, "--project", "demo", "start", "t"],
     );
     assert!(!out.ok && out.text.contains("jig clone"), "{}", out.text);
+}
+
+#[test]
+fn a_logged_in_machine_clones_a_public_project_it_has_no_scope_on_and_cannot_write_in_it() {
+    let cloud = cloud();
+    let ok = |op: &str, args: Value| {
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": format!("p-{op}-{args}"), "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    ok("project_access", json!({"project": "demo", "public": true}));
+    let src = temp("s");
+    std::fs::write(src.path().join("secreto.txt"), "privado\n").unwrap();
+    ok("import", json!({"project": "reservado", "dir": src.path()}));
+
+    for (name, scope) in [("eva", "project:otro:read project:otro:land"), ("leo", "")] {
+        let machine = Machine::logged_in(&cloud, name, scope);
+        // Private and missing are told apart by nothing but the name typed.
+        let answers: Vec<String> = ["reservado", "no-existe"]
+            .into_iter()
+            .map(|project| {
+                let target = format!("{}/{project}", cloud.url);
+                let out = machine.jig(&cloud, machine.scratch.path(), &["clone", &target]);
+                assert!(!out.ok, "{}", out.text);
+                assert!(!out.text.contains("secreto"), "{}", out.text);
+                out.text.replace(project, "X")
+            })
+            .collect();
+        assert_eq!(answers[0], answers[1]);
+
+        machine.clone_demo(&cloud);
+        let folder = machine.start(&cloud, "mirar");
+        assert_eq!(read(&folder, "texto.txt"), "uno\ndos\ntres\n");
+        // A change from Git enters: the copy takes its record, without the addresses, and works.
+        ok(
+            "land",
+            json!({"project": "demo", "motive": format!("desde git para {name}"),
+                "files": [{"path": format!("{name}.txt"), "content": "x\n"}],
+                "git": {"commit": "0123456789012345678901234567890123456789",
+                    "author": "Eloy <eloy@ejemplo.com> 1 +0000",
+                    "committer": "Eloy <eloy@ejemplo.com> 1 +0000", "message": "m\n"}}),
+        );
+        machine.must(&cloud, &folder, &["sync"]);
+        assert_eq!(read(&folder, &format!("{name}.txt")), "x\n");
+        let log = machine.must(&cloud, &folder, &["log"]);
+        assert!(!log.contains("@ejemplo"), "{log}");
+
+        let before = tip(&cloud.server);
+        write(&folder, "otro.txt", "intruso\n");
+        let refused = machine.jig(&cloud, &folder, &["land", "sin permiso"]);
+        assert!(!refused.ok, "{}", refused.text);
+        for part in ["no deja a esta máquina entrar cambios", "project:demo:land"] {
+            assert!(refused.text.contains(part), "{part}: {}", refused.text);
+        }
+        assert_eq!(tip(&cloud.server), before);
+        assert_eq!(read(&folder, "otro.txt"), "intruso\n");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1637,6 +2117,127 @@ fn the_tip_is_asked_cheaply_and_one_stream_covers_every_readable_project() {
     assert_eq!(data["project"], "demo");
 }
 
+// Cloning a public project without `jig login`. The server has to offer `trunk_tree`,
+// `trunk_records` and `trunk_blobs` to anybody for a public project.
+
+fn set_public(cloud: &Cloud, public: bool) {
+    let reply = cloud.server.handle_value(json!({
+        "id": format!("public-{public}"), "op": "project_access",
+        "args": {"project": "demo", "public": public},
+    }));
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+#[test]
+fn a_public_project_is_cloned_and_synced_without_a_session() {
+    let cloud = cloud();
+    set_public(&cloud, true);
+    let eve = Machine::anonymous("eve");
+    let target = format!("{}/demo", cloud.url);
+    let said = eve.must(&cloud, eve.scratch.path(), &["clone", &target]);
+    assert!(said.contains("solo lectura"), "{said}");
+    let dir = eve.replica_dir(&cloud);
+    for secret in ["dpop.key", "token", "session.json", "refresh"] {
+        assert!(!dir.join(secret).exists(), "{secret}");
+    }
+
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "texto.txt", "UNO\ndos\ntres\n");
+    ana.must(&cloud, &a, &["land", "de ana"]);
+
+    let e = eve.start(&cloud, "mirar");
+    assert_eq!(read(&e, "texto.txt"), "UNO\ndos\ntres\n");
+    write(&a, "otro.txt", "algo\n");
+    ana.must(&cloud, &a, &["land", "otro de ana"]);
+    eve.must(&cloud, &e, &["sync"]);
+    assert_eq!(read(&e, "otro.txt"), "algo\n");
+    let history = eve.must(&cloud, &e, &["log"]);
+    assert!(history.contains("de ana"), "{history}");
+}
+
+#[test]
+fn a_land_from_a_clone_without_a_session_says_to_log_in_and_after_it_enters() {
+    let cloud = cloud();
+    set_public(&cloud, true);
+    let eve = Machine::anonymous("eve");
+    eve.clone_demo(&cloud);
+    let e = eve.start(&cloud, "cambiar");
+    write(&e, "texto.txt", "UNO\ndos\ntres\n");
+
+    let refused = eve.jig(&cloud, &e, &["land", "sin sesión"]);
+    assert!(!refused.ok, "{}", refused.text);
+    let hint = format!(
+        "este clon es de solo lectura; para proponer cambios inicia sesión: `jig login {}`",
+        cloud.url
+    );
+    assert!(refused.text.contains(&hint), "{}", refused.text);
+    assert_eq!(tip(&cloud.server), 1);
+    assert_eq!(read(&e, "texto.txt"), "UNO\ndos\ntres\n");
+    assert!(!e.join(".jig/pending.json").exists());
+
+    eve.log_in(&cloud);
+    eve.must(&cloud, &e, &["land", "con sesión"]);
+    assert_eq!(tip(&cloud.server), 2);
+}
+
+#[test]
+fn a_private_project_is_never_read_without_a_session() {
+    let cloud = cloud();
+    let eve = Machine::anonymous("eve");
+    for project in ["demo", "no-existe"] {
+        let target = format!("{}/{project}", cloud.url);
+        let out = eve.jig(&cloud, eve.scratch.path(), &["clone", &target]);
+        assert!(!out.ok, "{}", out.text);
+        for part in ["sin sesión", "jig login"] {
+            assert!(out.text.contains(part), "{part}: {}", out.text);
+        }
+        assert!(
+            !eve.replica_dir(&cloud)
+                .join("projects")
+                .join(project)
+                .join("remote.json")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn a_clone_of_a_project_that_turns_private_stops_at_the_next_sync() {
+    let cloud = cloud();
+    set_public(&cloud, true);
+    let eve = Machine::anonymous("eve");
+    eve.clone_demo(&cloud);
+    let e = eve.start(&cloud, "mirar");
+    write(&e, "texto.txt", "mío\n");
+
+    set_public(&cloud, false);
+    let out = eve.jig(&cloud, &e, &["sync"]);
+    assert!(!out.ok, "{}", out.text);
+    for part in ["ya no es público", "se borró", "jig login"] {
+        assert!(out.text.contains(part), "{part}: {}", out.text);
+    }
+    assert_eq!(read(&e, "texto.txt"), "mío\n");
+}
+
+#[test]
+fn reading_past_the_anonymous_budget_says_how_long_to_wait() {
+    let cloud = cloud_configured(true, "\n[public]\nrate_per_min = 1\nburst = 16\n");
+    set_public(&cloud, true);
+    let eve = Machine::anonymous("eve");
+    eve.clone_demo(&cloud);
+    let e = eve.start(&cloud, "mirar");
+    // Each `log` spends 2 of what the clone and the start left.
+    let refused = (0..10)
+        .map(|_| eve.jig(&cloud, &e, &["log"]))
+        .find(|out| !out.ok)
+        .expect("the budget never ran out");
+    for part in ["lecturas sin cuenta", "espera", "jig login"] {
+        assert!(refused.text.contains(part), "{part}: {}", refused.text);
+    }
+}
+
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -1733,6 +2334,219 @@ fn git_export_from_a_remote_server_writes_the_history_here_and_keeps_its_refusal
     let denied = ana.jig(&cloud, ana.scratch.path(), &args);
     assert!(!denied.ok, "{}", denied.text);
     assert!(!other.exists());
+}
+
+/// What a person gets who types `line` at a terminal in `cwd`: no `JIG_AGENT`, and a tty.
+#[cfg(target_os = "linux")]
+fn typed(m: &Machine, cwd: &Path, line: &str) -> Out {
+    let jig = format!("'{}'", env!("CARGO_BIN_EXE_jig"));
+    let o = Command::new("script")
+        .args([
+            "-qec",
+            &line.replace("jig ", &format!("{jig} ")),
+            "/dev/null",
+        ])
+        .current_dir(cwd)
+        .env("PWD", cwd)
+        .env("SHELL", "/bin/sh")
+        .env("JIG_HOME", m.home.path())
+        .env("JIG_JIGD", jigd_path())
+        .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+        .env_remove("JIG_AGENT")
+        .env_remove("JIG_REMOTE")
+        .env_remove("JIG_FOLDER_PATH")
+        .env_remove("JIG_TOKEN_FILE")
+        .env_remove("JIG_CA_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    Out {
+        ok: o.status.success(),
+        text: String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
+    let cloud = cloud();
+    let scope = "project:demo:read project:demo:land";
+    let ana = Machine::logged_in(&cloud, "ana", scope);
+    let work = ana.scratch.path();
+    let clone = format!("jig clone {}/demo", cloud.url);
+    let text = typed(&ana, work, &clone);
+    assert!(text.ok, "{}", text.text);
+    for needle in ["cd demo\n", "jig land \"mensaje\""] {
+        assert!(text.text.contains(needle), "{needle}: {}", text.text);
+    }
+    let link = work.join("demo");
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+
+    let again = typed(&ana, work, &clone);
+    assert!(
+        !again.ok && again.text.contains("ya existe"),
+        "{}",
+        again.text
+    );
+
+    for (n, file) in ["uno.txt", "dos.txt"].iter().enumerate() {
+        write(&link, file, "x\n");
+        let landed = typed(&ana, &link, "jig land cambio");
+        assert!(landed.ok, "land {n}: {}", landed.text);
+    }
+    let synced = typed(&ana, &link, "jig sync");
+    assert!(synced.ok, "{}", synced.text);
+    let released = typed(&ana, &link, "jig release");
+    assert!(released.ok, "{}", released.text);
+    assert!(link.symlink_metadata().is_err(), "{}", released.text);
+
+    // An agent gets the same single line as ever, and no link.
+    let bot = Machine::logged_in(&cloud, "bot", scope);
+    let said = bot.must(
+        &cloud,
+        bot.scratch.path(),
+        &["clone", &format!("{}/demo", cloud.url)],
+    );
+    assert!(
+        said.lines().count() == 1 && said.contains(" Para trabajar: jig --server "),
+        "{said}"
+    );
+    assert!(bot.scratch.path().join("demo").symlink_metadata().is_err());
+
+    // The folder goes away under a person who is in it.
+    let made = typed(&ana, work, &clone);
+    assert!(made.ok, "{}", made.text);
+    let real = std::fs::canonicalize(&link).unwrap();
+    let inside = typed(
+        &ana,
+        work,
+        &format!("cd demo && rm -rf '{}' && jig status", real.display()),
+    );
+    let outside = typed(&ana, work, "jig status");
+    let again = format!("jig clone {}/demo demo", cloud.url);
+    for out in [&inside, &outside] {
+        assert!(!out.ok && out.text.contains("ya no existe"), "{}", out.text);
+        assert!(out.text.contains(&again), "{}", out.text);
+    }
+    let remade = typed(&ana, work, &format!("rm demo && {again}"));
+    assert!(remade.ok && link.join(".jig").is_dir(), "{}", remade.text);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_person_can_ask_jig_start_for_a_link_to_the_new_folder() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    let work = ana.scratch.path();
+    let cloned = typed(&ana, work, &format!("jig clone {}/demo", cloud.url));
+    assert!(cloned.ok, "{}", cloned.text);
+    let inside = work.join("demo");
+
+    let started = typed(&ana, &inside, "jig start otra --link ../otra");
+    assert!(started.ok, "{}", started.text);
+    assert!(started.text.contains("cd ../otra"), "{}", started.text);
+    let link = work.join("otra");
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    write(&link, "tres.txt", "x\n");
+    let landed = typed(&ana, &link, "jig land cambio");
+    assert!(landed.ok, "{}", landed.text);
+
+    // What is already there is never touched, and nothing is started.
+    let taken = typed(&ana, &inside, "jig start mas --link ../otra");
+    assert!(
+        !taken.ok && taken.text.contains("ya existe"),
+        "{}",
+        taken.text
+    );
+    // Links are for people.
+    let agent = typed(
+        &ana,
+        &inside,
+        "JIG_AGENT=bot jig start mas --link ../del-bot",
+    );
+    assert!(!agent.ok && agent.text.contains("--link"), "{}", agent.text);
+    assert!(work.join("del-bot").symlink_metadata().is_err());
+
+    let released = typed(&ana, &link, "jig release");
+    assert!(released.ok, "{}", released.text);
+    assert!(link.symlink_metadata().is_err(), "{}", released.text);
+    assert!(inside.symlink_metadata().is_ok(), "{}", released.text);
+}
+
+/// Project names ignore ASCII case on every route, and a scope never reaches another project.
+#[test]
+fn project_names_ignore_case_and_scopes_stay_on_their_project() {
+    let cloud = cloud();
+    let call = |op: &str, project: &str| {
+        cloud
+            .server
+            .handle_value(json!({"id": "", "op": op, "args": {"project": project}}))
+    };
+    for name in ["a.foo", "b.foo", "prueba.JigHub", "otra.app"] {
+        let made = call("project_create", name);
+        assert_eq!(made["ok"], true, "{made}");
+    }
+    let twice = call("project_create", "Prueba.jighub");
+    assert!(
+        twice["ok"] == false && twice.to_string().contains("prueba.JigHub"),
+        "{twice}"
+    );
+    let ana = Machine::logged_in(
+        &cloud,
+        "ana",
+        "project:A.FOO:read project:prueba.jighub:read project:Otra.App:read",
+    );
+    let log = |project: &str| {
+        let args = ["--server", &cloud.url, "--project", project, "log"];
+        ana.jig(&cloud, ana.scratch.path(), &args)
+    };
+    for mine in [
+        "a.foo",
+        "A.Foo",
+        "prueba.JigHub",
+        "PRUEBA.jighub",
+        "otra.app",
+        "OTRA.APP",
+    ] {
+        let out = log(mine);
+        assert!(out.ok, "{mine}: {}", out.text);
+    }
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let remote = jig_runner::remote::Remote::open(&dir, &cloud.url).unwrap();
+    let status = |path: String| remote.get(&path).unwrap().0;
+    for other in ["b.foo", "B.Foo", "b.FOO", "B.FOO"] {
+        let out = log(other);
+        assert!(
+            !out.ok && out.text.contains("no tiene acceso"),
+            "{other}: {}",
+            out.text
+        );
+        assert_eq!(status(format!("/v1/tip?project={other}")), 403, "{other}");
+        assert_eq!(
+            status(format!("/v1/events?project={other}")),
+            403,
+            "{other}"
+        );
+    }
+    assert_eq!(status("/v1/tip?project=a.FoO".into()), 200);
+}
+
+#[test]
+fn a_clone_by_a_url_in_another_casing_takes_the_stored_name() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    let text = ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &["clone", &format!("{}/DeMo", cloud.url)],
+    );
+    assert!(text.starts_with("demo de "), "{text}");
+    ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &["--server", &cloud.url, "--project", "DEMO", "start", "x"],
+    );
 }
 
 #[test]
@@ -1891,4 +2705,252 @@ fn a_history_of_3000_commits_goes_up_and_comes_back() {
     ana.must(&cloud, ana.scratch.path(), &args);
     let told = |at: &Path| git_in(at, &["log", "-3000", "--format=%T|%an|%ae|%at|%s"]);
     assert_eq!(told(&out), told(repo.path()));
+}
+
+fn files_under(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |all| {
+        all.flatten()
+            .map(|e| match e.path().is_dir() {
+                true => files_under(&e.path()),
+                false => 1,
+            })
+            .sum()
+    })
+}
+
+#[test]
+fn git_upload_dry_run_reports_the_base_and_both_sides_without_writing() {
+    let cloud = cloud();
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "v", "op": "project_create", "args": {"project": "vacio"}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "project:vacio:read project:vacio:land");
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let commit = |name: &str| {
+        write(repo.path(), name, "uno\n");
+        git_in(repo.path(), &["add", "-A"]);
+        git_in(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Ana",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                name,
+            ],
+        );
+        git_in(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string()
+    };
+    let source = repo.path().to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "--server",
+            &cloud.url,
+            "--project",
+            "vacio",
+            "git",
+            "upload",
+            source,
+        ];
+        args.extend(extra);
+        ana.must(&cloud, ana.scratch.path(), &args)
+    };
+    let dry = || -> Value {
+        let text = run(&["--dry-run", "--json"]);
+        serde_json::from_str::<Value>(&text).unwrap()["result"].clone()
+    };
+    let server_tip = || {
+        let log = cloud
+            .server
+            .handle_value(json!({"id": "l", "op": "log", "args": {"project": "vacio"}}));
+        log["result"]["tip"].as_u64().unwrap()
+    };
+    commit("a.txt");
+    let base = commit("b.txt");
+    run(&[]);
+    let tip = server_tip();
+
+    for name in ["c.txt", "d.txt", "e.txt"] {
+        commit(name);
+    }
+    let ahead = dry();
+    assert_eq!(ahead["base"], json!({"commit": base, "tx": tip}), "{ahead}");
+    assert_eq!(ahead["commits"], 3, "{ahead}");
+    assert_eq!(ahead["jig_only"]["count"], 0, "{ahead}");
+    assert_eq!(ahead["would_upload"], true, "{ahead}");
+
+    let reply = cloud
+        .server
+        .handle_value(json!({"id": "j", "op": "land", "args": {
+            "project": "vacio", "agent": "dueno", "motive": "solo en jig",
+            "files": [{"path": "jig.txt", "content_base64": "eAo="}],
+        }}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let diverged = dry();
+    assert_eq!(
+        diverged["base"],
+        json!({"commit": base, "tx": tip}),
+        "{diverged}"
+    );
+    assert_eq!(diverged["tx"], tip + 1, "{diverged}");
+    assert_eq!(diverged["commits"], 3, "{diverged}");
+    assert_eq!(diverged["jig_only"]["count"], 1, "{diverged}");
+    assert_eq!(
+        diverged["jig_only"]["changes"],
+        json!([{"tx": tip + 1, "motive": "solo en jig"}]),
+        "{diverged}"
+    );
+    assert_eq!(diverged["would_upload"], false, "{diverged}");
+    let said = run(&["--dry-run"]);
+    assert!(said.contains("solo en jig"), "{said}");
+
+    assert_eq!(server_tip(), tip + 1);
+    assert_eq!(files_under(&cloud._home.path().join("uploads")), 0);
+}
+
+#[test]
+fn health_with_a_server_asks_that_server() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    ana.allow(&cloud, &key, "all:admin");
+    let ask = ["--server", &cloud.url, "health", "--json"];
+    let said = ana.jig(&cloud, ana.scratch.path(), &ask);
+    let health: Value = serde_json::from_str(&said.text).unwrap();
+    assert_eq!(health["remote"], cloud.url, "{}", said.text);
+    let projects = health["projects"].to_string();
+    assert!(projects.contains("demo"), "{}", said.text);
+    let text = ana.jig(&cloud, ana.scratch.path(), &ask[..3]);
+    assert!(text.text.contains(&cloud.url), "{}", text.text);
+    // A machine that has a clone still asks the server, not the `jigd` of the clone.
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let dir = beto.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    beto.allow(&cloud, &key, "all:admin");
+    let said = beto.jig(&cloud, beto.scratch.path(), &ask);
+    let health: Value = serde_json::from_str(&said.text).unwrap();
+    assert_eq!(health["remote"], cloud.url, "{}", said.text);
+}
+
+#[test]
+fn a_refused_land_leaves_no_warning_of_an_unanswered_one() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "texto.txt", "UNO\ndos\ntres\n");
+    let good = std::fs::read_to_string(&ana.token).unwrap();
+    ana.expire(&cloud);
+    let refused = ana.jig(&cloud, &a, &["land", "vencido"]);
+    assert!(!refused.ok, "{}", refused.text);
+    std::fs::write(&ana.token, good).unwrap();
+    let synced = ana.must(&cloud, &a, &["sync"]);
+    assert!(!synced.contains("sin respuesta"), "{synced}");
+    assert_eq!(tip(&cloud.server), 1);
+    assert_eq!(read(&a, "texto.txt"), "UNO\ndos\ntres\n");
+    // With no answer at all the warning stays.
+    cloud.cut_after(0);
+    let cut = ana.jig(&cloud, &a, &["land", "sin red"]);
+    assert!(!cut.ok, "{}", cut.text);
+    cloud.mend();
+    let synced = ana.must(&cloud, &a, &["sync"]);
+    assert!(synced.contains("sin respuesta"), "{synced}");
+}
+
+#[test]
+fn a_clone_with_an_expired_token_says_so_and_not_whether_the_project_exists() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.expire(&cloud);
+    let said = |project: &str| {
+        let target = format!("{}/{project}", cloud.url);
+        let out = ana.jig(&cloud, ana.scratch.path(), &["clone", &target]);
+        assert!(!out.ok, "{}", out.text);
+        assert!(out.text.contains("caducó"), "{}", out.text);
+        assert!(out.text.contains("jig login"), "{}", out.text);
+        out.text.replace(project, "P")
+    };
+    assert_eq!(said("demo"), said("nada"));
+}
+
+thread_local! {
+    static OLD: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn lines(n: usize) -> String {
+    (0..n).map(|i| format!("linea {i}\n")).collect()
+}
+
+/// `JIG_OLD_DIRS` (`:` between them): releases to try against this server; none, nothing to do.
+#[test]
+fn an_old_cli_lands_what_would_be_braked_and_is_not_stuck() {
+    let Ok(dirs) = std::env::var("JIG_OLD_DIRS") else {
+        return;
+    };
+    for dir in std::env::split_paths(&dirs) {
+        OLD.with(|o| *o.borrow_mut() = Some(dir.clone()));
+        let cloud = cloud();
+        let ana = Machine::new(&cloud, "ana");
+        ana.clone_demo(&cloud);
+        let a = ana.start(&cloud, "a");
+        write(&a, "big.txt", &lines(200));
+        ana.must(&cloud, &a, &["land", "grande"]);
+        write(&a, "big.txt", "x\n");
+        ana.must(&cloud, &a, &["land", "pisa"]);
+        write(&a, "new.txt", "y\n");
+        ana.must(&cloud, &a, &["land", "otro"]);
+        assert_eq!(tip(&cloud.server), 4, "{}", dir.display());
+        assert!(!a.join(".jig/pending.json").exists());
+        OLD.with(|o| *o.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn a_pending_land_left_by_an_old_cli_does_not_stick() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "big.txt", &lines(200));
+    ana.must(&cloud, &a, &["land", "grande"]);
+    let before = tip(&cloud.server);
+
+    write(&a, "big.txt", "x\n");
+    for n in 0..8 {
+        write(&a, &format!("parte{n}.txt"), &format!("{}{n}\n", "p".repeat(30_000)));
+    }
+    cloud.proxy.mode.store(CUT_EARLY, Ordering::SeqCst);
+    // Confirmed here, so that it leaves this machine; then made what an old `jig` sends: the same
+    // request without saying it knows the brake, and with nothing confirmed.
+    let cut = ana.jig(&cloud, &a, &["land", "pisa", "--replace", "big.txt"]);
+    assert!(!cut.ok, "{}", cut.text);
+    cloud.proxy.mode.store(OPEN, Ordering::SeqCst);
+    let file = a.join(".jig/pending.json");
+    let mut pending: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    pending["args"].as_object_mut().unwrap().remove("clobber_guard");
+    pending["args"]["replace"] = serde_json::json!([]);
+    std::fs::write(&file, pending.to_string()).unwrap();
+
+    let refused = ana.jig(&cloud, &a, &["land", "pisa"]);
+    assert!(!refused.ok && refused.text.contains("pisada"), "{}", refused.text);
+    assert!(!file.exists(), "a final refusal is not sent again");
+    assert_eq!(tip(&cloud.server), before);
+    write(&a, "big.txt", &lines(200));
+    ana.must(&cloud, &a, &["land", "el resto"]);
+    assert_eq!(tip(&cloud.server), before + 1);
 }

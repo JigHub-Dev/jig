@@ -93,7 +93,7 @@ impl Project {
             return Ok(());
         };
         let _one = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let manifest = self.store.manifest(self.store.tip())?;
+        let manifest = self.store.manifest_at(self.store.tip())?;
         let now: BTreeMap<String, String> = manifest
             .entries
             .iter()

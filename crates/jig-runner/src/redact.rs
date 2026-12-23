@@ -63,6 +63,64 @@ pub fn error(error: &mut Value, roots: &[(&Path, &str)]) {
     }
 }
 
+/// `text`, a line of a job's log, with `paths` replaced by their placeholders, the values of this
+/// process's environment by `[redacted]` and any user's home by `<home>`.
+pub(crate) fn redact(text: &str, paths: &[(&Path, &str)]) -> String {
+    const HARMLESS: [&str; 9] = [
+        "PATH", "LANG", "TERM", "SHELL", "USER", "LOGNAME", "PWD", "OLDPWD", "_",
+    ];
+    let mut known: Vec<(String, &str)> = Vec::new();
+    for (path, name) in paths {
+        let real = std::fs::canonicalize(path).ok();
+        for p in std::iter::once(*path).chain(real.as_deref()) {
+            if let Some(p) = p.to_str().filter(|p| p.len() > 1) {
+                known.push((p.trim_end_matches('/').to_string(), name));
+            }
+        }
+    }
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        if value.len() >= SHORTEST
+            && !HARMLESS.contains(&name)
+            && !name.starts_with("LC_")
+            && !value.starts_with('/')
+        {
+            known.push((value.to_string(), "[redacted]"));
+        }
+    }
+    // The longest first: a folder before the directory that holds it.
+    known.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    let mut out = text.to_string();
+    for (found, name) in known {
+        if out.contains(&found) {
+            out = out.replace(&found, name);
+        }
+    }
+    ["/Users/", "/home/"]
+        .into_iter()
+        .fold(out, |out, root| without_home(&out, root))
+}
+
+/// Replaces `<root><user>` by `<home>`.
+fn without_home(text: &str, root: &str) -> String {
+    let mut parts = text.split(root);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for rest in parts {
+        let end = rest
+            .find(|c: char| c == '/' || c.is_whitespace() || "\"':),;".contains(c))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            out.push_str(root);
+        } else {
+            out.push_str("<home>");
+        }
+        out.push_str(&rest[end..]);
+    }
+    out
+}
+
 /// Takes every [`SERVER_PATHS`] out of `value`: what a local caller is told, its text untouched.
 pub fn unmark(value: &mut Value) {
     match value {

@@ -95,6 +95,74 @@ fn make_home(dir: &Path) {
 }
 
 #[test]
+fn restore_without_folders_of_a_project_with_a_second_trunk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, new_home) = (tmp.path().join("home"), tmp.path().join("new"));
+    make_home(&home);
+    let open = |home: &std::path::Path, work: &str| {
+        jig_server::Server::open_with(home, &tmp.path().join(work), Default::default()).unwrap()
+    };
+    let ok = |server: &jig_server::Server, op: &str, args: serde_json::Value| {
+        let reply = server.handle_value(serde_json::json!({"id": "", "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{op}: {reply}");
+        reply["result"].clone()
+    };
+    let start = |server: &jig_server::Server, trunk: &str| {
+        ok(
+            server,
+            "start",
+            serde_json::json!({"project": "demo", "task": trunk, "agent": "a", "trunk": trunk}),
+        )
+    };
+    let server = open(&home, "work");
+    ok(
+        &server,
+        "trunk_create",
+        serde_json::json!({"project": "demo", "name": "v2", "purpose": "p"}),
+    );
+    start(&server, "principal");
+    start(&server, "v2");
+    drop(server);
+    let tips = |home: &std::path::Path| {
+        let store = jig_store::Store::open(home, "demo").unwrap();
+        (store.tip(), store.open_trunk("v2").unwrap().tip())
+    };
+    let before = tips(&home);
+    let backups = tmp.path().join("backups");
+    let backups = backups.to_str().unwrap();
+    let done = jig(&["backup", backups, "--home", home.to_str().unwrap()]);
+    assert_eq!(done.code, 0, "{}", done.stderr);
+
+    let restored = jig(&[
+        "restore",
+        backups,
+        new_home.to_str().unwrap(),
+        "--no-folders",
+    ]);
+    assert_eq!(restored.code, 0, "{}{}", restored.stdout, restored.stderr);
+    assert_eq!(tips(&new_home), before);
+    let project = new_home.join("projects").join("demo");
+    let mut cards = vec![project.join("folders")];
+    for trunk in std::fs::read_dir(project.join("trunks")).unwrap() {
+        cards.push(trunk.unwrap().path().join("folders"));
+    }
+    for dir in cards {
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "{}",
+            dir.display()
+        );
+    }
+    let check = jig(&["restore", "--check", backups]);
+    assert_eq!(check.code, 0, "{}{}", check.stdout, check.stderr);
+    let server = open(&new_home, "work2");
+    for trunk in ["principal", "v2"] {
+        start(&server, trunk);
+    }
+}
+
+#[test]
 fn backup_check_and_restore_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");

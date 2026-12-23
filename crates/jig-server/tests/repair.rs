@@ -395,11 +395,13 @@ fn the_repairer_saying_it_cannot_or_that_the_test_is_wrong_is_reported() {
 fn a_repairer_that_runs_out_of_time_stops_and_leaves_nothing_running() {
     let scratch = tempfile::tempdir().unwrap();
     let d = Daemon::launch();
+    // The seconds the repairer sleeps, unique to this test process: `pgrep` sees the whole machine.
+    let marker = format!("7333.{}", std::process::id());
     let p = project(
         scratch.path(),
         &format!(
             "[repair]\nenabled = true\n{}\ntimeout_s = 2\nmax_attempts = 2\n",
-            cmd("fake-repair-slow.sh")
+            cmd(&format!("fake-repair-slow.sh {marker}"))
         ),
     );
     d.import("demo", p.path(), true);
@@ -416,7 +418,7 @@ fn a_repairer_that_runs_out_of_time_stops_and_leaves_nothing_running() {
     assert_eq!(d.tip("demo"), revert);
     assert!(!leftover_packages(&d));
     let pgrep = std::process::Command::new("pgrep")
-        .args(["-f", "sleep 7332"])
+        .args(["-f", &format!("sleep {marker}")])
         .output()
         .unwrap();
     assert!(pgrep.stdout.is_empty(), "the repairer's children are gone");

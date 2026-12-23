@@ -4,6 +4,7 @@
 //! reads and writes repositories on this disk. The mirror setting lives in this home and not in
 //! `jig.toml`: a change that landed must never be able to say where the code is pushed to.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -205,16 +206,215 @@ fn bundle_of(repo: &Path, name: &str, have: Option<&str>) -> Result<Vec<u8>, Str
     made
 }
 
+/// How many commits one request of `jig git upload --dry-run` asks about.
+const ASKED: usize = 2000;
+
+/// How many commits of the first-parent line of `sha` are not in `base`.
+fn count_after(repo: &Path, base: Option<&str>, sha: &str) -> Result<u64, String> {
+    let range = base.map_or_else(|| sha.to_string(), |b| format!("{b}..{sha}"));
+    git(
+        repo,
+        &["rev-list", "--count", "--first-parent", &range, "--"],
+    )?
+    .parse()
+    .map_err(|_| "git no contó las confirmaciones".to_string())
+}
+
+/// How many file versions one request of the preview describes.
+const PREVIEWED: usize = 500;
+
+/// The bytes of a file the content rules look at.
+const HEAD_BYTES: usize = 4096;
+
+/// Adds to `r["excluded"]` what only the history here knows: the secrets Git has held.
+fn mark_exposed(r: &mut Value, secrets: &[(String, String)]) {
+    if secrets.is_empty() {
+        return;
+    }
+    let mut kept = r["kept_by_filter"].as_array().cloned().unwrap_or_default();
+    let mut left = r["excluded"].as_array().cloned().unwrap_or_default();
+    for (path, commit) in secrets {
+        if let Some(entry) = kept.iter_mut().find(|f| f["path"] == path.as_str()) {
+            entry["commit"] = json!(commit);
+            entry["exposed_in_git"] = json!(true);
+            continue;
+        }
+        let entry = match left.iter_mut().position(|f| f["path"] == path.as_str()) {
+            Some(at) => &mut left[at],
+            None => {
+                left.push(
+                    json!({"path": path, "why": "lo bloquean las reglas de seguridad (secretos)"}),
+                );
+                let at = left.len() - 1;
+                &mut left[at]
+            }
+        };
+        entry["commit"] = json!(commit);
+        entry["exposed_in_git"] = json!(true);
+    }
+    r["excluded_count"] = json!(left.len());
+    r["excluded"] = Value::Array(left);
+    if !kept.is_empty() {
+        r["kept_by_filter"] = Value::Array(kept);
+    }
+}
+
+/// The files left out and the ones jig keeps as they were, one a line, and the keys to change.
+fn left_out(r: &Value, said: &str) -> String {
+    let short = |f: &Value| {
+        let commit = f["commit"].as_str().unwrap_or("");
+        term::line(&commit[..12.min(commit.len())])
+    };
+    let list = |key: &str| -> Vec<&Value> { r[key].as_array().into_iter().flatten().collect() };
+    let (kept, left) = (list("kept_by_filter"), list("excluded"));
+    let mut text = String::new();
+    if !kept.is_empty() {
+        text.push_str(&format!(
+            "{} archivo(s) que jig ya tiene {said} sin actualizar (jig conserva su versión):\n",
+            kept.len()
+        ));
+    }
+    for f in &kept {
+        text.push_str(&format!(
+            "  {}: {}\n",
+            term::line(f["path"].as_str().unwrap_or("")),
+            term::line(f["why"].as_str().unwrap_or("")),
+        ));
+    }
+    if !left.is_empty() {
+        text.push_str(&format!(
+            "{} archivo(s) {said} fuera (solo entra código fuente):\n",
+            left.len()
+        ));
+    }
+    for f in &left {
+        let size = f["size"].as_u64().map(|n| format!("{n} bytes, "));
+        text.push_str(&format!(
+            "  {} ({}confirmación {}): {}\n",
+            term::line(f["path"].as_str().unwrap_or("")),
+            size.unwrap_or_default(),
+            short(f),
+            term::line(f["why"].as_str().unwrap_or("")),
+        ));
+    }
+    for f in kept
+        .iter()
+        .chain(&left)
+        .filter(|f| f["exposed_in_git"] == true)
+    {
+        text.push_str(&format!(
+            "AVISO: esa clave ya estuvo en git, cámbiala: {} (primera confirmación {}).\n",
+            term::line(f["path"].as_str().unwrap_or("")),
+            short(f),
+        ));
+    }
+    text
+}
+
+/// What `jig git upload --dry-run` says.
+fn compared(r: &Value) -> String {
+    let project = term::line(r["project"].as_str().unwrap_or(""));
+    let commits = r["commits"].as_u64().unwrap_or(0);
+    if r["project_exists"] == false {
+        return format!(
+            "{}{project} no existe: subirlo lo crearía con {commits} confirmaciones. No se ha subido nada.",
+            left_out(r, "quedarían")
+        );
+    }
+    let mut text = match r["base"]["commit"].as_str() {
+        Some(base) => format!(
+            "Base común: {} (@{}). El tronco de {project} llega a @{}.\n",
+            &base[..12.min(base.len())],
+            r["base"]["tx"],
+            r["tx"]
+        ),
+        None => format!(
+            "Sin confirmación común con {project}, que llega a @{}.\n",
+            r["tx"]
+        ),
+    };
+    text.push_str(&format!("Confirmaciones que faltan en jig: {commits}.\n"));
+    let only = r["jig_only"]["count"].as_u64().unwrap_or(0);
+    text.push_str(&format!("Cambios de jig que Git no tiene: {only}.\n"));
+    for c in r["jig_only"]["changes"].as_array().into_iter().flatten() {
+        let motive = c["motive"].as_str().unwrap_or("");
+        text.push_str(&format!(
+            "  @{} {}\n",
+            c["tx"],
+            term::line(motive.lines().next().unwrap_or(""))
+        ));
+    }
+    text.push_str(&left_out(r, "quedarían"));
+    text.push_str(match r["would_upload"] == true {
+        true => "La subida entraría. No se ha subido nada.",
+        false => {
+            "La subida se rechazaría: trae antes los cambios de jig a Git. No se ha subido nada."
+        }
+    });
+    text
+}
+
 /// What `jig git upload` says of the server's answer.
 fn uploaded(r: &Value) -> String {
     let project = term::line(r["project"].as_str().unwrap_or(""));
     if r["up_to_date"] == true {
         return format!("{project} ya tiene esa historia (@{}).\n", r["tx"]);
     }
-    format!(
+    let mut text = format!(
         "Historia subida a {project}: {} confirmaciones; el tronco llega a @{}.\n",
         r["commits"], r["tx"]
-    )
+    );
+    text.push_str(&left_out(r, "quedaron"));
+    text
+}
+
+/// What `jig git import` says of the server's answer.
+fn imported(r: &Value) -> String {
+    let mut text = crate::render_verify::git_import(r);
+    text.push_str(&left_out(r, "quedaron"));
+    text
+}
+
+/// A bare clone this command made of a remote repository, removed when it ends.
+struct Cloned(PathBuf);
+
+impl Drop for Cloned {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn clone_of(url: &str) -> Result<Cloned, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("jig-import-{}-{nanos}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let clone = Cloned(dir);
+    git(&clone.0, &["clone", "-q", "--bare", "--", url, "."])?;
+    Ok(clone)
+}
+
+/// The branch to import and its commit: the one asked for, else `main`, `master` or `HEAD`.
+fn import_tip(dir: &Path, branch: Option<&str>) -> Result<(String, String), String> {
+    let candidates = branch.map_or_else(|| vec!["main", "master", "HEAD"], |b| vec![b]);
+    for name in candidates {
+        let commit = format!("{name}^{{commit}}");
+        if let Ok(sha) = git(
+            dir,
+            &["rev-parse", "-q", "--verify", "--end-of-options", &commit],
+        ) {
+            return Ok((name.to_string(), sha));
+        }
+    }
+    Err(match branch {
+        Some(b) => format!("la rama {b} no existe en el repositorio"),
+        None => "el repositorio no tiene main, master ni HEAD con confirmaciones".into(),
+    })
 }
 
 /// What `jig git pull` says of the server's answer.
@@ -320,6 +520,12 @@ impl App {
             Ok(l) => l,
             Err(e) => return self.git_refuse(&e),
         };
+        if self.cli.dry_run {
+            return self.compare_upload(&project, &dir, &sha);
+        }
+        if let Some(code) = self.history_upload(&project, &dir, &sha, allow_mass_delete) {
+            return code;
+        }
         let (new, head) =
             match self.request("git_mirror", json!({"project": project, "sync": true})) {
                 Ok(r) => (
@@ -367,6 +573,356 @@ impl App {
             },
         );
         self.finish(response, uploaded)
+    }
+
+    /// `jig git upload` with the Git run here (`history_upload`). `None` leaves it to the bundle:
+    /// an older server, or a history the trunk cannot be followed from by first parents.
+    fn history_upload(
+        &self,
+        project: &str,
+        dir: &Path,
+        sha: &str,
+        allow_mass_delete: bool,
+    ) -> Option<u8> {
+        let ping = self.request("ping", json!({})).ok()?;
+        let able = ping["result"]["capabilities"].as_array()?;
+        if !able.iter().any(|c| c == "history_upload") {
+            return None;
+        }
+        let ancestors = git(
+            dir,
+            &["--no-replace-objects", "rev-list", "--topo-order", sha],
+        )
+        .ok()?;
+        let ancestors: Vec<&str> = ancestors.lines().collect();
+        let mut found = Value::Null;
+        let mut new = false;
+        for asked in ancestors.chunks(ASKED) {
+            let args = json!({"project": project, "commits": asked});
+            match self.request("history_base", args) {
+                Ok(r) => found = r["result"].clone(),
+                Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => {
+                    new = true;
+                    found = json!({"pristine": true});
+                }
+                Err(_) => return None,
+            }
+            if !found["base"].is_null() || found["pristine"] == true {
+                break;
+            }
+        }
+        let base = found["base"]["commit"].as_str();
+        if base == Some(sha) {
+            let same = json!({"project": project, "commits": 0, "up_to_date": true,
+                              "head": sha, "tx": found["tx"]});
+            return Some(self.git_say(same, &format!("{project} ya está en esa confirmación.")));
+        }
+        // What jig has over the base is not in these commits.
+        if found["pristine"] != true && (base.is_none() || found["base"]["tx"] != found["tx"]) {
+            return None;
+        }
+        let history = match crate::git_history::convert(dir, base, sha, false) {
+            Ok(history) => history?,
+            Err(e) => return Some(self.git_refuse(&e)),
+        };
+        let secrets = match crate::git_history::secrets(dir, sha) {
+            Ok(secrets) => secrets,
+            Err(e) => return Some(self.git_refuse(&e)),
+        };
+        let file = history.file.into_bytes();
+        let hash = jig_types::Hash::of(&file).to_hex();
+        if let Err(code) = self.put_missing(project, new, dir, &history.objects, (&hash, &file)) {
+            return Some(code);
+        }
+        let apply = json!({"project": project, "hash": hash, "new": new,
+            "allow_mass_delete": allow_mass_delete, "agent": self.agent_id(),
+            "model": self.declared_model(), "human": self.declared_human(),
+            "responsible": self.declared_responsible(),
+            "responsible_kind": self.declared_responsible_kind()});
+        let response = retry_while_busy(
+            || self.request("history_apply", apply.clone()),
+            |response| {
+                matches!(response, Err(Fail::Server { error, .. })
+                    if error["details"]["reason"] == "apply_busy")
+            },
+            |pause| {
+                err(&format!(
+                    "el servidor está ocupado con otra subida: reintento en {} s\n",
+                    pause.as_secs()
+                ));
+                std::thread::sleep(pause);
+            },
+        );
+        let response = response.map(|mut r| {
+            mark_exposed(&mut r["result"], &secrets);
+            r
+        });
+        Some(self.finish(response, uploaded))
+    }
+
+    /// `jig git import` with the Git run here: a new project from a repository of this machine or
+    /// from a URL it clones. `None` leaves it to the server: an older one.
+    pub(crate) fn git_import_here(
+        &self,
+        project: &str,
+        repo: &str,
+        branch: Option<&str>,
+        history: bool,
+    ) -> Option<u8> {
+        let ping = self.request("ping", json!({})).ok()?;
+        let able = ping["result"]["capabilities"].as_array()?;
+        if !able.iter().any(|c| c == "history_upload") {
+            return None;
+        }
+        Some(self.import_from(project, repo, branch, history))
+    }
+
+    fn import_from(&self, project: &str, repo: &str, branch: Option<&str>, history: bool) -> u8 {
+        let (dir, _cloned) = match std::fs::canonicalize(repo) {
+            Ok(dir) => (dir, None),
+            Err(_) => match remote_url(repo).and_then(|url| clone_of(&url)) {
+                Ok(clone) => (clone.0.clone(), Some(clone)),
+                Err(e) => return self.git_refuse(&e),
+            },
+        };
+        let (name, sha) = match import_tip(&dir, branch) {
+            Ok(tip) => tip,
+            Err(e) => return self.git_refuse(&e),
+        };
+        let shallow = git(&dir, &["rev-parse", "--is-shallow-repository"]);
+        if history && shallow.is_ok_and(|s| s == "true") {
+            return self.git_refuse(
+                "es un clon superficial: trae su historia entera (git fetch --unshallow)",
+            );
+        }
+        let converted = match crate::git_history::convert(&dir, None, &sha, !history) {
+            Ok(Some(converted)) => converted,
+            Ok(None) => return self.git_refuse("no se pudo leer la historia del repositorio"),
+            Err(e) => return self.git_refuse(&e),
+        };
+        let secrets = match crate::git_history::secrets(&dir, &sha) {
+            Ok(secrets) => secrets,
+            Err(e) => return self.git_refuse(&e),
+        };
+        let file = converted.file.into_bytes();
+        let hash = jig_types::Hash::of(&file).to_hex();
+        if let Err(code) = self.put_missing(project, true, &dir, &converted.objects, (&hash, &file))
+        {
+            return code;
+        }
+        let apply = json!({"project": project, "hash": hash, "new": true,
+            "branch": name, "alone": !history, "agent": self.agent_id(),
+            "model": self.declared_model(), "human": self.declared_human(),
+            "responsible": self.declared_responsible(),
+            "responsible_kind": self.declared_responsible_kind()});
+        let response = self.request("history_apply", apply).map(|mut r| {
+            mark_exposed(&mut r["result"], &secrets);
+            r
+        });
+        self.finish(response, imported)
+    }
+
+    /// Uploads the objects of `dir` and the history file that the server does not have yet, so a
+    /// cut upload goes on where it was.
+    fn put_missing(
+        &self,
+        project: &str,
+        new: bool,
+        dir: &Path,
+        objects: &HashMap<String, (String, &'static str)>,
+        (file_hash, file): (&str, &[u8]),
+    ) -> Result<(), u8> {
+        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
+        let mut hashes: Vec<&str> = objects.keys().map(String::as_str).collect();
+        hashes.push(file_hash);
+        for asked in hashes.chunks(ASKED) {
+            let args = json!({"project": project, "new": new, "hashes": asked});
+            let reply = self
+                .request("history_missing", args)
+                .map_err(|fail| self.report(fail))?;
+            let missing = reply["result"]["missing"].as_array();
+            for hash in missing.into_iter().flatten().filter_map(Value::as_str) {
+                let read;
+                let bytes = match objects.get(hash) {
+                    Some((oid, kind)) => {
+                        read = cat
+                            .read_object(oid, kind)
+                            .map_err(|e| self.git_refuse(&e.message))?;
+                        &read[..]
+                    }
+                    None => file,
+                };
+                let mut offset = 0;
+                loop {
+                    let to = bytes.len().min(offset + UPLOAD_PART);
+                    let part = json!({"project": project, "new": new, "hash": hash,
+                        "offset": offset, "data": STANDARD.encode(&bytes[offset..to]),
+                        "last": to == bytes.len()});
+                    let put = self
+                        .request("history_put", part)
+                        .map_err(|fail| self.report(fail))?;
+                    if put["result"]["stored"] == true || to == bytes.len() {
+                        break;
+                    }
+                    offset = to;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `jig git upload --dry-run`: the common base of the repository and the trunk, and what each
+    /// side has beyond it. Nothing is uploaded.
+    fn compare_upload(&self, project: &str, dir: &Path, sha: &str) -> u8 {
+        let able = self.request("ping", json!({})).is_ok_and(|r| {
+            (r["result"]["capabilities"].as_array())
+                .is_some_and(|c| c.iter().any(|c| c == "history_upload"))
+        });
+        let ancestors = match git(dir, &["rev-list", "--topo-order", sha]) {
+            Ok(list) => list,
+            Err(e) => return self.git_refuse(&e),
+        };
+        let ancestors: Vec<&str> = ancestors.lines().collect();
+        let mut found = None;
+        // Newest first: the first request that finds a commit the trunk knows has the base.
+        let mut asked_of = match able {
+            true => "history_base",
+            false => "git_mirror",
+        };
+        let mut chunks = ancestors.chunks(ASKED);
+        let mut next = chunks.next();
+        while let Some(asked) = next {
+            let args = match asked_of {
+                "history_base" => json!({"project": project, "commits": asked}),
+                _ => json!({"project": project, "known_of": asked}),
+            };
+            match self.request(asked_of, args) {
+                Ok(r) => found = Some(r["result"].clone()),
+                Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => break,
+                Err(fail) => return self.report(fail),
+            }
+            if found.as_ref().is_some_and(|r| !r["base"].is_null()) {
+                break;
+            }
+            next = chunks.next();
+            // A base only the server's mirror knows (commits jig wrote): it is asked there.
+            if next.is_none()
+                && asked_of == "history_base"
+                && found.as_ref().is_some_and(|r| r["pristine"] != true)
+            {
+                asked_of = "git_mirror";
+                chunks = ancestors.chunks(ASKED);
+                next = chunks.next();
+            }
+        }
+        if found.as_ref().is_some_and(|r| r["pristine"].is_null()) {
+            return self.git_refuse(
+                "el servidor es de una versión anterior y no sabe comparar: actualízalo",
+            );
+        }
+        let base = found.as_ref().and_then(|r| r["base"]["commit"].as_str());
+        let commits = match count_after(dir, base, sha) {
+            Ok(n) => n,
+            Err(e) => return self.git_refuse(&e),
+        };
+        let mut answer = found.as_ref().map_or_else(
+            || {
+                json!({"project": project, "project_exists": false, "head": sha, "base": null,
+                    "tx": 0, "commits": commits, "jig_only": {"count": 0, "changes": []},
+                    "would_upload": true})
+            },
+            |r| {
+                // As `append_bundle` asks: the history follows the tip, or the project is empty.
+                let would = r["pristine"] == true || r["base"]["tx"] == r["tx"];
+                json!({"project": project, "project_exists": true, "head": sha, "base": r["base"],
+                    "tx": r["tx"], "commits": commits, "jig_only": r["jig_only"],
+                    "would_upload": would})
+            },
+        );
+        // As `history_upload`: nothing is converted when this history would be refused.
+        if able && answer["would_upload"] == true {
+            match self.preview_upload(project, dir, base, sha, found.is_none()) {
+                Ok((left, kept)) => {
+                    answer["excluded"] = Value::Array(left);
+                    answer["kept_by_filter"] = Value::Array(kept);
+                }
+                Err(code) => return code,
+            }
+        }
+        match crate::git_history::secrets(dir, sha) {
+            Ok(secrets) => mark_exposed(&mut answer, &secrets),
+            Err(e) => return self.git_refuse(&e),
+        }
+        let text = compared(&answer);
+        self.git_say(answer, &text)
+    }
+
+    /// What the upload of `base..sha` would leave out, asked before anything is uploaded.
+    fn preview_upload(
+        &self,
+        project: &str,
+        dir: &Path,
+        base: Option<&str>,
+        sha: &str,
+        new: bool,
+    ) -> Result<(Vec<Value>, Vec<Value>), u8> {
+        let history =
+            crate::git_history::convert(dir, base, sha, false).map_err(|e| self.git_refuse(&e))?;
+        let Some(history) = history else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
+        let mut rules = Vec::new();
+        let mut others = Vec::new();
+        for (path, oid, link, commit) in &history.files {
+            // Of a secret not even its beginning is sent.
+            let deleted = oid.is_empty();
+            let (size, head) = if deleted || crate::git_history::is_secret(path) {
+                (0, Vec::new())
+            } else {
+                let mut bytes = cat
+                    .read_object(oid, "blob")
+                    .map_err(|e| self.git_refuse(&e.message))?;
+                let size = bytes.len();
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let rule = jig_scan::RULE_FILES.contains(&name) || path == "jig.toml";
+                if !rule {
+                    bytes.truncate(HEAD_BYTES);
+                }
+                (size, bytes)
+            };
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let entry = json!({"path": path, "size": size, "link": link, "commit": commit,
+                "deleted": deleted, "head": STANDARD.encode(&head)});
+            if jig_scan::RULE_FILES.contains(&name) || path == "jig.toml" {
+                rules.push(entry);
+            } else {
+                others.push(entry);
+            }
+        }
+        let mut left: Vec<Value> = Vec::new();
+        let mut kept: Vec<Value> = Vec::new();
+        let mut listed = std::collections::HashSet::new();
+        // The versions of one path go together: the server follows them in order.
+        others.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        let batches = others.chunks(PREVIEWED);
+        let none = others.is_empty().then_some(&[][..]);
+        for batch in batches.chain(none) {
+            // Every request carries the rule files: they decide about the others.
+            let files: Vec<&Value> = rules.iter().chain(batch).collect();
+            let args = json!({"project": project, "new": new, "hashes": [], "files": files});
+            let reply = self
+                .request("history_missing", args)
+                .map_err(|fail| self.report(fail))?;
+            for (key, into) in [("excluded", &mut left), ("kept_by_filter", &mut kept)] {
+                for f in reply["result"][key].as_array().into_iter().flatten() {
+                    if listed.insert(f["path"].to_string()) {
+                        into.push(f.clone());
+                    }
+                }
+            }
+        }
+        Ok((left, kept))
     }
 
     pub(crate) fn run_git_pull(&self, remote: &str, branch: Option<&str>) -> u8 {

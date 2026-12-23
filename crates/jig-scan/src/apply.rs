@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -13,6 +13,41 @@ use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, RelPath, Result};
 use crate::rules::RuleSet;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The files and directories [`flush`] was asked for, in this thread: a test cannot cut the power.
+    pub(crate) static FLUSHED: std::cell::RefCell<Vec<(Vec<String>, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Puts what was just written on disk before answering: a power cut must not leave files of zeros,
+/// which would be taken for the agent's edits. `files` were written; `touched` also holds what was
+/// removed, whose directories are flushed too. One drive flush for the whole batch.
+fn flush(folder: &Path, files: &[&RelPath], touched: &[&RelPath]) -> Result<()> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let mut dirs = BTreeSet::new();
+    for path in touched {
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            dir = d.parent();
+            dirs.insert(d.as_str().to_string());
+        }
+    }
+    dirs.insert(String::new());
+    #[cfg(test)]
+    FLUSHED.with_borrow_mut(|f| {
+        let mut names: Vec<String> = files.iter().map(|p| p.as_str().to_string()).collect();
+        names.sort();
+        f.push((names, dirs.iter().cloned().collect()));
+    });
+    let files: Vec<PathBuf> = files.iter().map(|p| p.to_fs_path(folder)).collect();
+    let dirs: Vec<PathBuf> = dirs.iter().map(|d| folder.join(d)).collect();
+    jig_fs::flush_batch(folder, &files, &dirs)?;
+    Ok(())
+}
 
 /// How [`apply_with`] writes files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,6 +142,7 @@ pub fn write_ignored<'a>(
     };
     let mut names = Names::default();
     let mut tracked = Vec::new();
+    let mut written = Vec::new();
     for path in paths {
         let Some(entry) = to.entries.get(path).filter(|e| e.kind != EntryKind::Dir) else {
             continue;
@@ -132,8 +168,16 @@ pub fn write_ignored<'a>(
             }
             write_entry(&target, entry, store, &None, options)?;
             names.check(folder, path.as_str())?;
+            written.push((path, entry.kind));
         }
     }
+    let files: Vec<&RelPath> = written
+        .iter()
+        .filter(|(_, kind)| matches!(kind, EntryKind::File { .. }))
+        .map(|(path, _)| *path)
+        .collect();
+    let touched: Vec<&RelPath> = written.iter().map(|(path, _)| *path).collect();
+    flush(folder, &files, &touched)?;
     Ok(tracked)
 }
 
@@ -325,6 +369,18 @@ pub fn apply_with(
         }
     }
     verify_names(folder, out.written.iter().map(RelPath::as_str))?;
+    let files: Vec<&RelPath> = out
+        .written
+        .iter()
+        .filter(|p| matches!(to.entries[*p].kind, EntryKind::File { .. }))
+        .collect();
+    let touched: Vec<&RelPath> = out
+        .written
+        .iter()
+        .chain(&out.deleted)
+        .chain(&out.removed_dirs)
+        .collect();
+    flush(folder, &files, &touched)?;
     Ok(out)
 }
 
@@ -451,7 +507,8 @@ pub(crate) fn write_entry(
     let result = (|| -> Result<bool> {
         match entry.kind {
             EntryKind::File { .. } => {
-                let blob_mtime = store.copy_blob_to(&entry.hash, &tmp)?;
+                let blob_mtime = (store.copy_blob_to(&entry.hash, &tmp))
+                    .map_err(|e| e.in_file(&target.display().to_string()).server_path(target))?;
                 // Never set-user-ID or set-group-ID from a manifest.
                 let mode = entry.file_mode().unwrap_or(0o644) & 0o1777;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;

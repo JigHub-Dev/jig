@@ -227,10 +227,10 @@ pub fn stop_reason(lang: Lang, own: &Path, files: usize) -> String {
     let own = own.display();
     match lang {
         Lang::Es => format!(
-            "Tu carpeta {own} tiene {files} archivo(s) sin entrar. Entra con `cd {own} && jig land \"por qué\"` o descarta con `cd {own} && jig release`."
+            "Tu carpeta {own} tiene {files} archivo(s) sin entrar. Entra con `cd {own} && jig land \"por qué\"` o descarta con `cd {own} && jig release --discard`."
         ),
         Lang::En => format!(
-            "Your folder {own} has {files} file(s) not landed. Enter them with `cd {own} && jig land \"why\"` or discard with `cd {own} && jig release`."
+            "Your folder {own} has {files} file(s) not landed. Enter them with `cd {own} && jig land \"why\"` or discard with `cd {own} && jig release --discard`."
         ),
     }
 }

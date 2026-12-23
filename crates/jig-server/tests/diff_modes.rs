@@ -348,7 +348,10 @@ fn the_draft_diff_of_a_folder_the_server_remembers_still_shows_every_change() {
     settle();
     assert_eq!(draft_paths(&d, &f), before);
     // Releasing the folder frees its memory; the next agent that gets it sees a clean draft.
-    d.ok("release", json!({"folder": f, "agent": "w"}));
+    d.ok(
+        "release",
+        json!({"folder": f, "agent": "w", "discard": true}),
+    );
     let (f2, _) = d.start("demo", "otra", "w");
     assert!(draft_paths(&d, &f2).is_empty());
 }

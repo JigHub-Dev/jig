@@ -139,7 +139,7 @@ Ciclo, siempre dentro de tu carpeta (la que te dio `jig start`):
 1. `jig start \"tarea\"` si todavía no tienes carpeta. Trabaja solo ahí; nunca edites fuera de ella.
 2. Edita con tus herramientas de siempre.
 3. `jig land \"por qué\"` entra tu cambio como `@N`. Si merece explicación, pasa la nota por la entrada estándar, sin crear un archivo en la carpeta: `jig land \"por qué\" --notes - <<'EOF'` (el porqué, decisiones, mediciones) y `EOF`; enlaces `--follows @N`, `--fixes @N`, `--relates @N`.
-4. Al terminar la tarea, `jig release` libera tu carpeta: `jig land` no lo hace solo. Si sigues trabajando, sigue editando y vuelve a entrar con `jig land`.
+4. Al terminar la tarea, `jig release` libera tu carpeta: `jig land` no lo hace solo. Si sigues trabajando, sigue editando y vuelve a entrar con `jig land`. `jig release` se niega (salida 16) si algo no entró; `--discard` lo suelta y el borrador queda en una foto.
 
 No compiles ni pruebes nada: ni `cargo`, ni clippy, ni fmt, ni `jig test`. Solo el servidor compila y prueba, al verificar lo que ya entró, según el modo del proyecto (`jig verify` lo dice; en manual, solo cuando alguien pide `jig verify --now`), y solo si el proyecto tiene verificación (`jig start` y `jig status` lo dicen; sin ella no des tu cambio por probado). Tras `land`, `sin verificar` no te pide nada.
 `jig diff` muestra tu borrador contra su base y `jig diff @N` (o `jig show @N --diff`) el diff por archivo de un cambio entrado; `jig diff @A..@B` el neto entre dos estados del tronco. Siempre lista todos los archivos con sus +/-; `--stat` es solo esa lista y `--all` trae todo el texto (sin el tope de 120 KB).
@@ -163,7 +163,7 @@ The cycle, always inside your folder (the one `jig start` gave you):
 1. `jig start \"task\"` if you do not have a folder yet. Work only there; never edit outside it.
 2. Edit with your usual tools.
 3. `jig land \"why\"` enters your change as `@N`. If it deserves an explanation, pass the note on standard input, without creating a file in the folder: `jig land \"why\" --notes - <<'EOF'` (the why, decisions, measurements) and `EOF`; links `--follows @N`, `--fixes @N`, `--relates @N`.
-4. When the task is done, `jig release` frees your folder: `jig land` does not do it by itself. If you carry on, keep editing and `jig land` again.
+4. When the task is done, `jig release` frees your folder: `jig land` does not do it by itself. If you carry on, keep editing and `jig land` again. `jig release` refuses (exit 16) if anything did not land; `--discard` drops it and the draft stays in a photo.
 
 Do not compile or test anything: no `cargo`, no clippy, no fmt, no `jig test`. Only the server compiles and tests, when it verifies what has entered, according to the project's mode (`jig verify` says which; in manual, only when someone asks for `jig verify --now`), and only if the project has verification (`jig start` and `jig status` say so; without it do not take your change as tested). After `land`, `unverified` asks nothing of you.
 `jig diff` shows your draft against its base and `jig diff @N` (or `jig show @N --diff`) the per-file diff of a landed change; `jig diff @A..@B` the net difference between two trunk states. It always lists every file with its +/-; `--stat` is only that list and `--all` brings all the text (no 120 KB cap).

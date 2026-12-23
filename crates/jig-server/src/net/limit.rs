@@ -78,11 +78,29 @@ impl Limiter {
         cost: u32,
         now_ms: u64,
     ) -> Result<(), u64> {
-        let plan = [(
+        self.take_outsider(limits, person, None, cost, now_ms)
+    }
+
+    /// Like [`Limiter::take_person`], for who reads a public project their token has no scope for: it
+    /// also spends the budget of the `address` they call from (with its units per minute), shared by
+    /// all the accounts behind it. Both or neither are spent.
+    pub(crate) fn take_outsider(
+        &self,
+        limits: &PublicLimits,
+        person: &str,
+        address: Option<(IpAddr, u32)>,
+        cost: u32,
+        now_ms: u64,
+    ) -> Result<(), u64> {
+        let mut plan = vec![(
             format!("who:{person}"),
             f64::from(limits.rate_per_min),
             f64::from(limits.burst),
         )];
+        if let Some((ip, units)) = address {
+            let key = format!("out:{}", ip_key(ip));
+            plan.push((key, f64::from(units), f64::from(units)));
+        }
         self.spend(&plan, cost, now_ms)
     }
 

@@ -402,7 +402,7 @@ fn an_invalid_merge_configuration_never_enters_the_trunk() {
         );
         let e = d.err("land", json!({"folder": f, "motive": "mala config"}));
         assert_eq!(e["code"], "InvalidArgument", "{bad}: {e}");
-        d.ok("release", json!({"folder": f}));
+        d.ok("release", json!({"folder": f, "discard": true}));
     }
 }
 
@@ -838,4 +838,148 @@ fn a_draft_that_removes_a_regenerate_rule_does_not_run_its_command() {
     let synced = d.ok("sync", json!({"folder": f1}));
     assert_eq!(synced["regenerated"], json!([]), "{synced}");
     assert_eq!(synced["conflicts"][0]["path"], "lock.txt", "{synced}");
+}
+
+const LONG: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
+
+/// Two folders clash on `l5`; the second one synced (marks in place) and then closed them by hand.
+fn resolved_by_hand() -> (
+    Daemon,
+    tempfile::TempDir,
+    String,
+    std::path::PathBuf,
+    String,
+) {
+    let (d, p) = setup(&[("doc.txt", LONG)]);
+    let (f1, p1) = d.start("demo", "uno", "a1");
+    let (f2, p2) = d.start("demo", "dos", "a2");
+    write(&p1, "doc.txt", &LONG.replace("l5\n", "FIVE-A\n"));
+    write(&p2, "doc.txt", &LONG.replace("l5\n", "FIVE-B\n"));
+    d.ok("land", json!({"folder": f1, "motive": "uno"}));
+    let synced = d.ok("sync", json!({"folder": f2}));
+    assert_eq!(synced["conflicts"][0]["marks"], "marked", "{synced}");
+    let resolved = LONG.replace("l5\n", "FIVE-AB\n");
+    write(&p2, "doc.txt", &resolved);
+    (d, p, f2, p2, resolved)
+}
+
+/// Another agent changes the trunk's `doc.txt`.
+fn trunk_edits(d: &Daemon, from: &str, to: &str) {
+    let (f, p) = d.start("demo", "otro", "a3");
+    let text = read(&p, "doc.txt");
+    write(&p, "doc.txt", &text.replace(from, to));
+    d.ok("land", json!({"folder": f, "motive": "otro"}));
+}
+
+#[test]
+fn resolve_takes_in_a_later_trunk_change_away_from_the_resolution() {
+    let (d, _p, f2, p2, resolved) = resolved_by_hand();
+    trunk_edits(&d, "l11\n", "ELEVEN\n");
+    d.ok(
+        "resolve",
+        json!({"folder": f2, "path": "doc.txt", "take": "edited"}),
+    );
+    let both = resolved.replace("l11\n", "ELEVEN\n");
+    assert_eq!(read(&p2, "doc.txt"), both);
+    d.ok("land", json!({"folder": f2, "motive": "dos"}));
+    assert_eq!(trunk_text(&d, "doc.txt"), both);
+}
+
+#[test]
+fn sync_takes_in_a_later_trunk_change_without_marking_the_resolution_again() {
+    let (d, _p, f2, p2, resolved) = resolved_by_hand();
+    trunk_edits(&d, "l11\n", "ELEVEN\n");
+    let synced = d.ok("sync", json!({"folder": f2}));
+    assert_eq!(synced["conflicts"][0]["marks"], "edited", "{synced}");
+    assert_eq!(read(&p2, "doc.txt"), resolved.replace("l11\n", "ELEVEN\n"));
+    d.ok(
+        "resolve",
+        json!({"folder": f2, "path": "doc.txt", "take": "edited"}),
+    );
+    d.ok("land", json!({"folder": f2, "motive": "dos"}));
+    assert_eq!(
+        trunk_text(&d, "doc.txt"),
+        resolved.replace("l11\n", "ELEVEN\n")
+    );
+}
+
+#[test]
+fn a_later_trunk_change_over_the_resolved_lines_asks_again() {
+    let (d, _p, f2, p2, resolved) = resolved_by_hand();
+    trunk_edits(&d, "FIVE-A\n", "FIVE-C\n");
+    let e = d.err(
+        "resolve",
+        json!({"folder": f2, "path": "doc.txt", "take": "edited"}),
+    );
+    assert_eq!(e["details"]["reason"], "stale_marks", "{e}");
+    assert_eq!(read(&p2, "doc.txt"), resolved);
+    let synced = d.ok("sync", json!({"folder": f2}));
+    assert_eq!(synced["conflicts"][0]["marks"], "marked", "{synced}");
+}
+
+#[test]
+fn land_after_resolve_needs_no_new_resolve_unless_the_lines_overlap() {
+    let (d, _p, f2, _p2, resolved) = resolved_by_hand();
+    let resolve = json!({"folder": f2, "path": "doc.txt", "take": "edited"});
+    d.ok("resolve", resolve);
+    trunk_edits(&d, "l11\n", "ELEVEN\n");
+    d.ok("land", json!({"folder": f2, "motive": "dos"}));
+    assert_eq!(
+        trunk_text(&d, "doc.txt"),
+        resolved.replace("l11\n", "ELEVEN\n")
+    );
+
+    let (d, _p, f2, _p2, _) = resolved_by_hand();
+    d.ok(
+        "resolve",
+        json!({"folder": f2, "path": "doc.txt", "take": "edited"}),
+    );
+    trunk_edits(&d, "FIVE-A\n", "FIVE-C\n");
+    let e = d.err("land", json!({"folder": f2, "motive": "dos"}));
+    assert_eq!(e["code"], "Conflict", "{e}");
+}
+
+const APPEND_TOML: &str = "[[merge.rules]]\npaths = [\"LOG.md\", \"**/*.tsv\"]\nrule = \"union\"\n";
+const LOG: &str = "# log\n- zero\n";
+
+fn two_folders_on_log(mine: &str) -> (Daemon, tempfile::TempDir, String, std::path::PathBuf) {
+    let (d, p) = setup(&[
+        ("jig.toml", APPEND_TOML),
+        ("LOG.md", LOG),
+        ("NOTES.md", LOG),
+    ]);
+    let (f1, p1) = d.start("demo", "uno", "a1");
+    let (f2, p2) = d.start("demo", "dos", "a2");
+    for file in ["LOG.md", "NOTES.md"] {
+        write(&p1, file, &format!("{LOG}- one\n"));
+        write(&p2, file, mine);
+    }
+    d.ok("land", json!({"folder": f1, "motive": "one"}));
+    (d, p, f2, p2)
+}
+
+#[test]
+fn union_appends_at_the_end_enter_in_order_only_on_declared_files() {
+    let (d, _p, f2, _p2) = two_folders_on_log(&format!("{LOG}- two\n"));
+    let e = d.err("land", json!({"folder": f2, "motive": "two"}));
+    let clashes = conflicts(&e);
+    assert_eq!(clashes.len(), 1, "{e}");
+    assert_eq!(clashes[0]["path"], "NOTES.md");
+    d.ok(
+        "resolve",
+        json!({"folder": f2, "path": "NOTES.md", "take": "theirs"}),
+    );
+    d.ok("land", json!({"folder": f2, "motive": "two"}));
+    assert_eq!(trunk_text(&d, "LOG.md"), format!("{LOG}- one\n- two\n"));
+}
+
+#[test]
+fn union_append_against_an_edited_line_clashes_and_is_marked() {
+    let (d, _p, f2, p2) = two_folders_on_log("# log\n- ZERO\n");
+    let e = d.err("land", json!({"folder": f2, "motive": "two"}));
+    assert_eq!(conflicts(&e)[0]["path"], "LOG.md", "{e}");
+    assert_eq!(conflicts(&e)[0]["rule"], "union", "{e}");
+    let synced = d.ok("sync", json!({"folder": f2}));
+    assert_eq!(synced["conflicts"][0]["marks"], "marked", "{synced}");
+    assert!(read(&p2, "LOG.md").contains("<<<<<<< mine"));
 }

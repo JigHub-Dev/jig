@@ -8,6 +8,7 @@ mod childcaps;
 mod clone;
 #[cfg(target_os = "linux")]
 mod confine;
+mod heap;
 mod limits;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -25,6 +26,7 @@ pub use childcaps::{ChildCaps, ChildScope};
 pub use clone::{CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals};
 #[cfg(target_os = "linux")]
 pub use confine::{Confine, confine_command, landlock_abi};
+pub use heap::{limit_heap_arenas, trim_heap};
 pub use limits::{NofileLimit, nofile_soft, open_files, raise_nofile_limit};
 pub use load::{load_average, load_averages, lower_thread_priority};
 pub use meta::{FileKind, Stat, lstat, set_mtime_ns};
@@ -35,11 +37,12 @@ pub use origin::{
 pub use peer::{has_ancestor, parent_pid, peer_pid, peer_user};
 pub use procs::{Sweeper, pid_record, pid_record_matches, process_identity};
 pub use socket::{
-    BIND_DIR, SOCKET_PATH_MAX, check_socket_len, connect_socket, create_short_socket_dir,
-    is_short_socket, prepare_short_dir, remove_on_termination, short_socket_dir, socket_path,
-    trusted_socket,
+    BIND_DIR, SOCKET_PATH_MAX, catch_termination, check_socket_len, connect_socket,
+    create_short_socket_dir, is_short_socket, prepare_short_dir, remove_on_termination,
+    short_socket_dir, socket_path, termination_requested, trusted_socket,
 };
 pub use sys::{
-    drive_flushes, fsync_submit, full_fsync, full_fsync_path, kill_process_group,
-    lock_exclusive_within, swap, sync_dir, thread_cpu_time, try_lock_exclusive,
+    barrier_fsync, drive_flushes, flush_batch, fsync_submit, full_fsync, full_fsync_path,
+    kill_process_group, lock_exclusive_within, submitted_syncs, swap, sync_dir, thread_cpu_time,
+    try_lock_exclusive,
 };

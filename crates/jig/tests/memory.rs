@@ -297,8 +297,7 @@ fn fast_import(commits: &[Vec<(String, Content)>]) -> TempDir {
 fn heavy(files: usize, mib: usize) -> TempDir {
     let commit = (0..files)
         .map(|i| {
-            let content: Content =
-                Box::new(move || noise(mib * MIB, i as u64 + 1));
+            let content: Content = Box::new(move || noise(mib * MIB, i as u64 + 1));
             (format!("a{i:02}.bin"), content)
         })
         .collect();

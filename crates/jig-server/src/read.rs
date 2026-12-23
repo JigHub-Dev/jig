@@ -1,13 +1,16 @@
 //! Read operations over the trunk: `log`, `show`, `cat`, `export`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::Entry as Slot;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use jig_core::Glob;
+use jig_types::trunk::PRINCIPAL;
 use jig_types::{
-    ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRecord,
+    Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, TxId,
+    TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -70,7 +73,161 @@ pub(crate) fn summary(r: &TxRecord) -> Value {
     })
 }
 
+/// The paths `[export] private` names, for whoever reads only because the project is public: to them
+/// those paths are not there.
+#[derive(Default)]
+pub struct Hidden(Vec<Glob>);
+
+impl Hidden {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn hides(&self, path: &str) -> bool {
+        self.0.iter().any(|g| g.matches(path))
+    }
+
+    /// `tree` without the hidden paths.
+    pub fn tree(&self, mut tree: Manifest) -> Manifest {
+        if !self.is_empty() {
+            tree.entries.retain(|p, _| !self.hides(p.as_str()));
+            tree.prune_dirs();
+        }
+        tree
+    }
+
+    /// [`Hidden::tree`] of a shared manifest: copied only when something is hidden from it.
+    pub fn tree_shared(&self, tree: std::sync::Arc<Manifest>) -> std::sync::Arc<Manifest> {
+        if self.is_empty() {
+            return tree;
+        }
+        std::sync::Arc::new(self.tree((*tree).clone()))
+    }
+
+    /// Takes the hidden paths out of the changes of a record.
+    pub fn changes(&self, changes: &mut Vec<Change>) {
+        changes.retain(|c| !self.hides(c.path.as_str()));
+    }
+}
+
+fn compile(patterns: &[String]) -> Result<Vec<Glob>> {
+    patterns
+        .iter()
+        .map(|p| Glob::new(p).map_err(|e| JigError::invalid(format!("[export] private: {e}"))))
+        .collect()
+}
+
+/// What a public reader does not see of many changes: each version of `jig.toml` is read once.
+pub(crate) struct Privacy<'a> {
+    project: &'a Project,
+    /// The rules of today.
+    tip: Hidden,
+    /// The changes that touched `jig.toml`, oldest first.
+    versions: Vec<u64>,
+    seen: HashMap<u64, Hidden>,
+}
+
+impl Privacy<'_> {
+    /// Whether today's rules hide `path`: then nothing of its history is looked at, so that asking
+    /// for it costs what asking for a missing path does.
+    pub(crate) fn hidden_today(&self, path: &str) -> bool {
+        self.tip.hides(path)
+    }
+
+    /// The rules of the change `tx` together with today's.
+    pub(crate) fn at(&mut self, tx: TxId) -> Result<&Hidden> {
+        let upto = self.versions.partition_point(|t| *t <= tx.0);
+        let version = self.versions[..upto].last().copied().unwrap_or(0);
+        Ok(match self.seen.entry(version) {
+            Slot::Occupied(known) => known.into_mut(),
+            Slot::Vacant(slot) => {
+                let mut globs = self.tip.0.clone();
+                globs.extend(self.project.globs_at(tx)?);
+                slot.insert(Hidden(globs))
+            }
+        })
+    }
+
+    pub(crate) fn hides(&mut self, tx: u64, path: &str) -> Result<bool> {
+        Ok(self.at(TxId(tx))?.hides(path))
+    }
+
+    /// Takes out of `record` what a public reader does not see of it, and says what that was.
+    pub(crate) fn strip(&mut self, record: &mut TxRecord) -> Result<&Hidden> {
+        let hidden = self.at(record.id)?;
+        hidden.changes(&mut record.changes);
+        Ok(hidden)
+    }
+}
+
 impl Project {
+    /// The `[export] private` of the principal trunk's tip (and of this one's, when it is another)
+    /// and of the `jig.toml` of each change of `at`.
+    fn private_globs(&self, at: &[TxId]) -> Result<Vec<Glob>> {
+        let mut globs = self.tip_globs()?;
+        for tx in at {
+            globs.extend(self.globs_at(*tx)?);
+        }
+        Ok(globs)
+    }
+
+    fn tip_globs(&self) -> Result<Vec<Glob>> {
+        let mut patterns = self.tip_state()?.2.export.private;
+        if self.trunk() != PRINCIPAL
+            && let Some(first) = self.family.get(PRINCIPAL)
+        {
+            patterns.extend(first.tip_state()?.2.export.private);
+        }
+        compile(&patterns)
+    }
+
+    fn globs_at(&self, tx: TxId) -> Result<Vec<Glob>> {
+        let tree = self.store.manifest_at(tx)?;
+        compile(
+            &ProjectConfig::from_manifest(&self.store, &tree)?
+                .export
+                .private,
+        )
+    }
+
+    /// The rules for one request that looks at many changes.
+    pub(crate) fn privacy(&self) -> Result<Privacy<'_>> {
+        Ok(Privacy {
+            project: self,
+            tip: Hidden(self.tip_globs()?),
+            versions: self.changes_of("jig.toml")?,
+            seen: HashMap::new(),
+        })
+    }
+
+    /// What a public reader of the changes `at` does not see.
+    pub fn hidden(&self, at: &[TxId]) -> Result<Hidden> {
+        Ok(Hidden(self.private_globs(at)?))
+    }
+
+    /// [`Project::hidden`] for a request: nothing is hidden from who is not a public reader. `txs`
+    /// are the changes it reads (`None`: the tip).
+    pub(crate) fn hidden_from(&self, public: bool, txs: &[Option<u64>]) -> Result<Hidden> {
+        if !public {
+            return Ok(Hidden::default());
+        }
+        let at = txs
+            .iter()
+            .map(|t| self.tx_id(*t))
+            .collect::<Result<Vec<_>>>()?;
+        self.hidden(&at)
+    }
+
+    /// Takes out of `record` what a public reader does not see of it, and says what that was.
+    pub(crate) fn strip_record(&self, public: bool, record: &mut TxRecord) -> Result<Hidden> {
+        if !public {
+            return Ok(Hidden::default());
+        }
+        let hidden = self.hidden(&[record.id])?;
+        hidden.changes(&mut record.changes);
+        Ok(hidden)
+    }
+
     /// A transaction id given by the client; `None` means the tip.
     pub fn tx_id(&self, requested: Option<u64>) -> Result<TxId> {
         let tip = self.store.tip();
@@ -84,7 +241,13 @@ impl Project {
     }
 
     /// `log(project, range)`: newest first; without bounds, the last `limit` records.
-    pub fn log(&self, from: Option<u64>, to: Option<u64>, limit: u64) -> Result<Value> {
+    pub fn log(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        limit: u64,
+        public: bool,
+    ) -> Result<Value> {
         let tip = self.store.tip().0;
         let limit = limit.clamp(1, LOG_CAP);
         let hi = to.unwrap_or(tip).min(tip);
@@ -98,6 +261,12 @@ impl Project {
             Vec::new()
         };
         records.reverse();
+        if public {
+            let mut privacy = self.privacy()?;
+            for record in &mut records {
+                privacy.strip(record)?;
+            }
+        }
         Ok(json!({
             "project": self.name,
             "tip": tip,
@@ -106,8 +275,9 @@ impl Project {
     }
 
     /// `show(project, tx)`: one transaction with its changes.
-    pub fn show(&self, tx: Option<u64>) -> Result<Value> {
-        let record = self.store.record(self.tx_id(tx)?)?;
+    pub fn show(&self, tx: Option<u64>, public: bool) -> Result<Value> {
+        let mut record = self.store.record(self.tx_id(tx)?)?;
+        let hidden = self.strip_record(public, &mut record)?;
         let changes: Vec<Value> = record
             .changes
             .iter()
@@ -122,7 +292,12 @@ impl Project {
             .collect();
         let mut out = summary(&record);
         out["changes"] = Value::Array(changes);
-        out["manifest"] = json!(record.manifest);
+        // The one of the tree the reader is shown.
+        out["manifest"] = if hidden.is_empty() {
+            json!(record.manifest)
+        } else {
+            json!(hidden.tree(self.store.manifest(record.id)?).hash())
+        };
         if let Value::Object(card) = self.show_card(&record)? {
             for (key, value) in card {
                 out[key] = value;
@@ -132,10 +307,11 @@ impl Project {
     }
 
     /// `cat(project, tx, path)`: where the stored content of one file lives.
-    pub fn cat(&self, tx: Option<u64>, path: &str) -> Result<Value> {
+    pub fn cat(&self, tx: Option<u64>, path: &str, public: bool) -> Result<Value> {
         let id = self.tx_id(tx)?;
         let path = RelPath::new(path)?;
-        let manifest = self.store.manifest(id)?;
+        let hidden = self.hidden_from(public, &[Some(id.0)])?;
+        let manifest = hidden.tree_shared(self.store.manifest_at(id)?);
         let entry = manifest
             .get(&path)
             .ok_or_else(|| JigError::not_found(format!("{path} no existe en {id}")))?;
@@ -157,7 +333,8 @@ impl Project {
             "mode": entry.file_mode().map(|m| format!("{m:04o}")),
             "size": entry.size,
             "hash": entry.hash,
-            "blob": self.store.readable_path(&entry.hash)?,
+            "blob": (self.store.readable_path(&entry.hash))
+                .map_err(|e| e.in_file(path.as_str()))?,
         });
         if kind == "symlink" {
             out["target"] = json!(String::from_utf8_lossy(&self.store.read(&entry.hash)?));
@@ -213,17 +390,7 @@ impl Project {
         upto: TxId,
         paths: impl Iterator<Item = &'a RelPath>,
     ) -> Result<()> {
-        let mut patterns = self.tip_state()?.2.export.private;
-        let exported = self.store.manifest(upto)?;
-        patterns.extend(
-            ProjectConfig::from_manifest(&self.store, &exported)?
-                .export
-                .private,
-        );
-        let globs = patterns
-            .iter()
-            .map(|p| Glob::new(p).map_err(|e| JigError::invalid(format!("[export] private: {e}"))))
-            .collect::<Result<Vec<_>>>()?;
+        let globs = self.private_globs(&[upto])?;
         let found: BTreeSet<&str> = paths
             .map(RelPath::as_str)
             .filter(|p| globs.iter().any(|g| g.matches(p)))
@@ -345,7 +512,7 @@ impl Project {
                 "el destino del export debe ser una ruta absoluta",
             ));
         }
-        let manifest = self.store.manifest(id)?;
+        let manifest = self.store.manifest_at(id)?;
         if !include_private {
             self.refuse_private(id, manifest.entries.keys())?;
         }
@@ -515,7 +682,8 @@ impl Project {
             }
             match entry.kind {
                 EntryKind::File { .. } => {
-                    self.store.copy_blob_to(&entry.hash, &target)?;
+                    (self.store.copy_blob_to(&entry.hash, &target))
+                        .map_err(|e| e.in_file(path.as_str()))?;
                     // Never set-user-ID or set-group-ID: the file is the server user's.
                     let mode = entry.file_mode().unwrap_or(0o644) & 0o1777;
                     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;

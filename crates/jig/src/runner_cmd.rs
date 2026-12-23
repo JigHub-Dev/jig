@@ -14,6 +14,11 @@ const USAGE: &str = "uso:
              aprueba esta máquina en el emisor y guarda la sesión (0600)
   jig runner [<https://servidor>] [--token-file <archivo>] [--ca <pem>] [--connect host:puerto]
              [--label X]... [--project P]... [--allow-env NOMBRE]... [--cpus N] [--once]
+             [--tasks] [--tasks-unconfined] [--secrets] [--allow-local-outbox]
+--tasks admite los trabajos de [tasks] que alguien pida (despliegues, publicaciones); --secrets, además,
+los que piden secretos. Sin ellas esta máquina solo verifica. Las órdenes de una tarea aún no se aíslan:
+--tasks no arranca sin --tasks-unconfined. El buzón de un trabajo solo puede ser https a una dirección
+pública, salvo con --allow-local-outbox.
 Sin --token-file usa la sesión de jig runner login. La clave, la sesión y las carpetas de trabajo viven en
 ~/.jig/runner (o --dir). Sale con 10 si el runner o su sesión están revocados.";
 
@@ -88,6 +93,10 @@ fn start(args: &[String]) -> Result<()> {
                 );
             }
             "--once" => once = true,
+            "--tasks" => limits.tasks = true,
+            "--secrets" => limits.secrets = true,
+            "--tasks-unconfined" => limits.tasks_unconfined = true,
+            "--allow-local-outbox" => limits.local_outbox = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -98,6 +107,7 @@ fn start(args: &[String]) -> Result<()> {
             }
         }
     }
+    limits.check()?;
     let dir = match dir {
         Some(dir) => dir,
         None => {

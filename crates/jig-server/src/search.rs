@@ -9,19 +9,20 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_search::{
     Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, ProcessEmbedder, Role, SearchError,
     SourceFile, UpdateStats, is_indexable_path,
 };
-use jig_types::{EntryKind, Hash, JigError, TxId, TxRecord};
+use jig_store::ByteLru;
+use jig_types::{EntryKind, ErrorCode, Hash, JigError, TxId, TxRecord};
 use serde_json::{Value, json};
 
 use crate::project::Project;
-use crate::util::{Result, lock, now_ms};
+use crate::util::{InstanceId, Result, lock, now_ms};
 
 /// Longest file the index reads (the crate skips bigger ones anyway; this avoids reading them).
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -37,6 +38,26 @@ const MODEL_RETRY: Duration = Duration::from_secs(60);
 const DEFAULT_N: usize = 8;
 /// Most chunks of one file in a result.
 const PER_FILE: usize = 2;
+/// Default ceiling of the indexes kept in memory, for all projects together.
+pub(crate) const DEFAULT_INDEX_CACHE_BYTES: u64 = 384 << 20;
+/// What a row of an index takes, roughly: its vector, its item and its file.
+const ROW_BYTES: u64 = 1400;
+
+/// The indexes in memory, by project instance and embedder; the least recently asked leaves first.
+static INDEXES: LazyLock<ByteLru<(u64, String), Index>> =
+    LazyLock::new(|| ByteLru::new(DEFAULT_INDEX_CACHE_BYTES));
+static INDEX_CAP: AtomicU64 = AtomicU64::new(DEFAULT_INDEX_CACHE_BYTES);
+/// One index is built at a time on the whole server: two big ones would add up.
+static BUILD: Mutex<()> = Mutex::new(());
+
+/// Sets what the server keeps in memory for all its projects together (`[memory]` of `jigd.toml`):
+/// parsed manifests, and search indexes (which also bound what one build may take).
+pub fn set_memory_limits(manifest_bytes: u64, index_bytes: u64) {
+    jig_store::set_manifest_cache_bytes(manifest_bytes);
+    INDEX_CAP.store(index_bytes, Ordering::Relaxed);
+    INDEXES.set_cap(index_bytes);
+    crate::dossier::set_path_cache_bytes(index_bytes / 4);
+}
 
 enum Model {
     Untried,
@@ -51,7 +72,7 @@ pub(crate) struct SearchState {
     wake: Condvar,
     /// One update at a time.
     update: Mutex<()>,
-    cache: Mutex<HashMap<String, Arc<Index>>>,
+    id: InstanceId,
     model: Mutex<Model>,
     status: Mutex<Status>,
 }
@@ -81,11 +102,11 @@ impl Default for SearchState {
     fn default() -> Self {
         SearchState {
             started: AtomicBool::new(false),
-            // True at the start: the first pass catches the index up with the trunk.
-            dirty: Mutex::new(true),
+            // Nothing is built or loaded until a change enters or somebody searches.
+            dirty: Mutex::new(false),
             wake: Condvar::new(),
             update: Mutex::new(()),
-            cache: Mutex::new(HashMap::new()),
+            id: Default::default(),
             model: Mutex::new(Model::Untried),
             status: Mutex::new(Status::default()),
         }
@@ -117,6 +138,7 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
                     std::thread::sleep(wait);
                 }
                 p.search_background();
+                jig_fs::trim_heap();
                 last = Instant::now();
             }
         });
@@ -239,14 +261,15 @@ impl Project {
     /// The index of `embedder`: from memory, else from disk (a damaged one is removed and reported).
     fn search_current(&self, embedder: &dyn Embedder) -> Option<Arc<Index>> {
         let id = embedder.id();
-        if let Some(i) = lock(&self.search.cache).get(&id) {
-            return Some(Arc::clone(i));
+        let key = (self.search.id.0, id.clone());
+        if let Some(i) = INDEXES.get(&key) {
+            return Some(i);
         }
         let dir = self.search_dir(&id);
         match jig_search::load(&dir, &id, embedder.dim()) {
             Loaded::Ready(index) => {
                 let index = Arc::new(index);
-                lock(&self.search.cache).insert(id, Arc::clone(&index));
+                INDEXES.insert(key, Arc::clone(&index), index.weight());
                 Some(index)
             }
             Loaded::Missing => None,
@@ -290,6 +313,7 @@ impl Project {
     /// Serialized: one update at a time per project. Never touches the trunk.
     pub(crate) fn search_update(&self, embedder: &dyn Embedder, full: bool) -> Result<UpdateStats> {
         let _one = lock(&self.search.update);
+        let _building = lock(&BUILD);
         if self.is_retired() {
             return Err(JigError::not_found(format!(
                 "el proyecto {} no existe",
@@ -299,13 +323,13 @@ impl Project {
         let id = embedder.id();
         let dir = self.search_dir(&id);
         if full {
-            lock(&self.search.cache).remove(&id);
+            INDEXES.remove(&(self.search.id.0, id.clone()));
             jig_search::remove(&dir).map_err(core_err)?;
         }
         let prev = self.search_current(embedder);
 
         let tip = self.store.tip();
-        let manifest = self.store.manifest(tip)?;
+        let manifest = self.store.manifest_at(tip)?;
         let mut hashes: HashMap<String, Hash> = HashMap::new();
         let mut files = Vec::new();
         for (path, entry) in &manifest.entries {
@@ -319,6 +343,19 @@ impl Project {
                 });
                 hashes.insert(path.as_str().to_string(), entry.hash);
             }
+        }
+        let rows = (files.len() as u64).saturating_add(tip.0);
+        let cap = INDEX_CAP.load(Ordering::Relaxed);
+        if rows.saturating_mul(ROW_BYTES) > cap {
+            return Err(JigError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "este proyecto es demasiado grande para la búsqueda de este servidor ({} archivos; caben unos {})",
+                    files.len(),
+                    cap / ROW_BYTES
+                ),
+            )
+            .with_details(json!({"reason": "search_too_large", "files": files.len(), "max": cap / ROW_BYTES})));
         }
 
         let upto = prev
@@ -356,6 +393,11 @@ impl Project {
             }
         }
 
+        // The indexes of others leave before this one is built: a build takes several times what it
+        // keeps, on top of them.
+        INDEXES.make_room(rows.saturating_mul(ROW_BYTES * 3));
+        jig_fs::trim_heap();
+
         let read = |p: &str| hashes.get(p).and_then(|h| self.store.read(h).ok());
         let progress = |done: usize, total: usize| {
             lock(&self.search.status).building = Some((id.clone(), done, total));
@@ -373,7 +415,8 @@ impl Project {
         );
         lock(&self.search.status).building = None;
         let (index, stats) = result.map_err(core_err)?;
-        lock(&self.search.cache).insert(id.clone(), Arc::new(index));
+        let weight = index.weight();
+        INDEXES.insert((self.search.id.0, id.clone()), Arc::new(index), weight);
         let summary =
             json!({"embedder": id, "tip": tip.0, "stats": stats, "time_unix_ms": now_ms()});
         {
@@ -394,7 +437,16 @@ impl Project {
         mode: &str,
         n: Option<u64>,
         reindex: bool,
+        over_network: bool,
     ) -> Result<Value> {
+        // Turned off, nothing is indexed for a reader from the network, who could fill the memory.
+        if over_network && std::env::var("JIG_SEARCH").is_ok_and(|v| v == "off") {
+            return Err(JigError::new(
+                ErrorCode::Unsupported,
+                "la búsqueda está apagada en este servidor",
+            )
+            .with_details(json!({"reason": "search_off"})));
+        }
         if !matches!(mode, "both" | "code" | "changes") {
             return Err(JigError::invalid(
                 "modo de búsqueda desconocido: usa both, code o changes",
@@ -410,7 +462,7 @@ impl Project {
             reindexed = true;
             if model {
                 // The model takes minutes: rebuild in the background and answer from the lexical index.
-                lock(&self.search.cache).remove(&embedder.id());
+                INDEXES.remove(&(self.search.id.0, embedder.id()));
                 let _ = jig_search::remove(&self.search_dir(&embedder.id()));
                 self.search_notify();
                 let (e, _) = lexical_pair();
@@ -483,7 +535,7 @@ impl Project {
             .map_err(core_err)?
             .pop()
             .unwrap_or_default();
-        let manifest = self.store.manifest(self.store.tip())?;
+        let manifest = self.store.manifest_at(self.store.tip())?;
         if mode != "changes" {
             let mut list = Vec::new();
             for hit in index.search(&q, Some(ItemKind::Code), n, PER_FILE) {

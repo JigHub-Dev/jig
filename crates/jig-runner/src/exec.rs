@@ -9,6 +9,7 @@ use jig_types::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::affected::{Ask, Picked, Templates, compose, pick, run_steps, selected, with_env};
+use crate::job::JobTask;
 use crate::shell::CommandOutcome;
 
 /// A folder that holds the tree under test and can run the project's commands in it.
@@ -67,6 +68,9 @@ pub enum Task {
     Select(Battery),
     /// Only whether the changed paths reach anything with tests.
     Ask(Battery),
+    /// A job of `[tasks]` somebody asked for. Only `jig runner` runs it (`crate::job`): [`execute`]
+    /// refuses it.
+    Job(Box<JobTask>),
 }
 
 impl Task {
@@ -75,6 +79,7 @@ impl Task {
         match self {
             Task::Command { timeout_ms, .. } | Task::Check { timeout_ms, .. } => *timeout_ms,
             Task::Ask(b) => b.affected_timeout_ms,
+            Task::Job(job) => job.timeout_ms,
             Task::Select(b) if b.affected.is_some() && !b.full_due => {
                 b.affected_timeout_ms.saturating_add(b.timeout_ms)
             }
@@ -141,6 +146,10 @@ fn ask(ws: &mut dyn Workspace, b: &Battery) -> std::result::Result<Picked, Strin
 /// Runs `task` in `ws`.
 pub fn execute(ws: &mut dyn Workspace, task: &Task) -> Result<Ran> {
     match task {
+        Task::Job(_) => Err(jig_types::JigError::new(
+            jig_types::ErrorCode::Unsupported,
+            "un trabajo de [tasks] no es una verificación: solo lo corre jig runner",
+        )),
         Task::Command { line, timeout_ms } => {
             let out = run_steps(line, Duration::from_millis(*timeout_ms), |l, t| {
                 ws.battery(l, t)

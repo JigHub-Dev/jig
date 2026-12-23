@@ -18,7 +18,7 @@ use crate::util::Result;
 
 /// The caps of `[net.limits]`. The local socket has only the total one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CopyCaps {
+pub struct CopyCaps {
     pub total: usize,
     pub per_identity: usize,
     pub wait: Duration,

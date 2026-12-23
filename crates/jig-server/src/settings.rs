@@ -559,6 +559,10 @@ impl RepairSettings {
 pub const DEFAULT_MASS_DELETE_MIN: usize = 20;
 /// Default of [`LandSettings::mass_delete_percent`].
 pub const DEFAULT_MASS_DELETE_PERCENT: u8 = 30;
+/// Default of [`LandSettings::clobber_keep_percent`].
+pub const DEFAULT_CLOBBER_KEEP_PERCENT: u8 = 20;
+/// Default of [`LandSettings::clobber_removed_lines`].
+pub const DEFAULT_CLOBBER_REMOVED_LINES: usize = 50;
 
 /// The `[trunks]` table (P1), read from the tip of the first trunk.
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -608,6 +612,13 @@ pub struct LandSettings {
     pub mass_delete_percent: Option<u8>,
     /// `false` turns the brake off (default `true`).
     pub mass_delete_guard: Option<bool>,
+    /// A file is a likely clobber when a change keeps less than this percentage of its lines with
+    /// text (0 to 100, default 20)...
+    pub clobber_keep_percent: Option<u8>,
+    /// ...and removes more than this many (default 50). Such a `land` needs `--replace <path>`.
+    pub clobber_removed_lines: Option<usize>,
+    /// `false` turns the clobber brake off (default `true`).
+    pub clobber_guard: Option<bool>,
     /// Paths (patterns) that enter although the filter of what is not source would refuse them.
     pub allow: Vec<String>,
     /// The biggest file that may enter (default 10 MiB).
@@ -618,6 +629,25 @@ impl LandSettings {
     /// Whether the brake is on.
     pub fn guard_on(&self) -> bool {
         self.mass_delete_guard.unwrap_or(true)
+    }
+
+    /// Whether the clobber brake is on.
+    pub fn clobber_on(&self) -> bool {
+        self.clobber_guard.unwrap_or(true)
+    }
+
+    /// The percentage of a file a change has to keep.
+    pub fn clobber_keep(&self) -> usize {
+        usize::from(
+            self.clobber_keep_percent
+                .unwrap_or(DEFAULT_CLOBBER_KEEP_PERCENT),
+        )
+    }
+
+    /// The lines a change may remove from a file whatever it keeps.
+    pub fn clobber_removed(&self) -> usize {
+        self.clobber_removed_lines
+            .unwrap_or(DEFAULT_CLOBBER_REMOVED_LINES)
     }
 
     /// The most files a draft may lose without confirming, for a base of `base_files` files.
@@ -643,6 +673,13 @@ impl LandSettings {
         {
             return Err(bad(format!(
                 "[land] mass_delete_percent debe estar entre 0 y 100, no {p}"
+            )));
+        }
+        if let Some(p) = self.clobber_keep_percent
+            && p > 100
+        {
+            return Err(bad(format!(
+                "[land] clobber_keep_percent debe estar entre 0 y 100, no {p}"
             )));
         }
         Ok(())

@@ -166,7 +166,15 @@ pub fn show(r: &Value, full: bool) -> String {
         }
     }
     let seen = &r["server_saw"];
-    if seen.is_object() {
+    if seen.is_object() && r["public_view"] == true {
+        out.push_str("\n== Lo que comprobó el servidor ==\n");
+        for field in ["check", "aprobado por", "unido por", "verificado"] {
+            out.push_str(&format!("{field}: «(oculto)»\n"));
+        }
+        if let Some(by) = seen["reverted_by"].as_u64() {
+            out.push_str(&format!("revertido por @{by}.\n"));
+        }
+    } else if seen.is_object() {
         out.push_str("\n== Lo que comprobó el servidor ==\n");
         let check = &seen["check"];
         if check.is_object() {
@@ -503,6 +511,26 @@ mod tests {
                            "verified": null, "reverted_by": 20},
             "post_notes": [{"id": "N1", "kind": "review-concern", "agent": "rev", "time_unix_ms": 0, "text": "falta X", "closed_by": null}],
         })
+    }
+
+    #[test]
+    fn a_public_card_says_what_is_hidden_instead_of_what_did_not_happen() {
+        let mut c = card();
+        c["public_view"] = json!(true);
+        c["responsible"] = json!({"display": "Acme"});
+        c["server_saw"] = json!({"batch_size": 2});
+        let t = show(&c, false);
+        for part in [
+            "check: «(oculto)»",
+            "verificado: «(oculto)»",
+            "Responsable del agente: Acme",
+        ] {
+            assert!(t.contains(part), "{part}: {t}");
+        }
+        assert!(
+            !t.contains("no lo corrió") && !t.contains("todavía no"),
+            "{t}"
+        );
     }
 
     #[test]

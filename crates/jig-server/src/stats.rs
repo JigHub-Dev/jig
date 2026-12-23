@@ -68,10 +68,8 @@ pub(crate) fn note_culprit(store_dir: &Path, incident: u64, tx: u64, ms: u64) {
     {
         let lines: Vec<&str> = raw.lines().collect();
         let keep = lines[lines.len() / 2..].join("\n");
-        let tmp = dir.join("culprits.jsonl.tmp");
-        if std::fs::write(&tmp, format!("{keep}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let text = format!("{keep}\n");
+        let _ = jig_fs::write_atomic(&path, text.as_bytes(), jig_fs::WriteOptions::default());
     }
     let line = format!("{}\n", json!({"incident": incident, "tx": tx, "ms": ms}));
     if let Ok(mut f) = std::fs::OpenOptions::new()

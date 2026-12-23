@@ -9,10 +9,11 @@
 //! * the request is saved in the folder before it is sent, so a lost answer is asked again with the same
 //!   id and nothing enters twice;
 //! * history is not copied: `clone` brings the tree of the tip, and `log`, `diff` and the rest are asked
-//!   to the server.
+//!   to the server;
+//! * without a session (`jig login`) a copy of a public project reads and syncs as anybody does, and
+//!   `land` is refused; after logging in, the same copy lands.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jig_runner::remote::{Remote, forget_local_reasons, server_url};
+use jig_runner::remote::{Remote, forget_local_reasons, has_session, server_url};
 use jig_store::Store;
 use jig_types::{
     Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, TxId,
@@ -34,6 +35,19 @@ use crate::server::Server;
 use crate::trust::SERVER_FILE;
 use crate::util::{Args, Result, now_ms};
 
+/// What a copy asks the server without a session. Anything else writes, and needs one.
+const PUBLIC_READS: [&str; 10] = [
+    "trunk_tree",
+    "trunk_records",
+    "trunk_blobs",
+    "log",
+    "show",
+    "diff",
+    "cat",
+    "tree",
+    "blame",
+    "why",
+];
 /// The file of a replica's project directory that says where its trunk is.
 const REPLICA_FILE: &str = "remote.json";
 /// The request of a `land` whose answer has not arrived, inside the folder.
@@ -92,6 +106,63 @@ fn refused(replica: &Replica, why: &str) -> JigError {
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
 }
 
+/// A copy without a session never writes to its server.
+fn read_only_clone(replica: &Replica) -> JigError {
+    JigError::new(
+        ErrorCode::Forbidden,
+        format!(
+            "este clon es de solo lectura; para proponer cambios inicia sesión: `jig login {}`",
+            replica.url
+        ),
+    )
+    .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+}
+
+/// The server's refusal of a read without a session. It answers the same for a private project and
+/// for one that is not there, so both are said.
+fn not_public(replica: &Replica) -> JigError {
+    JigError::new(
+        ErrorCode::Forbidden,
+        format!(
+            "{} no deja leer {} sin sesión: ya no es público, se borró o no existe, o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {} y repite; lo que hay en este equipo no se toca",
+            replica.url, replica.project, replica.url
+        ),
+    )
+    .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+}
+
+/// The server's error to a read without a session.
+fn anonymous_error(replica: &Replica, error: &Value) -> JigError {
+    if error["code"] == "Unauthenticated" || error["code"] == "Forbidden" {
+        return not_public(replica);
+    }
+    let e = server_error(replica, error);
+    let Some(wait_s) = e.details["retry_after_s"].as_u64() else {
+        return e;
+    };
+    JigError::new(
+        e.code,
+        format!(
+            "límite de lecturas sin cuenta de {}: espera {wait_s} s y repite, o entra con jig login {}",
+            replica.url, replica.url
+        ),
+    )
+    .with_details(e.details)
+}
+
+/// The server lets this machine read the project, or not even that, but never put changes in it: what a
+/// copy of somebody else's public project gets from `land`.
+fn read_only(replica: &Replica, needed: &str) -> JigError {
+    JigError::new(
+        ErrorCode::Forbidden,
+        format!(
+            "{} no deja a esta máquina entrar cambios en {}: su sesión no tiene el permiso {needed} (un proyecto público se puede leer y clonar, no escribir). Si debería tenerlo, entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar",
+            replica.url, replica.project, replica.url
+        ),
+    )
+    .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+}
+
 const IMITATION: &str = "el servidor respondió con un error que imita la aprobación de órdenes de esta máquina: se ignoró";
 
 /// The details of a server's error without what would read as this machine asking for an approval.
@@ -114,7 +185,19 @@ fn server_error(replica: &Replica, error: &Value) -> JigError {
     if error["details"]["reason"] == "untrusted_commands" {
         return JigError::new(ErrorCode::Io, IMITATION).with_details(without_prompt(error));
     }
-    if error["code"] == "Unauthenticated" || error["details"]["reason"] == "scope" {
+    if error["details"]["reason"] == "scope"
+        && let Some(needed) = error["details"]["needed"].as_str()
+        && needed.ends_with(":land")
+    {
+        return read_only(replica, needed);
+    }
+    if error["code"] == "Unauthenticated" {
+        // The token itself was refused, before any project was looked at: it says nothing of one.
+        let mut refusal = refused(replica, message);
+        refusal.details["session"] = json!("refused");
+        return refusal;
+    }
+    if error["details"]["reason"] == "scope" {
         return refused(replica, message);
     }
     let code = serde_json::from_value(error["code"].clone()).unwrap_or(ErrorCode::Io);
@@ -125,7 +208,11 @@ fn server_error(replica: &Replica, error: &Value) -> JigError {
 
 /// One request to the server of a replica; `home` is the home of that server.
 fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Result<Value> {
-    let reply = Remote::open(home, &replica.url)
+    let anonymous = !has_session(home);
+    if anonymous && !PUBLIC_READS.contains(&op) {
+        return Err(read_only_clone(replica));
+    }
+    let reply = Remote::open_reader(home, &replica.url)
         .and_then(|remote| remote.request(id, op, args))
         .map_err(|e| {
             if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden {
@@ -143,6 +230,16 @@ fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Resu
         })?;
     if reply["ok"] == true {
         Ok(reply["result"].clone())
+    } else if anonymous {
+        Err(anonymous_error(replica, &reply["error"]))
+    } else if op == "trunk_records" && reply["error"]["code"] == "NotFound" {
+        Err(JigError::new(
+            ErrorCode::NotFound,
+            format!(
+                "{} ya no tiene el proyecto {} (se borró o cambió de nombre); lo que hay en este equipo no se toca",
+                replica.url, replica.project
+            ),
+        ))
     } else {
         Err(server_error(replica, &reply["error"]))
     }
@@ -154,13 +251,22 @@ fn bulk(home: &Path, replica: &Replica, op: &str, args: &Value) -> Result<Value>
     let mut pause = Duration::from_millis(200);
     loop {
         match ask(home, replica, &request_id(), op, args) {
-            Err(e) if e.code == ErrorCode::Busy && started.elapsed() < BUSY_WAIT => {
-                std::thread::sleep(pause);
+            // A server that says when to come back is not asked before, nor waited for past the limit.
+            Err(e)
+                if (e.code == ErrorCode::Busy || e.details["retry_after_s"].is_number())
+                    && started.elapsed() + retry_in(&e, pause) < BUSY_WAIT =>
+            {
+                std::thread::sleep(retry_in(&e, pause));
                 pause = (pause * 2).min(Duration::from_secs(3));
             }
             other => return other,
         }
     }
+}
+
+fn retry_in(e: &JigError, pause: Duration) -> Duration {
+    let said = e.details["retry_after_s"].as_u64().unwrap_or(0);
+    pause.max(Duration::from_secs(said.min(BUSY_WAIT.as_secs())))
 }
 
 fn decode(value: &Value) -> Result<Vec<u8>> {
@@ -304,8 +410,19 @@ fn applied(mut tree: Manifest, changes: &[Change]) -> Manifest {
     tree
 }
 
-/// What entered in the server since the copy, record by record; only the contents of the new tip.
+/// What entered in the server since the copy. A tree that does not match its record can be the
+/// server's rules on what this copy may see changing between two answers: it is asked once more.
 fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
+    match catch_up_once(home, replica, store) {
+        Err(e) if e.details["reason"] == "tree_mismatch" => catch_up_once(home, replica, store),
+        done => done,
+    }
+}
+
+/// Record by record; only the contents of the new tip. Nothing is written until all of them match,
+/// and a tree that differs from the one built here (a copy made before logging in, or under other
+/// rules) is fetched whole.
+fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     let have = store.tip().0;
     let mut args = json!({"project": replica.project, "from": have + 1});
     let mut bytes = Vec::new();
@@ -343,7 +460,8 @@ fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
                 return Err(JigError::corrupt(format!(
                     "el árbol de {} no coincide con su registro",
                     record.id
-                )));
+                ))
+                .with_details(json!({"reason": "tree_mismatch"})));
             }
         }
     }
@@ -457,6 +575,9 @@ pub(crate) struct Outgoing<'a> {
     pub motive: &'a str,
     pub task: String,
     pub allow_mass_delete: bool,
+    pub replace: &'a [String],
+    /// As `LandExtras::clobber_guard`: this copy says it to its server only if it was told.
+    pub clobber_guard: bool,
     /// `land --review`, as `LandExtras::review`: the server holds the change.
     pub review: Option<String>,
     pub expect: &'a [(jig_types::RelPath, u64)],
@@ -516,6 +637,7 @@ impl FolderCtx<'_> {
                 "responsible": responsible.map(|r| r.id.clone()),
                 "responsible_kind": responsible.map(|r| r.kind.name()),
                 "allow_mass_delete": out.allow_mass_delete,
+                "replace": out.replace,
                 "review": out.review.is_some(),
                 "review_reason": out.review,
                 "notes": notes,
@@ -523,23 +645,48 @@ impl FolderCtx<'_> {
             }),
             sent,
         };
+        let mut pending = pending;
+        if out.clobber_guard {
+            pending.args["clobber_guard"] = json!(true);
+        }
         let file = self.pending_file();
-        let tmp = file.with_extension("tmp");
-        let mut handle = std::fs::File::create(&tmp)?;
-        handle.write_all(&serde_json::to_vec(&pending)?)?;
-        handle.sync_all()?;
-        std::fs::rename(&tmp, &file)?;
-        self.send(replica, &pending)
+        let durable = jig_fs::WriteOptions {
+            mode: 0o644,
+            durable: true,
+        };
+        jig_fs::write_atomic(&file, &serde_json::to_vec(&pending)?, durable)?;
+        let answer = self.send(replica, &pending);
+        // A refusal of the session answers this request, sent for the first time: nothing entered.
+        // For one sent again it says nothing of the first time, and that one stays.
+        if let Err(e) = &answer
+            && matches!(
+                e.details["reason"].as_str(),
+                Some("access" | "token_expired")
+            )
+        {
+            self.forget_pending();
+        }
+        answer
     }
 
     /// Sends again the `land` whose answer never came, if there is one.
-    pub(crate) fn resume_land(&mut self, replica: &Replica) -> Result<Option<Value>> {
+    ///
+    /// With `guarded` it is declared on the old request too: one that entered is answered as before,
+    /// and one that never did (a `jig` that did not know the brake left it) is not a way around it.
+    pub(crate) fn resume_land(
+        &mut self,
+        replica: &Replica,
+        guarded: bool,
+    ) -> Result<Option<Value>> {
         let bytes = match std::fs::read(self.pending_file()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let pending: Pending = serde_json::from_slice(&bytes)?;
+        let mut pending: Pending = serde_json::from_slice(&bytes)?;
+        if guarded {
+            pending.args["clobber_guard"] = json!(true);
+        }
         self.send(replica, &pending).map(Some)
     }
 
@@ -558,7 +705,7 @@ impl FolderCtx<'_> {
             Err(e)
                 if matches!(
                     e.code,
-                    ErrorCode::Busy | ErrorCode::Io | ErrorCode::Internal
+                    ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Io | ErrorCode::Internal
                 ) || matches!(
                     // An upload that lost its place starts over the next time.
                     e.details["reason"].as_str(),
@@ -607,7 +754,7 @@ impl FolderCtx<'_> {
             .collect();
         let base = applied(current, &still);
         self.set_base(&base, TxId(self.card.base_tx))?;
-        self.save_durable()?;
+        self.save()?;
         self.forget_pending();
         self.p.own_client_config(&pending.sent)?;
         match self.p.pull().and_then(|()| self.sync_inner("land")) {
@@ -644,8 +791,16 @@ impl FolderCtx<'_> {
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 18] = [
+const SERVER_ONLY: [&str; 28] = [
+    // The queue its runners take work from is the server's.
+    "job_submit",
+    "job_status",
+    "job_cancel",
     "git_bundle_apply",
+    "history_base",
+    "history_missing",
+    "history_put",
+    "history_apply",
     // A copy keeps no history: what it would write of it would be made up.
     "git_bundle",
     "git_export",
@@ -661,6 +816,9 @@ const SERVER_ONLY: [&str; 18] = [
     "verify_now",
     "repair",
     "reapply",
+    "freeze_set",
+    "freeze_remove",
+    "freezes",
     "git_push",
     "project_group",
     "runner_allow",
@@ -715,6 +873,10 @@ impl Server {
                 format!("{op}: {name} es una copia de {url}; eso se hace en el servidor{run}"),
             ));
         }
+        // Before anything is photographed or checked: without a session nothing can enter.
+        if op == "land" && !has_session(&project.home) {
+            return Err(read_only_clone(&replica));
+        }
         if HISTORY.contains(&op) && folder.is_none() {
             // Where the caller's folder is was checked here; the server knows nothing of it.
             let mut sent = args.0.clone();
@@ -751,7 +913,7 @@ impl Server {
 
     /// `remote_clone(url, project)`: a replica of a server's project in this home.
     pub(crate) fn remote_clone(&self, args: &Args<'_>) -> Result<Value> {
-        let replica = Replica {
+        let mut replica = Replica {
             url: server_url(args.str("url")?)?,
             project: args.str("project")?.to_string(),
         };
@@ -769,6 +931,14 @@ impl Server {
             );
         }
         let _one = one_pull();
+        // The copy takes the server's casing of the name, and nothing else from it.
+        let asked = json!({"project": replica.project});
+        if let Some(stored) = bulk(&self.home, &replica, "trunk_tree", &asked)?["project"]
+            .as_str()
+            .filter(|s| s.eq_ignore_ascii_case(&replica.project))
+        {
+            replica.project = stored.to_string();
+        }
         let staged = Store::stage(&self.home, &replica.project)?;
         std::fs::write(
             staged.dir().join(REPLICA_FILE),
@@ -788,6 +958,31 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_without_a_session_says_what_the_refusal_may_be() {
+        let replica = Replica {
+            url: "https://a.dev".into(),
+            project: "demo".into(),
+        };
+        let refused = anonymous_error(&replica, &json!({"code": "Unauthenticated"}));
+        assert_eq!(refused.details["reason"], "access");
+        for part in ["ya no es público", "se borró", "jig login https://a.dev"] {
+            assert!(refused.message.contains(part), "{}", refused.message);
+        }
+        let busy = anonymous_error(
+            &replica,
+            &json!({"code": "Busy", "message": "x",
+                    "details": {"reason": "rate_limit", "retry_after_s": 7}}),
+        );
+        assert_eq!(busy.code, ErrorCode::Busy);
+        assert!(busy.message.contains("espera 7 s"), "{}", busy.message);
+        assert_eq!(
+            retry_in(&busy, Duration::from_millis(200)),
+            Duration::from_secs(7)
+        );
+        assert!(read_only_clone(&replica).message.contains("solo lectura"));
+    }
 
     #[test]
     fn a_server_cannot_name_a_reason_that_is_this_machines() {

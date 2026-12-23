@@ -173,6 +173,7 @@ impl Store {
         })?;
         let info: ProjectInfo = self.info.clone();
         let store = Store {
+            manifest_reads: Default::default(),
             dir,
             root: self.root.clone(),
             trunk: name.to_string(),

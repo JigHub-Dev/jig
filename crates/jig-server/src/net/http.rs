@@ -21,7 +21,7 @@ use super::audit::Access;
 use super::auth::{Authenticator, Credentials, Principal};
 use super::config::{NetConfig, PublicLimits};
 use super::jwt::Denied;
-use super::limit::{Gate, PerIdentity, Refused, ip_key};
+use super::limit::{Gate, Pass, PerIdentity, Refused, ip_key};
 use super::policy::{self, Refusal};
 use super::scope::{self, Class, Where};
 use crate::events::Leave;
@@ -142,6 +142,7 @@ impl Shared {
             && a.result != "ProjectMismatch"
             && a.op != "tip"
             && (a.op != "events" || a.stream)
+            && a.reason != Some(super::anonymous::OUTSIDER)
             && let Ok(project) = self.server.project(project)
         {
             project.emit(
@@ -224,10 +225,11 @@ impl Shared {
             method,
             htu: &htu,
         };
-        let (who, unspent) = self
+        let (mut who, unspent) = self
             .auth
             .verify(&creds, self.now_ms())
             .map_err(|reason| self.denied(method, path, &reason.0, from))?;
+        self.server.canonical_scopes(&mut who.scopes, None);
         let Some(unspent) = unspent else {
             self.seen(&who);
             return Ok(who);
@@ -320,7 +322,9 @@ async fn handle(sh: Arc<Shared>, conn: Conn, req: Request<Incoming>) -> Response
         (&Method::GET, "/v1/events") => sse(sh, conn, parts, path).await,
         (&Method::GET, "/v1/tip") => match sh.authenticate(&conn, &parts.headers, "GET", &path) {
             Ok(who) => {
-                let params = query_params(parts.uri.query());
+                let mut params = query_params(parts.uri.query());
+                sh.server
+                    .canonical_params_for(&mut params, |p| scope::knows(&who.scopes, p));
                 let inm = parts.headers.get(header::IF_NONE_MATCH).cloned();
                 let address = conn.origin(&parts.headers, &sh.cfg.trusted_proxies);
                 super::tip::serve(sh, who, params, inm, address.map(ip_key)).await
@@ -479,6 +483,10 @@ pub(super) fn open_rate(
 /// How often an event stream with nothing new looks whether its token is still good.
 const RECHECK_MS: u64 = 500;
 
+/// What closes an open stream when the server stops. It has no `id`: the cursor stays.
+pub(crate) const SHUTTING_DOWN_FRAME: &[u8] =
+    b"retry: 3000\nevent: shutting_down\ndata: {\"reason\":\"shutting_down\",\"retry_after_s\":2}\n\n";
+
 /// When to come back after a cap: a request ends soon, a stream takes longer.
 pub(super) const RETRY_REQUEST_S: u64 = 1;
 const RETRY_STREAM_S: u64 = 10;
@@ -569,6 +577,24 @@ fn busy_reply(
         anonymous: false,
     });
     too_busy(reason, why, after_s, id)
+}
+
+/// One of the places of the heavy reads, for the person of the token. `Err` is the answer to send.
+pub(super) fn read_place(
+    sh: &Shared,
+    who: &Principal,
+    op: &str,
+    id: &Value,
+) -> Result<Pass, Response<Body>> {
+    sh.reads.enter(person_of(who), None).map_err(|refused| {
+        let cap = cap_of(
+            refused,
+            ("reads", "demasiadas lecturas a la vez"),
+            ("identity_requests", "tienes demasiadas lecturas a la vez"),
+            RETRY_REQUEST_S,
+        );
+        busy_reply(sh, who, op, cap, id.clone())
+    })
 }
 
 /// A place held while serving: one of an exception's own, or a shared one. Dropping it frees it.
@@ -683,14 +709,44 @@ async fn api(
         Ok(held) => held,
         Err(response) => return response,
     };
-    let (body, _) = match read_request(&sh, &parts, body, Some(&who), &route_op, None, None).await {
-        Ok(read) => read,
-        Err(response) => return response,
-    };
+    let (mut body, _) =
+        match read_request(&sh, &parts, body, Some(&who), &route_op, None, None).await {
+            Ok(read) => read,
+            Err(response) => return response,
+        };
+    let mut who = who;
+    if let Some(args) = body.get_mut("args") {
+        sh.server.canonical_project_for(args, |p| {
+            scope::knows(&who.scopes, p)
+                || sh.cfg.public_reads && sh.server.project(p).is_ok_and(|p| p.is_public())
+        });
+        let asked = args.get("project").and_then(Value::as_str);
+        sh.server.canonical_scopes(&mut who.scopes, asked);
+    }
     let id = body.get("id").cloned().unwrap_or(Value::Null);
+    // Kept only for the reads a public project offers to anyone.
+    let public_body = scope::anonymous_cost(&route_op, &Value::Null)
+        .is_some()
+        .then(|| body.clone());
     let mut prepared = match policy::prepare(sh.cfg.approvers, &who, &route_op, body) {
         Ok(p) => p,
         Err(refusal) => {
+            if refusal.details["reason"] == "scope"
+                && let Some(body) = public_body
+                && let Some(response) = super::anonymous::serve_outsider(
+                    &sh,
+                    &parts,
+                    &who,
+                    own,
+                    conn.origin(&parts.headers, &sh.cfg.trusted_proxies)
+                        .filter(|_| !own),
+                    &route_op,
+                    body,
+                )
+                .await
+            {
+                return response;
+            }
             sh.audit(Audit {
                 who: Some(&who),
                 op: &route_op,
@@ -728,17 +784,9 @@ async fn api(
     }
     let class = scope::class_of_request(&prepared.op, &prepared.request["args"]);
     let _reading = if class == Some(Class::Read) && !own {
-        match sh.reads.enter(person_of(&who), None) {
+        match read_place(&sh, &who, &prepared.op, &id) {
             Ok(pass) => Some(pass),
-            Err(refused) => {
-                let cap = cap_of(
-                    refused,
-                    ("reads", "demasiadas lecturas a la vez"),
-                    ("identity_requests", "tienes demasiadas lecturas a la vez"),
-                    RETRY_REQUEST_S,
-                );
-                return busy_reply(&sh, &who, &prepared.op, cap, id);
-            }
+            Err(response) => return response,
         }
     } else {
         None
@@ -807,7 +855,10 @@ async fn api(
     }
     // The body may have taken longer than the token. Parts of an upload stay as they arrived: only
     // what applies a write needs a token that is still good.
-    let uploads = matches!(prepared.op.as_str(), "blob_put" | "git_bundle_put");
+    let uploads = matches!(
+        prepared.op.as_str(),
+        "blob_put" | "git_bundle_put" | "history_put"
+    );
     if class != Some(Class::Read)
         && !uploads
         && let Some(reason) = super::all_events::lapsed(&sh, &who)
@@ -850,8 +901,15 @@ async fn api(
             .map(|e| e.copies);
         request["caller"]["copy"] = serde_json::json!({"key": person_of(&who), "cap": own_cap});
     }
+    // The reads of a copy are capped per person too.
+    if prepared.op.starts_with("trunk_") {
+        request["caller"]["reads"] = serde_json::json!(person_of(&who));
+    }
     // A pending upload of a new project is counted like a copy: per person.
-    if matches!(prepared.op.as_str(), "git_bundle_put" | "git_bundle_apply") {
+    if matches!(
+        prepared.op.as_str(),
+        "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put" | "history_apply"
+    ) {
         request["caller"]["upload"] = serde_json::json!(person_of(&who));
     }
     let gone = parts
@@ -871,8 +929,18 @@ async fn api(
     .unwrap_or_else(|_| {
         Refusal::new(500, "Internal", "error interno al atender la petición").to_response(id)
     });
+    // With public reads off, a public project is not named to who has no permission on it.
+    if !sh.cfg.public_reads
+        && prepared.op == "projects"
+        && let Some(list) = response
+            .pointer_mut("/result/public")
+            .and_then(Value::as_array_mut)
+    {
+        list.retain(|p| p.as_str().is_some_and(|p| scope::can_read(&who.scopes, p)));
+    }
     policy::finish(&prepared, &who, &mut response);
-    let is_public = |name: &str| sh.server.project(name).is_ok_and(|p| p.is_public());
+    let is_public =
+        |name: &str| sh.cfg.public_reads && sh.server.project(name).is_ok_and(|p| p.is_public());
     policy::hide_private_origin(&prepared.op, &who, &is_public, &mut response);
     // What a wait found after the token stopped being good is not delivered: the same cursor asks
     // for it again with a new one.
@@ -919,6 +987,13 @@ async fn api(
         anonymous: false,
     });
     let mut reply = json_reply(status, &response);
+    if status == 503
+        && let Some(wait_s) = response["error"]["details"]["retry_after_s"].as_u64()
+    {
+        reply
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(wait_s));
+    }
     if let Some((payer, _)) = &payer {
         // By what was worked on, not only by what comes back: the whole file a `cat` read, and
         // every file a diff described.
@@ -1008,7 +1083,9 @@ async fn sse(
         Ok(who) => who,
         Err(response) => return response,
     };
-    let params = query_params(parts.uri.query());
+    let mut params = query_params(parts.uri.query());
+    sh.server
+        .canonical_params_for(&mut params, |p| scope::knows(&who.scopes, p));
     let param = |name: &str| {
         params
             .iter()
@@ -1199,6 +1276,11 @@ async fn sse(
         loop {
             if let Some(why) = super::all_events::closed(&sh, &who) {
                 send!(super::all_events::reauth(why));
+                return;
+            }
+            // The stream ends with the server; the client connects again from its cursor.
+            if sh.server.draining() {
+                send!(Bytes::from_static(SHUTTING_DOWN_FRAME));
                 return;
             }
             // Deleted, and perhaps made again under the same name: this diary is over.

@@ -30,6 +30,7 @@ use crate::policy::HostOnly;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jig_runner::queue::JobCaps;
 use jig_types::JigError;
 use serde::Deserialize;
 
@@ -79,6 +80,16 @@ struct FileConfig {
     resolver: ResolverSection,
     #[serde(default)]
     projects: BTreeMap<String, ProjectSection>,
+    #[serde(default)]
+    memory: MemorySection,
+}
+
+/// `[memory]`: the ceilings of what the server keeps parsed, for all projects together.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemorySection {
+    manifest_cache_mb: Option<u64>,
+    index_cache_mb: Option<u64>,
 }
 
 /// `[projects.<name>]`: what only the administrator may open for one project.
@@ -122,6 +133,8 @@ struct ServerSection {
     delete_backups_keep_days: Option<u64>,
     delete_backups_max: Option<u64>,
     delete_backups_max_mb: Option<u64>,
+    /// How long a server told to stop lets what it is serving finish (default 30).
+    shutdown_grace_s: Option<u64>,
 }
 
 /// Who may declare the author of a change on someone else's behalf (P3 §3.1) on the local socket;
@@ -181,6 +194,10 @@ struct NetSection {
     tls_key: Option<PathBuf>,
     /// The URL clients use; `htu` of DPoP proofs is checked against it, not against `Host`.
     public_url: Option<String>,
+    /// Whether projects declared public are read by those outside them: without a token (P11) or
+    /// with one that has no permission on the project. `false` answers them as for a private one.
+    #[serde(default = "d_true")]
+    public_reads: bool,
     /// Which `[auth.issuers.<name>]` `jig runner login` uses; needed only with several.
     login_issuer: Option<String>,
     /// A plain HTTP listener for a TLS-terminating proxy: loopback only unless `behind_proxy`.
@@ -231,6 +248,7 @@ struct LimitsSection {
     /// `project_copy` at once, in total and per person, and how long one waits for a place.
     copies: Option<usize>,
     copies_per_identity: Option<usize>,
+    copy_reads_per_identity: Option<usize>,
     copy_wait_s: Option<u64>,
     /// Open connections from one address (IPv6: one /64); trusted proxies are not counted.
     per_ip_connections: Option<usize>,
@@ -250,6 +268,18 @@ struct LimitsSection {
     /// The same two for the whole server, whoever owns the projects.
     projects_total: Option<u64>,
     projects_total_quota_gb: Option<u64>,
+    /// Jobs of `[tasks]` waiting for a runner: of one identity in one project, of one project, and
+    /// of the whole server.
+    jobs_waiting_per_identity: Option<usize>,
+    jobs_waiting_per_project: Option<usize>,
+    jobs_waiting_total: Option<usize>,
+    /// Bytes of `env`, outbox address and token the waiting jobs of the whole server may hold.
+    jobs_waiting_bytes_total: Option<usize>,
+    /// Reads at once from one address of public projects by tokens without a scope on them (and the
+    /// anonymous ones of that address, counted together).
+    per_ip_outsider_reads: Option<usize>,
+    /// Units a minute that all those tokens spend from one address, whoever they belong to.
+    per_ip_outsider_units: Option<u32>,
     #[serde(default)]
     identity: Vec<IdentitySection>,
 }
@@ -275,7 +305,7 @@ struct IdentitySection {
 
 /// The validated `[net.limits]`.
 #[derive(Debug, Clone)]
-pub(crate) struct Limits {
+pub struct Limits {
     /// Places shared by every identity that is not in `exempt`.
     pub requests: usize,
     pub streams: usize,
@@ -285,6 +315,8 @@ pub(crate) struct Limits {
     pub per_ip_requests: usize,
     pub per_ip_streams: usize,
     pub copies: CopyCaps,
+    /// Turns of a copy one person holds at once; `None`: half of them.
+    pub copy_reads_per_identity: Option<usize>,
     pub per_ip_connections: usize,
     pub per_org_requests: usize,
     pub per_org_streams: usize,
@@ -295,12 +327,15 @@ pub(crate) struct Limits {
     pub projects_per_org_quota_gb: u64,
     pub projects_total: u64,
     pub projects_total_quota_gb: u64,
+    pub jobs: JobCaps,
+    pub per_ip_outsider_reads: usize,
+    pub per_ip_outsider_units: u32,
     pub exempt: Vec<Exempt>,
 }
 
 /// An identity with its own places: it takes none of the shared ones, and no other takes its own.
 #[derive(Debug, Clone)]
-pub(crate) struct Exempt {
+pub struct Exempt {
     /// The `[auth.issuers.<name>]` that carry the `iss` of the exception.
     pub issuers: Vec<String>,
     pub client_id: String,
@@ -534,6 +569,7 @@ pub struct NetConfig {
     pub tls: Option<(PathBuf, PathBuf)>,
     pub listen_http: Option<SocketAddr>,
     pub public_url: String,
+    pub public_reads: bool,
     pub max_connections: usize,
     pub max_in_flight: usize,
     pub max_sse_streams: usize,
@@ -743,6 +779,28 @@ pub(crate) fn load_delete_backups(
         max: server.delete_backups_max.unwrap_or(default.max),
         max_mb: server.delete_backups_max_mb.unwrap_or(default.max_mb),
     })
+}
+
+/// `[memory]` of `jigd.toml`, in bytes: parsed manifests and search indexes.
+pub(crate) fn load_memory(home: &Path, explicit: Option<&Path>) -> Result<(u64, u64)> {
+    let memory = load_file(home, explicit)?.memory;
+    let bytes = |mb: Option<u64>, default: u64| mb.map_or(default, |mb| mb.saturating_mul(1 << 20));
+    Ok((
+        bytes(
+            memory.manifest_cache_mb,
+            jig_store::DEFAULT_MANIFEST_CACHE_BYTES,
+        ),
+        bytes(
+            memory.index_cache_mb,
+            crate::search::DEFAULT_INDEX_CACHE_BYTES,
+        ),
+    ))
+}
+
+/// `[server] shutdown_grace_s` of `jigd.toml`; 30 s without it.
+pub(crate) fn load_shutdown_grace(home: &Path, explicit: Option<&Path>) -> Result<Duration> {
+    let server = load_server_section(home, explicit)?;
+    Ok(Duration::from_secs(server.shutdown_grace_s.unwrap_or(30)))
 }
 
 /// `[resolver] allow_landlock_only` of `jigd.toml`; `false` without it.
@@ -968,6 +1026,7 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
         max_connections,
     )?;
     Ok(Some(NetConfig {
+        public_reads: net.public_reads,
         login_issuer,
         listen,
         tls,
@@ -1110,8 +1169,13 @@ fn limits_of(
         }
         (requests, streams)
     };
+    let copy_reads_per_identity = match section.copy_reads_per_identity {
+        Some(0) => return Err(bad("[net.limits] copy_reads_per_identity no puede ser 0")),
+        other => other,
+    };
     Ok(Limits {
         copies,
+        copy_reads_per_identity,
         requests,
         streams,
         per_identity_requests,
@@ -1132,6 +1196,28 @@ fn limits_of(
         projects_per_org_quota_gb: section.projects_per_org_quota_gb.unwrap_or(500),
         projects_total: section.projects_total.unwrap_or(500),
         projects_total_quota_gb: section.projects_total_quota_gb.unwrap_or(2000),
+        jobs: JobCaps {
+            per_identity: section
+                .jobs_waiting_per_identity
+                .unwrap_or(JobCaps::default().per_identity),
+            per_project: section
+                .jobs_waiting_per_project
+                .unwrap_or(JobCaps::default().per_project),
+            total: section
+                .jobs_waiting_total
+                .unwrap_or(JobCaps::default().total),
+            bytes_total: section
+                .jobs_waiting_bytes_total
+                .unwrap_or(JobCaps::default().bytes_total),
+        },
+        // A clone asks one thing at a time: 16 is an office cloning together, and far from the places
+        // of the heavy reads.
+        per_ip_outsider_reads: section
+            .per_ip_outsider_reads
+            .unwrap_or_else(|| quarter(requests).min(16))
+            .max(1),
+        // Eight people at the full rate of one (1000): a clone of 200 MiB is about 400 units.
+        per_ip_outsider_units: section.per_ip_outsider_units.unwrap_or(8000).max(1),
         exempt,
     })
 }

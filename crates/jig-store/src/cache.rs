@@ -1,0 +1,128 @@
+//! A least-recently-used cache with a ceiling in bytes, shared by every project of the process:
+//! what a server keeps parsed in memory does not grow with the projects it hosts.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Debug)]
+pub struct ByteLru<K, V: ?Sized> {
+    state: Mutex<State<K, V>>,
+}
+
+#[derive(Debug)]
+struct State<K, V: ?Sized> {
+    /// value, bytes, last use
+    map: HashMap<K, (Arc<V>, u64, u64)>,
+    held: u64,
+    cap: u64,
+    clock: u64,
+}
+
+impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
+    pub fn new(cap: u64) -> ByteLru<K, V> {
+        ByteLru {
+            state: Mutex::new(State {
+                map: HashMap::new(),
+                held: 0,
+                cap,
+                clock: 0,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State<K, V>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_cap(&self, cap: u64) {
+        let mut state = self.state();
+        state.cap = cap;
+        state.trim(0);
+    }
+
+    /// Bytes held now, by the sizes the values were inserted with.
+    pub fn held(&self) -> u64 {
+        self.state().held
+    }
+
+    /// Drops the least recently used until `bytes` more would fit (all of them, if they never will):
+    /// before something that takes that much for a while.
+    pub fn make_room(&self, bytes: u64) {
+        self.state().trim(bytes);
+    }
+
+    pub fn get(&self, key: &K) -> Option<Arc<V>> {
+        let mut state = self.state();
+        state.clock += 1;
+        let clock = state.clock;
+        state.map.get_mut(key).map(|slot| {
+            slot.2 = clock;
+            Arc::clone(&slot.0)
+        })
+    }
+
+    /// Keeps `value`, dropping the least recently used until it fits. One that is bigger than the
+    /// whole ceiling is not kept: its caller still has it.
+    pub fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
+        let mut state = self.state();
+        if let Some((_, old, _)) = state.map.remove(&key) {
+            state.held -= old;
+        }
+        if bytes > state.cap {
+            return;
+        }
+        state.trim(bytes);
+        state.clock += 1;
+        let clock = state.clock;
+        state.held += bytes;
+        state.map.insert(key, (value, bytes, clock));
+    }
+
+    pub fn remove(&self, key: &K) {
+        let mut state = self.state();
+        if let Some((_, bytes, _)) = state.map.remove(key) {
+            state.held -= bytes;
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: ?Sized> State<K, V> {
+    fn trim(&mut self, incoming: u64) {
+        while self.held.saturating_add(incoming) > self.cap {
+            let Some(oldest) = (self.map.iter())
+                .min_by_key(|(_, slot)| slot.2)
+                .map(|(k, _)| k.clone())
+            else {
+                return;
+            };
+            if let Some((_, bytes, _)) = self.map.remove(&oldest) {
+                self.held -= bytes;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ByteLru;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_least_recently_used_leaves_and_the_ceiling_holds() {
+        let lru: ByteLru<u8, u8> = ByteLru::new(100);
+        lru.insert(1, Arc::new(1), 40);
+        lru.insert(2, Arc::new(2), 40);
+        assert!(lru.get(&1).is_some());
+        lru.insert(3, Arc::new(3), 40);
+        assert!(lru.get(&2).is_none() && lru.get(&1).is_some() && lru.get(&3).is_some());
+        assert_eq!(lru.held(), 80);
+        lru.insert(4, Arc::new(4), 101);
+        assert!(lru.get(&4).is_none());
+        assert_eq!(lru.held(), 80);
+        lru.set_cap(40);
+        assert_eq!(lru.held(), 40);
+        lru.make_room(1000);
+        assert_eq!(lru.held(), 0);
+    }
+}

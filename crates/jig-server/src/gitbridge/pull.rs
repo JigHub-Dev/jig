@@ -202,6 +202,54 @@ impl Project {
     }
 }
 
+/// How many of the changes only jig has a comparison names.
+const ONLY_LISTED: usize = 100;
+
+impl Project {
+    /// `git_mirror(known_of: shas)`: which of the commits of a repository the trunk knows (the
+    /// newest one, by the mirror or by the Git origin a change keeps) and what entered after it.
+    /// Nothing enters.
+    pub(crate) fn git_common(&self, shas: &[&str]) -> Result<Value> {
+        let (mirror, _, tip) = self.mirror_sync()?;
+        let mut log = git(Some(&mirror));
+        log.args(["rev-list", "--first-parent", "refs/heads/main", "--"]);
+        // The mirror is linear: line `i` from its head is `@(tip - i)`.
+        let mirrored: HashMap<String, u64> = (run_git(log, "rev-list")?.lines().enumerate())
+            .map(|(i, sha)| (sha.to_string(), tip.saturating_sub(i as u64)))
+            .collect();
+        let records = self.store.records(1..=tip)?;
+        let origins: HashMap<&str, u64> = (records.iter())
+            .filter_map(|r| {
+                let origin = r.dossier.git.as_ref().map(|g| g.commit.as_str());
+                Some((origin.or(r.dossier.snapshot_of.as_deref())?, r.id.0))
+            })
+            .collect();
+        let base = (shas.iter())
+            .filter_map(|&sha| {
+                let tx = mirrored.get(sha).or_else(|| origins.get(sha))?;
+                Some((*tx, sha))
+            })
+            .max_by_key(|&(tx, _)| tx);
+        // A project created empty takes a whole history.
+        let pristine = tip == 1 && self.tip_state()?.1.is_empty() && origins.is_empty();
+        let after = match base {
+            Some((tx, _)) => tx,
+            None if pristine => tip,
+            None => 0,
+        };
+        let only: Vec<Value> = (records.iter())
+            .filter(|r| r.id.0 > after)
+            .map(|r| json!({"tx": r.id.0, "motive": r.motive}))
+            .collect();
+        Ok(json!({
+            "tx": tip,
+            "pristine": pristine,
+            "base": base.map(|(tx, commit)| json!({"commit": commit, "tx": tx})),
+            "jig_only": {"count": only.len(), "changes": only[..only.len().min(ONLY_LISTED)]},
+        }))
+    }
+}
+
 /// A pull that does not enter: what each side has, newest first.
 fn refused(reason: &str, why: &str, jig: &[TxRecord], remote: &[Link]) -> JigError {
     let mut message = format!("{why}: no se ha cambiado nada en el tronco.\nSolo en jig:");

@@ -26,16 +26,28 @@ pub(super) const PUBLIC: &str = "https://jigd.test";
 pub(super) struct Fixture {
     pub server: Arc<Server>,
     pub net: NetHandle,
+    /// Stops the network when the fixture goes, so that its descriptors do not outlive the test.
+    stop: Option<jig_net::serve::NetHandle>,
     pub home: tempfile::TempDir,
     _work: tempfile::TempDir,
     _config: tempfile::TempDir,
     src: tempfile::TempDir,
-    issuer: Ed,
+    pub(super) issuer: Ed,
     cert: CertificateDer<'static>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(serving) = self.stop.take() {
+            serving.shutdown(std::time::Duration::ZERO);
+        }
+    }
 }
 
 /// Who a test client is: a DPoP key, the scopes of its token and the person behind it.
 pub(super) struct Client {
+    /// The `paths` claim.
+    pub(super) paths: Option<serde_json::Value>,
     pub key: Ed,
     pub sub: &'static str,
     pub scope: &'static str,
@@ -61,6 +73,7 @@ impl Client {
             responsible: None,
             group: None,
             client_id: None,
+            paths: None,
         }
     }
 
@@ -68,8 +81,8 @@ impl Client {
         self.token_at(fx, now_s(), ttl)
     }
 
-    /// A token issued at `now` that lives `ttl` seconds.
-    fn token_at(&self, fx: &Fixture, now: u64, ttl: u64) -> String {
+    /// A token issued at `now` that lives `ttl` seconds from then.
+    pub(super) fn token_at(&self, fx: &Fixture, now: u64, ttl: u64) -> String {
         let mut c = claims(now, PUBLIC, self.scope, Some(&self.key.thumbprint()));
         c["sub"] = json!(self.sub);
         c["exp"] = json!(now + ttl);
@@ -88,6 +101,9 @@ impl Client {
         }
         if let Some(id) = self.client_id {
             c["client_id"] = json!(id);
+        }
+        if let Some(paths) = &self.paths {
+            c["paths"] = paths.clone();
         }
         jwt(&fx.issuer, &header("Ed25519", "k1"), &c)
     }
@@ -171,7 +187,7 @@ jwks = "file://{dir}/jwks.json"
         };
         IMPORT_ROOT.with(|r| policy.intake.import_roots.extend(r.borrow().clone()));
         let server = Arc::new(Server::open_with(home.path(), work.path(), policy).unwrap());
-        let net = server.start_net(cfg).unwrap();
+        let (net, serving) = server.start_net_stoppable(cfg).unwrap();
         let src = tempfile::Builder::new().prefix("s").tempdir().unwrap();
         for (path, text) in [
             ("README.md", "# Demo\n"),
@@ -185,6 +201,7 @@ jwks = "file://{dir}/jwks.json"
         let fx = Fixture {
             server,
             net,
+            stop: Some(serving),
             home,
             _work: work,
             _config: cfgdir,
@@ -584,7 +601,11 @@ fn p3_only_a_token_with_act_as_lands_in_the_name_of_an_author() {
             .await
         });
         results.push((reply.status, reply.json()));
-        fx.local("release", json!({"folder": folder, "agent": "agent-x"}));
+        // A refused land leaves its work in the folder.
+        fx.local(
+            "release",
+            json!({"folder": folder, "agent": "agent-x", "discard": true}),
+        );
     }
     // No claim, or a claim for another author: 403 with the next step, and nothing entered.
     assert_eq!(results[0].0, 403, "{:?}", results[0]);
@@ -1594,6 +1615,158 @@ fn hosted_a_graft_without_a_folder_enters_holds_and_says_nothing_to_enter() {
     });
 }
 
+#[test]
+fn hosted_a_trunk_scope_writes_only_its_trunk() {
+    let fx = Fixture::start(HOSTED, "");
+    let one = Client::new(
+        "project:demo:land:v1 project:demo:trunk project:demo:read project:demo:future:x:y",
+    );
+    let all = Client::new("project:demo:land project:demo:read");
+    let unknown = Client::new("project:demo:land:v1:x project:demo:read");
+    fx.local(
+        "trunk_create",
+        json!({"project": "demo", "name": "v1", "from": "principal@1", "purpose": "alcance"}),
+    );
+    let land = |trunk: &str, path: &str| json!({"project": "demo", "trunk": trunk, "motive": "m", "files": [{"path": path, "content": "x\n"}]});
+    let graft = |trunk: &str, source: &str| json!({"project": "demo", "trunk": trunk, "source": source, "motive": "traer"});
+    let refused = |reply: &serde_json::Value, trunk: &str| {
+        assert_eq!(reply["error"]["code"], "Forbidden", "{reply}");
+        let details = &reply["error"]["details"];
+        assert_eq!(details["reason"], "trunk_scope", "{reply}");
+        assert_eq!(details["trunk"], trunk, "{reply}");
+        assert_eq!(details["needed"], format!("project:demo:land:{trunk}"));
+    };
+    runtime().block_on(async {
+        // Who hands out the scope asks first: an older server would grant nothing by it.
+        let ping = fx.call(&one, true, "ping", json!({})).await.json();
+        let capabilities = ping["result"]["capabilities"].as_array();
+        assert!(
+            capabilities.is_some_and(|c| c.contains(&json!("land_trunk_scope"))),
+            "{ping}"
+        );
+        let reply = fx
+            .call_id(&one, true, "land", land("v1", "src/a.rs"), "a", &[])
+            .await
+            .json();
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = fx
+            .call_id(&one, true, "land", land("principal", "src/b.rs"), "b", &[])
+            .await
+            .json();
+        refused(&reply, "principal");
+        for (trunk, path, id) in [("principal", "src/c.rs", "c"), ("v1", "src/d.rs", "d")] {
+            let reply = fx
+                .call_id(&all, true, "land", land(trunk, path), id, &[])
+                .await
+                .json();
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        // A graft is checked on where it goes, not on where it comes from.
+        let reply = fx
+            .call_id(&one, true, "graft", graft("principal", "v1@2"), "e", &[])
+            .await
+            .json();
+        refused(&reply, "principal");
+        let reply = fx
+            .call_id(&one, true, "graft", graft("v1", "principal@2"), "f", &[])
+            .await
+            .json();
+        assert_eq!(reply["ok"], true, "{reply}");
+        // A scope nobody knows stays in the token and grants nothing.
+        let reply = fx
+            .call_id(&unknown, true, "land", land("v1", "src/e.rs"), "g", &[])
+            .await
+            .json();
+        assert_eq!(reply["error"]["details"]["reason"], "scope", "{reply}");
+    });
+}
+
+#[test]
+fn hosted_a_paths_claim_lands_only_the_paths_it_names() {
+    let fx = Fixture::start(HOSTED, "");
+    let scope = "project:demo:land project:demo:read";
+    let mut limited = Client::new(scope);
+    limited.paths = Some(json!(["src/**", "!src/secret/**"]));
+    limited.human = Some("ana");
+    let mut none = Client::new(scope);
+    none.paths = Some(json!([]));
+    let mut broken = Client::new(scope);
+    broken.paths = Some(json!("src/**"));
+    let mut unreadable = Client::new(scope);
+    unreadable.paths = Some(json!(["src/[a]"]));
+    let all = Client::new(scope);
+    let land = |paths: &[&str]| {
+        let files: Vec<_> = paths
+            .iter()
+            .map(|p| json!({"path": p, "content": "x\n"}))
+            .collect();
+        json!({"project": "demo", "motive": "m", "files": files})
+    };
+    let refused = |reply: &serde_json::Value, path: &str| {
+        assert_eq!(reply["error"]["code"], "Forbidden", "{reply}");
+        assert_eq!(reply["error"]["details"]["reason"], "path_scope", "{reply}");
+        assert_eq!(reply["error"]["details"]["paths"], json!([path]), "{reply}");
+    };
+    runtime().block_on(async {
+        let ping = fx.call(&limited, true, "ping", json!({})).await.json();
+        let capabilities = ping["result"]["capabilities"].as_array();
+        assert!(
+            capabilities.is_some_and(|c| c.contains(&json!("token_paths"))),
+            "{ping}"
+        );
+        let reply = fx
+            .call_id(&limited, true, "land", land(&["src/a.rs"]), "a", &[])
+            .await
+            .json();
+        assert_eq!(reply["ok"], true, "{reply}");
+        for (outside, id) in [("docs/x.md", "b"), ("src/secret/key.rs", "c")] {
+            let reply = fx
+                .call_id(
+                    &limited,
+                    true,
+                    "land",
+                    land(&["src/b.rs", outside]),
+                    id,
+                    &[],
+                )
+                .await
+                .json();
+            refused(&reply, outside);
+        }
+        let reply = fx
+            .call_id(&none, true, "land", land(&["src/c.rs"]), "d", &[])
+            .await
+            .json();
+        refused(&reply, "src/c.rs");
+        let reply = fx
+            .call_id(&broken, true, "land", land(&["src/c.rs"]), "e", &[])
+            .await;
+        assert_eq!(reply.status, 401, "{}", reply.json());
+        let reply = fx
+            .call_id(&unreadable, true, "land", land(&["src/c.rs"]), "h", &[])
+            .await;
+        assert_eq!(reply.status, 401, "{}", reply.json());
+        let reply = fx
+            .call_id(&all, true, "land", land(&["docs/x.md"]), "f", &[])
+            .await
+            .json();
+        assert_eq!(reply["ok"], true, "{reply}");
+        // Undoing a change writes its paths too.
+        let tx = reply["result"]["tx"].clone();
+        let undo = json!({"project": "demo", "tx": tx, "motive": "no"});
+        let reply = fx
+            .call_id(&limited, true, "revert", undo, "g", &[])
+            .await
+            .json();
+        refused(&reply, "docs/x.md");
+        let log = fx
+            .call(&all, true, "log", json!({"project": "demo"}))
+            .await
+            .json();
+        assert_eq!(log["result"]["tip"], tx, "{log}");
+    });
+}
+
 /// Sends `op` with a token that lives `ttl` seconds, under the request id `id`.
 async fn call_living(
     fx: &Fixture,
@@ -1851,5 +2024,122 @@ fn hosted_revert_keeps_the_contract_of_a_web_client() {
         assert_eq!(held["result"]["landed"], false, "{held}");
         assert_eq!(held["result"]["pending"], true, "{held}");
         assert!(held["result"]["approval"].is_string(), "{held}");
+    });
+}
+
+// What leaves by jigd's network path is, byte for byte, what a server outside this crate gets with the
+// public API (`handle_value`, `scrub`, `scrub_result`) from the same request. It runs in a process of
+// its own: a value counts as a secret only if the environment names it one.
+
+const PARITY_SECRET: &str = "seam-secret-7f3a9c2e5b";
+
+/// What `raw`, an answer of `handle_value` to `op`, becomes for a server of its own.
+fn outside(server: &Server, op: &str, mut raw: Value) -> Value {
+    if let Some(error) = raw.get_mut("error") {
+        server.scrub(error);
+    }
+    if let Some(result) = raw.get_mut("result") {
+        server.scrub_result(op, result);
+    }
+    raw
+}
+
+fn same_bytes(network: &Value, public: &Value, key: &str) -> String {
+    let (a, b) = (network[key].to_string(), public[key].to_string());
+    assert_ne!(a, "null", "{network} / {public}");
+    assert_eq!(a, b);
+    a
+}
+
+#[test]
+fn what_jigd_answers_is_what_the_public_api_gives() {
+    if std::env::var_os("JIG_SEAM_TOKEN").is_none() {
+        let me = concat!(
+            module_path!(),
+            "::what_jigd_answers_is_what_the_public_api_gives"
+        );
+        let me = me.split_once("::").unwrap().1;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", me, "--nocapture"])
+            .env("JIG_SEAM_TOKEN", PARITY_SECRET)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let entry = format!(
+        "[[net.limits.identity]]\nissuer = \"{}\"\nclient_id = \"client-1\"\nsub = \"agent-x\"\n\
+         requests = 8\nstreams = 8\n",
+        super::ISS
+    );
+    let fx = Fixture::start(&entry, "leeway_s = 0");
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        // A warning that carries a secret: `health` quotes the `client_id` that did not match.
+        let mut stranger = Client::new("all:admin");
+        stranger.client_id = Some(PARITY_SECRET);
+        let network = fx.call(&stranger, true, "health", json!({})).await.json();
+        let public = outside(&fx.server, "health", fx.local_raw("health", json!({})));
+        let said = same_bytes(&network["result"], &public["result"], "problems");
+        assert!(
+            said.contains("[redacted]") && !said.contains(PARITY_SECRET),
+            "{said}"
+        );
+
+        // A project that is not there.
+        let args = json!({"project": "no-existe"});
+        let network = fx
+            .call(&admin, true, "project_info", args.clone())
+            .await
+            .json();
+        let public = outside(
+            &fx.server,
+            "project_info",
+            fx.local_raw("project_info", args),
+        );
+        same_bytes(&network, &public, "error");
+
+        // An error that names a file of the server.
+        let file = jig_store::revoked_file(fx.home.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, [0xff, 0xfe]).unwrap();
+        let args = json!({"id": "nadie"});
+        let network = fx
+            .call(&admin, true, "runner_revoke", args.clone())
+            .await
+            .json();
+        let public = outside(
+            &fx.server,
+            "runner_revoke",
+            fx.local_raw("runner_revoke", args),
+        );
+        let said = same_bytes(&network, &public, "error");
+        let home = fx.home.path().to_str().unwrap();
+        assert!(said.contains("<home>") && !said.contains(home), "{said}");
+        std::fs::remove_file(&file).unwrap();
+
+        // A write whose token is over by the time it is applied.
+        let land = json!({"project": "demo", "motive": "lento",
+                          "files": [{"path": "lento.txt", "content": "x\n"}]});
+        let hold = crate::net::hold::Hold::of(&fx.server);
+        let (reply, ()) = tokio::join!(
+            call_living(&fx, &admin, 2, "land", land.clone(), "lento"),
+            async {
+                tokio::task::spawn_blocking(move || {
+                    hold.arrived(1);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    hold.release();
+                })
+                .await
+                .unwrap();
+            }
+        );
+        let raw = crate::with_token(|| Some("token_expired"), || fx.local_raw("land", land));
+        same_bytes(&reply.json(), &outside(&fx.server, "land", raw), "error");
     });
 }

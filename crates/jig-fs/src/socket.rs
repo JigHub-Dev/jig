@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 /// The longest unix socket path, in bytes (`sun_path` less its final NUL).
 pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
@@ -88,6 +88,50 @@ extern "C" fn remove_and_die(signal: libc::c_int) {
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
     }
+}
+
+static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn note_termination(signal: libc::c_int) {
+    // Asked twice: at once.
+    if ASKED_TO_STOP.swap(true, Ordering::SeqCst) {
+        remove_and_die(signal);
+    }
+}
+
+/// Turns the first `SIGTERM`, `SIGINT` or `SIGHUP` into a request that [`termination_requested`]
+/// tells, for the program to finish what it is doing; a second one ends the process. A signal that
+/// is ignored or handled by somebody else is left as it is.
+pub fn catch_termination() -> io::Result<()> {
+    let note: extern "C" fn(libc::c_int) = note_termination;
+    let die: extern "C" fn(libc::c_int) = remove_and_die;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: as in `remove_on_termination`.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if old.sa_sigaction != libc::SIG_DFL
+                && old.sa_sigaction != die as *const () as libc::sighandler_t
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = note as *const () as libc::sighandler_t;
+            new.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(signal, &new, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a signal caught by [`catch_termination`] arrived.
+pub fn termination_requested() -> bool {
+    ASKED_TO_STOP.load(Ordering::SeqCst)
 }
 
 /// Removes `socket` when the process gets `SIGTERM`, `SIGINT` or `SIGHUP`, which then ends it as it

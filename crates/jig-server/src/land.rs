@@ -237,7 +237,13 @@ impl Project {
                 ctx.require_busy()?;
                 // A `land` of a replica whose answer never arrived goes first, exactly as it was sent.
                 if let Some(replica) = self.replica()
-                    && let Some(answered) = ctx.resume_land(&replica)?
+                    && let Some(answered) = ctx.resume_land(
+                        &replica,
+                        ctx.p
+                            .dossier
+                            .extras_for(&ctx.card.id)
+                            .is_some_and(|e| e.clobber_guard),
+                    )?
                 {
                     let photo = ctx.photo("land")?;
                     if jig_core::draft(&ctx.base()?, &photo.manifest).is_empty() {
@@ -258,6 +264,25 @@ impl Project {
 }
 
 impl Project {
+    /// `land(resume_only)`: what the `land` `request_id` of `folder` answered, if its change is in
+    /// the trunk (or waits for approval), with the folder brought up to date; `{resumed: false}`
+    /// otherwise. Nothing enters.
+    pub(crate) fn resume_land_request(
+        &self,
+        request_id: &str,
+        folder: &str,
+        caller: Option<&str>,
+    ) -> Result<Value> {
+        let found = self.with_folder(folder, |ctx| {
+            ctx.check_owner(caller)?;
+            ctx.replay(request_id)
+        });
+        match found {
+            Ok(found) => Ok(found.unwrap_or_else(|| json!({"resumed": false}))),
+            Err(e) => self.entered_anyway(folder, request_id, e),
+        }
+    }
+
     /// The answer of the `land` `request_id` of `folder` when its change is in the trunk, with `e`
     /// (what failed afterwards) as a warning; otherwise `e`.
     pub(crate) fn entered_anyway(
@@ -634,7 +659,8 @@ impl FolderCtx<'_> {
             mine.retain(|c| chosen.contains(c.path.as_str()));
         }
         photo.manifest.check_new_names(&base)?;
-        let land_settings = self.p.tip_config()?.land;
+        let tip_config = self.p.tip_config()?;
+        let land_settings = tip_config.land.clone();
         warnings.extend(crate::landfilter::screen(
             &self.p.store,
             &land_settings,
@@ -645,6 +671,20 @@ impl FolderCtx<'_> {
         self.p.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
             self.p.check_quota()?;
+        }
+        // Not asked of what a person already wrote elsewhere (Git, a graft) or approved.
+        if extras.clobber_guard
+            && extras.git.is_none()
+            && extras.graft.is_none()
+            && self.preapproved.is_none()
+        {
+            crate::clobber::guard(
+                self.p,
+                &tip_config,
+                self.card.base_tx,
+                &mine,
+                &extras.replace,
+            )?;
         }
         if extras.dry_run {
             return Ok(json!({
@@ -696,6 +736,8 @@ impl FolderCtx<'_> {
                     .or_else(|| self.card.task.clone())
                     .unwrap_or_default(),
                 allow_mass_delete,
+                replace: &extras.replace,
+                clobber_guard: extras.clobber_guard,
                 review: extras.review.clone(),
                 expect: &expect,
                 dossier: &dossier,

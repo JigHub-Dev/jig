@@ -2,10 +2,13 @@
 //! says otherwise; an anonymous reader gets a closed list of reads, never a write or an operation of
 //! administration, and nothing that belongs to the swarm; the limits apply.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::e2e::{Client, Fixture, Reply};
 use super::{now_s, proof, unique};
+use crate::net::hold::Hold;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -90,6 +93,373 @@ fn p11_a_private_project_answers_a_stranger_like_one_that_does_not_exist() {
             .call(&other, false, "log", json!({"project": "demo"}))
             .await;
         assert_eq!(r.status, 403);
+    });
+}
+
+#[test]
+fn p11_the_three_trunk_reads_of_a_public_project_need_no_token() {
+    let fx = Fixture::start("", "");
+    with_swarm_traces(&fx);
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let tree = anon(&fx, "trunk_tree", json!({"project": "demo"})).await;
+        assert_eq!(tree.status, 200, "{:?}", tree.json());
+        let records = anon(&fx, "trunk_records", json!({"project": "demo", "from": 1})).await;
+        assert_eq!(records.status, 200, "{:?}", records.json());
+        let blobs = anon(
+            &fx,
+            "trunk_blobs",
+            json!({"project": "demo", "tx": 1, "hashes": []}),
+        )
+        .await;
+        assert_eq!(blobs.status, 200, "{:?}", blobs.json());
+        // Asking for the members' view changes nothing.
+        let forged = anon(
+            &fx,
+            "trunk_records",
+            json!({"project": "demo", "from": 1, "public_view": false}),
+        )
+        .await;
+        assert_eq!(forged.json()["result"], records.json()["result"]);
+    });
+}
+
+#[test]
+fn p11_a_trunk_read_without_a_token_of_a_private_project_answers_like_a_missing_one() {
+    let fx = Fixture::start("", "");
+    runtime().block_on(async {
+        for (op, rest) in [
+            ("trunk_tree", json!({})),
+            ("trunk_records", json!({"from": 1})),
+            ("trunk_blobs", json!({"tx": 1, "hashes": []})),
+        ] {
+            let mut answers = Vec::new();
+            for name in ["demo", "no-existe"] {
+                let mut args = rest.clone();
+                args["project"] = json!(name);
+                let r = anon(&fx, op, args).await;
+                answers.push((r.status, r.json()));
+            }
+            assert_eq!(answers[0], answers[1], "{op}");
+            assert_eq!(answers[0].0, 401, "{op}");
+        }
+    });
+}
+
+#[test]
+fn p11_trunk_reads_without_a_token_spend_the_rate_limit() {
+    let fx = Fixture::start("\n[public]\nrate_per_min = 1\nburst = 8\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let tree = json!({"project": "demo"});
+        for _ in 0..2 {
+            assert_eq!(anon(&fx, "trunk_tree", tree.clone()).await.status, 200);
+        }
+        assert_eq!(anon(&fx, "trunk_tree", tree).await.status, 429);
+    });
+}
+
+#[test]
+fn p11_a_server_with_anonymous_reads_off_answers_a_public_project_like_a_private_one() {
+    let off = Fixture::start("public_reads = false", "");
+    let private = Fixture::start("", "");
+    off.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        for (op, args) in [
+            ("projects", json!({})),
+            ("log", json!({"project": "demo"})),
+            ("trunk_tree", json!({"project": "demo"})),
+            ("trunk_records", json!({"project": "demo", "from": 1})),
+            (
+                "trunk_blobs",
+                json!({"project": "demo", "tx": 1, "hashes": []}),
+            ),
+        ] {
+            let shut = anon(&off, op, args.clone()).await;
+            let closed = anon(&private, op, args).await;
+            assert_eq!((shut.status, closed.status), (401, 401), "{op}");
+            assert_eq!(shut.json(), closed.json(), "{op}");
+        }
+        // A token with no permission on it is outside too; one with permission reads as before.
+        let outsider = Client::new("project:otro:read");
+        let member = Client::new("project:demo:read");
+        for (who, status) in [(&outsider, 403), (&member, 200)] {
+            let r = off
+                .call(who, false, "log", json!({"project": "demo"}))
+                .await;
+            assert_eq!(r.status, status, "{:?}", r.json());
+        }
+    });
+}
+
+#[test]
+fn p11_anonymous_trunk_reads_are_capped_by_address_with_the_read_budget() {
+    let fx = Fixture::start("\n[net.limits]\nread_units_per_min = 8\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let tree = json!({"project": "demo"});
+        for _ in 0..2 {
+            assert_eq!(anon(&fx, "trunk_tree", tree.clone()).await.status, 200);
+        }
+        let r = anon(&fx, "trunk_tree", tree).await;
+        assert_eq!(r.status, 429, "{:?}", r.json());
+        assert_eq!(r.json()["error"]["details"]["reason"], "read_budget");
+        assert!(r.headers.contains_key("retry-after"));
+        // The cheap reads are not part of it.
+        let log = anon(&fx, "log", json!({"project": "demo"})).await;
+        assert_eq!(log.status, 200, "{:?}", log.json());
+    });
+}
+
+/// A public project `priv` whose `jig.toml` keeps `secreto/**` private, with one change that
+/// touches a file of each side.
+fn with_private_paths(fx: &Fixture) {
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir(src.path().join("secreto")).unwrap();
+    std::fs::write(
+        src.path().join("jig.toml"),
+        "[export]\nprivate = [\"secreto/**\"]\n",
+    )
+    .unwrap();
+    std::fs::write(src.path().join("libre.txt"), "libre\n").unwrap();
+    std::fs::write(src.path().join("secreto/uno.txt"), "clave-uno\n").unwrap();
+    fx.local("import", json!({"project": "priv", "dir": src.path()}));
+    fx.local(
+        "land",
+        json!({"project": "priv", "agent": "a", "motive": "dos", "files": [
+            {"path": "libre.txt", "content": "libre dos\n"},
+            {"path": "secreto/dos.txt", "content": "clave-dos\n"},
+        ]}),
+    );
+    fx.local("project_access", json!({"project": "priv", "public": true}));
+}
+
+#[test]
+fn p11_export_private_paths_are_missing_to_public_readers() {
+    let fx = Fixture::start("", "");
+    with_private_paths(&fx);
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        for (op, args) in [
+            ("tree", json!({"project": "priv"})),
+            ("log", json!({"project": "priv"})),
+            ("show", json!({"project": "priv", "tx": 2})),
+            ("diff", json!({"project": "priv", "tx": 2})),
+            ("diff", json!({"project": "priv", "tx": "@1..@2"})),
+        ] {
+            for r in [
+                anon(&fx, op, args.clone()).await,
+                fx.call(&outsider, false, op, args.clone()).await,
+            ] {
+                assert_eq!(r.status, 200, "{op}: {:?}", r.json());
+                let text = r.json().to_string();
+                assert!(!text.contains("secreto/"), "{op}: {text}");
+                assert!(!text.contains("\"secreto\""), "{op}: {text}");
+                assert!(!text.contains("clave-"), "{op}: {text}");
+            }
+        }
+        // A hidden path answers as one that does not exist.
+        for (op, rest) in [
+            ("cat", json!({"inline": true})),
+            ("tree", json!({})),
+            ("why", json!({})),
+            ("blame", json!({})),
+            ("log", json!({})),
+            ("diff", json!({"tx": 2})),
+        ] {
+            let mut answers = Vec::new();
+            for path in ["secreto/dos.txt", "ningun0/dos.txt"] {
+                let mut args = rest.clone();
+                args["project"] = json!("priv");
+                args["path"] = json!(path);
+                let r = anon(&fx, op, args).await;
+                answers.push((r.status, r.json().to_string().replace(path, "X")));
+            }
+            assert_eq!(answers[0], answers[1], "{op}");
+        }
+        let member = Client::new("project:priv:read");
+        let r = fx
+            .call(
+                &member,
+                false,
+                "cat",
+                json!({"project": "priv", "path": "secreto/dos.txt"}),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{:?}", r.json());
+    });
+}
+
+#[test]
+fn p11_a_public_copy_without_private_paths_still_matches_its_records() {
+    let fx = Fixture::start("", "");
+    with_private_paths(&fx);
+    runtime().block_on(async {
+        let tree = anon(&fx, "trunk_tree", json!({"project": "priv"}))
+            .await
+            .json();
+        let bytes = STANDARD
+            .decode(tree["result"]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("secreto"));
+        let manifest = jig_types::Manifest::from_bytes(&bytes).unwrap();
+        assert_eq!(tree["result"]["manifest"], json!(manifest.hash()));
+        let records = anon(&fx, "trunk_records", json!({"project": "priv", "from": 2}))
+            .await
+            .json();
+        let line = STANDARD
+            .decode(records["result"]["data"].as_str().unwrap())
+            .unwrap();
+        let record: jig_types::TxRecord =
+            serde_json::from_slice(line.strip_suffix(b"\n").unwrap()).unwrap();
+        assert_eq!(record.manifest, manifest.hash());
+        assert_eq!(record.changes.len(), 1);
+        // The content of a hidden file is not asked for by its hash either.
+        let hidden = jig_types::Hash::of(b"clave-dos\n").to_hex();
+        let blob = anon(
+            &fx,
+            "trunk_blobs",
+            json!({"project": "priv", "tx": 2, "hashes": [hidden]}),
+        )
+        .await;
+        assert_eq!(blob.status, 404, "{:?}", blob.json());
+    });
+}
+
+#[test]
+fn p11_public_readers_do_not_filter_the_log_by_person() {
+    let fx = Fixture::start("", "");
+    fx.local(
+        "land",
+        json!({"project": "demo", "agent": "a", "human": "ana@ejemplo.com", "motive": "m",
+            "files": [{"path": "x.txt", "content": "x\n"}]}),
+    );
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        for key in ["human", "responsible"] {
+            let mut answers = Vec::new();
+            for value in ["ana@ejemplo.com", "nadie"] {
+                let mut args = json!({"project": "demo", "count": true});
+                args[key] = json!(value);
+                let r = anon(&fx, "log", args).await.json();
+                assert_eq!(r["result"]["records"], json!([]), "{key} {value}: {r}");
+                answers.push(r);
+            }
+            assert_eq!(answers[0], answers[1], "{key}");
+        }
+    });
+}
+
+#[test]
+fn p11_an_anonymous_text_search_costs_like_a_members() {
+    let fx = Fixture::start("\n[public]\nrate_per_min = 1\nburst = 30\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let search = json!({"project": "demo", "text": "x"});
+        assert_eq!(anon(&fx, "log", search.clone()).await.status, 200);
+        assert_eq!(anon(&fx, "log", search).await.status, 429);
+    });
+}
+
+#[test]
+fn p11_only_the_first_trunk_of_a_public_project_is_public() {
+    let fx = Fixture::start("", "");
+    with_swarm_traces(&fx);
+    fx.local(
+        "trunk_create",
+        json!({"project": "demo", "name": "v1", "origin": "principal@1", "purpose": "privado"}),
+    );
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        let missing = anon(&fx, "log", json!({"project": "no-existe"})).await;
+        for (op, args) in [
+            ("log", json!({"project": "demo", "trunk": "v1"})),
+            ("trunk_tree", json!({"project": "demo", "trunk": "v1"})),
+            ("show", json!({"project": "demo", "tx": "v1@1"})),
+            (
+                "diff",
+                json!({"project": "demo", "tx": "principal@1..v1@1"}),
+            ),
+            ("log", json!({"project": "demo~v1"})),
+        ] {
+            let r = anon(&fx, op, args.clone()).await;
+            assert_eq!(r.status, 401, "{op} {args}: {:?}", r.json());
+            assert_eq!(r.json(), missing.json(), "{op} {args}");
+            let r = fx.call(&outsider, false, op, args.clone()).await;
+            assert_eq!(r.status, 403, "{op} {args}: {:?}", r.json());
+        }
+        let named = json!({"project": "demo", "trunk": "principal"});
+        assert_eq!(anon(&fx, "log", named).await.status, 200);
+    });
+}
+
+#[test]
+fn p11_the_history_of_a_path_that_was_private_stays_hidden() {
+    let fx = Fixture::start("", "");
+    with_private_paths(&fx);
+    fx.local(
+        "land",
+        json!({"project": "priv", "agent": "a", "motive": "ya nada es privado", "files": [
+            {"path": "jig.toml", "content": "[export]\nprivate = []\n"},
+        ]}),
+    );
+    runtime().block_on(async {
+        let log = anon(
+            &fx,
+            "log",
+            json!({"project": "priv", "path": "secreto/dos.txt", "count": true}),
+        )
+        .await;
+        assert_eq!(log.status, 200, "{:?}", log.json());
+        assert_eq!(log.json()["result"]["records"], json!([]));
+        assert_eq!(log.json()["result"]["total_matching"], 0);
+        let why = anon(
+            &fx,
+            "why",
+            json!({"project": "priv", "path": "secreto/dos.txt"}),
+        )
+        .await;
+        assert_eq!(why.status, 404, "{:?}", why.json());
+        let show = anon(&fx, "show", json!({"project": "priv", "tx": 2})).await;
+        assert!(!show.json().to_string().contains("secreto/"));
+        let blame = anon(
+            &fx,
+            "blame",
+            json!({"project": "priv", "path": "secreto/dos.txt"}),
+        )
+        .await;
+        assert_eq!(blame.json()["result"]["ranges"][0]["tx"], Value::Null);
+    });
+}
+
+#[test]
+fn p11_public_text_and_task_filters_match_what_the_reader_is_shown() {
+    let fx = Fixture::start("", "");
+    fx.local(
+        "land",
+        json!({"project": "demo", "agent": "a", "motive": "pedido de ana@example.com",
+            "files": [{"path": "nuevo.txt", "content": "x\n"}]}),
+    );
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        for (text, found) in [("ana@example.com", 0), ("pedido de", 1)] {
+            let args = json!({"project": "demo", "text": text, "count": true});
+            let r = anon(&fx, "log", args).await;
+            assert_eq!(r.status, 200, "{:?}", r.json());
+            assert_eq!(r.json()["result"]["total_matching"], found, "{text}");
+        }
+    });
+}
+
+#[test]
+fn p11_an_anonymous_task_filter_costs_like_a_text_search() {
+    let fx = Fixture::start("\n[public]\nrate_per_min = 1\nburst = 30\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let search = json!({"project": "demo", "task": "x"});
+        assert_eq!(anon(&fx, "log", search.clone()).await.status, 200);
+        assert_eq!(anon(&fx, "log", search).await.status, 429);
     });
 }
 
@@ -457,6 +827,178 @@ fn p6_copying_over_the_network_needs_read_on_the_source_and_create() {
     });
 }
 
+/// What a clone downloads, asked one piece at a time: the tree of the tip, its contents and the records.
+async fn clone_of(fx: &Fixture, who: &Client, project: &str) -> Vec<Reply> {
+    let tree = fx
+        .call(who, false, "trunk_tree", json!({"project": project}))
+        .await;
+    assert_eq!(tree.status, 200, "{:?}", tree.json());
+    let tx = tree.json()["result"]["tx"].clone();
+    let bytes = STANDARD
+        .decode(tree.json()["result"]["data"].as_str().unwrap())
+        .unwrap();
+    let manifest = jig_types::Manifest::from_bytes(&bytes).unwrap();
+    let hashes: Vec<String> = manifest
+        .entries
+        .values()
+        .filter(|e| e.kind != jig_types::EntryKind::Dir)
+        .map(|e| e.hash.to_hex())
+        .collect();
+    let blobs = fx
+        .call(
+            who,
+            false,
+            "trunk_blobs",
+            json!({"project": project, "tx": tx, "hashes": hashes}),
+        )
+        .await;
+    let records = fx
+        .call(
+            who,
+            false,
+            "trunk_records",
+            json!({"project": project, "from": 1}),
+        )
+        .await;
+    vec![tree, blobs, records]
+}
+
+#[test]
+fn a_token_without_scope_clones_a_public_project_and_leaves_no_trace_in_it() {
+    let fx = Fixture::start("", "");
+    with_swarm_traces(&fx);
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        let [_, blobs, records]: [Reply; 3] = clone_of(&fx, &outsider, "demo")
+            .await
+            .try_into()
+            .unwrap_or_else(|_| panic!("tres respuestas"));
+        assert_eq!((blobs.status, records.status), (200, 200));
+        let sent = blobs.json()["result"]["blobs"].clone();
+        assert!(!sent.as_array().unwrap().is_empty());
+        let lines = STANDARD
+            .decode(records.json()["result"]["data"].as_str().unwrap())
+            .unwrap();
+        let mut found = Vec::new();
+        for line in lines.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            keys(&serde_json::from_slice(line).unwrap(), &mut found);
+        }
+        assert!(found.iter().any(|k| k == "motive"), "{found:?}");
+        assert!(!found.iter().any(|k| k == "approved_by"), "{found:?}");
+        let list = fx.call(&outsider, false, "projects", json!({})).await;
+        assert_eq!(list.json()["result"]["projects"], json!(["demo"]));
+        let cat = fx
+            .call(
+                &outsider,
+                false,
+                "cat",
+                json!({"project": "demo", "tx": 1, "path": "README.md"}),
+            )
+            .await;
+        assert_eq!(cat.headers["cache-control"], "private, immutable");
+        // The same without any token.
+        let tree = anon(&fx, "trunk_tree", json!({"project": "demo"})).await;
+        assert_eq!(tree.status, 200, "{:?}", tree.json());
+    });
+    let events = fx.local("events", json!({"project": "demo", "after": 0}));
+    assert!(!events.to_string().contains("\"access\""), "{events}");
+    // Nor in the members' access record.
+    assert!(!fx.access_log().contains("sin alcance"));
+}
+
+#[test]
+fn a_token_without_scope_cannot_tell_a_private_project_from_a_missing_one() {
+    let fx = Fixture::start("", "");
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        for (op, rest) in [
+            ("log", json!({})),
+            ("show", json!({"tx": 1})),
+            ("cat", json!({"tx": 1, "path": "README.md"})),
+            ("trunk_tree", json!({})),
+            ("trunk_records", json!({"from": 1})),
+            ("trunk_blobs", json!({"tx": 1, "hashes": []})),
+        ] {
+            let mut answers = Vec::new();
+            for name in ["demo", "no-existe"] {
+                let mut args = rest.clone();
+                args["project"] = json!(name);
+                let r = fx.call(&outsider, false, op, args).await;
+                // Only the name the caller typed differs.
+                answers.push((r.status, r.json().to_string().replace(name, "X")));
+            }
+            assert_eq!(answers[0], answers[1], "{op}");
+            assert_eq!(answers[0].0, 403, "{op}");
+        }
+    });
+}
+
+#[test]
+fn a_token_without_scope_writes_nothing_in_a_public_project() {
+    let fx = Fixture::start("", "");
+    with_swarm_traces(&fx);
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    let tip = fx.local("log", json!({"project": "demo"}))["tip"].clone();
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:*");
+        for (op, args) in [
+            ("start", json!({"project": "demo", "task": "x"})),
+            (
+                "land",
+                json!({"project": "demo", "motive": "x", "files": []}),
+            ),
+            ("land", json!({"folder": "demo-01", "motive": "x"})),
+            ("note", json!({"project": "demo", "tx": 1, "text": "x"})),
+            ("blob_put", json!({"project": "demo"})),
+            (
+                "project_access",
+                json!({"project": "demo", "public": false}),
+            ),
+            (
+                "project_delete",
+                json!({"project": "demo", "confirm": "demo"}),
+            ),
+            ("gc", json!({"project": "demo"})),
+            ("folders", json!({"project": "demo"})),
+            ("events", json!({"project": "demo", "after": 0})),
+            ("log", json!({"project": "demo", "folder": "demo-02"})),
+            ("diff", json!({"folder": "demo-01"})),
+        ] {
+            let r = fx.call(&outsider, false, op, args.clone()).await;
+            assert_eq!(r.status, 403, "{op} {args}: {:?}", r.json());
+        }
+    });
+    assert_eq!(fx.local("log", json!({"project": "demo"}))["tip"], tip);
+    assert_eq!(
+        fx.local("project_access", json!({"project": "demo"}))["public"],
+        true
+    );
+}
+
+#[test]
+fn reads_without_scope_are_charged_to_the_person() {
+    let fx = Fixture::start("\n[public]\nrate_per_min = 3\nburst = 3\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let show = json!({"project": "demo", "tx": 1});
+        let mut first = Client::new("project:otro:read");
+        first.human = Some("ana");
+        let mut second = Client::new("project:otro:read");
+        second.human = Some("ana");
+        second.sub = "agent-y";
+        for who in [&first, &first, &second] {
+            assert_eq!(fx.call(who, false, "show", show.clone()).await.status, 200);
+        }
+        let r = fx.call(&second, false, "show", show.clone()).await;
+        assert_eq!(r.status, 429, "{:?}", r.json());
+        assert!(r.headers.contains_key("retry-after"));
+        let mut other = Client::new("project:otro:read");
+        other.human = Some("eva");
+        assert_eq!(fx.call(&other, false, "show", show).await.status, 200);
+    });
+}
+
 #[test]
 fn a_cap_answers_too_busy_and_a_service_identity_keeps_its_own_places() {
     // One stream per identity; `web-app` of `client-1` has four of its own.
@@ -591,4 +1133,244 @@ fn a_server_that_only_hosts_leaves_no_file_outside_its_store_whatever_is_asked()
         .filter(|f| !before.contains(f) && !books.iter().any(|b| f.starts_with(b)))
         .collect();
     assert!(stray.is_empty(), "{stray:?}");
+}
+
+/// Everything a caller can see of an answer, with the name it typed replaced; the date aside.
+fn seen(r: &Reply, name: &str) -> (u16, Vec<(String, String)>, String) {
+    let mut headers: Vec<(String, String)> = r
+        .headers
+        .iter()
+        .filter(|(k, _)| k.as_str() != "date")
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().replace(name, "X")))
+        .collect();
+    headers.sort();
+    let body = String::from_utf8(r.body.to_vec()).unwrap();
+    (r.status, headers, body.replace(name, "X"))
+}
+
+#[test]
+fn a_private_project_and_a_missing_one_answer_alike_and_in_alike_time() {
+    let fx = Fixture::start("", "");
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        // Names of one length (`demo` is private), so that even the length of the body matches.
+        let names = ["demo", "nada"];
+        for (op, rest) in [
+            ("log", json!({})),
+            ("show", json!({"tx": 1})),
+            ("tree", json!({"tx": 1})),
+            ("cat", json!({"tx": 1, "path": "README.md"})),
+            ("diff", json!({"tx": 1})),
+            ("why", json!({"path": "README.md"})),
+            ("blame", json!({"path": "README.md"})),
+            ("derivatives", json!({})),
+            ("trunk_tree", json!({})),
+            ("trunk_records", json!({"from": 1})),
+            ("trunk_blobs", json!({"tx": 1, "hashes": []})),
+        ] {
+            let mut anonymous = Vec::new();
+            let mut token = Vec::new();
+            for name in names {
+                let mut args = rest.clone();
+                args["project"] = json!(name);
+                anonymous.push(seen(&anon(&fx, op, args.clone()).await, name));
+                token.push(seen(&fx.call(&outsider, false, op, args).await, name));
+            }
+            assert_eq!(anonymous[0], anonymous[1], "{op}");
+            assert_eq!(token[0], token[1], "{op}");
+            assert_eq!((anonymous[0].0, token[0].0), (401, 403), "{op}");
+        }
+        // The same rough class of time: medians of alternating requests, with a wide margin so that a
+        // loaded machine does not matter; an extra open of a store would not fit in it.
+        for with_token in [false, true] {
+            let mut took = [Vec::new(), Vec::new()];
+            for _ in 0..21 {
+                for (i, name) in names.iter().enumerate() {
+                    let args = json!({"project": name});
+                    let started = std::time::Instant::now();
+                    if with_token {
+                        fx.call(&outsider, false, "log", args).await;
+                    } else {
+                        anon(&fx, "log", args).await;
+                    }
+                    took[i].push(started.elapsed());
+                }
+            }
+            let [private, missing] = took.map(|mut t| {
+                t.sort();
+                t[t.len() / 2]
+            });
+            let slack = std::time::Duration::from_millis(25);
+            assert!(
+                private < missing * 4 + slack && missing < private * 4 + slack,
+                "private {private:?}, missing {missing:?} (token: {with_token})"
+            );
+        }
+    });
+}
+
+#[test]
+fn many_accounts_behind_one_address_share_its_budget() {
+    let fx = Fixture::start("\n[net.limits]\nper_ip_outsider_units = 3\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    runtime().block_on(async {
+        let show = json!({"project": "demo", "tx": 1});
+        for person in ["ana", "eva", "leo"] {
+            let mut who = Client::new("project:otro:read");
+            who.human = Some(person);
+            assert_eq!(fx.call(&who, false, "show", show.clone()).await.status, 200);
+        }
+        let mut next = Client::new("project:otro:read");
+        next.human = Some("noa");
+        let r = fx.call(&next, false, "show", show.clone()).await;
+        assert_eq!(r.status, 429, "{:?}", r.json());
+        assert!(r.headers.contains_key("retry-after"));
+        // A member is not counted there.
+        let member = Client::new("project:demo:read");
+        assert_eq!(fx.call(&member, false, "show", show).await.status, 200);
+    });
+}
+
+#[test]
+fn a_reader_without_scope_sees_names_and_no_email_address() {
+    let fx = Fixture::start("", "");
+    let folder = fx.local(
+        "start",
+        json!({"project": "demo", "task": "t", "agent": "a", "human": "carla@ejemplo.com"}),
+    );
+    let path = std::path::PathBuf::from(folder["path"].as_str().unwrap());
+    std::fs::write(path.join("correo.txt"), "contacto@ejemplo.com\n").unwrap();
+    fx.local(
+        "land",
+        json!({
+            "folder": folder["folder"], "agent": "a",
+            "motive": "arreglo de Bo <bo@ejemplo.com>",
+            "notes": "preguntar a dora@ejemplo.com",
+            "git": {
+                "commit": "0123456789012345678901234567890123456789",
+                "author": "Eloy <eloy@ejemplo.com> 1 +0000",
+                "committer": "Fina <fina@ejemplo.com> 1 +0000",
+                "message": "arreglo\n\nCo-Authored-By: Gil <gil@ejemplo.com>\n",
+            },
+        }),
+    );
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    let reads = [
+        ("log", json!({"project": "demo"})),
+        ("log", json!({"project": "demo", "path": "correo.txt"})),
+        ("show", json!({"project": "demo", "tx": 2})),
+        ("why", json!({"project": "demo", "path": "correo.txt"})),
+        ("blame", json!({"project": "demo", "path": "correo.txt"})),
+        ("diff", json!({"project": "demo", "tx": 2, "stat": true})),
+    ];
+    let records = |r: &Reply| {
+        assert_eq!(r.status, 200, "{:?}", r.json());
+        let data = r.json()["result"]["data"].as_str().unwrap().to_string();
+        String::from_utf8(STANDARD.decode(data).unwrap()).unwrap()
+    };
+    runtime().block_on(async {
+        let outsider = Client::new("project:otro:read");
+        let member = Client::new("project:demo:read");
+        for (op, args) in &reads {
+            let a = anon(&fx, op, args.clone()).await;
+            let o = fx.call(&outsider, false, op, args.clone()).await;
+            for r in [a, o] {
+                assert_eq!(r.status, 200, "{op}: {:?}", r.json());
+                assert!(
+                    !r.json().to_string().contains("@ejemplo"),
+                    "{op}: {:?}",
+                    r.json()
+                );
+            }
+        }
+        let shown = fx
+            .call(&member, false, "show", json!({"project": "demo", "tx": 2}))
+            .await;
+        assert!(shown.json().to_string().contains("bo@ejemplo.com"));
+
+        let from = json!({"project": "demo", "from": 2});
+        let a = anon(&fx, "trunk_records", from.clone()).await;
+        let o = fx
+            .call(&outsider, false, "trunk_records", from.clone())
+            .await;
+        for text in [records(&a), records(&o)] {
+            assert!(!text.contains("@ejemplo"), "{text}");
+            for name in ["Eloy <>", "Fina <>", "Gil <>", "Bo <>"] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
+            // Still a record the replica can read.
+            serde_json::from_str::<jig_types::TxRecord>(text.trim()).unwrap();
+        }
+        let m = fx.call(&member, false, "trunk_records", from).await;
+        assert!(records(&m).contains("eloy@ejemplo.com"));
+        // The contents of files are what they are.
+        let cat = anon(
+            &fx,
+            "cat",
+            json!({"project": "demo", "tx": 2, "path": "correo.txt", "inline": true}),
+        )
+        .await;
+        assert_eq!(cat.json()["result"]["content"], "contacto@ejemplo.com\n");
+        let why = anon(
+            &fx,
+            "why",
+            json!({"project": "demo", "path": "correo.txt", "line": 1}),
+        )
+        .await;
+        assert_eq!(why.json()["result"]["line"]["text"], "contacto@ejemplo.com");
+    });
+}
+
+#[test]
+fn the_seventeenth_read_without_scope_from_one_address_waits_and_a_member_does_not() {
+    let fx = Fixture::start("\n[net.limits]\nper_ip_outsider_reads = 16\n", "");
+    fx.local("project_access", json!({"project": "demo", "public": true}));
+    let blame = || json!({"project": "demo", "path": "README.md"});
+    let outsider = |person: usize| {
+        let mut who = Client::new("project:otro:read");
+        // An office: several people behind the address, none near their own caps.
+        who.human = Some(["ana", "eva", "leo", "noa"][person % 4]);
+        who
+    };
+    std::thread::scope(|scope| {
+        // Dropped on the way out, also by a failed assertion: the held reads always end.
+        let hold = Hold::of(&fx.server);
+        let held: Vec<_> = (0..16)
+            .map(|n| {
+                let (fx, who) = (&fx, outsider(n));
+                scope.spawn(move || {
+                    runtime()
+                        .block_on(fx.call(&who, false, "blame", blame()))
+                        .status
+                })
+            })
+            .collect();
+        hold.arrived(16);
+        runtime().block_on(async {
+            let r = fx.call(&outsider(16), false, "blame", blame()).await;
+            assert_eq!(r.status, 429, "{:?}", r.json());
+            assert_eq!(r.json()["error"]["code"], "TooBusy");
+            assert_eq!(r.json()["error"]["details"]["reason"], "ip");
+            assert!(r.headers.contains_key("retry-after"), "{:?}", r.headers);
+            // Without a token it is the same address.
+            assert_eq!(anon(&fx, "blame", blame()).await.status, 429);
+        });
+        // A member is not refused: its read starts too, and is held like the sixteen.
+        let fx = &fx;
+        let member = scope.spawn(move || {
+            let member = Client::new("project:demo:read");
+            runtime()
+                .block_on(fx.call(&member, false, "blame", blame()))
+                .status
+        });
+        hold.arrived(17);
+        drop(hold);
+        assert_eq!(member.join().unwrap(), 200);
+        for read in held {
+            assert_eq!(read.join().unwrap(), 200);
+        }
+    });
+    // The places came back.
+    let r = runtime().block_on(fx.call(&outsider(0), false, "blame", blame()));
+    assert_eq!(r.status, 200, "{:?}", r.json());
 }

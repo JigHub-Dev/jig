@@ -485,6 +485,13 @@ impl Project {
         self.write_panel();
     }
 
+    /// How long the run in progress has taken; 0 with none (a proof that was already there).
+    fn run_ms(&self) -> u64 {
+        lock(&self.ext.verify.running)
+            .as_ref()
+            .map_or(0, |r| now_ms().saturating_sub(r.since_ms))
+    }
+
     fn clear_running(&self) {
         *lock(&self.ext.verify.running) = None;
         self.write_panel();
@@ -730,17 +737,24 @@ impl Project {
 
     /// The phases of the verifier that clients of the event diary care about.
     fn publish_verify_event(&self, e: &Value) {
+        // Every way a run ends is one kind of event: `tx` is the change verified, `ok` is null for
+        // a cancelled run, which judged nothing.
+        let finished = |result: &str, ok: Option<bool>| {
+            let ms = e["ms"].as_u64().unwrap_or_else(|| self.run_ms());
+            json!({"ok": ok, "result": result, "tx": e["tip"], "tip": e["tip"], "scope": e["scope"],
+                "duration_ms": ms})
+        };
         let (kind, data) = match e["phase"].as_str().unwrap_or("") {
             "start" => ("verify_started", json!({"tip": e["tip"]})),
-            "green" => (
-                "verify_finished",
-                json!({"ok": true, "tip": e["tip"], "scope": e["scope"], "kind": e["kind"],
-                    "not_run": e["not_run"], "previous_rules": e["previous_rules"]}),
-            ),
-            "fail" => (
-                "verify_finished",
-                json!({"ok": false, "tip": e["tip"], "scope": null}),
-            ),
+            "green" => {
+                let mut data = finished("pass", Some(true));
+                for key in ["kind", "not_run", "previous_rules"] {
+                    data[key] = e[key].clone();
+                }
+                ("verify_finished", data)
+            }
+            "fail" => ("verify_finished", finished("fail", Some(false))),
+            "cancelled" => ("verify_finished", finished("cancel", None)),
             "incident" => (
                 "incident_opened",
                 json!({"incident": e["incident"], "tip": e["tip"], "responsible": e["responsible"]}),
@@ -1655,6 +1669,7 @@ impl Project {
             self.update_state(|s| s.breakdown = Some(json!({"tip": tip, "runs": runs})))?;
         }
         *lock(&rt.last_end) = Some(Instant::now());
+        let ran_ms = self.run_ms();
         // Cleared first: `cancel_run` sets the flag under the same lock only while a round runs.
         self.clear_running();
         let cancelled = rt.cancel.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1669,7 +1684,7 @@ impl Project {
             rt.full_wanted
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             *lock(&rt.hold) = Some(self.store.tip().0);
-            self.vevent(json!({"phase": "cancelled", "tip": tip}));
+            self.vevent(json!({"phase": "cancelled", "tip": tip, "ms": ran_ms}));
         }
         rt.rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if cancelled {
@@ -2426,6 +2441,7 @@ impl Project {
             )?;
             match verdict {
                 Reverted::Done | Reverted::Held => {}
+                Reverted::Frozen(why) => incident("frozen", &format!("{output}\n[{why}]"))?,
                 Reverted::Unclean(why) => incident(
                     "revert_not_clean",
                     &format!("{output}\n[no se pudo deshacer limpio: {why}]"),
@@ -3056,6 +3072,16 @@ impl Project {
                 )?;
                 match verdict {
                     Reverted::Done | Reverted::Held => Ok(()),
+                    Reverted::Frozen(why) => self.open_or_merge(IncidentSpec {
+                        reason: "frozen",
+                        tip: tip.0,
+                        green: Some(green.tx),
+                        suspects: vec![abs(culprit)],
+                        responsible: responsible_of(culprit_rec),
+                        tests: all_tests,
+                        output: &format!("{second_out}\n[{why}]"),
+                        runs,
+                    }),
                     Reverted::Unclean(why) => self.open_or_merge(IncidentSpec {
                         reason: "revert_not_clean",
                         tip: tip.0,
@@ -3294,6 +3320,13 @@ impl Project {
     /// Adds the record that undoes `r.culprit` (contract §3.5): one record, entered whole or not at all.
     fn revert(&self, cfg: &Arc<ProjectConfig>, r: &Reverting<'_>) -> Result<Reverted> {
         let culprit = r.culprit.id.0;
+        // The verifier has no identity of its own: no freeze window exempts it.
+        let _daemon = crate::writer::Writer::default().enter();
+        match self.admit_writer() {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::Forbidden => return Ok(Reverted::Frozen(e.message)),
+            Err(e) => return Err(e),
+        }
         for _ in 0..REVERT_ATTEMPTS {
             let (tip, tip_manifest, now_cfg) = self.tip_state()?;
             let kit = MergeKit::new(&self.store, &now_cfg)?;
@@ -3705,6 +3738,8 @@ enum Reverted {
     Done,
     Unclean(String),
     TipMoving,
+    /// A freeze window keeps the trunk as it is.
+    Frozen(String),
     /// No second executor confirms the evidence: recorded as a suspicion.
     Held,
 }

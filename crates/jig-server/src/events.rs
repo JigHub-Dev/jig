@@ -156,10 +156,7 @@ impl crate::server::Server {
             .map(|(at, name)| format!("{at} {name}\n"))
             .collect();
         let path = self.home.join(DELETED_LOG);
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = jig_fs::write_atomic(&path, text.as_bytes(), jig_fs::WriteOptions::default());
     }
 
     /// The diaries of deleted projects, oldest first, with the stamp of each deletion.

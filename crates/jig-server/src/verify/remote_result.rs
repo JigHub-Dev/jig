@@ -64,6 +64,8 @@ pub(super) struct Accepted {
 /// something had to). `given` is the scope of a plain command.
 pub(super) fn accept(task: &Task, given: &'static str, done: &JobResult) -> Option<Accepted> {
     let (command, env, scope) = match task {
+        // A job of `[tasks]` never counts as verification.
+        Task::Job(_) => return None,
         Task::Command { line, .. } => {
             (done.ran && done.scope == Scope::Given).then_some((line.clone(), "", given))?
         }

@@ -2,7 +2,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::{Bound, RangeBounds};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use jig_types::{ErrorCode, Hash, JigError, TxId, TxRecord};
@@ -29,6 +30,92 @@ pub struct Recovery {
     pub truncated_bytes: u64,
 }
 
+/// Fault injection for the crash tests: the process dies at the named point when `JIG_FAULT` says so.
+fn faulted(name: &str) -> bool {
+    std::env::var("JIG_FAULT").is_ok_and(|v| v == name)
+}
+
+/// Beside the log while [`TrunkLog::append_all`] writes several records: where their bytes start
+/// and end, and their CRC. Opening the log cuts them all off unless every byte is there.
+#[derive(Debug, Clone, Copy)]
+struct Intent {
+    start: u64,
+    end: u64,
+    crc: u32,
+}
+
+impl Intent {
+    const LEN: usize = 20;
+
+    fn path(log: &Path) -> PathBuf {
+        let mut name = log.as_os_str().to_owned();
+        name.push(".group");
+        PathBuf::from(name)
+    }
+
+    fn read(log: &Path) -> Result<Option<Intent>> {
+        let raw = match std::fs::read(Intent::path(log)) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let raw: [u8; Intent::LEN] = raw
+            .try_into()
+            .map_err(|_| JigError::corrupt("the trunk log's group intent is damaged"))?;
+        let word = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| raw[at + i]));
+        Ok(Some(Intent {
+            start: word(0),
+            end: word(8),
+            crc: u32::from_le_bytes(std::array::from_fn(|i| raw[16 + i])),
+        }))
+    }
+
+    fn write(&self, log: &Path) -> Result<()> {
+        let mut raw = [0u8; Intent::LEN];
+        raw[..8].copy_from_slice(&self.start.to_le_bytes());
+        raw[8..16].copy_from_slice(&self.end.to_le_bytes());
+        raw[16..].copy_from_slice(&self.crc.to_le_bytes());
+        jig_fs::write_atomic(
+            &Intent::path(log),
+            &raw,
+            jig_fs::WriteOptions {
+                mode: 0o600,
+                durable: true,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Where the log really ends, given that it is `len` long: at `start` when the group this
+    /// intent announced is not whole.
+    fn cut(&self, file: &File, len: u64) -> Result<u64> {
+        if len <= self.start {
+            return Ok(len);
+        }
+        if len >= self.end && self.end > self.start {
+            let mut bytes = vec![0u8; (self.end - self.start) as usize];
+            file.read_exact_at(&mut bytes, self.start)?;
+            if crc32fast::hash(&bytes) == self.crc {
+                return Ok(len);
+            }
+        }
+        Ok(self.start)
+    }
+}
+
+/// Removes the intent for good: one left behind would cut off what is appended later.
+fn remove_intent(log: &Path) -> Result<()> {
+    match std::fs::remove_file(Intent::path(log)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(dir) = log.parent() {
+        jig_fs::sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// The append-only trunk log: `u32 len | u32 crc32 | JSON payload` per record after a 12-byte header.
 #[derive(Debug)]
 pub(crate) struct TrunkLog {
@@ -36,6 +123,9 @@ pub(crate) struct TrunkLog {
     /// Start offset of record `n + 1` is `offsets[n]`; the vector length is the tip.
     index: RwLock<Index>,
     append_lock: Mutex<()>,
+    path: PathBuf,
+    /// A failed group write left its intent: nothing is appended until it is gone.
+    stale_intent: AtomicBool,
     recovery: Recovery,
 }
 
@@ -137,7 +227,12 @@ pub(crate) struct Scan {
 /// `Corrupt`, as in [`TrunkLog::open`]. Unlike `open`, it does not look at the blobs.
 pub(crate) fn scan_readonly(path: &Path) -> Result<Scan> {
     let file = File::open(path)?;
-    let len = file.metadata()?.len();
+    // Before and after the length: a group being written is announced before its first byte.
+    let before = Intent::read(path)?;
+    let mut len = file.metadata()?.len();
+    if let Some(group) = before.or(Intent::read(path)?) {
+        len = group.cut(&file, len)?.max(HEADER_LEN.min(len));
+    }
     if len < HEADER_LEN {
         return Err(JigError::corrupt("trunk log has a damaged header"));
     }
@@ -232,7 +327,18 @@ impl TrunkLog {
                 )));
             }
         }
-        let len = file.metadata()?.len();
+        let mut len = file.metadata()?.len();
+        let mut cut = 0;
+        if let Some(group) = Intent::read(path)? {
+            let end = group.cut(&file, len)?.max(HEADER_LEN);
+            if end < len {
+                cut = len - end;
+                len = end;
+                file.set_len(len)?;
+                jig_fs::full_fsync(&file)?;
+            }
+            remove_intent(path)?;
+        }
 
         let mut reader = BufReader::with_capacity(1 << 20, &file);
         reader.seek(SeekFrom::Start(HEADER_LEN))?;
@@ -286,8 +392,10 @@ impl TrunkLog {
             file,
             index: RwLock::new(Index { offsets, end: pos }),
             append_lock: Mutex::new(()),
+            path: path.to_path_buf(),
+            stale_intent: AtomicBool::new(false),
             recovery: Recovery {
-                truncated_bytes: truncated,
+                truncated_bytes: cut + truncated,
             },
         })
     }
@@ -321,24 +429,64 @@ impl TrunkLog {
     /// Appends `record`; with `durable` it is flushed before returning, without it the caller
     /// flushes later with [`TrunkLog::sync`].
     pub(crate) fn append_with(&self, record: &TxRecord, durable: bool) -> Result<()> {
-        let payload = serde_json::to_vec(record)?;
-        if payload.len() as u64 > MAX_PAYLOAD {
-            return Err(JigError::invalid("record is too large"));
+        self.write_records(std::slice::from_ref(record), durable)
+    }
+
+    /// Appends all of `records` durably or none of them, also when the process dies midway.
+    pub(crate) fn append_all(&self, records: &[TxRecord]) -> Result<()> {
+        self.write_records(records, true)
+    }
+
+    fn write_records(&self, records: &[TxRecord], durable: bool) -> Result<()> {
+        let mut framed = Vec::new();
+        let mut lengths = Vec::with_capacity(records.len());
+        for record in records {
+            let payload = serde_json::to_vec(record)?;
+            if payload.len() as u64 > MAX_PAYLOAD {
+                return Err(JigError::invalid("record is too large"));
+            }
+            let one = frame(&payload);
+            lengths.push(one.len() as u64);
+            framed.extend_from_slice(&one);
         }
-        let framed = frame(&payload);
         let _guard = self.append_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stale_intent.load(Ordering::SeqCst) {
+            remove_intent(&self.path)?;
+            self.stale_intent.store(false, Ordering::SeqCst);
+        }
         let (tip, end) = {
             let ix = self.index.read().unwrap_or_else(|e| e.into_inner());
             (TxId(ix.offsets.len() as u64), ix.end)
         };
-        if record.id != tip.next() || record.parent != tip {
-            return Err(JigError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "trunk tip is {tip}, cannot append {} with parent {}",
-                    record.id, record.parent
-                ),
-            ));
+        let mut last = tip;
+        for record in records {
+            if record.id != last.next() || record.parent != last {
+                return Err(JigError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "trunk tip is {tip}, cannot append {} with parent {}",
+                        record.id, record.parent
+                    ),
+                ));
+            }
+            last = record.id;
+        }
+        let group = records.len() > 1;
+        if group {
+            Intent {
+                start: end,
+                end: end + framed.len() as u64,
+                crc: crc32fast::hash(&framed),
+            }
+            .write(&self.path)?;
+            if faulted("group_intent") {
+                std::process::abort();
+            }
+            if faulted("group_between") {
+                let _ = self.file.write_all_at(&framed[..lengths[0] as usize], end);
+                let _ = jig_fs::full_fsync(&self.file);
+                std::process::abort();
+            }
         }
         let written = self.file.write_all_at(&framed, end).and_then(|()| {
             if durable {
@@ -349,11 +497,25 @@ impl TrunkLog {
         });
         if let Err(e) = written {
             let _ = self.file.set_len(end);
+            if group && remove_intent(&self.path).is_err() {
+                self.stale_intent.store(true, Ordering::SeqCst);
+            }
             return Err(e.into());
         }
+        if group {
+            if faulted("group_written") {
+                std::process::abort();
+            }
+            // Left behind it cuts nothing: every byte it names is there.
+            let _ = remove_intent(&self.path);
+        }
         let mut ix = self.index.write().unwrap_or_else(|e| e.into_inner());
-        ix.offsets.push(end);
-        ix.end = end + framed.len() as u64;
+        let mut at = end;
+        for length in lengths {
+            ix.offsets.push(at);
+            at += length;
+        }
+        ix.end = at;
         Ok(())
     }
 
@@ -402,5 +564,38 @@ impl TrunkLog {
         }
         .min(tip);
         (start..=end).map(|i| self.record(TxId(i))).collect()
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn a_group_that_is_not_all_there_is_cut_from_its_first_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let group = b"two frames of a group";
+        let intent = Intent {
+            start: 4,
+            end: 4 + group.len() as u64,
+            crc: crc32fast::hash(group),
+        };
+        let on_disk = |tail: &[u8]| {
+            std::fs::write(&path, [b"head", tail].concat()).unwrap();
+            let file = File::open(&path).unwrap();
+            intent.cut(&file, 4 + tail.len() as u64).unwrap()
+        };
+        assert_eq!(on_disk(group), intent.end);
+        assert_eq!(on_disk(&group[..5]), 4);
+        // A power cut may keep the last pages and lose the first ones.
+        let mut hole = group.to_vec();
+        hole[..6].fill(0);
+        assert_eq!(on_disk(&hole), 4);
+        assert_eq!(on_disk(b""), 4);
+        intent.write(&path).unwrap();
+        assert_eq!(Intent::read(&path).unwrap().unwrap().end, intent.end);
+        remove_intent(&path).unwrap();
+        assert!(Intent::read(&path).unwrap().is_none());
     }
 }

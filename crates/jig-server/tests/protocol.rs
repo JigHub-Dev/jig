@@ -439,7 +439,7 @@ fn release_then_start_reuses_the_folder_and_it_equals_the_trunk() {
     d.ok("land", json!({"folder": f, "motive": "algo"}));
     write(&p, "scratch.txt", "never landed");
     write(&p, "README.md", "edited but not landed");
-    let released = d.ok("release", json!({"folder": f}));
+    let released = d.ok("release", json!({"folder": f, "discard": true}));
     assert_eq!(released["unlanded"]["total"], 2);
     let folders = d.ok("folders", json!({"project": "demo"}));
     assert_eq!(folders["folders"][0]["state"], "free");

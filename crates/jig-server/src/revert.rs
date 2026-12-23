@@ -211,8 +211,9 @@ impl Project {
             // The undo is the change `after -> before`, screened like a graft of it.
             let merged = Merged {
                 tip,
-                tip_manifest,
+                tip_manifest: (*tip_manifest).clone(),
                 steps: vec![(after, before)],
+                results: vec![result.merged.clone()],
                 result: result.merged,
                 clash: None,
             };

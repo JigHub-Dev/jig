@@ -221,3 +221,29 @@ fn land_does_not_wait_for_the_index() {
         "the index did not catch up"
     );
 }
+
+#[test]
+fn turned_off_a_search_from_the_network_builds_nothing() {
+    let (d, _p) = setup(&[("JIG_SEARCH", "off")]);
+    let r = d.call(
+        "search",
+        json!({"project": "p", "query": "client ip", "over_network": true}),
+    );
+    assert_eq!(r["error"]["details"]["reason"], "search_off", "{r}");
+    assert!(!d.home.path().join("search/p").exists());
+}
+
+#[test]
+fn an_index_that_does_not_fit_the_ceiling_is_refused_and_the_rest_works() {
+    let (mut d, _p) = setup(&[("JIG_SEARCH", "off")]);
+    d.stop();
+    std::fs::write(
+        d.home.path().join("jigd.toml"),
+        "[memory]\nindex_cache_mb = 0\n",
+    )
+    .unwrap();
+    d.restart();
+    let r = d.call("search", json!({"project": "p", "query": "client ip"}));
+    assert_eq!(r["error"]["details"]["reason"], "search_too_large", "{r}");
+    d.ok("tree", json!({"project": "p"}));
+}

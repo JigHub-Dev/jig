@@ -131,6 +131,8 @@ fn parse_args() -> Result<Settings, String> {
 }
 
 fn main() -> ExitCode {
+    // Before any thread: what glibc keeps of freed memory grows with its arenas.
+    jig_fs::limit_heap_arenas();
     let settings = match parse_args() {
         Ok(v) => v,
         Err(e) => {
@@ -138,6 +140,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    match jig_server::load_memory(&settings.home, settings.net_config.as_deref()) {
+        Ok((manifests, indexes)) => jig_server::set_memory_limits(manifests, indexes),
+        Err(e) => {
+            eprintln!("jigd: {e}");
+            return ExitCode::from(1);
+        }
+    }
     let delegates = match jig_server::load_delegates(&settings.home, settings.net_config.as_deref())
     {
         Ok(d) => d,
@@ -217,6 +226,14 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let shutdown_grace =
+        match jig_server::load_shutdown_grace(&settings.home, settings.net_config.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("jigd: {e}");
+                return ExitCode::from(1);
+            }
+        };
     if let Some(pid) = std::env::var("JIG_DIE_WITH_PID")
         .ok()
         .filter(|p| !p.is_empty())
@@ -280,15 +297,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    // A socket outside the home is not left behind in `/tmp` when the service is stopped.
     let socket = server.socket_path();
-    if jig_fs::is_short_socket(&socket)
-        && let Err(e) = jig_fs::remove_on_termination(&socket)
-    {
-        eprintln!(
-            "jigd: el socket {} no se borrará al parar: {e}",
-            socket.display()
-        );
+    // `SIGTERM` lets what is being served finish; the socket is removed on the way out.
+    if let Err(e) = server.drain_on_termination(shutdown_grace) {
+        eprintln!("jigd: no habrá parada ordenada: {e}");
     }
     eprintln!("jigd: escuchando en {}", socket.display());
     if let Some(port) = settings.dash {

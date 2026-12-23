@@ -53,9 +53,7 @@ fn store(file: &Path, register: &Register) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_vec(register).map_err(|e| JigError::invalid(e.to_string()))?;
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)?;
+    jig_fs::write_atomic(file, &text, jig_fs::WriteOptions::default())?;
     Ok(())
 }
 

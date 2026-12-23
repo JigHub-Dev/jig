@@ -11,13 +11,13 @@
 //! projects_widen_filter = false`, and always with `host_only`), `allow` is ignored and
 //! `max_file_bytes` can only lower the default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use jig_core::Glob;
-use jig_scan::{RULE_FILES, TreeRules};
+use jig_scan::{RULE_FILES, TreeRules, is_blocked_path};
 use jig_store::Store;
-use jig_types::{Change, ChangeOp, Entry, EntryKind, JigError, Manifest, RelPath, zone_key};
+use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, JigError, Manifest, RelPath, zone_key};
 use serde_json::{Value, json};
 
 use crate::settings::LandSettings;
@@ -334,6 +334,20 @@ pub(crate) fn screen(
     Err(JigError::invalid(message).with_details(json!({"reason": "not_source", "files": refused})))
 }
 
+fn offered_entry(f: &Offered, hash: Hash, size: u64) -> Entry {
+    let kind = if f.link {
+        EntryKind::Symlink
+    } else {
+        EntryKind::File { executable: false }
+    };
+    Entry {
+        mode: None,
+        kind,
+        hash,
+        size,
+    }
+}
+
 /// Refuses once the import is past `deadline`.
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> Result<()> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -345,10 +359,44 @@ pub(crate) fn check_deadline(deadline: Option<Instant>) -> Result<()> {
 }
 
 /// The filter of an import: nothing is refused, what does not qualify is left out and reported.
+/// Why a file the security rules block is left out of an upload.
+pub(crate) const SECRET: &str = "lo bloquean las reglas de seguridad (secretos)";
+/// Why a secret jig already has is not brought up to date.
+pub(crate) const KEPT_SECRET: &str = "no se actualizó: parece un secreto";
+const IGNORED: &str = "lo cubre un archivo de ignorar del proyecto";
+
+/// One file left out.
+struct Left {
+    why: String,
+    /// The first commit of an upload it was seen in.
+    commit: Option<String>,
+    secret: bool,
+    /// jig has a version of it, which stays.
+    kept: bool,
+}
+
+/// One file of a history somebody is about to upload: its first bytes, and all of them when it is
+/// a rule file.
+pub(crate) struct Offered {
+    pub(crate) path: RelPath,
+    pub(crate) size: u64,
+    pub(crate) link: bool,
+    pub(crate) commit: String,
+    pub(crate) head: Vec<u8>,
+    /// The commit removed it: the rest says nothing.
+    pub(crate) deleted: bool,
+}
+
 pub(crate) struct ImportScreen {
     filter: Filter,
     rules: Option<TreeRules>,
-    excluded: BTreeMap<String, String>,
+    excluded: BTreeMap<String, Left>,
+    /// The commit being swept, when the list names it.
+    pub(crate) commit: Option<String>,
+    /// Also leaves out what the security rules block, as a `land` refuses it.
+    pub(crate) secrets: bool,
+    /// How many of the files left out the report names.
+    pub(crate) listed: usize,
     /// When the import that sweeps must have ended.
     pub(crate) deadline: Option<Instant>,
 }
@@ -359,6 +407,9 @@ impl ImportScreen {
             filter: Filter::new(settings, widens),
             rules: None,
             excluded: BTreeMap::new(),
+            commit: None,
+            secrets: false,
+            listed: LIST_CAP,
             deadline: None,
         }
     }
@@ -394,7 +445,7 @@ impl ImportScreen {
             let why = if let Some(why) = link {
                 why
             } else if ignored {
-                "lo cubre un archivo de ignorar del proyecto".to_string()
+                IGNORED.to_string()
             } else {
                 match self.filter.check(store, path, &entry)? {
                     Verdict::Refused { why, .. } => why,
@@ -402,20 +453,120 @@ impl ImportScreen {
                 }
             };
             manifest.entries.remove(path);
-            self.excluded.insert(path.as_str().to_string(), why);
+            self.leave(path, why, false);
+        }
+        Ok(())
+    }
+
+    /// Why `path` was left out, if it was.
+    pub(crate) fn why(&self, path: &str) -> Option<&str> {
+        self.excluded.get(path).map(|left| left.why.as_str())
+    }
+
+    fn leave(&mut self, path: &RelPath, why: String, secret: bool) {
+        let commit = self.commit.clone();
+        let left = self.excluded.entry(path.as_str().to_string());
+        left.or_insert(Left {
+            why,
+            commit,
+            secret,
+            kept: false,
+        });
+    }
+
+    /// The file left out at `path` is one jig already has: it is named as kept.
+    pub(crate) fn keep(&mut self, path: &str) {
+        if let Some(left) = self.excluded.get_mut(path) {
+            left.kept = true;
+            if left.secret {
+                left.why = KEPT_SECRET.to_string();
+            }
+        }
+    }
+
+    /// Whether `path` is left out before its content is even read: a secret, when `secrets`.
+    pub(crate) fn blocks(&mut self, path: &RelPath) -> bool {
+        let blocked = self.secrets && is_blocked_path(path);
+        if blocked {
+            self.leave(path, SECRET.to_string(), true);
+        }
+        blocked
+    }
+
+    /// What an upload of `files`, oldest first, would leave out.
+    pub(crate) fn preview(&mut self, files: &[Offered], has: &Manifest) -> Result<()> {
+        // What jig would hold as the commits go by.
+        let mut held: HashSet<&str> = HashSet::new();
+        held.extend(has.entries.keys().map(RelPath::as_str));
+        let mut rule_files = Manifest::new();
+        let mut contents = HashMap::new();
+        for f in files {
+            if RULE_FILES.contains(&f.path.file_name()) && !f.link {
+                let hash = Hash::of(&f.head);
+                contents.insert(hash, f.head.as_slice());
+                rule_files.insert(f.path.clone(), offered_entry(f, hash, f.head.len() as u64));
+            }
+        }
+        let mut rules = TreeRules::of_tree(&rule_files, |entry| {
+            Ok(contents
+                .get(&entry.hash)
+                .map_or_else(Vec::new, |c| c.to_vec()))
+        })?;
+        for f in files {
+            let path = f.path.as_str();
+            if f.deleted {
+                held.remove(path);
+                continue;
+            }
+            self.commit = Some(f.commit.clone());
+            let out = if self.blocks(&f.path) {
+                true
+            } else if rules.is_ignored(&f.path) {
+                self.leave(&f.path, IGNORED.to_string(), false);
+                true
+            } else {
+                let entry = offered_entry(f, Hash::of(&f.head), f.size);
+                match self.filter.classify(&f.path, &entry, &f.head) {
+                    Verdict::Refused { why, .. } => {
+                        self.leave(&f.path, why, false);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !out {
+                held.insert(path);
+            } else if held.contains(path) {
+                self.keep(path);
+            }
         }
         Ok(())
     }
 
     /// How many were left out, and the first of them with the reason.
     pub(crate) fn report(&self) -> (usize, Vec<Value>) {
-        let list = self
-            .excluded
-            .iter()
-            .take(LIST_CAP)
-            .map(|(path, why)| json!({"path": path, "why": why}))
+        self.named(false)
+    }
+
+    /// The files left out of which jig keeps the version it has.
+    pub(crate) fn kept(&self) -> Vec<Value> {
+        self.named(true).1
+    }
+
+    fn named(&self, kept: bool) -> (usize, Vec<Value>) {
+        let wanted = || self.excluded.iter().filter(|(_, left)| left.kept == kept);
+        let list = wanted()
+            .take(self.listed)
+            .map(|(path, left)| {
+                let mut entry = json!({"path": path, "why": left.why});
+                if let Some(commit) = &left.commit {
+                    entry["commit"] = json!(commit);
+                    entry["exposed_in_git"] = json!(left.secret);
+                }
+                entry
+            })
             .collect();
-        (self.excluded.len(), list)
+        (wanted().count(), list)
     }
 }
 

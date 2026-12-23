@@ -166,7 +166,8 @@ impl BlobStore {
             root: root.to_path_buf(),
             tmp,
             packs: RwLock::new(Arc::new(packs)),
-            cache: Mutex::new(Cache::new(192 << 20)),
+            // One per project: what they hold together grows with the projects, so each is small.
+            cache: Mutex::new(Cache::new(48 << 20)),
             pending: (0..STRIPES).map(|_| Mutex::new(Vec::new())).collect(),
             sync_state: Mutex::new(SyncState::default()),
             synced: Condvar::new(),
@@ -266,11 +267,14 @@ impl BlobStore {
         }
         let (held, max) = (self.entries(), self.entry_max.load(Ordering::SeqCst));
         if held.saturating_add(added) > max {
+            let brings = if held == 0 {
+                format!("el repositorio trae {added} archivos")
+            } else {
+                format!("el proyecto tiene {held} archivos y este cambio suma {added}")
+            };
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!(
-                    "el proyecto tiene {held} archivos y este cambio suma {added}: el tope es {max} ([quota] files_per_project de jigd.toml)"
-                ),
+                format!("{brings}: el tope de este servidor es {max} archivos por proyecto"),
             )
             .with_details(serde_json::json!({
                 "reason": "files_per_project", "files": held, "added": added, "max": max,
@@ -420,11 +424,12 @@ impl BlobStore {
         }
     }
 
-    /// Reads the whole blob (loose, or rebuilt from its pack and checked against its hash); `NotFound`
-    /// if absent.
+    /// Reads the whole blob (loose, or rebuilt from its pack), checked against its hash: `NotFound`
+    /// if absent, `Corrupt` if the content is not the one stored.
     pub fn read(&self, hash: &Hash) -> Result<Vec<u8>> {
         match fs::read(self.get_path(hash)) {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) if Hash::of(&bytes) == *hash => Ok(bytes),
+            Ok(_) => Err(damaged(hash)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self
                 .read_packed(hash)?
                 .ok_or_else(|| JigError::not_found(format!("blob {hash} does not exist"))),
@@ -461,7 +466,7 @@ impl BlobStore {
             let mut hasher = blake3::Hasher::new();
             hasher.update_reader(fs::File::open(&tmp)?)?;
             let hash = Hash(*hasher.finalize().as_bytes());
-            if self.has_content(&hash, jig_fs::lstat(&tmp)?.size) {
+            if self.intact(&hash, jig_fs::lstat(&tmp)?.size) {
                 return Ok((hash, false));
             }
             fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
@@ -486,7 +491,7 @@ impl BlobStore {
 
     fn put(&self, bytes: &[u8], charged: bool) -> Result<Hash> {
         let hash = Hash::of(bytes);
-        if self.has_content(&hash, bytes.len() as u64) {
+        if self.intact(&hash, bytes.len() as u64) {
             return Ok(hash);
         }
         let tmp = self.tmp_path();
@@ -603,6 +608,9 @@ impl BlobStore {
 
     /// Moves a finished temporary file to its final name and queues it for the next [`BlobStore::sync`].
     fn publish(&self, tmp: &Path, hash: &Hash, charged: bool) -> Result<()> {
+        // Before the rename: a power cut must not leave a content of zeros under its hash, which a
+        // later `put` would take for stored (it looks at the length).
+        jig_fs::fsync_submit(&fs::File::open(tmp)?)?;
         // The room is checked and taken in one step, so that writers at once cannot pass the ceiling.
         let size = fs::symlink_metadata(tmp)?.len();
         let trial = Trial::current();
@@ -649,17 +657,35 @@ impl BlobStore {
         ))
     }
 
-    /// Reads and checks a blob against its hash; `Corrupt` if the content does not match.
+    /// [`BlobStore::read`], for whoever wants the check to show at the call.
     pub fn read_verified(&self, hash: &Hash) -> Result<Vec<u8>> {
-        let bytes = self.read(hash)?;
-        if Hash::of(&bytes) != *hash {
-            return Err(JigError::new(
-                ErrorCode::Corrupt,
-                format!("blob {hash} does not match its hash"),
-            ));
-        }
-        Ok(bytes)
+        self.read(hash)
     }
+
+    /// Fails with `Corrupt` if the loose file of the blob is not its content; passes if there is none.
+    pub(crate) fn check_loose(&self, hash: &Hash) -> Result<()> {
+        let file = match fs::File::open(self.get_path(hash)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(file)?;
+        if Hash(*hasher.finalize().as_bytes()) != *hash {
+            return Err(damaged(hash));
+        }
+        Ok(())
+    }
+
+    /// Whether the content is stored and whole, so that storing it again has nothing to do: a power
+    /// cut can leave a file of the right length full of zeros.
+    fn intact(&self, hash: &Hash, size: u64) -> bool {
+        self.has_content(hash, size) && self.check_loose(hash).is_ok()
+    }
+}
+
+fn damaged(hash: &Hash) -> JigError {
+    JigError::corrupt(format!("blob {hash} does not match its hash"))
 }
 
 /// The queue a blob belongs to: its parent directory is named after the first byte of its hash.

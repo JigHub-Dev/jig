@@ -7,11 +7,15 @@
 //! (`FolderCard::marked`), so a later `sync` or `status` reads the marked file as what it was before
 //! (the folder's own lines inside each stretch) instead of merging the marks themselves.
 
-use jig_core::{DEFAULT_MAX_BYTES, line_hunks, merge_files, merge3_lines_marked, split_lines};
+use jig_core::{
+    DEFAULT_MAX_BYTES, Merge3, Rule, line_hunks, merge_files, merge3_lines, merge3_lines_marked,
+    merge3_lines_union, merge3_lines_union_marked, split_lines,
+};
 use jig_types::{Entry, EntryKind, Manifest, RelPath, TxId};
 use serde_json::{Value, json};
 
 use crate::card::MarkedFile;
+use crate::config::ProjectConfig;
 use crate::project::{FolderCtx, TipState};
 use crate::rulemerge::MergeKit;
 use crate::util::Result;
@@ -220,6 +224,60 @@ impl FolderCtx<'_> {
         })
     }
 
+    /// A marked file the agent already resolved by hand, after the trunk changed it again: the
+    /// entry with only the newer trunk changes merged over the resolution. `None` when there is
+    /// nothing newer, marks are left, or those changes touch what was resolved (then it must be
+    /// marked and looked at again).
+    pub(crate) fn follow_trunk(
+        &self,
+        path: &RelPath,
+        photo: &Manifest,
+        base: &Manifest,
+        tip: &Manifest,
+        cfg: &ProjectConfig,
+    ) -> Result<Option<Entry>> {
+        let Some(file) = self.card.marked.iter().find(|f| f.path == path.as_str()) else {
+            return Ok(None);
+        };
+        let (Some(seen), Some(mine), Some(theirs)) = (file.theirs, photo.get(path), tip.get(path))
+        else {
+            return Ok(None);
+        };
+        if theirs.hash == seen
+            || !matches!(mine.kind, EntryKind::File { .. })
+            || !matches!(theirs.kind, EntryKind::File { .. })
+            || mine.size.max(theirs.size) > DEFAULT_MAX_BYTES
+        {
+            return Ok(None);
+        }
+        let read = |hash| self.p.store.read(hash).ok();
+        let (Some(b), Some(m), Some(t)) = (read(&seen), read(&mine.hash), read(&theirs.hash))
+        else {
+            return Ok(None);
+        };
+        if has_leftover_marks(&m) || looks_binary(&b) || looks_binary(&m) || looks_binary(&t) {
+            return Ok(None);
+        }
+        let merged = match cfg.rule_set()?.by_path(path.as_str()) {
+            Some(Rule::Union) => merge3_lines_union(&b, &m, &t),
+            None | Some(Rule::Lines) => merge3_lines(&b, &m, &t),
+            Some(_) => return Ok(None),
+        };
+        let Merge3::Clean(bytes) = merged else {
+            return Ok(None);
+        };
+        // Kind and mode are the trunk's unless the folder had changed them.
+        let shape = match base.get(path) {
+            Some(was) if was.kind == mine.kind && was.mode == mine.mode => theirs,
+            _ => mine,
+        };
+        Ok(Some(Entry {
+            hash: self.p.store.put_bytes(&bytes)?,
+            size: bytes.len() as u64,
+            ..*shape
+        }))
+    }
+
     /// After a `sync` that left conflicts: writes the marked merge into every text file that clashes,
     /// remembers which paths carry marks and says so in `result["conflicts"]` (`marks`: `marked`,
     /// `edited` or `none`). With no conflicts left it forgets the marks.
@@ -237,9 +295,25 @@ impl FolderCtx<'_> {
             .filter_map(|c| c["path"].as_str().map(str::to_string))
             .collect();
         let kit = MergeKit::new(&self.p.store, cfg)?;
-        let plan = self.plan_photo(&photo.manifest, tip_manifest)?;
-        let merged = merge_files(&base, &plan.manifest, tip_manifest, &kit.merger());
         let mut write = photo.manifest.clone();
+        let marked_before = self.card.marked.clone();
+        for file in &marked_before {
+            if !listed.contains(&file.path) {
+                continue;
+            }
+            let path = RelPath::new(&file.path)?;
+            if let Some(entry) =
+                self.follow_trunk(&path, &photo.manifest, &base, tip_manifest, cfg)?
+            {
+                write.entries.insert(path.clone(), entry);
+                let theirs = tip_manifest.get(&path).map(|e| e.hash);
+                for seen in self.card.marked.iter_mut().filter(|f| f.path == file.path) {
+                    seen.theirs = theirs;
+                }
+            }
+        }
+        let plan = self.plan_photo(&write, tip_manifest)?;
+        let merged = merge_files(&base, &plan.manifest, tip_manifest, &kit.merger());
         let mut keep: Vec<MarkedFile> = Vec::new();
         let mut states: Vec<(String, &'static str)> = Vec::new();
         for c in merged
@@ -254,10 +328,11 @@ impl FolderCtx<'_> {
                 states.push((c.path.as_str().to_string(), plan.state(&c.path)));
                 continue;
             }
-            let markable = c
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.rule == "lines" && !d.hunks.is_empty() && d.fallback.is_none());
+            let markable = c.detail.as_ref().is_some_and(|d| {
+                matches!(d.rule.as_str(), "lines" | "union")
+                    && !d.hunks.is_empty()
+                    && d.fallback.is_none()
+            });
             let (Some(mine), Some(theirs), true) = (c.mine, c.theirs, markable) else {
                 continue;
             };
@@ -280,7 +355,13 @@ impl FolderCtx<'_> {
             if looks_binary(&b) || looks_binary(&m) || looks_binary(&t) {
                 continue;
             }
-            let Some(text) = merge3_lines_marked(&b, &m, &t) else {
+            let union = c.detail.as_ref().is_some_and(|d| d.rule == "union");
+            let marked = if union {
+                merge3_lines_union_marked(&b, &m, &t)
+            } else {
+                merge3_lines_marked(&b, &m, &t)
+            };
+            let Some(text) = marked else {
                 continue;
             };
             let hash = self.p.store.put_bytes(&text)?;
@@ -303,8 +384,9 @@ impl FolderCtx<'_> {
             let tx = TxId(self.card.base_tx);
             self.rebase_apply(&photo.manifest, &write, &base, tx)?;
         }
-        if self.card.marked != keep {
-            self.card.marked = keep;
+        let changed = marked_before != keep;
+        self.card.marked = keep;
+        if changed {
             self.save()?;
         }
         if let Some(list) = result["conflicts"].as_array_mut() {

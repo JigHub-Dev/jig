@@ -31,7 +31,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "start",
-        "jig start \"tarea\" [--project P] [--trunk T]",
+        "jig start \"tarea\" [--project P] [--trunk T] [--link D]",
         "te da una carpeta propia en la punta del tronco; la primera línea es su ruta.",
         "ciclo",
     ),
@@ -43,7 +43,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "status",
-        "jig status [--no-photo]",
+        "jig status [--no-photo] [--detail]",
         "borrador, choques y distancia al tronco.",
         "ciclo",
     ),
@@ -73,7 +73,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "sync",
-        "jig sync",
+        "jig sync [--detail]",
         "trae el tronco a tu carpeta y marca lo que choca.",
         "choques",
     ),
@@ -97,14 +97,14 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "release",
-        "jig release",
+        "jig release [--discard]",
         "suelta tu carpeta al terminar.",
         "ciclo",
     ),
     (
         "log",
-        "jig log [@A..@B] [-n N] [--path P] [--agent A] [--since 2h]",
-        "los cambios del tronco.",
+        "jig log [@A..@B] [-n N] [--path P] [--agent A] [--since 2h] [--text T] [--trunk T]",
+        "los cambios del tronco; --text busca en motivos y tareas.",
         "ficha",
     ),
     (
@@ -439,7 +439,7 @@ Cuando algo falla, la salida dice el siguiente paso. Temas: jig help <tema>, con
 pub fn text(topic: Option<&str>) -> String {
     match topic {
         None => format!("{USAGE}\n\n{OVERVIEW}{}.\n", TOPICS.join(", ")),
-        Some("ciclo") => "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta).
+        Some("ciclo") => "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta; jig release se niega si algo no entró, y --discard lo suelta: el borrador queda en una foto).
 jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo no guarda foto de la carpeta (para programas que refrescan a menudo). jig sync trae lo nuevo del tronco.
 jig projects lista los proyectos que puedes ver.
 Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
@@ -565,7 +565,8 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
         <hogar>/config o JIG_UPDATE_URL (sin ella no hace nada). Exige la firma ed25519 del manifiesto (update_key o JIG_UPDATE_KEY, o la
         compilada) y el sha256 de cada binario; lo anterior queda como .old y solo reinicia jigd si lo lleva jig service.
   jig login <https://servidor>          entra en el servidor de otra máquina; después --server <url> o JIG_REMOTE para log, show, diff, cat
-  jig clone <https://servidor/proyecto> copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor
+  jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor; uno público se clona sin jig login, de solo lectura
+        En una terminal y sin JIG_AGENT, además hace start y deja ./<proyecto> (o <carpeta>) como enlace a la carpeta: cd ahí, edita, jig land; jig release quita el enlace.
   jig service install|uninstall|status|print [--label L] [--work D] [--dash P] [--takeover] [--no-start] [--system] [--linger]
         jigd como servicio: LaunchAgent en macOS, unidad de systemd en Linux, con reinicio automático y logs en <hogar>/jigd.out y jigd.err.
   jig health [--json] [--backups <carpeta>] [--max-backup-age 36h]   servidor, proyectos, cola de land, @verde y @verde-completo con su edad,
@@ -606,6 +607,7 @@ Espejo a un remoto, apagado mientras no lo enciendas; lo empuja tu jig, nunca el
   jig git mirror status · jig git mirror off
 
 Entrada desde Git:
+  jig git upload <repo local> --project <nombre> --dry-run [--json]   base común y qué tiene cada lado; no sube nada
   jig git upload <repo local> --project <nombre> [--branch <rama>]   sube la historia de un repositorio de TU máquina, también
                                         a un servidor remoto: proyecto nuevo (@1..@N) o solo avance directo sobre el que hay
   jig git import --history <repo> --project <nombre>   proyecto nuevo con un @N por confirmación (primer padre de main; --branch <rama>)

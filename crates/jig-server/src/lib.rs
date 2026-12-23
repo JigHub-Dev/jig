@@ -19,6 +19,7 @@ mod caller;
 mod card;
 mod claude_tmpdir;
 mod client_config;
+mod clobber;
 mod config;
 mod conflict_marks;
 mod copy_slots;
@@ -31,6 +32,7 @@ mod expect;
 mod exportscan;
 mod feed;
 mod folder_ops;
+mod freeze;
 mod gate;
 mod gc;
 mod gitbridge;
@@ -40,7 +42,9 @@ mod gitindex;
 mod gitupload;
 mod graft;
 mod group_migration;
+mod history;
 mod hooks;
+mod identity_caps;
 mod inline_land;
 mod kit;
 mod land;
@@ -50,6 +54,7 @@ mod lifecycle;
 mod local_exec;
 mod markers;
 mod markers_ops;
+mod names;
 mod net;
 mod organization;
 mod owner_caps;
@@ -59,6 +64,7 @@ mod project;
 mod project_exec;
 mod queue;
 mod read;
+pub mod redact;
 mod repair;
 mod repair_run;
 mod replica;
@@ -75,6 +81,8 @@ mod settings;
 mod sources;
 mod stats;
 mod subagent;
+mod tasks;
+mod token_revoke;
 mod trunks;
 mod trust;
 mod uploads;
@@ -91,16 +99,25 @@ pub use autogc::{AutoGc, load_auto_gc};
 pub use caller::{Caller, Person};
 pub use card::{FolderCard, FolderState, PhotoRecord};
 pub use config::{CONFIG_FILE, ProjectConfig};
+pub use copy_slots::CopyCaps;
 pub use events::{DELETED_KEPT, EventLog, Gone, Leave, Page, Since, cut, stamp};
+pub use feed::CopyReadTurn;
 pub use lifecycle::DeleteBackups;
+pub use markers_ops::{REF_KEYS, is_ref_key};
 pub use net::{
     ACCESS_LOG, Approvers, NET_CONFIG_FILE, NetConfig, NetHandle, load_allow_landlock_only,
-    load_delegates, load_delete_backups, load_host_only, load_net_config,
-    load_projects_widen_filter, load_trust_own_org_runners, load_unconfined,
+    load_delegates, load_delete_backups, load_host_only, load_memory, load_net_config,
+    load_projects_widen_filter, load_shutdown_grace, load_trust_own_org_runners, load_unconfined,
 };
+pub use net::{Exempt as NetExempt, Limits as NetLimits};
 pub use policy::{HostOnly, ServerPolicy};
 pub use project::Project;
+pub use read::Hidden;
+pub use search::set_memory_limits;
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, EngineConfig, OPERATIONS, SOCKET_NAME, Server,
+    error_value,
 };
 pub use usage::{EntryQuota, Intake, load_intake};
+pub use writer::valid_patterns;
+pub use writer::with_token;

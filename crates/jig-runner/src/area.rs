@@ -99,7 +99,8 @@ impl Area {
     /// wherever it points.
     pub(crate) fn refuse_links(&self) -> Result<()> {
         let parents = self.root.parent().into_iter().map(Path::to_path_buf);
-        let own = ["work", "state", "blobs", "home", "rustup"].map(|d| self.root.join(d));
+        let own = ["work", "state", "blobs", "home", "rustup", "tasks", "fresh"]
+            .map(|d| self.root.join(d));
         for path in parents.chain([self.root.clone()]).chain(own) {
             if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                 return Err(JigError::invalid(format!(
@@ -114,6 +115,39 @@ impl Area {
     /// The working folder of a trunk, kept between runs.
     pub(crate) fn work(&self, trunk: &str) -> PathBuf {
         self.root.join("work").join(trunk)
+    }
+
+    /// Where the job `name` of `[tasks]` works: folder, `HOME` and note of what was written, apart
+    /// from the verification's so that neither leaves anything for the other. With `fresh`, a new
+    /// place that goes away with the answer's guard.
+    pub(crate) fn job_place(&self, name: &str, fresh: bool) -> Result<JobPlace> {
+        let (base, guard) = if fresh {
+            let all = self.root.join("fresh");
+            // What a runner that died left.
+            if all.symlink_metadata().is_ok() {
+                std::fs::remove_dir_all(&all)?;
+            }
+            std::fs::create_dir_all(&all)?;
+            let guard = tempfile::tempdir_in(&all)?;
+            (guard.path().to_path_buf(), Some(guard))
+        } else {
+            let base = self.root.join("tasks").join(name);
+            if base.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                std::fs::remove_file(&base)?;
+            }
+            std::fs::create_dir_all(&base)?;
+            (base, None)
+        };
+        let home = base.join("home");
+        if home.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            std::fs::remove_file(&home)?;
+        }
+        Ok(JobPlace {
+            work: base.join("work"),
+            home,
+            written: base.join("written.json"),
+            _guard: guard,
+        })
     }
 
     /// The `HOME` of the project's commands, kept between runs.
@@ -152,6 +186,15 @@ impl Area {
         std::fs::create_dir_all(self.root.join("blobs"))?;
         write_new(&self.blob(hash), bytes)
     }
+}
+
+/// See [`Area::job_place`].
+pub(crate) struct JobPlace {
+    pub(crate) work: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) written: PathBuf,
+    /// Removes a fresh place when dropped.
+    _guard: Option<tempfile::TempDir>,
 }
 
 /// Copies the tree `from` to `to`, which must not exist: modes are kept and links are recreated, never
@@ -374,6 +417,21 @@ mod tests {
             std::fs::read_to_string(from.join("bin/rustc")).unwrap(),
             "real"
         );
+    }
+
+    #[test]
+    fn a_job_works_apart_from_verification_and_a_fresh_place_goes_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let area = Area::of(dir.path(), "https://one.test", "a", 0);
+        let kept = area.job_place("deploy", false).unwrap();
+        assert_ne!(kept.work, area.work("principal"));
+        assert_ne!(kept.home, area.home());
+        let fresh = area.job_place("deploy", true).unwrap();
+        assert_ne!(fresh.home, kept.home);
+        std::fs::create_dir_all(&fresh.home).unwrap();
+        let home = fresh.home.clone();
+        drop(fresh);
+        assert!(!home.exists());
     }
 
     #[test]

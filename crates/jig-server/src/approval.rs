@@ -707,6 +707,8 @@ impl Project {
         }) {
             return Ok(found.clone());
         }
+        // A held change is one the identity put in: it enters later under whoever approves it.
+        let charge = crate::identity_caps::charge(self.base_name(), &[new.mine.len()])?;
         // The next number comes from the names in the directory, not from what could be read: a damaged
         // record keeps its number and is never overwritten by a new one (review RB19).
         let next = existing
@@ -751,6 +753,7 @@ impl Project {
         };
         a.push("held", new.agent.unwrap_or("agent"), None);
         self.save_approval(&a)?;
+        charge.keep();
         self.emit(
             "approval_pending",
             json!({"id": a.id, "folder": a.folder, "agent": a.agent, "task": a.task, "requested_by_author": a.requested_by_author()}),
@@ -804,6 +807,29 @@ impl Project {
             "project": self.name,
             "approvals": shown.iter().map(Approval::summary).collect::<Vec<_>>(),
         }))
+    }
+
+    /// The held changes of this trunk for `approvals` with `all_trunks`: `(created, number, summary)`,
+    /// each summary with its `trunk`. No cap: the caller caps the total.
+    pub(crate) fn approval_rows(
+        &self,
+        state: Option<&str>,
+        agent: Option<&str>,
+    ) -> Vec<(u64, u64, Value)> {
+        self.list_approvals()
+            .into_iter()
+            .filter(|a| agent.is_none() || a.agent.as_deref() == agent)
+            .filter(|a| match state {
+                None | Some("all") => true,
+                Some("open") => a.state.open(),
+                Some(s) => a.state.name() == s,
+            })
+            .map(|a| {
+                let mut row = a.summary();
+                row["trunk"] = json!(self.trunk());
+                (a.created_unix_ms, a.number(), row)
+            })
+            .collect()
     }
 
     /// `approval(project, id)`: the whole record (no file contents).
@@ -883,6 +909,12 @@ impl Project {
         }
         // A trunk that closed while the change waited takes it no more.
         self.ensure_open()?;
+        // Refused before the decision is recorded, so that the change stays pending.
+        self.admit_writer()?;
+        let base = self.store.read_manifest(&a.base)?;
+        let photo = self.store.read_manifest(&a.photo)?;
+        let changed = draft(&base, &photo);
+        crate::writer::Writer::current().admit_paths(changed.iter().map(|c| &c.path))?;
         // A decision already taken (and being entered) is not judged again.
         if a.state != ApprovalState::Approved {
             refuse_own_change(&a, &claims, answers_for)?;
@@ -1039,7 +1071,7 @@ impl Project {
             ctx.apply(&from, &held)?;
             ctx.card.base = a.base;
             ctx.card.base_tx = a.base_tx;
-            ctx.save_durable()?;
+            ctx.save()?;
             ctx.preapproved = Some(by);
             let result = ctx.land_with_resolver(&request_id, &a.motive, true, false);
             ctx.preapproved = None;

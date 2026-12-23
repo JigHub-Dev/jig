@@ -171,8 +171,9 @@ impl Server {
                         crate::verify::state::save(staged.dir(), &rules)?;
                     }
                     // The copy carries the source's content, so it carries its permission; one asked
-                    // over the network never has it.
-                    let allow = !args.flag("over_network") && source.runs_allowed();
+                    // over the network, or on a server opened to host, never has it.
+                    let allow =
+                        !self.hosting && !args.flag("over_network") && source.runs_allowed();
                     // What still waits for a look in the source waits in the copy too.
                     let review =
                         allow && jig_store::server_exec_needs_review(source.store.root_dir());

@@ -11,8 +11,11 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='302'
+JIG_DEFAULT_VERSION='304'
 JIG_DEFAULT_BASE='https://github.com/commonriskpro/jig/releases/download'
+
+# The oldest glibc the Linux package runs on.
+JIG_GLIBC_MIN=2.39
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -43,6 +46,35 @@ sha256_of() { # file
         sha256sum "$1" | awk '{print $1}'
     else
         die "hace falta shasum o sha256sum para comprobar la descarga"
+    fi
+}
+
+# Refuses a system there is no package for, saying why and how to build from source.
+no_package() {
+    printf 'jig: %s\n' "$*" >&2
+    cat >&2 <<'SOURCE'
+Para compilarlo desde el código (hace falta rustup y un compilador de C):
+  git clone https://github.com/commonriskpro/jig && cd jig
+  cargo build --release -p jig -p jigd
+  mkdir -p ~/.jig/bin && cp target/release/jig target/release/jigd ~/.jig/bin/
+SOURCE
+    exit 1
+}
+
+# Refuses a Linux whose C library the package cannot run on.
+check_glibc() {
+    found=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '$1 == "glibc" { print $2 }') || found=
+    [ -n "$found" ] || found=$(ldd --version 2>/dev/null | awk 'NR == 1 && /GLIBC|GNU libc/ { print $NF }') || found=
+    case $found in
+        *[0-9].[0-9]*) ;;
+        *) no_package "este sistema no sirve: jig necesita glibc ≥ $JIG_GLIBC_MIN (hace falta Ubuntu 24.04 o algo igual de nuevo) y aquí no se encuentra glibc (¿musl?)" ;;
+    esac
+    major=${found%%.*}
+    minor=${found#*.}
+    minor=${minor%%[!0-9]*}
+    if [ "$major" -lt "${JIG_GLIBC_MIN%.*}" ] ||
+        { [ "$major" -eq "${JIG_GLIBC_MIN%.*}" ] && [ "$minor" -lt "${JIG_GLIBC_MIN#*.}" ]; }; then
+        no_package "este sistema es demasiado viejo: jig necesita glibc ≥ $JIG_GLIBC_MIN; tienes $found. Para el paquete ya compilado hace falta Ubuntu 24.04 o algo igual de nuevo."
     fi
 }
 
@@ -78,6 +110,15 @@ main() {
         arm64 | aarch64) arch=arm64 ;;
         x86_64 | amd64) arch=x86_64 ;;
         *) die "arquitectura no soportada: $machine (arm64 o x86_64)" ;;
+    esac
+    # Under Rosetta an Apple silicon Mac says x86_64.
+    if [ "$os-$arch" = macos-x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        arch=arm64
+    fi
+    case $os-$arch in
+        linux-x86_64) check_glibc ;;
+        macos-arm64) ;;
+        *) no_package "no hay paquete ya compilado para $system $machine: solo para Linux x86_64 y macOS arm64." ;;
     esac
 
     [ -n "${HOME:-}" ] || die "HOME no está definido"

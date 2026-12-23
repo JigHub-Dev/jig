@@ -11,17 +11,20 @@ mod derive_cmd;
 mod discover;
 mod dossier_cmd;
 mod git_cmd;
+mod git_history;
 mod git_remote_export;
 mod help;
 mod hook_cmd;
 mod hook_install;
 mod hook_probe;
+mod link;
 mod login_cmd;
 mod mark_cmd;
 mod metrics_cmd;
 mod newcomer;
 mod notice;
 mod ops_cmd;
+mod pending_land;
 mod permit;
 mod remote_helper;
 mod render;
@@ -115,6 +118,30 @@ fn main() -> ExitCode {
     ExitCode::from(run(&args))
 }
 
+/// The `jig start` of a person's `clone`, with the same questions as one typed by hand; the folder.
+/// `None` once the refusal has been said.
+pub(crate) fn start_linked(client: Client, project: &str) -> Option<std::path::PathBuf> {
+    let task = format!("trabajo en {project}");
+    let args = ["--project", project, "start", &task].map(str::to_string);
+    let cli = cli::parse(&args).ok()?;
+    let app = App {
+        client,
+        cli,
+        folder: None,
+    };
+    let agent = app.start_agent();
+    match app.request(
+        "start",
+        json!({"project": project, "task": task, "agent": agent}),
+    ) {
+        Ok(r) => r["result"]["path"].as_str().map(Into::into),
+        Err(fail) => {
+            app.report(fail);
+            None
+        }
+    }
+}
+
 /// `file` (relative to the current directory or absolute) as a path inside `root`, when it is one.
 fn path_inside(root: &std::path::Path, file: &str) -> Option<String> {
     let abs = std::fs::canonicalize(file).ok()?;
@@ -160,6 +187,19 @@ fn run(args: &[String]) -> u8 {
             return EXIT_USAGE;
         };
         return newcomer::version(&home, cli.json);
+    }
+    // A link of `jig clone` whose folder is gone: from inside it, or `status` next to it.
+    if link::for_people()
+        && let Some(base) = default_home(cli.home.as_deref())
+    {
+        let at = std::env::var_os("PWD").map(std::path::PathBuf::from);
+        let beside = (cli.command == Command::Status && here.is_none())
+            .then(|| std::env::current_dir().ok())
+            .flatten();
+        if let Some(message) = link::broken(&base, at.as_deref(), beside.as_deref()) {
+            err(&format!("{message}\n"));
+            return EXIT_USAGE;
+        }
     }
     // `JIG_FOLDER_PATH=<path>` names the folder (`JIG_FOLDER` is the folder's id, set for the project's own commands) when the command runs somewhere else (P14: a sub-agent's commands
     // start in its parent's directory).
@@ -247,6 +287,7 @@ fn run(args: &[String]) -> u8 {
             | Command::Derive(derive_cmd::DeriveCmd::Group { .. })
             | Command::GitUpload { .. }
             | Command::GitExport { .. }
+            | Command::Ops(ops_cmd::OpsCmd::Health { .. })
     );
     let (mut home, mut socket, mut remote) = (home, socket, None);
     if let Some(url) = server {
@@ -336,7 +377,8 @@ fn not_yours(folder: &FolderInfo, cli: &Cli) -> Option<String> {
             folder.folder
         ))
     };
-    if let Some(project) = cli.project.as_ref().filter(|p| **p != folder.project) {
+    let another = |p: &&String| !p.eq_ignore_ascii_case(&folder.project);
+    if let Some(project) = cli.project.as_ref().filter(another) {
         return only(format!("el proyecto {}", term::line(project)));
     }
     if let Some(other) = cli
@@ -612,10 +654,18 @@ impl App {
                 }
                 self.finish(r, |v| render::import(v, &abs.to_string_lossy()))
             }
-            Command::Start { task } => {
+            Command::Start { task, link } => {
                 let project = match self.project() {
                     Ok(p) => p,
                     Err(code) => return code,
+                };
+                // Before anything is made: what is already there is never touched.
+                let link = match link.as_deref().map(link::place).transpose() {
+                    Ok(l) => l,
+                    Err(message) => {
+                        err(&format!("{message}\n"));
+                        return EXIT_USAGE;
+                    }
                 };
                 // Without an agent id the server never hands back a busy folder for the same task.
                 let agent = self.start_agent();
@@ -626,14 +676,36 @@ impl App {
                     "start",
                     json!({"project": project, "task": task, "agent": agent, "model": model, "human": human, "responsible": responsible, "responsible_kind": responsible_kind}),
                 );
-                self.finish(r, render_verify::start)
+                let folder = r.as_ref().ok().and_then(|v| v["result"]["path"].as_str());
+                let folder = folder.map(std::path::PathBuf::from);
+                let code = self.finish(r, render_verify::start);
+                if let (Some((path, name)), Some(folder)) = (link, folder) {
+                    let again = format!(
+                        "jig --project {} start {} --link {}",
+                        link::quoted(std::path::Path::new(&project)),
+                        link::quoted(std::path::Path::new(task)),
+                        link::quoted(std::path::Path::new(&name)),
+                    );
+                    if let Err(e) = link::make(&self.client.home, &path, &folder, &again) {
+                        err(&format!("La carpeta quedó lista, sin enlace: {e}\n"));
+                        return EXIT_USAGE;
+                    }
+                    if !self.cli.json {
+                        out(&format!("Para trabajar:\n  cd {name}\n"));
+                    }
+                }
+                code
             }
             Command::Status => {
                 let r = self.request(
                     "status",
                     json!({"folder": fid(), "agent": agent, "no_photo": self.cli.no_photo}),
                 );
-                let shown = self.finish(r, render_verify::status);
+                let detail = self.cli.detail;
+                let shown = self.finish(
+                    r.map(|v| with_detail(v, detail && !self.cli.json)),
+                    render_verify::status,
+                );
                 self.pending_note();
                 shown
             }
@@ -643,7 +715,8 @@ impl App {
                     json!({"folder": fid(), "agent": agent, "resolve": true}),
                 );
                 let code = conflict_exit(&r);
-                let shown = self.finish(r, render_verify::sync);
+                let detail = self.cli.detail && !self.cli.json;
+                let shown = self.finish(r.map(|v| with_detail(v, detail)), render_verify::sync);
                 self.pending_note();
                 if shown == 0 { code } else { shown }
             }
@@ -678,7 +751,7 @@ impl App {
                     (self.declared_responsible(), self.declared_responsible_kind());
                 let r = self.request(
                     "land",
-                    json!({"folder": fid(), "agent": agent, "responsible": responsible, "responsible_kind": responsible_kind, "motive": motive, "allow_mass_delete": allow_mass_delete, "retry_resolver": retry_resolver, "notes": notes, "notes_file": inside, "links": links, "model": model, "human": human, "author": self.cli.author, "paths": self.cli.paths, "task": self.cli.task, "dry_run": self.cli.dry_run, "mine": self.cli.mine, "as": self.cli.as_agent, "with_shared": self.cli.with_shared, "review": self.cli.review, "review_reason": self.cli.review_reason}),
+                    json!({"folder": fid(), "agent": agent, "responsible": responsible, "responsible_kind": responsible_kind, "motive": motive, "allow_mass_delete": allow_mass_delete, "retry_resolver": retry_resolver, "notes": notes, "notes_file": inside, "links": links, "model": model, "human": human, "author": self.cli.author, "paths": self.cli.paths, "replace": self.cli.replace, "clobber_guard": true, "task": self.cli.task, "dry_run": self.cli.dry_run, "mine": self.cli.mine, "as": self.cli.as_agent, "with_shared": self.cli.with_shared, "review": self.cli.review, "review_reason": self.cli.review_reason}),
                 );
                 let pending = approval_cmd::is_pending(&r);
                 let nothing = matches!(&r, Ok(v) if v["result"]["nothing_to_land"] == true);
@@ -698,7 +771,7 @@ impl App {
                     .collect();
                 let r = self.request(
                     "split",
-                    json!({"folder": fid(), "agent": agent, "groups": groups, "dry_run": dry_run}),
+                    json!({"folder": fid(), "agent": agent, "groups": groups, "replace": self.cli.replace, "clobber_guard": true, "dry_run": dry_run}),
                 );
                 self.finish(r, render_verify::split)
             }
@@ -740,8 +813,27 @@ impl App {
                 self.finish(r, render::photos)
             }
             Command::Release => {
-                let r = self.request("release", json!({"folder": fid(), "agent": agent}));
-                self.finish(r, render::release)
+                let r = self.request(
+                    "release",
+                    json!({"folder": fid(), "agent": agent, "discard": self.cli.discard}),
+                );
+                let gone = match &r {
+                    Ok(v) if v["result"]["already"] != true => v["result"]["folder"]
+                        .as_str()
+                        .map(|id| link::drop_to(&self.client.home, id))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let code = self.finish(r, render::release);
+                if link::for_people() && !self.cli.json {
+                    for one in gone {
+                        out(&format!(
+                            "Enlace {} quitado.\n",
+                            term::line(&one.to_string_lossy())
+                        ));
+                    }
+                }
+                code
             }
             Command::Test { command, full } => match folder {
                 Some(f) => self.run_test(f, command, *full),
@@ -1039,6 +1131,11 @@ impl App {
                     err("uso: jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n");
                     return EXIT_USAGE;
                 };
+                if let Some(code) =
+                    self.git_import_here(&project, repo, branch.as_deref(), *history)
+                {
+                    return code;
+                }
                 let r = self.request(
                     "git_import",
                     json!({"project": project, "repo": absolute(repo), "branch": branch, "history": history}),
@@ -1379,7 +1476,11 @@ impl App {
     fn request_with_id(&self, id: &str, op: &str, mut args: Value) -> Result<Value, Fail> {
         // Reads and settings that name a project are about the trunk of the context; what is about the
         // project as a whole, or about the trunks themselves, is not.
-        const WHOLE_PROJECT: [&str; 18] = [
+        const WHOLE_PROJECT: [&str; 22] = [
+            "history_base",
+            "history_missing",
+            "history_put",
+            "history_apply",
             "git_bundle_put",
             "git_bundle_apply",
             "ping",
@@ -1416,6 +1517,54 @@ impl App {
                 args["folder_root"] = json!(folder.root);
             }
         }
+        // A `land` or `sync` of a folder first closes the `land` whose answer never came.
+        let folder_id = args["folder"].as_str().map(str::to_string);
+        let response = match folder_id {
+            Some(folder) if op == "land" && args["dry_run"] != true => {
+                let file = self.pending_land_file(&folder);
+                pending_land::land(&file, id, args, |id, args| self.send(id, "land", args))?
+            }
+            Some(folder) if op == "sync" => {
+                let file = self.pending_land_file(&folder);
+                let send = &mut |id: &str, args: Value| self.send(id, "land", args);
+                if let Some(earlier) = pending_land::resume(&file, send)? {
+                    pending_land::say_entered(&earlier);
+                }
+                self.send(id, op, args)?
+            }
+            Some(folder) if op == "release" => {
+                let released = self.send(id, op, args)?;
+                pending_land::forget(&self.pending_land_file(&folder));
+                released
+            }
+            _ => self.send(id, op, args)?,
+        };
+        Ok(response)
+    }
+
+    /// Where the request of the folder's last unanswered `land` waits: in that folder, whether the
+    /// command runs there or in another of the project (`--folder`: they are siblings).
+    fn pending_land_file(&self, folder: &str) -> PathBuf {
+        let root = self.folder.as_ref().and_then(|here| {
+            if here.folder == folder {
+                return Some(here.root.clone());
+            }
+            let sibling = here.root.parent()?.join(folder);
+            let found = find_folder(&sibling)?;
+            (found.folder == folder && found.root == sibling).then_some(sibling)
+        });
+        match root {
+            Some(root) => root.join(".jig").join("land-request.json"),
+            None => self
+                .client
+                .home
+                .join("pending-land")
+                .join(format!("{folder}.json")),
+        }
+    }
+
+    /// One request and its answer, as the command shows it.
+    fn send(&self, id: &str, op: &str, args: Value) -> Result<Value, Fail> {
         let mut response = self
             .client
             .call(id, op, args)
@@ -2066,6 +2215,14 @@ impl App {
         }
         if exit_code == 0 { 0 } else { EXIT_OTHER }
     }
+}
+
+/// Tells the renderer to print every notice; `--json` output is the server's answer as it came.
+fn with_detail(mut response: Value, detail: bool) -> Value {
+    if detail {
+        response["result"]["detail"] = json!(true);
+    }
+    response
 }
 
 /// Exit code 3 when a successful `sync` left conflicts.

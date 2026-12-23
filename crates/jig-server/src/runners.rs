@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use jig_fs::{WriteOptions, write_atomic};
 use jig_net::runner::{Beat, BlobChunk, Claim, Claimed, Lease, RunnerHost, RunnerId};
+use jig_runner::exec::Task;
 use jig_runner::queue::{ID_SEPARATOR, JobResult, JobSpec, Org, RunnerCard, Who, runner_key};
 use jig_store::{read_revoked, seen_file, write_revoked};
 use jig_types::{ErrorCode, Hash, JigError, Manifest, ResponsibleKind};
@@ -115,7 +116,7 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 /// Serializes the rewrites of the list of revoked runners.
-static DENIED: Mutex<()> = Mutex::new(());
+pub(crate) static DENIED: Mutex<()> = Mutex::new(());
 
 /// What `jigd` remembers of a runner that asked for work: what its tokens let it run.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,7 +204,12 @@ impl Server {
     /// Puts back the revocations kept on disk (the server is opening).
     pub(crate) fn load_revoked_runners(&self) -> Result<()> {
         for key in read_revoked(self.home())? {
-            self.runners.revoke(&key);
+            match crate::token_revoke::parse_line(&key) {
+                Some((sub, before)) => self.token_cutoffs.revoke(sub, before),
+                None => {
+                    self.runners.revoke(&key);
+                }
+            }
         }
         Ok(())
     }
@@ -456,12 +462,24 @@ impl RunnerHost for Server {
         let wait = u64::try_from(req.wait.as_millis()).unwrap_or(u64::MAX);
         let deadline = Instant::now() + Duration::from_millis(wait.min(MAX_WAIT_MS));
         loop {
+            // No new job from a server that is stopping; a runner asks again.
+            if self.draining() {
+                return Err(crate::server::shutting_down());
+            }
             let projects = served();
             if let Some((mut job, lease)) =
                 self.runners
                     .claim(&who.holder, labels, &projects, now_ms())?
             {
-                (job.project_id, job.group_generation) = self.project_instance(&job.project)?;
+                let now = self.project_instance(&job.project)?;
+                // Asked for a project that has since been made again or changed group.
+                if matches!(job.task, Task::Job(_))
+                    && (&job.project_id, job.group_generation) != (&now.0, now.1)
+                {
+                    self.runners.cancel_stale(&job.job_id, now_ms());
+                    continue;
+                }
+                (job.project_id, job.group_generation) = now;
                 return Ok(Claimed::Job {
                     job,
                     lease,
@@ -576,8 +594,11 @@ impl RunnerHost for Server {
         self.authorize_holder(&who, &job.project, &result.job_id, lease)?;
         self.runners
             .complete(&who.holder, lease, result, now_ms())?;
-        // The proof of who said so stays with the project.
-        if let Ok(project) = self.project(&job.project) {
+        // The proof of who said so stays with the project. A job of `[tasks]` verifies nothing, and
+        // its output is not written to this disk.
+        if !matches!(job.task, Task::Job(_))
+            && let Ok(project) = self.project(&job.project)
+        {
             let dir = project.store.dir().join("verify");
             let line = json!({"job": job.job_id, "tx": job.tx, "runner": who.id, "kid": jkt, "signed": signed});
             let _ = std::fs::create_dir_all(&dir).and_then(|()| {

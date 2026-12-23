@@ -634,8 +634,23 @@ impl Project {
     }
 
     /// `diff(project, tx, path)`: what change `tx` did to each file.
-    pub fn diff_tx(&self, tx: Option<u64>, only: Option<&str>, opts: DiffOpts) -> Result<Value> {
-        let record = self.store.record(self.tx_id(tx)?)?;
+    pub fn diff_tx(
+        &self,
+        tx: Option<u64>,
+        only: Option<&str>,
+        opts: DiffOpts,
+        public: bool,
+    ) -> Result<Value> {
+        let mut record = self.store.record(self.tx_id(tx)?)?;
+        if public {
+            // The old side is the content of the change before: its rules count too.
+            let sides: Vec<TxId> = [record.id.0 - 1, record.id.0]
+                .into_iter()
+                .filter(|t| *t > 0)
+                .map(TxId)
+                .collect();
+            self.hidden(&sides)?.changes(&mut record.changes);
+        }
         let label = json!({"kind": "tx", "tx": record.id.0, "motive": record.motive});
         Ok(self.diff_of(label, &record.changes, only, opts))
     }
@@ -648,6 +663,7 @@ impl Project {
         to: Option<u64>,
         only: Option<&str>,
         opts: DiffOpts,
+        public: bool,
     ) -> Result<Value> {
         let a = if from == 0 {
             TxId(0)
@@ -655,7 +671,11 @@ impl Project {
             self.tx_id(Some(from))?
         };
         let b = self.tx_id(to)?;
-        let changes = diff(&self.store.manifest(a)?, &self.store.manifest(b)?);
+        let mut changes = diff(&self.store.manifest(a)?, &self.store.manifest(b)?);
+        if public {
+            let ends: Vec<TxId> = [a, b].into_iter().filter(|t| t.0 > 0).collect();
+            self.hidden(&ends)?.changes(&mut changes);
+        }
         let label = json!({"kind": "range", "from": a.0, "to": b.0});
         Ok(self.diff_of(label, &changes, only, opts))
     }

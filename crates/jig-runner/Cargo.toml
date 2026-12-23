@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 jig-types.workspace = true
+jig-core.workspace = true
 jig-fs.workspace = true
 jig-heal.workspace = true
 jig-net.workspace = true

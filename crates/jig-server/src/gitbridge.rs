@@ -215,16 +215,17 @@ pub(crate) fn raws_of(mut cmd: std::process::Command, max_changes: usize) -> Res
     Ok(raws)
 }
 
-/// Where an import reads file contents from, and the ones it already stored.
+/// What an import already stored of its source.
+#[derive(Default)]
 struct Contents {
-    cat: CatFile,
     /// Git object name to the stored blob and its size.
     stored: HashMap<String, (Hash, u64)>,
     /// How the source spells the files it has at this point of its history.
     names: Spellings,
-    /// Where a big content waits on its way to the store.
-    spill: PathBuf,
 }
+
+/// Stores the content of a Git object of the source: its hash and its size.
+pub(crate) type Fetch<'f> = dyn FnMut(&str) -> Result<(Hash, u64)> + 'f;
 
 /// The error of one commit of an import, with its details.
 fn in_commit(sha: &str, id: TxId, e: JigError) -> JigError {
@@ -240,9 +241,11 @@ fn in_commit(sha: &str, id: TxId, e: JigError) -> JigError {
 /// Applies the raw changes of one commit to `manifest`, reading new contents from `contents`; returns the
 /// paths whose entry changed, with what they held before. Gitlinks (submodules) are not files and
 /// are skipped (their paths come back in `skipped`).
+#[allow(clippy::too_many_arguments)]
 fn apply_raw(
     store: &Store,
     contents: &mut Contents,
+    fetch: &mut Fetch<'_>,
     manifest: &mut Manifest,
     raws: &[Raw],
     skipped: &mut Vec<String>,
@@ -267,6 +270,15 @@ fn apply_raw(
         check_deadline(screen.deadline)?;
         let path = safe_path(&raw.path)?;
         touch(manifest, &path);
+        if screen.blocks(&path) {
+            // A version jig already has stays as it is.
+            if manifest.get(&path).is_some() {
+                screen.keep(path.as_str());
+            } else {
+                contents.names.remove(&raw.path);
+            }
+            continue;
+        }
         let executable = match raw.new_mode.as_str() {
             "100644" => false,
             "100755" => true,
@@ -291,7 +303,7 @@ fn apply_raw(
         let (hash, size) = match contents.stored.get(&raw.new_sha) {
             Some(known) => *known,
             None => {
-                let known = store_blob(store, &mut contents.cat, &raw.new_sha, &contents.spill)?;
+                let known = fetch(&raw.new_sha)?;
                 contents.stored.insert(raw.new_sha.clone(), known);
                 known
             }
@@ -315,6 +327,23 @@ fn apply_raw(
     }
     let touched: Vec<RelPath> = before.keys().cloned().collect();
     screen.sweep(store, manifest, &touched)?;
+    // Of an upload, what jig has is only deleted when Git deletes it.
+    if screen.secrets {
+        let deleted: HashSet<&str> = (raws.iter())
+            .filter(|r| r.status == b'D')
+            .map(|r| r.path.as_str())
+            .collect();
+        for (path, old) in &before {
+            if let Some(old) = old
+                && manifest.get(path).is_none()
+                && !deleted.contains(path.as_str())
+                && screen.why(path.as_str()).is_some()
+            {
+                manifest.insert(path.clone(), *old);
+                screen.keep(path.as_str());
+            }
+        }
+    }
     Ok(before
         .into_iter()
         .filter_map(|(path, old)| {
@@ -502,19 +531,8 @@ pub(crate) fn import_history(
     let mut cat = CatFile::open(repo)?;
     // What the history expands to is cut while it is read, before it is held or stored.
     cat.limit(max_bytes);
-    let mut contents = Contents {
-        cat,
-        stored: HashMap::new(),
-        names: Spellings::default(),
-        spill: repo.to_path_buf(),
-    };
-    let mut manifest = Manifest::new();
-    let mut report = Report {
-        commits: 0,
-        checked: 0,
-        mismatched: Vec::new(),
-        skipped: Vec::new(),
-    };
+    let spill = repo.to_path_buf();
+    let mut fetch = |sha: &str| store_blob(store, &mut cat, sha, &spill);
     // The exceptions are the ones of the branch's tip.
     let mut size = git(Some(repo));
     size.args(["cat-file", "-s", &format!("{tip_sha}:{CONFIG_FILE}")]);
@@ -533,11 +551,7 @@ pub(crate) fn import_history(
         .unwrap_or_default();
     let mut screen = ImportScreen::new(&settings, widens_filter);
     screen.deadline = Some(deadline);
-    // The entries all the commits so far changed.
-    let mut changed = 0u64;
-    let mut head = String::new();
-    let mut tip_manifest_hash = Hash::of(b"");
-    let mut parent = TxId(0);
+    let mut build = Build::new(store, screen, caps);
     let mut each = |header: Header, raws: Vec<Raw>| -> Result<()> {
         check_deadline(Some(deadline))?;
         let raws = if history {
@@ -557,50 +571,140 @@ pub(crate) fn import_history(
             ]);
             raws_of(tree, caps.max_changes())?
         };
-        let id = parent.next();
+        let how = How {
+            branch: (!history).then_some(branch.as_str()),
+            uploader: None,
+            merged: merged.remove(&header.sha).unwrap_or_default(),
+        };
+        build.commit(header, raws, how, &mut fetch)?;
+        progress(build.commits(), total);
+        Ok(())
+    };
+    let streamed = stream_commits(stdout, caps.max_changes(), &mut each);
+    let status = child.wait()?;
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    streamed?;
+    if !status.success() {
+        return Err(jig_git::on_command(git_err("log", &stderr_text), &log));
+    }
+    if build.commits() == 0 {
+        return Err(JigError::invalid(format!(
+            "{} no tiene confirmaciones en {branch}",
+            repo.display()
+        ))
+        .server_path(repo));
+    }
+    build.finish(&branch, history, started)
+}
+
+/// How one commit becomes a change.
+pub(crate) struct How<'h> {
+    /// The branch whose tip is taken alone, without history; `None` when the history is kept.
+    pub(crate) branch: Option<&'h str>,
+    /// Who the change is by, when the message of the commit is not to be believed about it.
+    pub(crate) uploader: Option<&'h Author>,
+    pub(crate) merged: Vec<String>,
+}
+
+/// `@1..` of a staged project, built one commit at a time.
+pub(crate) struct Build<'a> {
+    store: &'a Store,
+    contents: Contents,
+    manifest: Manifest,
+    report: Report,
+    screen: ImportScreen,
+    caps: TreeCaps,
+    /// The entries all the commits so far changed.
+    changed: u64,
+    head: String,
+    tip_manifest_hash: Hash,
+    parent: TxId,
+}
+
+impl<'a> Build<'a> {
+    pub(crate) fn new(store: &'a Store, screen: ImportScreen, caps: TreeCaps) -> Build<'a> {
+        Build {
+            store,
+            contents: Contents::default(),
+            manifest: Manifest::new(),
+            report: Report {
+                commits: 0,
+                checked: 0,
+                mismatched: Vec::new(),
+                skipped: Vec::new(),
+            },
+            screen,
+            caps,
+            changed: 0,
+            head: String::new(),
+            tip_manifest_hash: Hash::of(b""),
+            parent: TxId(0),
+        }
+    }
+
+    pub(crate) fn commits(&self) -> u64 {
+        self.report.commits
+    }
+
+    /// Appends the change of the commit `header`, which differs from the one before in `raws`.
+    pub(crate) fn commit(
+        &mut self,
+        header: Header,
+        raws: Vec<Raw>,
+        how: How<'_>,
+        fetch: &mut Fetch<'_>,
+    ) -> Result<()> {
+        let store = self.store;
+        let history = how.branch.is_none();
+        let id = self.parent.next();
+        self.screen.commit = how.uploader.map(|_| header.sha.clone());
         let changes = apply_raw(
             store,
-            &mut contents,
-            &mut manifest,
+            &mut self.contents,
+            fetch,
+            &mut self.manifest,
             &raws,
-            &mut report.skipped,
-            &mut screen,
-            caps,
+            &mut self.report.skipped,
+            &mut self.screen,
+            self.caps,
         )
         .and_then(|changes| {
             // What Git says changed, also what the filter then leaves out.
-            changed = changed.saturating_add(raws.len() as u64);
-            caps.check_total(changed)?;
+            self.changed = self.changed.saturating_add(raws.len() as u64);
+            self.caps.check_total(self.changed)?;
             Ok(changes)
         })
         .map_err(|e| in_commit(&header.sha, id, e))?;
         // Charged to the quota, like the contents: a long history is mostly manifests.
         let hash = store
-            .put_manifest_charged(&manifest)
+            .put_manifest_charged(&self.manifest)
             .map_err(|e| in_commit(&header.sha, id, e))?;
         let mut cuts = Vec::new();
-        let parsed = if history {
-            capped_message(&header.message).0
-        } else {
-            let motive = format!(
-                "importación desde git ({branch} @ {}): {}",
-                &header.sha[..12.min(header.sha.len())],
-                header.message.lines().next().unwrap_or("").trim()
-            );
-            Parsed {
-                motive: capped("motive", motive, limits::REASON_MAX, &mut cuts),
-                ..Parsed::default()
+        let parsed = match how.branch {
+            None => capped_message(&header.message).0,
+            Some(branch) => {
+                let motive = format!(
+                    "importación desde git ({branch} @ {}): {}",
+                    &header.sha[..12.min(header.sha.len())],
+                    header.message.lines().next().unwrap_or("").trim()
+                );
+                Parsed {
+                    motive: capped("motive", motive, limits::REASON_MAX, &mut cuts),
+                    ..Parsed::default()
+                }
             }
         };
         if let Some(recorded) = &parsed.manifest {
-            report.checked += 1;
+            self.report.checked += 1;
             if *recorded != hash.to_hex() {
-                report.mismatched.push(id.0);
+                self.report.mismatched.push(id.0);
             }
         }
         let kind = match parsed.reverts {
             _ if id.0 == 1 => TxKind::Import,
-            Some(of) if of < id.0 && of > 0 => TxKind::Revert { of: TxId(of) },
+            Some(of) if how.uploader.is_none() && of < id.0 && of > 0 => {
+                TxKind::Revert { of: TxId(of) }
+            }
             _ => TxKind::Land,
         };
         let origin = GitOrigin {
@@ -608,7 +712,7 @@ pub(crate) fn import_history(
             author: header.author.clone(),
             committer: header.committer.clone(),
             message: header.message.clone(),
-            merged: merged.remove(&header.sha).unwrap_or_default(),
+            merged: how.merged,
         };
         if history {
             cuts = truncations(&origin);
@@ -625,40 +729,50 @@ pub(crate) fn import_history(
                 });
             }
         }
-        let mut author = author_for(
-            &Dossier {
-                git: Some(origin.clone()),
-                ..Dossier::default()
-            },
-            Author {
-                agent: "git".into(),
-                model: None,
-                human: None,
-                responsible: None,
-            },
-        );
-        // An import is an administrator's act: it restores what a mirror wrote, verified flag included.
-        if history
-            && parsed.responsible_verified
-            && let Some(r) = author.responsible.as_mut()
-        {
-            r.verified = true;
-        }
+        let author = match how.uploader {
+            Some(uploader) => uploader.clone(),
+            None => {
+                let mut author = author_for(
+                    &Dossier {
+                        git: Some(origin.clone()),
+                        ..Dossier::default()
+                    },
+                    Author {
+                        agent: "git".into(),
+                        model: None,
+                        human: None,
+                        responsible: None,
+                    },
+                );
+                // An import is an administrator's act: it restores what a mirror wrote, verified
+                // flag included.
+                if history
+                    && parsed.responsible_verified
+                    && let Some(r) = author.responsible.as_mut()
+                {
+                    r.verified = true;
+                }
+                author
+            }
+        };
         let motive = if parsed.motive.is_empty() {
             "(sin mensaje)".to_string()
         } else {
             parsed.motive
         };
-        store.check_new_names(&manifest, parent)?;
+        store.check_new_names(&self.manifest, self.parent)?;
         let record = TxRecord {
             by_verifier: false,
             id,
-            parent,
+            parent: self.parent,
             manifest: hash,
             changes,
             kind,
             motive,
-            task: parsed.task,
+            task: match how.uploader {
+                Some(_) => "subida desde git".into(),
+                None => parsed.task,
+            },
             author,
             folder: None,
             time_unix_ms: ident_seconds(&header.committer) * 1000,
@@ -669,53 +783,54 @@ pub(crate) fn import_history(
                     truncated: cuts,
                     ..Dossier::default()
                 };
-                if let Some(by) = merged_by_of(&d) {
+                if how.uploader.is_none()
+                    && let Some(by) = merged_by_of(&d)
+                {
                     d.evidence.get_or_insert_with(Default::default).merged_by = Some(by);
                 }
                 d
             },
         };
         store.append_unsynced(&record)?;
-        parent = id;
-        report.commits += 1;
-        progress(report.commits, total);
-        head = header.sha;
-        tip_manifest_hash = hash;
+        self.parent = id;
+        self.report.commits += 1;
+        self.head = header.sha;
+        self.tip_manifest_hash = hash;
         Ok(())
-    };
-    let streamed = stream_commits(stdout, caps.max_changes(), &mut each);
-    let status = child.wait()?;
-    let stderr_text = stderr_reader.join().unwrap_or_default();
-    streamed?;
-    if !status.success() {
-        return Err(jig_git::on_command(git_err("log", &stderr_text), &log));
     }
-    if report.commits == 0 {
-        return Err(JigError::invalid(format!(
-            "{} no tiene confirmaciones en {branch}",
-            repo.display()
-        ))
-        .server_path(repo));
+
+    /// Checks the tip and makes it durable. The response of the request.
+    pub(crate) fn finish(self, branch: &str, history: bool, started: Instant) -> Result<Value> {
+        let Build {
+            store,
+            manifest,
+            report,
+            screen,
+            head,
+            tip_manifest_hash,
+            ..
+        } = self;
+        ProjectConfig::from_manifest(store, &manifest)?.validate()?;
+        store.sync_blobs()?;
+        store.sync_log()?;
+        Ok(json!({
+            "tx": report.commits,
+            "commits": report.commits,
+            "files": manifest.len(),
+            "manifest": tip_manifest_hash,
+            "branch": branch,
+            "head": head,
+            "history": history,
+            "manifest_checked": report.checked,
+            "manifest_mismatch": report.mismatched.iter().take(10).collect::<Vec<_>>(),
+            "manifest_mismatch_count": report.mismatched.len(),
+            "submodules_skipped": report.skipped.iter().take(10).collect::<Vec<_>>(),
+            "excluded_count": screen.report().0,
+            "excluded": screen.report().1,
+            "kept_by_filter": screen.kept(),
+            "ms": started.elapsed().as_millis() as u64,
+        }))
     }
-    ProjectConfig::from_manifest(store, &manifest)?.validate()?;
-    store.sync_blobs()?;
-    store.sync_log()?;
-    Ok(json!({
-        "tx": report.commits,
-        "commits": report.commits,
-        "files": manifest.len(),
-        "manifest": tip_manifest_hash,
-        "branch": branch,
-        "head": head,
-        "history": history,
-        "manifest_checked": report.checked,
-        "manifest_mismatch": report.mismatched.iter().take(10).collect::<Vec<_>>(),
-        "manifest_mismatch_count": report.mismatched.len(),
-        "submodules_skipped": report.skipped.iter().take(10).collect::<Vec<_>>(),
-        "excluded_count": screen.report().0,
-        "excluded": screen.report().1,
-        "ms": started.elapsed().as_millis() as u64,
-    }))
 }
 
 // ---- the mirror for `git-remote-jig` ----
@@ -889,6 +1004,7 @@ impl Project {
                 "no hay confirmaciones nuevas en la historia de primer padre",
             ));
         }
+        crate::identity_caps::check(self.base_name(), &vec![0; commits.len()])?;
         // A task of its own: two pushes at once must never share a folder.
         let task = format!(
             "push desde git ({} → {})",
@@ -921,7 +1037,7 @@ impl Project {
         git_in: GitIn<'_>,
         max_bytes: u64,
     ) -> Result<Vec<Value>> {
-        let started = self.start(task, Some("git-push"), None)?;
+        let started = self.start_marked(task, Some("git-push"), None, None, None, true)?;
         let folder = started["folder"].as_str().unwrap_or_default().to_string();
         let root = PathBuf::from(started["path"].as_str().unwrap_or_default());
         // Each commit writes whole files: over a trunk that moved since it was compared, they could

@@ -137,7 +137,7 @@ pub fn render_plist(spec: &Spec) -> String {
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>ExitTimeOut</key>
-    <integer>30</integer>
+    <integer>45</integer>
     <key>SoftResourceLimits</key>
     <dict>
         <key>NumberOfFiles</key>
@@ -197,7 +197,7 @@ Environment={path}
 {lang}Restart=always
 RestartSec=5
 KillSignal=SIGTERM
-TimeoutStopSec=30
+TimeoutStopSec=45
 LimitNOFILE={nofile}
 StandardOutput=append:{out}
 StandardError=append:{err}
@@ -576,8 +576,8 @@ impl App {
         }
         run_ctl("kill", &["-TERM", &pid.to_string()])
             .map_err(|m| format!("no pude detener el jigd {pid}: {m}"))?;
-        if !wait_for_silence(&socket, Duration::from_secs(30)) {
-            return Err(format!("el jigd {pid} no se detuvo en 30 s; no sigo"));
+        if !wait_for_silence(&socket, Duration::from_secs(45)) {
+            return Err(format!("el jigd {pid} no se detuvo en 45 s; no sigo"));
         }
         Ok(Some(format!("jigd {pid} detenido (--takeover)")))
     }

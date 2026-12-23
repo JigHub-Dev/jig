@@ -297,6 +297,8 @@ pub(crate) struct Merged {
     pub(crate) steps: Vec<(Manifest, Manifest)>,
     /// The destination after the steps that merged.
     pub(crate) result: Manifest,
+    /// The destination after each of those steps.
+    pub(crate) results: Vec<Manifest>,
     /// The first step that clashes, and where.
     pub(crate) clash: Option<(u64, Vec<FileConflict>)>,
 }
@@ -357,8 +359,9 @@ impl Project {
     fn graft_merge(&self, origin: &Project, steps: &[(u64, u64)]) -> Result<Merged> {
         let (tip, tip_manifest, cfg) = self.tip_state()?;
         let kit = MergeKit::new(&self.store, &cfg)?;
-        let mut result = tip_manifest.clone();
+        let mut result = (*tip_manifest).clone();
         let mut trees = Vec::with_capacity(steps.len());
+        let mut results = Vec::with_capacity(steps.len());
         let mut clash = None;
         for (from, to) in steps {
             let before = origin.store.manifest(TxId(from - 1))?;
@@ -381,14 +384,77 @@ impl Project {
             }
             result = merged.merged;
             trees.push((before, after));
+            results.push(result.clone());
         }
         Ok(Merged {
             tip,
-            tip_manifest,
+            tip_manifest: (*tip_manifest).clone(),
             steps: trees,
             result,
+            results,
             clash,
         })
+    }
+
+    /// How many of the leading steps of `merged` nothing stops from entering at once: none is held
+    /// for a person, and none brings back reverted content the server would test first.
+    fn free_steps(&self, merged: &Merged, review: Option<&str>, motive: &str) -> Result<usize> {
+        let held = |before: &Manifest, after: &Manifest, changes: &[Change]| {
+            self.hold_reasons(before, after, changes, review, motive)
+                .map(|reasons| !reasons.is_empty())
+        };
+        let mut previous = &merged.tip_manifest;
+        let mut free = 0;
+        for result in &merged.results {
+            let mine = diff(previous, result);
+            if held(previous, result, &mine)?
+                || (self.runs_commands() && !self.reverted_hits(&mine)?.is_empty())
+            {
+                break;
+            }
+            previous = result;
+            free += 1;
+        }
+        // What they add up to may be held though none of them is.
+        let net = diff(&merged.tip_manifest, previous);
+        if free > 1 && held(&merged.tip_manifest, previous, &net)? {
+            return Ok(0);
+        }
+        Ok(free)
+    }
+
+    /// Refuses, where there are tests to run, a graft without a folder that brings back content the
+    /// verifier reverted: only a folder's `land` can run them on it before it enters.
+    fn refuse_reverted(&self, merged: &Merged) -> Result<()> {
+        if !self.runs_commands() {
+            return Ok(());
+        }
+        let mut hits = std::collections::BTreeSet::new();
+        let mut previous = &merged.tip_manifest;
+        for result in &merged.results {
+            hits.extend(self.reverted_hits(&diff(previous, result))?);
+            previous = result;
+        }
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let cfg = self.tip_config()?;
+        if self.resolved(&cfg).is_none() && cfg.commands.test.is_none() {
+            return Ok(());
+        }
+        let culprits: Vec<String> = hits.iter().map(|t| format!("@{t}")).collect();
+        Err(JigError::new(
+            ErrorCode::CheckFailed,
+            format!(
+                "este injerto vuelve a poner contenido que se revirtió ({}) y sin carpeta no se puede probar: no entra nada",
+                culprits.join(", ")
+            ),
+        )
+        .with_details(json!({
+            "reason": "reverted_content_needs_test",
+            "reverted": hits,
+            "next": "jig start y, dentro de la carpeta, repite jig graft: allí corren las pruebas",
+        })))
     }
 
     /// The `conflicts` of a clashing graft: the three hashes of each path and the changes of this
@@ -530,6 +596,8 @@ impl Project {
                     "next": "une los dos lados en tu máquina y entra con land y graft: {source}",
                 })));
             }
+            // A folder's graft never gets here with such content: its `land` tests it first.
+            self.refuse_reverted(&merged)?;
             self.store.sync_blobs()?;
             if !reasons.is_empty() && steps.len() > 1 {
                 return Err(JigError::invalid(
@@ -809,30 +877,35 @@ impl FolderCtx<'_> {
         if self.card.base_tx != snap.0.0 {
             self.sync_at("graft", &snap)?;
         }
-        // A clean graft that nothing holds enters as one without a folder does; marks, held changes
-        // and re-entering reverted content stay with the folder's `land`.
+        // The leading steps nothing stops enter at once, as without a folder: a `jigd` killed
+        // midway keeps none of them. Marks, held changes and re-entering reverted content stay
+        // with the folder's `land`.
         let merged = self.p.graft_merge(origin, steps)?;
-        let net = diff(&merged.tip_manifest, &merged.result);
-        if merged.clash.is_none()
-            && self
-                .p
-                .hold_reasons(
-                    &merged.tip_manifest,
-                    &merged.result,
-                    &net,
-                    req.extras.review.as_deref(),
-                    req.motive,
-                )?
-                .is_empty()
-            && self.p.revert_list()?.is_empty()
-        {
+        let free = self
+            .p
+            .free_steps(&merged, req.extras.review.as_deref(), req.motive)?;
+        if free == steps.len() {
             let response = self.p.graft_trunk(origin, source, steps, req, &who)?;
             let tip = self.p.tip_state()?;
             self.sync_at("graft", &tip)?;
             return Ok(with_next(response, &source.trunk));
         }
         let mut grafted = Vec::new();
-        for (i, (from, to)) in steps.iter().enumerate() {
+        let mut entered = 0;
+        if free > 1 {
+            let first = Source {
+                to: steps[free - 1].1,
+                ..source.clone()
+            };
+            let response = self
+                .p
+                .graft_trunk(origin, &first, &steps[..free], req, &who)?;
+            grafted = response["grafted"].as_array().cloned().unwrap_or_default();
+            let tip = self.p.tip_state()?;
+            self.sync_at("graft", &tip)?;
+            entered = free;
+        }
+        for (i, (from, to)) in steps.iter().enumerate().skip(entered) {
             let step_id = if steps.len() == 1 {
                 req.request_id.to_string()
             } else {

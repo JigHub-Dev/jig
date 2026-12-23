@@ -15,7 +15,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use jig_core::diff;
-use jig_git::{CatFile, Header, git, git_err, run_git};
+use jig_git::{CatFile, Header, Raw, git, git_err, run_git};
+use jig_store::Store;
 use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, Spellings, TxId};
 use serde_json::{Value, json};
 
@@ -28,7 +29,7 @@ use crate::gitcaps::{
     SCRATCH, attempt_file, check_refused, check_unpacked, note_attempt, settle_attempt, store_blob,
 };
 use crate::inline_land::{InlineFile, check_sent, edited};
-use crate::landfilter::check_deadline;
+use crate::landfilter::{ImportScreen, check_deadline};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
 use crate::server::Server;
@@ -52,7 +53,7 @@ fn refused(code: ErrorCode, reason: &str, message: impl Into<String>) -> JigErro
 
 /// Whom a pending upload of a new project is counted for: over the network the key of the copy caps
 /// (the person behind the token, else its `sub`), as the first characters of its hash.
-fn uploader(args: &Args<'_>) -> String {
+pub(crate) fn uploader(args: &Args<'_>) -> String {
     let caller = &args.0["caller"];
     let key = caller["upload"]
         .as_str()
@@ -208,6 +209,9 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
     Ok((name.to_string(), sha.trim().to_string()))
 }
 
+/// How many of the files an upload left out its answer names.
+pub(crate) const EXCLUDED_LISTED: usize = 1000;
+
 /// Puts the uploaded bundle at `dest`, a piece at a time, and whether it is whole there.
 fn fetch_bundle(
     waiting: &Path,
@@ -230,9 +234,53 @@ fn fetch_bundle(
 }
 
 /// The commits of an upload, checked and with their contents in the store.
-struct Step {
+pub(crate) struct Step {
     commit: Header,
-    files: Vec<InlineFile>,
+    pub(crate) files: Vec<InlineFile>,
+    /// Commits a merge brought in, as the uploader says.
+    pub(crate) merged: Vec<String>,
+}
+
+/// Where `check_steps` reads what each commit changes and the contents of its files.
+pub(crate) trait Source {
+    /// What `commit` changes over the one before it; called once per commit, in order.
+    fn changes(&mut self, commit: &Header, max: usize) -> Result<Vec<Raw>>;
+    /// Stores the content of the Git object `oid`: its hash and its size.
+    fn content(&mut self, oid: &str) -> Result<(Hash, u64)>;
+    /// Whether a file the security rules block is left out, unread, instead of refusing the upload.
+    fn leaves_out_secrets(&self) -> bool {
+        false
+    }
+}
+
+/// The commits of a bundle, unpacked in a repository of the server.
+struct Bundled<'a> {
+    store: &'a Store,
+    repo: &'a Path,
+    prev: String,
+    cat: CatFile,
+}
+
+impl Source for Bundled<'_> {
+    fn changes(&mut self, commit: &Header, max: usize) -> Result<Vec<Raw>> {
+        let mut cmd = sealed(Some(self.repo));
+        cmd.args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            &self.prev,
+            &commit.sha,
+        ]);
+        let raws = raws_of(cmd, max)?;
+        self.prev.clone_from(&commit.sha);
+        Ok(raws)
+    }
+
+    fn content(&mut self, oid: &str) -> Result<(Hash, u64)> {
+        store_blob(self.store, &mut self.cat, oid, self.repo)
+    }
 }
 
 impl Server {
@@ -279,7 +327,7 @@ impl Server {
         let _ = std::fs::remove_file(dir.join(file));
     }
 
-    fn refuse_existing(&self, name: &str) -> Result<()> {
+    pub(crate) fn refuse_existing(&self, name: &str) -> Result<()> {
         jig_store::validate_name(name)?;
         if self.project(name).is_ok() {
             return Err(refused(
@@ -506,8 +554,9 @@ impl Server {
         let mut count = sealed(Some(repo));
         count.args(["rev-list", "--count", "--first-parent", &range, "--"]);
         let count: u64 = run_git(count, "rev-list")?.trim().parse().unwrap_or(0);
+        // An empty project takes the history as the upload that creates one does.
         let max = project.tree_caps.push_commits;
-        if count > max {
+        if count > max && !pristine {
             return Err(JigError::invalid(format!(
                 "se suben {count} confirmaciones y a un proyecto que ya existe entran como mucho {max} por vez ([intake] push_commits de jigd.toml): sube por partes"
             ))
@@ -522,35 +571,14 @@ impl Server {
         )?;
         let commits = headers_in(sealed(Some(repo)), &range, false)?;
         // `_pinned` keeps `gc` off the contents until the lands name them.
-        let (steps, _pinned) =
-            self.check_bundle(args, project, repo, base.as_deref(), commits, deadline)?;
-        self.land_bundle(args, project, tip, &sha, steps, deadline)
-    }
-
-    /// Stores the contents of the commits and asks of each what a `land` would refuse.
-    fn check_bundle(
-        &self,
-        args: &Args<'_>,
-        project: &Project,
-        repo: &Path,
-        base: Option<&str>,
-        commits: Vec<Header>,
-        deadline: Instant,
-    ) -> Result<(Vec<Step>, Vec<Pinned>)> {
-        let _gate = project.ext.gate.enter();
-        let (_, mut tree, cfg) = project.tip_state()?;
-        let store = &project.store;
-        let caps = project.tree_caps;
-        let mut cat = CatFile::open_with(sealed(Some(repo)))?;
-        cat.limit(self.intake.import_max().min(project.quota_left()?));
-        let mut stored: HashMap<String, (Hash, u64)> = HashMap::new();
-        let mut pinned = Vec::new();
-        let mut changed = 0u64;
-        let mut prev = base.unwrap_or(EMPTY_TREE).to_string();
-        let mut steps = Vec::new();
+        let mut given = args.0.clone();
+        if pristine {
+            given["allow_mass_delete"] = json!(true);
+        }
+        let args = &Args(&given);
         // How the history spells the files it has, from the commit it follows on.
         let mut names = Spellings::default();
-        if let Some(base) = base {
+        if let Some(base) = &base {
             let mut cmd = sealed(Some(repo));
             cmd.args(["ls-tree", "-r", "-z", "--name-only", base]);
             for path in run_git(cmd, "ls-tree")?
@@ -560,21 +588,73 @@ impl Server {
                 names.add(path)?;
             }
         }
+        let mut cat = CatFile::open_with(sealed(Some(repo)))?;
+        cat.limit(self.intake.import_max().min(project.quota_left()?));
+        let mut source = Bundled {
+            store: &project.store,
+            repo,
+            prev: base.clone().unwrap_or_else(|| EMPTY_TREE.to_string()),
+            cat,
+        };
+        let (steps, _pinned, excluded) = self.check_steps(
+            args,
+            project,
+            names,
+            commits,
+            pristine,
+            deadline,
+            &mut source,
+        )?;
+        // The caps of the token are asked of the whole upload, for the same reason as the rest.
+        let changes: Vec<usize> = (steps.iter())
+            .filter(|s| !s.files.is_empty())
+            .map(|s| s.files.len())
+            .collect();
+        crate::identity_caps::check(project.base_name(), &changes)?;
+        // The same for the paths: no upload stops halfway at one its token may not change.
+        crate::writer::Writer::current()
+            .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
+        let mut response = self.land_bundle(args, project, tip, &sha, steps, deadline, false)?;
+        if !excluded.is_empty() {
+            response["excluded_count"] = json!(excluded.len());
+            response["excluded"] = json!(&excluded[..excluded.len().min(EXCLUDED_LISTED)]);
+        }
+        Ok(response)
+    }
+
+    /// Asks of each commit what a `land` would refuse, taking its changes and contents from
+    /// `source`. With `leave_out`, what an import would not take stays out of each commit and is
+    /// listed instead. `names` is how the files the history follows on are spelled.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_steps(
+        &self,
+        args: &Args<'_>,
+        project: &Project,
+        mut names: Spellings,
+        commits: Vec<Header>,
+        leave_out: bool,
+        deadline: Instant,
+        source: &mut dyn Source,
+    ) -> Result<(Vec<Step>, Vec<Pinned>, Vec<Value>)> {
+        let _gate = project.ext.gate.enter();
+        let (_, mut tree, cfg) = project.tip_state()?;
+        let store = &project.store;
+        let caps = project.tree_caps;
+        let mut stored: HashMap<String, (Hash, u64)> = HashMap::new();
+        let mut pinned = Vec::new();
+        let mut changed = 0u64;
+        let mut steps = Vec::new();
+        let mut screen = leave_out.then(|| {
+            let mut screen = ImportScreen::new(&cfg.land, project.widens_filter());
+            screen.deadline = Some(deadline);
+            screen
+        });
+        let mut excluded = Vec::new();
+        let mut listed = std::collections::HashSet::new();
         for commit in commits {
             check_deadline(Some(deadline))?;
             let wrap = |e: JigError| not_entered(&commit.sha, 0, e);
-            let mut cmd = sealed(Some(repo));
-            cmd.args([
-                "diff-tree",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--no-abbrev",
-                &prev,
-                &commit.sha,
-            ]);
-            let raws = raws_of(cmd, caps.max_changes()).map_err(wrap)?;
-            prev.clone_from(&commit.sha);
+            let raws = source.changes(&commit, caps.max_changes()).map_err(wrap)?;
             changed = changed.saturating_add(raws.len() as u64);
             caps.check_total(changed).map_err(wrap)?;
             let mut files = Vec::new();
@@ -604,11 +684,26 @@ impl Server {
                         raw.path, raw.new_mode
                     ))));
                 }
+                if source.leaves_out_secrets() && jig_scan::is_blocked_path(&path) {
+                    // A version jig already has stays as it is.
+                    let kept = tree.get(&path).is_some();
+                    if !kept {
+                        names.remove(&raw.path);
+                    }
+                    if listed.insert(path.clone()) {
+                        let why = match kept {
+                            true => crate::landfilter::KEPT_SECRET,
+                            false => crate::landfilter::SECRET,
+                        };
+                        excluded.push(json!({"path": path.as_str(), "commit": commit.sha,
+                            "why": why, "exposed_in_git": true, "kept_by_filter": kept}));
+                    }
+                    continue;
+                }
                 let (hash, size) = match stored.get(&raw.new_sha) {
                     Some(known) => *known,
                     None => {
-                        let (hash, size) =
-                            store_blob(store, &mut cat, &raw.new_sha, repo).map_err(wrap)?;
+                        let (hash, size) = source.content(&raw.new_sha).map_err(wrap)?;
                         // Kept from `gc` until the upload ends.
                         pinned.push(project.pin([hash]));
                         stored.insert(raw.new_sha.clone(), (hash, size));
@@ -617,8 +712,40 @@ impl Server {
                 };
                 files.push(InlineFile::stored(path, hash, size, &raw.new_mode));
             }
+            let mut next = None;
             if !files.is_empty() {
-                let next = edited(store, &tree, &files).map_err(wrap)?;
+                let mut after = edited(store, &tree, &files).map_err(wrap)?;
+                if let Some(screen) = screen.as_mut() {
+                    let sent: Vec<_> = (files.iter())
+                        .filter_map(|f| after.get(&f.path).map(|e| (f.path.clone(), e.size)))
+                        .collect();
+                    let paths: Vec<_> = sent.iter().map(|(path, _)| path.clone()).collect();
+                    screen.sweep(store, &mut after, &paths).map_err(wrap)?;
+                    for (path, size) in sent {
+                        if after.get(&path).is_some() {
+                            continue;
+                        }
+                        files.retain(|f| f.path != path);
+                        let mut kept = false;
+                        if let Some(old) = tree.get(&path) {
+                            // Of an upload, what jig has stays; of a bundle it is deleted.
+                            if source.leaves_out_secrets() {
+                                after.insert(path.clone(), *old);
+                                kept = true;
+                            } else {
+                                files.push(InlineFile::deleted(path.clone()));
+                            }
+                        }
+                        if listed.insert(path.clone()) {
+                            excluded.push(json!({"path": path.as_str(), "size": size,
+                                "commit": commit.sha, "why": screen.why(path.as_str()),
+                                "exposed_in_git": false, "kept_by_filter": kept}));
+                        }
+                    }
+                }
+                next = (!files.is_empty()).then_some(after);
+            }
+            if let Some(next) = next {
                 self.check_commit_of(args, project, &cfg, &tree, &next, &files, &commit)
                     .map_err(wrap)?;
                 // About what the manifest of this tree takes on disk.
@@ -631,12 +758,16 @@ impl Server {
                     .and_then(|()| store.check_new_tree(&next))
                     .and_then(|()| project.check_quota_with(manifest_bytes))
                     .map_err(wrap)?;
-                tree = next;
+                tree = next.into();
             }
-            steps.push(Step { commit, files });
+            steps.push(Step {
+                commit,
+                files,
+                merged: Vec::new(),
+            });
         }
         store.sync_blobs()?;
-        Ok((steps, pinned))
+        Ok((steps, pinned, excluded))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,7 +805,8 @@ impl Server {
     }
 
     /// One `land` per commit, each joined from the change before it.
-    fn land_bundle(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn land_bundle(
         &self,
         args: &Args<'_>,
         project: &Project,
@@ -682,10 +814,16 @@ impl Server {
         head: &str,
         steps: Vec<Step>,
         deadline: Instant,
+        keep_author: bool,
     ) -> Result<Value> {
         let mut at = tip.0;
         let mut entered: Vec<Value> = Vec::new();
-        for Step { commit, files } in steps {
+        for Step {
+            commit,
+            files,
+            merged,
+        } in steps
+        {
             if files.is_empty() {
                 entered.push(json!({"commit": commit.sha, "tx": null, "skipped": "sin cambios"}));
                 continue;
@@ -700,13 +838,14 @@ impl Server {
             };
             let extras = LandExtras {
                 git: Some(GitOrigin {
-                    merged: Vec::new(),
+                    merged,
                     commit: commit.sha.clone(),
                     author: commit.author.clone(),
                     committer: commit.committer.clone(),
                     message: commit.message.clone(),
                 }),
                 record_task: Some("subida desde git".into()),
+                keep_author,
                 ..LandExtras::default()
             };
             // The same commit over the same change: sent again, it does not enter twice.

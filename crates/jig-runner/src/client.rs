@@ -4,6 +4,7 @@
 //! whoever issues it (the issuer, or the test double in `examples/`) only has to rewrite that file.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -77,6 +78,15 @@ pub struct Key {
 }
 
 impl Key {
+    /// A key kept only in memory, for a client that signs nothing (see [`Client::anonymous`]).
+    pub fn ephemeral() -> Result<Key> {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| fail("no se pudo generar la clave"))?;
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|_| fail("no se pudo generar la clave"))?;
+        Ok(Key { pair })
+    }
+
     /// Reads the key of `path`, creating it (mode 0600) the first time.
     pub fn load_or_create(path: &Path) -> Result<Key> {
         if !path.exists() {
@@ -117,7 +127,7 @@ impl Key {
         self.proof("POST", url, token)
     }
 
-    fn proof(&self, method: &str, url: &str, token: Option<&str>) -> Result<String> {
+    pub(crate) fn proof(&self, method: &str, url: &str, token: Option<&str>) -> Result<String> {
         let mut claims = json!({"jti": random_id()?, "htm": method, "htu": url, "iat": now_s()});
         if let Some(token) = token {
             claims["ath"] = json!(b64(&sha256(token.as_bytes())));
@@ -184,6 +194,39 @@ async fn open(
         .await
         .map_err(|_| fail(cut(host)))?;
     Ok((sender, response))
+}
+
+/// The largest answer of an outbox that is read.
+const OUTBOX_REPLY: usize = 4 * 1024 * 1024;
+
+/// One request over `stream` and its answer, at most [`OUTBOX_REPLY`] bytes of it.
+async fn over<S>(stream: S, request: Request<Full<Bytes>>) -> Result<(u16, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let failed = || fail("se cortó la conexión con el buzón del trabajo");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| failed())?;
+    tokio::spawn(conn);
+    let response = sender.send_request(request).await.map_err(|_| failed())?;
+    let status = response.status().as_u16();
+    let body = http_body_util::Limited::new(response.into_body(), OUTBOX_REPLY)
+        .collect()
+        .await
+        .map_err(|_| failed())?
+        .to_bytes();
+    Ok((status, body.to_vec()))
+}
+
+/// The addresses of an outbox, if this runner may connect to all of them.
+async fn resolve(target: &crate::job::Target, local: bool) -> Result<Vec<SocketAddr>> {
+    let found: Vec<SocketAddr> = tokio::net::lookup_host(target.address.as_str())
+        .await
+        .map_err(|_| fail("no se encuentra el buzón del trabajo"))?
+        .collect();
+    crate::job::check_addresses(target.tls, &found, local)?;
+    Ok(found)
 }
 
 /// Status, the `Jig-Tip` header when the answer has one, and the whole body.
@@ -265,6 +308,8 @@ pub struct Client {
     pub key: Key,
     /// Renews the token file when this machine logged in by itself (`jig runner login`).
     session: Option<Session>,
+    /// Sends neither token nor proof.
+    anonymous: bool,
     /// Where the trunk tips the server announces are kept (the session's directory).
     tips: Option<PathBuf>,
 }
@@ -307,6 +352,7 @@ impl Client {
             tls,
             key,
             session: None,
+            anonymous: false,
             tips: None,
         })
     }
@@ -315,6 +361,33 @@ impl Client {
     pub fn with_session(mut self, session: Session) -> Client {
         self.session = Some(session);
         self
+    }
+
+    /// Sends no token and no DPoP proof: what a public project lets anybody read.
+    pub fn anonymous(mut self) -> Client {
+        self.anonymous = true;
+        self
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.anonymous
+    }
+
+    /// The request with the token and its proof of `method` on `url`; unchanged for an anonymous one.
+    fn signed(
+        &self,
+        request: hyper::http::request::Builder,
+        method: &str,
+        url: &str,
+    ) -> Result<hyper::http::request::Builder> {
+        if self.anonymous {
+            return Ok(request);
+        }
+        let token = self.token()?;
+        let proof = self.key.proof(method, url, Some(&token))?;
+        Ok(request
+            .header(header::AUTHORIZATION, format!("DPoP {token}"))
+            .header("dpop", proof))
     }
 
     /// Keeps in `dir` the trunk tips the answers announce.
@@ -329,19 +402,82 @@ impl Client {
         }
     }
 
+    /// Refuses an outbox this runner may not reach (`job::check_addresses`), without connecting to it.
+    pub(crate) fn check_outbox(&self, target: &crate::job::Target, local: bool) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), resolve(target, local))
+                .await
+                .map_err(|_| fail("tiempo agotado buscando el buzón del trabajo"))?
+                .map(drop)
+        })
+    }
+
+    /// One request to the outbox of a job: its own token, and a proof of this runner's key over
+    /// `url`. The server's token never goes there, redirects are not followed and no error says the
+    /// address or the token.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn outbox_request(
+        &self,
+        target: &crate::job::Target,
+        local: bool,
+        method: &str,
+        path: &str,
+        url: &str,
+        token: &str,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        let proof = self.key.proof(method, url, Some(token))?;
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", target.base))
+            .header(header::HOST, target.authority.as_str())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("dpop", proof)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::USER_AGENT, "jig")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| fail("petición al buzón inválida"))?;
+        let unreachable = || fail("no se pudo conectar con el buzón del trabajo");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
+        runtime.block_on(async {
+            tokio::time::timeout(limit, async {
+                // The addresses checked are the ones connected to: the name is not asked again.
+                let addresses = resolve(target, local).await?;
+                let tcp = TcpStream::connect(addresses.as_slice())
+                    .await
+                    .map_err(|_| unreachable())?;
+                if !target.tls {
+                    return over(tcp, request).await;
+                }
+                let name = ServerName::try_from(target.host.clone()).map_err(|_| unreachable())?;
+                let stream = self
+                    .tls
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|_| unreachable())?;
+                over(stream, request).await
+            })
+            .await
+            .map_err(|_| fail("tiempo agotado hablando con el buzón del trabajo"))?
+        })
+    }
+
     /// A `GET` request of `path` with the token and its proof. The proof covers the path without its
     /// query (RFC 9449).
     fn get_request(&self, path: &str, extra: &[(&str, &str)]) -> Result<Request<Full<Bytes>>> {
-        let token = self.token()?;
         let bare = path.split('?').next().unwrap_or(path);
-        let proof = self
-            .key
-            .proof("GET", &format!("{}{bare}", self.endpoint.url), Some(&token))?;
-        let mut request = Request::get(path)
+        let request = Request::get(path)
             .header(header::HOST, self.authority.as_str())
-            .header(header::AUTHORIZATION, format!("DPoP {token}"))
-            .header("dpop", proof)
             .header(header::USER_AGENT, "jig");
+        let mut request = self.signed(request, "GET", &format!("{}{bare}", self.endpoint.url))?;
         for (name, value) in extra {
             request = request.header(*name, *value);
         }
@@ -468,16 +604,12 @@ impl Client {
     /// `GET <url><path>` with the token and its proof, as they are sent to `/v1`: the HTTP status and the
     /// body. The address is always this server's; redirects are not followed.
     pub fn get(&self, path: &str) -> Result<(u16, Vec<u8>)> {
-        let token = self.token()?;
-        let proof = self
-            .key
-            .proof("GET", &format!("{}{path}", self.endpoint.url), Some(&token))?;
         let request = Request::get(path)
             .header(header::HOST, self.authority.as_str())
-            .header(header::AUTHORIZATION, format!("DPoP {token}"))
-            .header("dpop", proof)
             .header(header::ACCEPT, "application/json")
-            .header(header::USER_AGENT, "jig")
+            .header(header::USER_AGENT, "jig");
+        let request = self
+            .signed(request, "GET", &format!("{}{path}", self.endpoint.url))?
             .body(Full::new(Bytes::new()))
             .map_err(|e| fail(format!("petición inválida: {e}")))?;
         exchange(&self.tls, &self.host, &self.address, request, SLACK)
@@ -486,19 +618,15 @@ impl Client {
     /// Sends one request with the id `id` and returns the HTTP status and the whole answer, the same
     /// object the local socket answers. `Err` means there is no answer: repeat with the same `id`.
     pub fn request(&self, id: &str, op: &str, args: Value) -> Result<(u16, Value)> {
-        let token = self.token()?;
         let path = format!("/v1/{op}");
-        let proof = self
-            .key
-            .dpop(&format!("{}{path}", self.endpoint.url), Some(&token))?;
         let limit = patience(op, &args);
         let body = json!({"id": id, "op": op, "args": args}).to_string();
         let request = Request::post(path.as_str())
             .header(header::HOST, self.authority.as_str())
-            .header(header::AUTHORIZATION, format!("DPoP {token}"))
-            .header("dpop", proof)
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, "jig")
+            .header(header::USER_AGENT, "jig");
+        let request = self
+            .signed(request, "POST", &format!("{}{path}", self.endpoint.url))?
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| fail(format!("petición inválida: {e}")))?;
         let (status, tip, bytes) =
@@ -511,13 +639,20 @@ impl Client {
                 "details": {"reason": "too_many", "retry_after_s": 5}}})),
             _ => Err(e),
         });
-        let reply: Value = parsed
-            .map_err(|_: serde_json::Error| {
-                fail(format!(
+        let reply: Value = match parsed {
+            Ok(reply) => reply,
+            // A proxy that lets nobody in without credentials answers in its own words.
+            Err(_) if self.anonymous && matches!(status, 401 | 403) => json!({
+                "ok": false,
+                "error": {"code": "Unauthenticated", "message": "no autenticado"},
+            }),
+            Err(_) => {
+                return Err(fail(format!(
                     "{} respondió algo que no es de jig (código {status}): comprueba la dirección o inténtalo más tarde",
                     self.authority
-                ))
-            })?;
+                )));
+            }
+        };
         Ok((status, reply))
     }
 }

@@ -2,13 +2,14 @@
 //! scope check, the identity taken from the token (never from the arguments), and the HTTP status of
 //! each error code. Pure functions, so the rules are tested without a socket.
 
+use jig_types::trunk::{PRINCIPAL, TxRef};
 use serde_json::{Value, json};
 
 use super::auth::Principal;
 use super::config::Approvers;
 use super::scope::{self, Class, Where};
 use crate::caller::{Caller, Person};
-use crate::markers_ops::REF_KEYS;
+use crate::markers_ops::{REF_KEYS, is_ref_key};
 
 /// A request the network layer refuses itself, before or instead of asking the server.
 #[derive(Debug, Clone)]
@@ -89,6 +90,7 @@ fn acts_as_caller(op: &str) -> bool {
             | "import"
             | "git_import"
             | "git_bundle_apply"
+            | "history_apply"
             | "project_delete"
             | "trunk_create"
             | "trunk_close"
@@ -131,6 +133,8 @@ pub(crate) fn where_of<'a>(op: &str, project: Option<&'a str>) -> Where<'a> {
         }
         // Nor does revoking one: the server checks the projects of that runner against the scopes.
         ("runner_revoke", _) => Where::Any,
+        // An identity is not of one project: revoking its tokens reaches the whole server.
+        ("token_revoke", _) => Where::Global,
         // Letting another organization's runner in is for whoever administers the server.
         // Nor may a project's own administrator say whose it is.
         ("runner_allow" | "project_group", _) => Where::Global,
@@ -202,6 +206,16 @@ pub(crate) fn prepare(
     if op == "cuts_report" {
         report_of_caller(who, &mut args);
     }
+    // A pattern nobody can read refuses the token: it never leaves it without the limit.
+    if let Some(patterns) = &who.paths
+        && let Err(e) = crate::writer::valid_patterns(patterns)
+    {
+        return Err(Refusal::new(
+            401,
+            "Unauthenticated",
+            format!("la reclamación paths del token no vale: {e}"),
+        ));
+    }
     let project = project_of(&args);
     let at = where_of(&op, project.as_deref());
     if !scope::permits(&who.scopes, class, &op, at) {
@@ -235,8 +249,8 @@ pub(crate) fn prepare(
     }
     let server_admin = scope::permits(&who.scopes, Class::Admin, "gc", Where::Global);
     // Whose a project is, and so whose runners work for it: only the server's administrator says it.
-    let bundle_makes =
-        op == "git_bundle_apply" && args.get("new").and_then(Value::as_bool) == Some(true);
+    let bundle_makes = matches!(op.as_str(), "git_bundle_apply" | "history_apply")
+        && args.get("new").and_then(Value::as_bool) == Some(true);
     let makes = bundle_makes
         || matches!(
             op.as_str(),
@@ -403,6 +417,7 @@ pub(crate) fn prepare(
             | "git_import"
             | "git_push"
             | "git_bundle_apply"
+            | "history_apply"
             | "project_create"
             | "project_copy"
     ) {
@@ -417,7 +432,12 @@ pub(crate) fn prepare(
     // What brings content in and is not above: the disk's cap asks who came by the network.
     if matches!(
         op.as_str(),
-        "land" | "blob_put" | "git_bundle_put" | "git_bundle_apply"
+        "land"
+            | "blob_put"
+            | "git_bundle_put"
+            | "git_bundle_apply"
+            | "history_put"
+            | "history_apply"
     ) {
         map.insert("over_network".into(), json!(true));
     }
@@ -446,7 +466,7 @@ pub(crate) fn prepare(
     }
     if matches!(
         op.as_str(),
-        "start" | "land" | "graft" | "revert" | "git_bundle_apply"
+        "start" | "land" | "graft" | "revert" | "git_bundle_apply" | "history_apply"
     ) {
         // What the token says replaces what the caller declares: the `human` of a network identity is
         // authenticated, not declared.
@@ -479,6 +499,36 @@ pub(crate) fn prepare(
     request.remove("runner");
     request.remove("revoker");
     request.remove("person");
+    request.remove("trunk_limit");
+    let limit = scope::trunk_limit(&who.scopes, &op);
+    if !limit.is_empty() {
+        request.insert("trunk_limit".into(), json!(limit));
+    }
+    request.remove("path_limit");
+    if let Some(globs) = &who.paths {
+        // Its paths are named back only to who may read the project.
+        let show = project
+            .as_deref()
+            .is_some_and(|p| scope::can_read(&who.scopes, p));
+        request.insert("path_limit".into(), json!({"globs": globs, "show": show}));
+    }
+    // The caps of the identity go beside the arguments, so that a retry with a new token that says
+    // another figure is still the same request.
+    request.remove("identity_caps");
+    if matches!(
+        op.as_str(),
+        "land" | "graft" | "revert" | "git_push" | "git_bundle_apply" | "history_apply"
+    ) && (who.max_changes_per_hour.is_some() || who.max_files_per_change.is_some())
+    {
+        request.insert(
+            "identity_caps".into(),
+            json!({
+                "iss": who.iss, "sub": who.sub,
+                "max_changes_per_hour": who.max_changes_per_hour,
+                "max_files_per_change": who.max_files_per_change,
+            }),
+        );
+    }
     if matches!(
         op.as_str(),
         "verify_dismiss" | "verify_accept_rules" | "revert"
@@ -546,7 +596,10 @@ fn drop_unreadable_lookups(who: &Principal, op: &str, class: Class, args: &mut V
         map.remove("expect_project_id");
         // `@name` lists its markers when it does not exist, and `v1@12` asks for its trunks.
         for key in REF_KEYS.into_iter().chain(["trunk"]) {
-            map.remove(key);
+            // With no project, a number is no reference: the `before` of `token_revoke` is a time.
+            if !of_no_project || map.get(key).is_some_and(Value::is_string) {
+                map.remove(key);
+            }
         }
         // With no project there is nothing to resolve them in; a creation keeps the name it makes.
         if of_no_project {
@@ -556,10 +609,11 @@ fn drop_unreadable_lookups(who: &Principal, op: &str, class: Class, args: &mut V
     }
 }
 
-/// Whether the token changes anything on `project`.
+/// Whether the token changes anything on `project`: whole or one of its trunks.
 fn may_write_on(who: &Principal, project: &str) -> bool {
     let base = project.split('~').next().unwrap_or(project);
     scope::writes_on(&who.scopes, base)
+        || scope::trunk_limit(&who.scopes, "land").contains_key(base)
 }
 
 /// A report of stumbles over the network: who and which person come from the token. A token that does
@@ -737,15 +791,23 @@ pub(crate) fn finish(prepared: &Prepared, who: &Principal, response: &mut Value)
             }
         }
         "projects" => {
-            for key in ["projects", "public"] {
-                if let Some(list) = result.get_mut(key).and_then(Value::as_array_mut) {
-                    list.retain(|p| p.as_str().is_some_and(|p| scope::can_read(&who.scopes, p)));
-                }
+            // The public ones are everybody's: a token sees them besides those it reads.
+            let public = result["public"].as_array().cloned().unwrap_or_default();
+            if let Some(list) = result.get_mut("projects").and_then(Value::as_array_mut) {
+                list.retain(|p| {
+                    let readable = p.as_str().is_some_and(|p| scope::can_read(&who.scopes, p));
+                    readable || public.contains(p)
+                });
             }
-            for key in ["origins", "ids"] {
-                if let Some(map) = result.get_mut(key).and_then(Value::as_object_mut) {
-                    map.retain(|name, _| scope::can_read(&who.scopes, name));
-                }
+            if let Some(map) = result.get_mut("origins").and_then(Value::as_object_mut) {
+                map.retain(|name, _| scope::can_read(&who.scopes, name));
+            }
+            // The id of a public project is part of what anybody is told about it.
+            if let Some(map) = result.get_mut("ids").and_then(Value::as_object_mut) {
+                map.retain(|name, _| {
+                    scope::can_read(&who.scopes, name)
+                        || public.iter().any(|p| p.as_str() == Some(name))
+                });
             }
         }
         "events" => {
@@ -823,6 +885,22 @@ pub(crate) fn finish(prepared: &Prepared, who: &Principal, response: &mut Value)
     }
 }
 
+/// Whether a request is about a trunk other than the first one: by `trunk`, by `v1@12` in any
+/// reference (a `diff` across trunks too) or by the name of an instance (`proyecto~v1`).
+fn names_another_trunk(op: &str, args: &Value) -> bool {
+    let other = |trunk: &str| !trunk.is_empty() && trunk != PRINCIPAL;
+    args.get("trunk")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| other(t.trim())))
+        || str_arg(args, "project").is_some_and(|p| p.contains('~'))
+        || REF_KEYS
+            .into_iter()
+            .filter(|key| is_ref_key(op, key))
+            .filter_map(|key| args.get(key).and_then(Value::as_str))
+            .flat_map(|text| text.split(".."))
+            .filter_map(|part| TxRef::parse(part).and_then(|r| r.trunk))
+            .any(|trunk| other(&trunk))
+}
+
 /// A request without a token, ready to run: only a read of a public project gets this far.
 ///
 /// `Err` with status 401 means "answer as if there were no such thing": the operation is not on the
@@ -858,6 +936,14 @@ pub(crate) fn prepare_anonymous(
         map.remove("folder_root");
     }
     let cost = scope::anonymous_cost(&op, &args).ok_or_else(denied)?;
+    // Who is asking is the server's to say: nothing the body claims about it goes on.
+    for key in ["caller", "person", "runner", "revoker"] {
+        request.remove(key);
+    }
+    // Only the first trunk is public: asking for another is asking for something that is not there.
+    if names_another_trunk(&op, &args) {
+        return Err(denied());
+    }
     // What belongs to a working folder is never public, even when the project is.
     if ["folder", "snapshot"]
         .iter()
@@ -882,6 +968,9 @@ pub(crate) fn prepare_anonymous(
         (_, Some(p)) if is_public(p) => {}
         _ => return Err(denied()),
     }
+    // What only the server can leave out (the `[export] private` paths, what travels as bytes, the
+    // filters by person) and the turns of the copies, counted apart from the members'.
+    args["public_view"] = json!(true);
     request.insert("args".into(), args);
     // A stranger writes on nothing.
     request.insert("writes_project".into(), json!(false));
@@ -897,8 +986,14 @@ pub(crate) fn prepare_anonymous(
 }
 
 /// Keys that never leave in an anonymous answer, wherever they appear: who works where, review notes
-/// and approvals, the agent tree, the server's own file paths and the working state of a resolver.
-const NOT_PUBLIC: [&str; 11] = [
+/// and approvals (whoever decided or entered somebody else's change), who set a marker, the agent
+/// tree, the server's own file paths and the working state of a resolver.
+const NOT_PUBLIC: [&str; 19] = [
+    // Other trunks are not public, so neither are their names.
+    "born_from",
+    "grafted_from",
+    "grafted_to",
+    "graft",
     "folder",
     "folders",
     "parent_folder",
@@ -910,15 +1005,63 @@ const NOT_PUBLIC: [&str; 11] = [
     "resolver",
     "repair",
     "concerns",
+    "approval",
+    "merged_by",
+    "created_by",
+    "by",
 ];
+
+/// What stays of `show`'s `server_saw`: how the change sits in the history. The rest is how it was
+/// verified (command lines, receipts, warnings, the green), which may name paths and runners.
+const PUBLIC_SERVER_SAW: [&str; 3] = ["reverted_by", "batch_size", "batch_id"];
 
 fn strip_private(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.retain(|k, _| !NOT_PUBLIC.contains(&k.as_str()));
+            if let Some(saw) = map.get_mut("server_saw").and_then(Value::as_object_mut) {
+                saw.retain(|k, _| PUBLIC_SERVER_SAW.contains(&k.as_str()));
+            }
+            if let Some(Value::String(agent)) = map.get_mut("agent") {
+                agent.truncate(crate::redact::root_agent(agent).len());
+            }
+            // Of who answers for the agent, the name it shows.
+            if let Some(who) = map.get_mut("responsible").and_then(Value::as_object_mut) {
+                who.retain(|k, _| k == "display");
+            }
             map.values_mut().for_each(strip_private);
         }
         Value::Array(list) => list.iter_mut().for_each(strip_private),
+        _ => {}
+    }
+}
+
+/// Takes the e-mail addresses out of the history in an answer. Contents of files are left as they are.
+fn redact_history(op: &str, result: &mut Value) {
+    match op {
+        // The reason a marker was set or moved.
+        "markers" => crate::redact::value(result, &[]),
+        "show" | "log" | "why" | "blame" => {
+            // `why --line` quotes the line of the file.
+            let quoted = result.pointer("/line/text").cloned();
+            // `show --diff` carries contents of files; only its label is history.
+            let diff = result.as_object_mut().and_then(|o| o.remove("diff"));
+            crate::redact::value(result, &["path", "renamed_from"]);
+            if let Some(text) = quoted {
+                result["line"]["text"] = text;
+            }
+            if let Some(mut diff) = diff {
+                if let Some(label) = diff.get_mut("label") {
+                    crate::redact::value(label, &[]);
+                }
+                result["diff"] = diff;
+            }
+        }
+        "diff" => {
+            if let Some(label) = result.get_mut("label") {
+                crate::redact::value(label, &[]);
+            }
+        }
         _ => {}
     }
 }
@@ -971,6 +1114,13 @@ pub(crate) fn finish_anonymous(
         }
         _ => strip_private(result),
     }
+    redact_history(&prepared.op, result);
+    // So that `jig show` and `jig mark` say a field is hidden instead of leaving it blank.
+    if matches!(prepared.op.as_str(), "show" | "markers")
+        && let Some(shown) = result.as_object_mut()
+    {
+        shown.insert("public_view".into(), json!(true));
+    }
 }
 
 pub(crate) use jig_net::serve::status_of;
@@ -1021,20 +1171,103 @@ mod tests {
             responsible_kind: None,
             responsible_display: None,
             group: None,
+            max_changes_per_hour: None,
+            max_files_per_change: None,
             runner_name: None,
             human_id: None,
             act_as: None,
             act: None,
+            paths: None,
             jti: "j".into(),
             client_id: None,
             jkt: None,
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             exp: 0,
+            iat: 0,
         }
     }
 
     fn body(op: &str, args: Value) -> Value {
         json!({"id": "1", "op": op, "args": args})
+    }
+
+    #[test]
+    fn a_public_answer_drops_every_private_field_wherever_it_is() {
+        let prepared = Prepared {
+            request: json!({}),
+            op: "show".into(),
+            project: Some("demo".into()),
+            folder: None,
+        };
+        let mut response = json!({"ok": true, "result": {
+            "tx": 2, "agent": "sesion/hija", "folder": "demo-01",
+            "merged_by": "local:operador", "human": "Ana <ana@ejemplo.com>",
+            "verification": {"runner": "corredor-x"},
+            "group": "grupo-x",
+            "post_notes": [{"person": {"id": "persona-x"}}],
+            "server_saw": {
+                "check": {"command": "/srv/secreto/check"}, "zones": [{"command": "zona-x"}],
+                "agent_test": {"receipt": "recibo-x"}, "approved_by": "jefa",
+                "approval": {"decision": {"by": "jefa", "human": "Jefa"}},
+                "merged_by": "local:operador", "warnings": ["aviso-x"],
+                "origin": {"agent_path": "sesion/hija"}, "resolver": {"r": "resolutor-x"},
+                "repair": {"r": "reparador-x"}, "verified": {"scope": "verde-x"},
+                "batch_size": 2
+            },
+            "links": {"out": [{"tx": 1, "agent": "sesion/hija"}]},
+            "responsible": {"kind": "org", "id": "id-secreto", "display": "Acme", "verified": true},
+            "marker": {"created_by": "creador-x", "history": [{"by": "movedor-x"}]}
+        }});
+        finish_anonymous(&prepared, &|_| true, &mut response);
+        let text = response.to_string();
+        for private in [
+            "hija",
+            "demo-01",
+            "operador",
+            "@ejemplo",
+            "corredor-x",
+            "grupo-x",
+            "persona-x",
+            "secreto",
+            "zona-x",
+            "recibo-x",
+            "jefa",
+            "Jefa",
+            "aviso-x",
+            "resolutor-x",
+            "reparador-x",
+            "verde-x",
+            "creador-x",
+            "movedor-x",
+            "id-secreto",
+        ] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+        assert_eq!(response["result"]["agent"], "sesion");
+        assert_eq!(
+            response["result"]["responsible"],
+            json!({"display": "Acme"})
+        );
+        assert_eq!(response["result"]["public_view"], true);
+        assert_eq!(response["result"]["server_saw"], json!({"batch_size": 2}));
+    }
+
+    #[test]
+    fn the_caps_sent_to_the_server_are_the_tokens_never_the_bodys() {
+        let mut capped = who(&["all:admin"], Some("ana"));
+        capped.max_files_per_change = Some(3);
+        let forged = || {
+            let mut b = body("land", json!({"project": "a"}));
+            b["identity_caps"] = json!({"max_files_per_change": 999});
+            b
+        };
+        let ask = |who: &Principal| prepare(Approvers::Human, who, "land", forged()).unwrap();
+        assert_eq!(
+            ask(&capped).request["identity_caps"]["max_files_per_change"],
+            3
+        );
+        let free = ask(&who(&["all:admin"], Some("ana")));
+        assert!(free.request.get("identity_caps").is_none());
     }
 
     #[test]

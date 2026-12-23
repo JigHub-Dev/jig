@@ -139,6 +139,10 @@ pub struct FolderCard {
     /// When the current task was assigned, milliseconds since the Unix epoch (the board's age).
     #[serde(default)]
     pub task_started_ms: Option<u64>,
+    /// Set when the server took the folder for one request's own work (`land` with files, git
+    /// push, a repair): when. Nobody will come back for it, so a restart releases it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_request_ms: Option<u64>,
     /// How the folder's files were last made from the store or the template: `clone` (reflink, blocks
     /// shared), `copy` (bytes copied: the disk cannot reflink) or `mixed`.
     #[serde(default)]
@@ -180,19 +184,17 @@ impl FolderCard {
             .map_err(|e| JigError::corrupt(format!("ficha de la carpeta {id}: {e}")))
     }
 
-    /// Writes the card atomically. With `durable` the write survives a power cut; without it a
-    /// power cut may leave the previous card, which is always a consistent one (an interrupted write
-    /// into the folder is finished from the `pending` intent, which is saved durably). The manifests
+    /// Writes the card atomically and so that it survives a power cut. The manifests
     /// the card names must already be durable (`Store::sync_blobs`): [`crate::project::FolderCtx::save`]
     /// takes care of it, so a card that reaches the disk never names a content that did not.
-    pub fn save(&self, dir: &Path, durable: bool) -> Result<()> {
+    pub fn save(&self, dir: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         write_atomic(
             &dir.join(format!("{}.json", self.id)),
             &bytes,
             WriteOptions {
                 mode: 0o600,
-                durable,
+                durable: true,
             },
         )?;
         Ok(())
@@ -209,6 +211,7 @@ impl FolderCard {
         self.graft = None;
         self.agent_explicit = false;
         self.task_started_ms = None;
+        self.for_request_ms = None;
         self.marked.clear();
         self.lineage = Lineage::default();
     }
@@ -283,6 +286,7 @@ mod tests {
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,
+            for_request_ms: None,
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),

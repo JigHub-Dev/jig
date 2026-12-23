@@ -343,6 +343,10 @@ impl Server {
             } else {
                 format!("{}/{}", project.base_name(), project.trunk())
             };
+            for (folder, at) in project.set_aside_cards() {
+                let what = project.lost_card_warning(&folder, at);
+                problems.push(("warn", format!("{label}: {what}")));
+            }
             let tip = project.store.tip().0;
             let tip_time = project
                 .store

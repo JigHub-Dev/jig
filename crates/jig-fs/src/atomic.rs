@@ -6,12 +6,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// The steps of the writes of this thread, in order: a test cannot cut the power.
+    static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn step(name: &'static str) {
+    #[cfg(test)]
+    STEPS.with_borrow_mut(|s| s.push(name));
+    let _ = name;
+}
+
 /// Options for [`write_atomic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
     /// Permission bits of the new file.
     pub mode: u32,
-    /// Flush the file and its directory to stable storage before returning.
+    /// Flush the rename too (the directory) before returning; the data is always flushed first.
     pub durable: bool,
 }
 
@@ -27,8 +39,11 @@ impl Default for WriteOptions {
 /// Writes `data` to `path` atomically: a temporary file in the same directory, then `rename`.
 ///
 /// Readers see either the old file or the new one, never a partial write. The temporary file is
-/// removed if anything fails. With `durable`, the data and the rename survive a power cut (one
-/// `fsync` of the file, then one `F_FULLFSYNC` of the directory: a single drive flush).
+/// removed if anything fails. The file is flushed with a write barrier before the rename
+/// ([`barrier_fsync`](crate::barrier_fsync)), so a power cut leaves the old file or the new one,
+/// never a new name over data that did not reach the disk (a file of zeros).
+/// With `durable`, the new one is what survives (one `F_FULLFSYNC` of the directory: a single drive
+/// flush).
 pub fn write_atomic(path: &Path, data: &[u8], opts: WriteOptions) -> io::Result<()> {
     let dir = path
         .parent()
@@ -53,13 +68,14 @@ pub fn write_atomic(path: &Path, data: &[u8], opts: WriteOptions) -> io::Result<
             .mode(opts.mode)
             .open(&tmp)?;
         f.write_all(data)?;
-        if opts.durable {
-            // Submitted now; the single drive flush below covers it together with the rename.
-            crate::fsync_submit(&f)?;
-        }
+        // Before the rename, always. With `durable` the single drive flush below covers it.
+        crate::barrier_fsync(&f)?;
+        step("barrier");
         std::fs::rename(&tmp, path)?;
+        step("rename");
         if opts.durable {
             crate::sync_dir(dir)?;
+            step("sync_dir");
         }
         Ok(())
     })();
@@ -90,6 +106,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    }
+
+    /// A rename that reaches the disk before the data leaves a file of zeros: the data goes first,
+    /// whether or not the caller asked for the rename to be durable.
+    #[test]
+    fn the_data_is_synced_before_the_rename() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        for (durable, expected) in [
+            (false, &["barrier", "rename"][..]),
+            (true, &["barrier", "rename", "sync_dir"][..]),
+        ] {
+            STEPS.with_borrow_mut(Vec::clear);
+            let opts = WriteOptions {
+                durable,
+                ..Default::default()
+            };
+            write_atomic(&p, b"x", opts).unwrap();
+            assert_eq!(
+                STEPS.with_borrow(Clone::clone),
+                expected,
+                "durable={durable}"
+            );
+        }
     }
 
     #[test]

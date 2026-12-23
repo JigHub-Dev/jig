@@ -296,6 +296,7 @@ fn build(dir: &Path, file: &Path, head: &str, base: u64, upto: u64, rules: &str)
         ));
     }
     let hash = Hash::of_reader(std::fs::File::open(&part)?)?.to_hex();
+    jig_fs::fsync_submit(&std::fs::File::open(&part)?)?;
     std::fs::rename(&part, file)?;
     Ok(json!({"rules": rules, "hash": hash, "head_commit": head, "base_commit": base_commit}))
 }

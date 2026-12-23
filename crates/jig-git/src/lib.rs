@@ -7,7 +7,7 @@ mod message;
 mod mirror;
 mod repo;
 
-pub use confine::{Confinement, confined};
+pub use confine::{Confinement, confined, limits_config};
 pub use message::{Parsed, parse_message};
 pub use mirror::{
     CommitHead, MirrorOpts, commit_head, commit_message, export, export_to, git, git_err,

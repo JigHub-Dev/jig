@@ -113,7 +113,7 @@ impl TreeCaps {
         }
         let max = self.per_commit;
         Err(JigError::invalid(format!(
-            "el árbol pasa de {max} entradas por confirmación ([intake] entries_per_commit de jigd.toml)"
+            "el árbol trae más de {max} entradas, que es el tope de este servidor por confirmación"
         ))
         .with_details(json!({"reason": "too_many_entries", "max": max})))
     }
@@ -157,6 +157,20 @@ impl Default for Intake {
             import_allow_private: false,
             quota: EntryQuota::default(),
         }
+    }
+}
+
+impl crate::server::Server {
+    /// The upload caps in effect, as `ping` announces them. `max_file_bytes` is the default of
+    /// `[land]`: a project's `jig.toml` may say another. `files_per_project` 0 is no cap.
+    pub(crate) fn limits(&self) -> Value {
+        json!({
+            "land_max_mb": self.intake.land_max_mb,
+            "land_max_bytes": self.intake.land_max(),
+            "max_file_bytes": crate::landfilter::DEFAULT_MAX_FILE_BYTES,
+            "push_commits": self.intake.push_commits,
+            "files_per_project": self.intake.quota.files_per_project,
+        })
     }
 }
 
@@ -264,7 +278,7 @@ impl Project {
                     let photo = self.store.read_manifest(&last.manifest)?;
                     gone.extend(photo.entries.values().map(|e| e.hash));
                 }
-                let (_, tip) = self.store.tip_manifest()?;
+                let (_, tip) = self.store.tip_manifest_shared()?;
                 for entry in ctx.base()?.entries.values().chain(tip.entries.values()) {
                     gone.remove(&entry.hash);
                 }
@@ -357,7 +371,7 @@ impl Project {
         {
             return Ok((tip, bytes));
         }
-        let (at, manifest) = self.store.tip_manifest()?;
+        let (at, manifest) = self.store.tip_manifest_shared()?;
         let bytes = manifest
             .entries
             .values()
@@ -443,7 +457,7 @@ impl Server {
         // Base64 as bytes, near enough.
         let decoded = |v: &Value| v.as_str().map_or(0, |s| s.len() as u64 / 4 * 3);
         let incoming = match op {
-            "blob_put" | "git_bundle_put" => args.0.get("data").map_or(0, decoded),
+            "blob_put" | "git_bundle_put" | "history_put" => args.0.get("data").map_or(0, decoded),
             "land" | "project_create" => match args.0.get("files").and_then(Value::as_array) {
                 Some(files) if !files.is_empty() && files.iter().all(|f| f["delete"] == true) => {
                     return Ok(());
@@ -457,7 +471,8 @@ impl Server {
                     .sum(),
                 None => 0,
             },
-            "import" | "git_import" | "git_push" | "git_bundle_apply" | "project_copy" => 0,
+            "import" | "git_import" | "git_push" | "git_bundle_apply" | "history_apply"
+            | "project_copy" => 0,
             _ => return Ok(()),
         };
         let cap = limits.projects_total_quota_gb.saturating_mul(1 << 30);
@@ -1026,5 +1041,34 @@ mod tree_caps_tests {
         assert_eq!(e.details["reason"], "too_many_entries");
         let e = caps.check_total(5_000_001).unwrap_err();
         assert_eq!(e.details["reason"], "too_many_changes_total");
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use serde_json::json;
+
+    #[test]
+    fn ping_announces_the_configured_upload_caps() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("jigd.toml"),
+            "[intake]\nland_max_mb = 128\npush_commits = 7\n\n[quota]\nfiles_per_project = 9\n",
+        )
+        .unwrap();
+        let policy = crate::policy::ServerPolicy {
+            intake: super::load_intake(home.path(), None).unwrap(),
+            ..Default::default()
+        };
+        let server = crate::server::Server::open_with(home.path(), work.path(), policy).unwrap();
+        let reply = server.handle_value(json!({"id": "", "op": "ping", "args": {}}));
+        assert_eq!(
+            reply["result"]["limits"],
+            json!({"land_max_mb": 128, "land_max_bytes": 128 << 20, "max_file_bytes": 10 << 20,
+                   "push_commits": 7, "files_per_project": 9}),
+            "{reply}"
+        );
+        assert!(reply["result"]["capabilities"].is_array(), "{reply}");
     }
 }

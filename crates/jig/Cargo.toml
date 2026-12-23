@@ -11,7 +11,9 @@ workspace = true
 
 [dependencies]
 jig-fs.workspace = true
+jig-git.workspace = true
 jig-runner.workspace = true
+jig-scan.workspace = true
 jig-store.workspace = true
 jig-types.workspace = true
 base64.workspace = true

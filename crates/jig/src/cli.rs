@@ -6,7 +6,8 @@ pub enum Command {
     /// `jig import <dir> --project <name> [--template]`.
     Import { dir: String, template: bool },
     /// `jig start "task"`.
-    Start { task: String },
+    /// `--link <dir>`: for a person, a link to the new folder, like the one `jig clone` leaves.
+    Start { task: String, link: Option<String> },
     /// `jig status [--no-photo]`.
     Status,
     /// `jig projects`.
@@ -342,6 +343,8 @@ pub struct Cli {
     pub no_autostart: bool,
     /// `--paths` of `jig land`: enter only these paths of the draft (P14).
     pub paths: Vec<String>,
+    /// `--replace` of `jig land`, repeatable: files whose replacement is confirmed.
+    pub replace: Vec<String>,
     /// `--task` of `jig land`: the task the change says it belongs to (P14).
     pub task: Option<String>,
     /// `--folder`: operate on this folder (a parent landing the folder of a child).
@@ -367,6 +370,10 @@ pub struct Cli {
     pub with_shared: bool,
     /// `status --no-photo`.
     pub no_photo: bool,
+    /// `release --discard`: let go of a folder whose draft has not entered.
+    pub discard: bool,
+    /// `--detail`: print every notice about other agents instead of the one-line summary.
+    pub detail: bool,
     /// `--review` of `jig land` and `jig graft`: hold the change until a person approves it.
     pub review: bool,
     /// `--review-reason`: why the review is asked for (implies `--review`); without it, the motive.
@@ -376,7 +383,7 @@ pub struct Cli {
 /// One-line usage summary.
 pub const USAGE: &str = "uso: jig <init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|version|update|help> [argumentos] [--json]";
 
-const SPLIT_USAGE: &str = "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--dry-run]  (lo que ningún grupo toma queda como borrador)";
+const SPLIT_USAGE: &str = "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--replace <ruta>]... [--dry-run]  (lo que ningún grupo toma queda como borrador)";
 
 /// `A3`: a change held for a person (`jig diff A3`).
 pub(crate) fn approval_token(s: &str) -> bool {
@@ -477,6 +484,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut ops_flags = crate::ops_cmd::Flags::default();
     let mut trunk_flags = crate::trunk_cmd::Flags::default();
     let mut trunk_flag: Option<String> = None;
+    let mut link_flag: Option<String> = None;
     let mut metrics_flags = crate::metrics_cmd::Flags::default();
     let mut green = false;
     let mut push_remote: Option<String> = None;
@@ -484,12 +492,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut diff_flag = false;
     let mut base_flag = false;
     let mut no_photo = false;
+    let mut discard_flag = false;
     let mut stat_flag = false;
     let mut dry_run = false;
     let mut mark_flags = crate::mark_cmd::Flags::default();
     let (mut detail_flag, mut sync_flag) = (false, false);
     let mut markers_flag: Option<String> = None;
     let mut land_paths: Vec<String> = Vec::new();
+    let mut replace: Vec<String> = Vec::new();
     let mut as_flag: Option<String> = None;
     let mut with_shared_flag = false;
     let mut review_flag = false;
@@ -552,6 +562,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--author" => author_flag = Some(value(&mut iter, "--author")?),
             "--trunk" => trunk_flag = Some(value(&mut iter, "--trunk")?),
+            "--link" => link_flag = Some(value(&mut iter, "--link")?),
             "--before" => extra.before = Some(value(&mut iter, "--before")?),
             "--after" => extra.after = Some(value(&mut iter, "--after")?),
             "--from" => extra.from = Some(value(&mut iter, "--from")?),
@@ -576,6 +587,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     return Err("--paths necesita al menos una ruta".into());
                 }
             }
+            "--replace" => replace.push(value(&mut iter, "--replace")?),
             "--motive" => cur_group.motive = Some(value(&mut iter, "--motive")?),
             "--then" => groups.push(std::mem::take(&mut cur_group)),
             "--folder" => folder_flag = Some(value(&mut iter, "--folder")?),
@@ -706,6 +718,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--diff" => diff_flag = true,
             "--base" => base_flag = true,
             "--no-photo" => no_photo = true,
+            "--discard" => discard_flag = true,
             "--stat" => stat_flag = true,
             "--now" => now = true,
             "--verify" => verify = true,
@@ -784,6 +797,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             Command::Start {
                 task: rest.join(" "),
+                link: link_flag.take(),
             }
         }
         Some("status") => no_args(&rest, Command::Status, "status")?,
@@ -1141,7 +1155,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err("uso: jig export [@N | --green] <carpeta destino>".into()),
         },
         Some("git") => {
-            const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run";
+            const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] [--dry-run [--json]] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run";
             let setting = matches!(rest.as_slice(), [a, b, _] if a == "mirror" && b == "set");
             if when_flag.is_some() && !setting {
                 return Err("--when solo va con jig git mirror set".into());
@@ -1167,7 +1181,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     from: extra.from.clone(),
                     to: extra.to.clone(),
                 },
-                [sub, repo] if sub == "upload" && !dry_run => Command::GitUpload {
+                [sub, repo] if sub == "upload" => Command::GitUpload {
                     repo: repo.clone(),
                     branch: branch_flag,
                     allow_mass_delete,
@@ -1337,6 +1351,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ));
         }
     };
+    if discard_flag && command != Command::Release {
+        return Err("--discard solo va con jig release".into());
+    }
     if no_photo && command != Command::Status {
         return Err("--no-photo solo va con jig status".into());
     }
@@ -1364,6 +1381,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         responsible_kind: responsible_kind_flag,
         no_autostart,
         paths: land_paths,
+        replace,
         task: extra_task_for_land,
         folder: folder_flag,
         folder_path,
@@ -1376,6 +1394,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         as_agent: as_flag,
         with_shared: with_shared_flag,
         no_photo,
+        discard: discard_flag,
+        detail: detail_flag,
         review: review_flag,
         review_reason: review_reason_flag,
     })
@@ -1838,7 +1858,8 @@ mod tests {
         assert_eq!(
             p(&["start", "arreglar", "el", "bug"]).unwrap().command,
             Command::Start {
-                task: "arreglar el bug".into()
+                task: "arreglar el bug".into(),
+                link: None
             }
         );
         assert_eq!(
@@ -1892,6 +1913,9 @@ mod tests {
             }
         );
         assert!(p(&["land", "x", "--follows", "abc"]).is_err());
+        let replaced = p(&["land", "x", "--replace", "a.go", "--replace", "b.go"]).unwrap();
+        assert_eq!(replaced.replace, ["a.go", "b.go"]);
+        assert!(p(&["land", "x", "--replace"]).is_err());
         assert!(p(&["land", "x", "--notes", "f.md"]).is_err());
         assert!(
             matches!(p(&["land", "x", "--notes", "-"]).unwrap().command, Command::Land { notes_file: Some(n), .. } if n == "-")

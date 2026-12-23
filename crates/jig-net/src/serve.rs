@@ -857,10 +857,11 @@ pub fn status_of(code: &str) -> u16 {
         "Unauthenticated" => 401,
         "Forbidden" => 403,
         "NotFound" => 404,
-        "Conflict" | "Closed" | "ProjectMismatch" => 409,
+        "Conflict" | "Closed" | "ProjectMismatch" | "Clobber" | "Unlanded" => 409,
         "Gone" => 410,
         "CheckFailed" | "BlockedPath" | "CaseCollision" | "Unsupported" | "TrunkLimit" => 422,
         "Busy" => 429,
+        "Unavailable" => 503,
         "QuotaExceeded" => 507,
         _ => 500,
     }

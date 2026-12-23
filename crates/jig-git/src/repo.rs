@@ -66,7 +66,12 @@ impl CatFile {
     }
 
     pub fn read(&mut self, sha: &str) -> Result<Vec<u8>> {
-        let size = self.ask(sha, "blob")?;
+        self.read_object(sha, "blob")
+    }
+
+    /// The raw bytes of the object `sha`, which must be of kind `kind`.
+    pub fn read_object(&mut self, sha: &str, kind: &str) -> Result<Vec<u8>> {
+        let size = self.ask(sha, kind)?;
         let mut bytes = vec![0u8; size + 1];
         self.out.read_exact(&mut bytes)?;
         bytes.pop();
@@ -75,11 +80,7 @@ impl CatFile {
 
     /// The raw bytes of the tree `sha`, within the same limit as the blobs.
     pub fn read_tree(&mut self, sha: &str) -> Result<Vec<u8>> {
-        let size = self.ask(sha, "tree")?;
-        let mut bytes = vec![0u8; size + 1];
-        self.out.read_exact(&mut bytes)?;
-        bytes.pop();
-        Ok(bytes)
+        self.read_object(sha, "tree")
     }
 
     /// Writes the blob into `out` a piece at a time and says how long it is.

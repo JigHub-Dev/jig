@@ -14,17 +14,23 @@ use serde_json::{Value, json};
 use crate::client::{Client, SERVER_FILE, new_request_id};
 use crate::discover::default_home;
 
-const USAGE: &str =
-    "uso: jig clone <https://servidor/proyecto>   (antes: jig login https://servidor)";
+const USAGE: &str = "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
+En una terminal y sin JIG_AGENT, además deja ./<proyecto> (o <carpeta>) como enlace a una carpeta de trabajo lista.";
 /// Added to the path of a URL with several segments to ask which project it is.
 const DISCOVERY: &str = "/.well-known/jig-project";
 
 /// Why a `clone` did not happen, and what to do about it.
-fn refusal(server: &str, project: &str, error: &Value) -> String {
+fn refusal(server: &str, project: &str, anonymous: bool, error: &Value) -> String {
     let message = error["message"]
         .as_str()
         .unwrap_or("el servicio local de jig no dijo por qué");
     match error["details"]["reason"].as_str() {
+        Some("access") if anonymous => format!(
+            "sin sesión, {server} no deja leer {project}: no existe, no es público o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {server} y repite"
+        ),
+        Some("access") if error["details"]["session"] == "refused" => format!(
+            "la sesión de esta máquina en {server} caducó o se revocó: entra de nuevo con jig login {server} y repite jig clone"
+        ),
         Some("access") => format!(
             "{server} no deja a esta máquina leer {project}: comprueba el nombre y que tengas acceso, entra con jig login {server} y repite"
         ),
@@ -41,11 +47,15 @@ fn refusal(server: &str, project: &str, error: &Value) -> String {
 /// Whether the home of a server holds the clone of `project` (any clone, without a name).
 pub fn cloned(dir: &Path, project: Option<&str>) -> bool {
     match project {
-        Some(name) => dir
-            .join("projects")
-            .join(name)
-            .join("remote.json")
-            .is_file(),
+        // In any ASCII casing, also on a disk that tells them apart.
+        Some(name) => std::fs::read_dir(dir.join("projects")).is_ok_and(|mut all| {
+            all.any(|one| {
+                one.is_ok_and(|p| {
+                    p.file_name().eq_ignore_ascii_case(name)
+                        && p.path().join("remote.json").is_file()
+                })
+            })
+        }),
         // Not `server.url`: a `clone` that failed leaves it behind.
         None => std::fs::read_dir(dir.join("projects")).is_ok_and(|mut all| {
             all.any(|one| one.is_ok_and(|p| p.path().join("remote.json").is_file()))
@@ -78,17 +88,21 @@ pub fn run(args: &[String]) -> u8 {
 }
 
 fn start(args: &[String]) -> Result<()> {
-    let (mut target, mut home) = (None, None);
+    let (mut target, mut home, mut named, mut no_link) = (None, None, None, false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--home" => home = rest.next().cloned(),
+            "--no-link" => no_link = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
             }
             other if target.is_none() && !other.starts_with('-') => {
                 target = Some(other.trim_end_matches('/').to_string());
+            }
+            other if named.is_none() && !other.starts_with('-') && crate::link::for_people() => {
+                named = Some(other.to_string());
             }
             other => {
                 return Err(usage(format!("no se entiende {other}")));
@@ -100,8 +114,9 @@ fn start(args: &[String]) -> Result<()> {
     crate::discover::check_home_flag(home.as_deref()).map_err(JigError::invalid)?;
     let home = default_home(home.as_deref()).ok_or_else(|| JigError::invalid("falta HOME"))?;
     let dir = session_dir(&home, &server);
-    // Said before starting anything: this machine has to have logged in.
-    let remote = Remote::open(&dir, &server)?;
+    // Without a session the server is asked as anybody would: a public project needs no login.
+    let remote = Remote::open_reader(&dir, &server)?;
+    let anonymous = remote.is_anonymous();
     let project = if path.contains('/') {
         let (status, body) = remote.get(&format!("/{path}{DISCOVERY}"))?;
         discovered(&server, status, &body)?
@@ -109,11 +124,29 @@ fn start(args: &[String]) -> Result<()> {
         validate_name(&path)?;
         path
     };
+    // Before anything is made: what is already there is never touched.
+    let link = if no_link || !crate::link::for_people() {
+        None
+    } else {
+        let name = named.as_deref().unwrap_or(&project);
+        let link = std::env::current_dir()?.join(name);
+        if link.symlink_metadata().is_ok() {
+            return Err(JigError::invalid(format!(
+                "{name} ya existe: no se ha creado nada. Bórralo o renómbralo, o di otro nombre: jig clone {target} <carpeta>"
+            )));
+        }
+        if !link.parent().is_some_and(Path::is_dir) {
+            return Err(JigError::invalid(format!(
+                "no existe la carpeta donde dejar {name}: no se ha creado nada"
+            )));
+        }
+        Some((link, name.to_string()))
+    };
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(SERVER_FILE), &server)?;
     let client = Client {
         socket: jig_fs::socket_path(&dir),
-        home: dir,
+        home: dir.clone(),
         autostart: true,
         remote: None,
     };
@@ -128,14 +161,54 @@ fn start(args: &[String]) -> Result<()> {
         return Err(JigError::invalid(refusal(
             &server,
             &project,
+            anonymous,
             &reply["error"],
         )));
     }
+    let by_hand = match link {
+        Some(_) => String::new(),
+        None => {
+            format!(" Para trabajar: jig --server {server} --project {project} start \"tarea\"")
+        }
+    };
+    let project = reply["result"]["project"]
+        .as_str()
+        .filter(|s| s.eq_ignore_ascii_case(&project))
+        .map_or(project.clone(), str::to_string);
     crate::out(&format!(
-        "{project} de {server} en @{}. Para trabajar: jig --server {server} --project {project} start \"tarea\"\n",
+        "{project} de {server} en @{}.{by_hand}\n",
         reply["result"]["tx"]
     ));
+    if anonymous {
+        crate::out(&format!(
+            "Sin sesión: el clon es de solo lectura (start y sync funcionan). Para proponer cambios: jig login {server}\n"
+        ));
+    }
     crate::client_config::warn(&reply["result"]);
+    let Some((mut link, mut name)) = link else {
+        return Ok(());
+    };
+    // Named after the project as the server spells it.
+    if named.is_none() && name != project {
+        name.clone_from(&project);
+        link.set_file_name(&name);
+        if link.symlink_metadata().is_ok() {
+            return Err(JigError::invalid(format!(
+                "{name} ya existe: el proyecto quedó clonado, sin enlace"
+            )));
+        }
+    }
+    let folder = crate::start_linked(client, &project).ok_or_else(|| {
+        JigError::invalid("el proyecto quedó clonado, pero sin carpeta ni enlace")
+    })?;
+    let again = format!(
+        "jig clone {server}/{project} {}",
+        crate::link::quoted(Path::new(&name))
+    );
+    crate::link::make(&dir, &link, &folder, &again)?;
+    crate::out(&format!(
+        "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n"
+    ));
     Ok(())
 }
 
@@ -165,7 +238,7 @@ fn origin(url: &str) -> String {
 fn discovered(server: &str, status: u16, body: &[u8]) -> Result<String> {
     match status {
         200 => {}
-        401 => {
+        401 | 403 => {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
                 format!("{server} no reconoce la sesión de esta máquina: jig login {server}"),

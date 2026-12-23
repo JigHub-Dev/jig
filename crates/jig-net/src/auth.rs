@@ -2,9 +2,10 @@
 //! token (RFC 9068), with the DPoP binding of RFC 9449. The server only validates tokens another party
 //! issued; it never issues one. Time is always passed in, so tests run on a simulated clock.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -105,12 +106,18 @@ pub struct Principal {
     pub responsible_display: Option<String>,
     /// `group`: the opaque group of the identity, compared with the group of a project and never read.
     pub group: Option<String>,
+    /// `max_changes_per_hour`: the most changes per hour and project the holder may put in.
+    pub max_changes_per_hour: Option<u64>,
+    /// `max_files_per_change`: the most files one of those changes may have.
+    pub max_files_per_change: Option<u64>,
     /// `human_id`: the person's id at the issuer, which a change of `human` keeps.
     pub human_id: Option<String>,
     /// `runner_name`: what the issuer calls a runner.
     pub runner_name: Option<String>,
     /// `act_as`: the author the holder may declare on someone else's behalf.
     pub act_as: Option<String>,
+    /// `paths`: patterns of the only paths the holder may change; `None`: any, empty: none.
+    pub paths: Option<Vec<String>>,
     /// `act` (RFC 8693 delegation chain), recorded as is.
     pub act: Option<Value>,
     pub jti: String,
@@ -122,6 +129,8 @@ pub struct Principal {
     pub scopes: Vec<String>,
     /// Expiry, seconds since the epoch.
     pub exp: u64,
+    /// When it was issued, seconds since the epoch.
+    pub iat: u64,
 }
 
 /// The pieces of a request the token check needs.
@@ -327,6 +336,48 @@ impl Revoked {
     }
 }
 
+/// The revocations of a `sub` (`token_revoke`): its tokens issued before a time are no longer good.
+/// Whoever runs the server keeps them on disk; this is what every check asks.
+#[derive(Default)]
+pub struct Cutoffs {
+    before: Mutex<HashMap<String, u64>>,
+    /// The longest a token of some issuer can be good for, leeway included. 0: not known.
+    longest_s: AtomicU64,
+}
+
+impl Cutoffs {
+    /// Refuses the tokens of `sub` issued before `before` (seconds since the epoch). A later time
+    /// already set for it stays.
+    pub fn revoke(&self, sub: &str, before: u64) {
+        let mut all = lock(&self.before);
+        let at = all.entry(sub.to_string()).or_insert(before);
+        *at = (*at).max(before);
+    }
+
+    pub fn refuses(&self, sub: &str, iat: u64) -> bool {
+        lock(&self.before)
+            .get(sub)
+            .is_some_and(|before| iat < *before)
+    }
+
+    /// Every `(sub, before)` in force.
+    pub fn entries(&self) -> Vec<(String, u64)> {
+        lock(&self.before)
+            .iter()
+            .map(|(sub, before)| (sub.clone(), *before))
+            .collect()
+    }
+
+    /// Forgets the revocations every token they refuse has expired under. Nothing is forgotten while
+    /// no issuer says how long its tokens live.
+    pub fn prune(&self, now_s: u64) {
+        let longest = self.longest_s.load(Ordering::Relaxed);
+        if longest > 0 {
+            lock(&self.before).retain(|_, before| before.saturating_add(longest) > now_s);
+        }
+    }
+}
+
 struct Issuer {
     cfg: IssuerConfig,
     keys: KeyStore,
@@ -345,6 +396,7 @@ pub struct Unspent {
 pub struct Authenticator {
     issuers: Vec<Issuer>,
     replay: Replay,
+    cutoffs: Arc<Cutoffs>,
 }
 
 fn claim_u64(claims: &Value, name: &str) -> Option<u64> {
@@ -393,16 +445,31 @@ impl Authenticator {
                 })
                 .collect(),
             replay: Replay::default(),
+            cutoffs: Arc::default(),
         }
+    }
+
+    /// Asks `cutoffs` about every token from now on.
+    pub fn follow(&mut self, cutoffs: Arc<Cutoffs>) {
+        for issuer in &self.issuers {
+            let longest = issuer
+                .cfg
+                .max_lifetime_s
+                .saturating_add(issuer.cfg.leeway_s);
+            cutoffs.longest_s.fetch_max(longest, Ordering::Relaxed);
+        }
+        self.cutoffs = cutoffs;
     }
 
     /// Whether the token of `who` has been revoked since it was let in. An issuer that is not there
     /// counts as revoked.
     pub fn is_revoked(&self, who: &Principal) -> bool {
-        self.issuers
-            .iter()
-            .find(|i| i.cfg.name == who.issuer)
-            .is_none_or(|i| i.revoked.contains_now(&who.jti))
+        self.cutoffs.refuses(&who.sub, who.iat)
+            || self
+                .issuers
+                .iter()
+                .find(|i| i.cfg.name == who.issuer)
+                .is_none_or(|i| i.revoked.contains_now(&who.jti))
     }
 
     /// The first second (since the epoch) at which the token of `who` is refused on arrival: its
@@ -600,6 +667,9 @@ impl Authenticator {
         if sub.chars().chain(iss.chars()).any(char::is_control) {
             return Err(Denied::new("sub o iss con caracteres de control"));
         }
+        if self.cutoffs.refuses(&sub, iat) {
+            return Err(Denied::new(format!("tokens de {sub} revocados")));
+        }
         let client_id = claim_text(claims, "client_id");
         if cfg.require_client_id && client_id.is_none() {
             return Err(Denied::new("el token no trae client_id"));
@@ -645,6 +715,26 @@ impl Authenticator {
                     .is_some_and(|rest| rest.starts_with(' '))
             })
             .map(str::to_string);
+        // A cap that cannot be read is a bad token: dropping it would lift the cap.
+        let cap = |name: &str| match claims.get(name) {
+            None => Ok(None),
+            Some(_) => claim_u64(claims, name)
+                .map(Some)
+                .ok_or_else(|| Denied::new(format!("la reclamación {name} debe ser un entero"))),
+        };
+        let max_changes_per_hour = cap("max_changes_per_hour")?;
+        let max_files_per_change = cap("max_files_per_change")?;
+        // Like a cap, a list of paths that cannot be read is a bad token, never no limit.
+        let paths = match claims.get("paths") {
+            None => None,
+            Some(list) => Some(
+                list.as_array()
+                    .and_then(|l| l.iter().map(|p| p.as_str().map(str::to_string)).collect())
+                    .ok_or_else(|| {
+                        Denied::new("la reclamación paths debe ser una lista de textos")
+                    })?,
+            ),
+        };
         let principal = Principal {
             issuer: cfg.name.clone(),
             iss: cfg.iss.clone(),
@@ -655,9 +745,12 @@ impl Authenticator {
             responsible_kind,
             responsible_display: claim_text(claims, "responsible_display"),
             group,
+            max_changes_per_hour,
+            max_files_per_change,
             runner_name: claim_text(claims, "runner_name"),
             human_id: claim_text(claims, "human_id"),
             act_as: claim_text(claims, "act_as"),
+            paths,
             act: claims.get("act").cloned(),
             jti,
             client_id,
@@ -668,6 +761,7 @@ impl Authenticator {
                 .map(str::to_string),
             scopes,
             exp,
+            iat,
         };
         // Charged to the person: the key of the proof is the client's to choose, so it says nothing
         // about whose part it takes.

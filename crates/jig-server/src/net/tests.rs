@@ -26,6 +26,7 @@ mod lo_ajeno;
 mod public;
 mod server_exec;
 mod stream;
+mod token_revoke;
 
 /// The simulated "now" of the unit tests, in seconds.
 const T0: u64 = 1_800_000_000;
@@ -406,6 +407,26 @@ fn a_revoked_jti_is_refused_without_restarting() {
 }
 
 #[test]
+fn the_caps_of_a_token_are_read_and_an_unreadable_one_refuses_it() {
+    let env = env_with("dpop = \"off\"", "");
+    let ask = |claims: &Value| {
+        let bearer = format!("Bearer {}", env.token(claims));
+        env.check_as(&bearer, &[], T0, "POST", HTU)
+    };
+    let mut c = claims(T0, AUD, "all:read", None);
+    c["max_changes_per_hour"] = json!(2);
+    c["max_of_something_else"] = json!(9);
+    let who = ask(&c).unwrap();
+    assert_eq!(
+        (who.max_changes_per_hour, who.max_files_per_change),
+        (Some(2), None)
+    );
+    c["jti"] = json!(unique());
+    c["max_files_per_change"] = json!("5");
+    assert!(ask(&c).unwrap_err().contains("max_files_per_change"));
+}
+
+#[test]
 fn n13_dpop_proofs_are_checked_like_rfc_9449() {
     let env = env();
     let jkt = env.client.thumbprint();
@@ -674,6 +695,13 @@ fn an_exception_has_its_own_places_and_leaves_the_reserve_to_the_rest() {
     assert_eq!(plain.limits.per_identity_requests, 32);
     assert_eq!(plain.limits.per_identity_streams, 16);
     assert_eq!(plain.limits.per_ip_public, 16);
+    assert_eq!(plain.limits.per_ip_outsider_reads, 16);
+    assert_eq!(plain.limits.per_ip_outsider_units, 8000);
+    let own =
+        limits_config("[net.limits]\nper_ip_outsider_reads = 3\nper_ip_outsider_units = 50\n")
+            .unwrap();
+    assert_eq!(own.limits.per_ip_outsider_reads, 3);
+    assert_eq!(own.limits.per_ip_outsider_units, 50);
     // The exception raises the totals: the rest keep at least the reserve.
     let cfg = limits_config(&format!("max_connections = 2560\n{HOST_EXCEPTION}")).unwrap();
     assert_eq!((cfg.limits.requests, cfg.limits.streams), (32, 16));
@@ -733,15 +761,19 @@ fn account(sub: &str, human: Option<&str>) -> Principal {
         responsible_kind: None,
         responsible_display: None,
         group: None,
+        max_changes_per_hour: None,
+        max_files_per_change: None,
         runner_name: None,
         human_id: None,
         act_as: None,
         act: None,
+        paths: None,
         jti: "j".into(),
         client_id: None,
         jkt: None,
         scopes: Vec::new(),
         exp: 0,
+        iat: 0,
     }
 }
 

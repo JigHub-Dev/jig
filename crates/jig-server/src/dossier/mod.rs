@@ -47,6 +47,8 @@ pub(crate) struct LandExtras {
     pub notes_file: Option<String>,
     /// The Git commit the change comes from (a `git push` through `git-remote-jig`).
     pub git: Option<jig_types::GitOrigin>,
+    /// The author stays who asks, whatever `git` says (`history_apply`).
+    pub keep_author: bool,
     /// `land if_unchanged_since`: no path of the draft may have changed after this `@N`.
     pub unchanged_since: Option<u64>,
     /// The same condition for given paths (each file of a `land` with its content inside).
@@ -65,13 +67,17 @@ pub(crate) struct LandExtras {
     pub with_shared: bool,
     /// `land --review`: hold the change for a person; why, or empty to take the motive.
     pub review: Option<String>,
+    /// `land --replace`: files whose replacement the author confirms (the clobber brake).
+    pub replace: Vec<String>,
+    /// The client says it knows the clobber brake (`clobber_guard`); one that does not is not braked.
+    pub clobber_guard: bool,
 }
 
 /// The in-memory side of the cards of one project.
 #[derive(Debug, Default)]
 pub(crate) struct DossierState {
     post: OnceLock<PostNotes>,
-    index: Mutex<Index>,
+    id: crate::util::InstanceId,
     extras: Mutex<HashMap<String, LandExtras>>,
     /// Whole-file attributions by `(tx, path)`: immutable, so remembered.
     blame_cache: Mutex<HashMap<(u64, String, bool), Value>>,
@@ -80,6 +86,8 @@ pub(crate) struct DossierState {
 #[derive(Debug, Default)]
 struct Index {
     upto: u64,
+    /// What it takes in memory, roughly.
+    weight: u64,
     /// Target -> (source, kind name).
     links_in: HashMap<u64, Vec<(u64, &'static str)>>,
     /// Path -> changes that touched it, oldest first.
@@ -132,6 +140,16 @@ pub(crate) fn clip_notes(text: &str) -> String {
     format!("{}…", &text[..end])
 }
 
+/// The path indexes in memory, by project instance: rebuilt from the log when one was dropped.
+static PATHS: std::sync::LazyLock<jig_store::ByteLru<u64, Mutex<Index>>> =
+    std::sync::LazyLock::new(|| {
+        jig_store::ByteLru::new(crate::search::DEFAULT_INDEX_CACHE_BYTES / 4)
+    });
+
+pub(crate) fn set_path_cache_bytes(bytes: u64) {
+    PATHS.set_cap(bytes);
+}
+
 fn kind_name(k: LinkKind) -> &'static str {
     k.name()
 }
@@ -144,13 +162,21 @@ impl Project {
             .get_or_init(|| PostNotes::new(self.store.dir()))
     }
 
+    /// The changes that touched `path`, oldest first.
+    pub(crate) fn changes_of(&self, path: &str) -> Result<Vec<u64>> {
+        self.with_index(|ix| ix.paths.get(path).cloned().unwrap_or_default())
+    }
+
     fn with_index<T>(&self, f: impl FnOnce(&Index) -> T) -> Result<T> {
-        let mut ix = lock(&self.dossier.index);
+        let key = self.dossier.id.0;
+        let slot = PATHS.get(&key).unwrap_or_default();
+        let mut ix = lock(&slot);
         let tip = self.store.tip().0;
         if ix.upto < tip {
             for r in self.store.records(ix.upto + 1..=tip)? {
                 let id = r.id.0;
                 for c in &r.changes {
+                    ix.weight += c.path.as_str().len() as u64 + 96;
                     ix.paths
                         .entry(c.path.as_str().to_string())
                         .or_default()
@@ -172,7 +198,10 @@ impl Project {
             }
             ix.upto = tip;
         }
-        Ok(f(&ix))
+        let (out, weight) = (f(&ix), ix.weight);
+        drop(ix);
+        PATHS.insert(key, slot, weight);
+        Ok(out)
     }
 
     /// Validates what a `land` declares and stores the notes: the part of the card the agent wrote.
@@ -461,6 +490,7 @@ impl Project {
         agent: Option<&str>,
         since: Option<&str>,
         limit: u64,
+        public: bool,
     ) -> Result<Value> {
         let tip = self.store.tip().0;
         let (floor_tx, floor_ms) = match since.map(parse_since).transpose()? {
@@ -487,12 +517,43 @@ impl Project {
             }
         })?;
         candidates.retain(|t| *t >= floor_tx.max(1));
+        // A public reader is shown sessions, not sub-agents: asking by one finds nothing.
+        if public && agent.is_some_and(|a| a.contains('/')) {
+            candidates.clear();
+        }
         candidates.sort_unstable();
         candidates.dedup();
+        let mut privacy = public.then(|| self.privacy()).transpose()?;
+        if let (Some(privacy), Some(rel)) = (&privacy, &rel)
+            && privacy.hidden_today(rel.as_str())
+        {
+            candidates.clear();
+        }
+        // A public reader pays a fixed price, so a path with a long hidden history is not walked whole.
+        let budget = if public && rel.is_some() {
+            logq::SCAN_BUDGET
+        } else {
+            usize::MAX
+        };
         let limit = limit.clamp(1, LIST_CAP as u64) as usize;
         let mut records = Vec::new();
-        for tx in candidates.into_iter().rev() {
-            let r = self.store.record(TxId(tx))?;
+        let mut truncated = false;
+        for (examined, tx) in candidates.into_iter().rev().enumerate() {
+            if examined >= budget {
+                truncated = true;
+                break;
+            }
+            let mut r = self.store.record(TxId(tx))?;
+            if let Some(privacy) = &mut privacy {
+                privacy.strip(&mut r)?;
+            }
+            // A hidden path is a path nobody touched.
+            if public
+                && let Some(rel) = &rel
+                && !r.changes.iter().any(|c| c.path == *rel)
+            {
+                continue;
+            }
             if r.time_unix_ms < floor_ms {
                 if floor_ms > 0 {
                     break;
@@ -509,6 +570,7 @@ impl Project {
             "project": self.name,
             "tip": tip,
             "filter": {"path": path, "agent": agent, "since": since},
+            "truncated": truncated,
             "records": records.iter().map(|r| {
                 let mut s = crate::read::summary(r);
                 s["post_notes"] = json!(counts.get(&r.id.0).copied().unwrap_or(0));
@@ -519,14 +581,41 @@ impl Project {
 
     /// `why(path, line?)`: the changes that touched a file and, with a line, the one that introduced it.
     /// `tx` answers as of that change instead of the tip.
-    pub(crate) fn why(&self, path: &str, line: Option<u64>, tx: Option<u64>) -> Result<Value> {
+    pub(crate) fn why(
+        &self,
+        path: &str,
+        line: Option<u64>,
+        tx: Option<u64>,
+        public: bool,
+    ) -> Result<Value> {
         let rel = jig_types::RelPath::new(path.trim_start_matches("./"))?;
         let at = self.tx_id(tx)?;
-        let txs: Vec<u64> = self
-            .with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())?
-            .into_iter()
-            .filter(|t| *t <= at.0)
-            .collect();
+        let mut privacy = public.then(|| self.privacy()).transpose()?;
+        // Private today, or private as of the change asked about: a path nobody touched.
+        let withheld = match &mut privacy {
+            Some(privacy) => {
+                privacy.hidden_today(rel.as_str()) || privacy.hides(at.0, rel.as_str())?
+            }
+            None => false,
+        };
+        let all: Vec<u64> = if withheld {
+            Vec::new()
+        } else {
+            let mut all = self.changes_of(rel.as_str())?;
+            all.retain(|t| *t <= at.0);
+            all
+        };
+        // Nor the history of the times the path was private.
+        let mut txs = Vec::with_capacity(all.len());
+        for tx in &all {
+            let concealed = match &mut privacy {
+                Some(privacy) => privacy.hides(*tx, rel.as_str())?,
+                None => false,
+            };
+            if !concealed {
+                txs.push(*tx);
+            }
+        }
         if txs.is_empty() {
             return Err(JigError::not_found(format!(
                 "ningún cambio del tronco tocó {rel}; jig log --path <ruta> busca por ruta"
@@ -550,7 +639,16 @@ impl Project {
             "changes": changes,
         });
         if let Some(line) = line {
-            out["line"] = self.why_line(&rel, &txs, line, at)?;
+            // Every change counts to place the line; one made while the path was private is not named.
+            let mut told = self.why_line(&rel, &all, line, at)?;
+            if let Some(privacy) = &mut privacy
+                && let Some(tx) = told["tx"].as_u64()
+                && !txs.contains(&tx)
+                && privacy.hides(tx, rel.as_str())?
+            {
+                told = json!({"line": told["line"], "text": told["text"], "tx": null});
+            }
+            out["line"] = told;
         }
         Ok(out)
     }
@@ -621,7 +719,7 @@ impl Project {
                     }
                     self.ask_server(replica, "why", &args)
                 }
-                None => self.why(rel.as_str(), wanted, Some(at.0)),
+                None => self.why(rel.as_str(), wanted, Some(at.0), false),
             };
             let mut out = match history {
                 Ok(out) => out,
@@ -711,7 +809,7 @@ impl Project {
             .into_iter()
             .filter(|t| *t <= at.0)
             .collect();
-        let manifest = self.store.manifest(at).ok()?;
+        let manifest = self.store.manifest_at(at).ok()?;
         let entry = manifest
             .get(rel)
             .filter(|e| matches!(e.kind, jig_types::EntryKind::File { .. }))?;
@@ -742,7 +840,7 @@ impl Project {
         line: u64,
         tip: TxId,
     ) -> Result<Value> {
-        let manifest = self.store.manifest(tip)?;
+        let manifest = self.store.manifest_at(tip)?;
         let entry = manifest
             .get(rel)
             .filter(|e| matches!(e.kind, jig_types::EntryKind::File { .. }))

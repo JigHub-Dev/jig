@@ -9,13 +9,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jig_types::{ErrorCode, JigError, Result};
 use serde_json::Value;
 
 use crate::client::{Client, Endpoint, Key};
 use crate::login::Session;
+use crate::retry;
 use crate::tips::SseEvent;
 
 /// How many times a request is sent before giving up.
@@ -63,6 +64,12 @@ pub fn session_dir(home: &Path, url: &str) -> PathBuf {
 /// The key of this machine for that server.
 pub fn key_file(dir: &Path) -> PathBuf {
     dir.join("dpop.key")
+}
+
+/// Whether this machine presents a token to the server of the session directory `dir`: it logged in,
+/// or `JIG_TOKEN_FILE` names one.
+pub fn has_session(dir: &Path) -> bool {
+    set("JIG_TOKEN_FILE").is_some() || dir.join("session.json").is_file()
 }
 
 /// A server this machine can talk to.
@@ -137,6 +144,35 @@ impl Remote {
         })
     }
 
+    /// Like [`Remote::open`], but without a session it reads as anybody does, sending no token: only
+    /// what a public project offers. Creates nothing on disk.
+    pub fn open_reader(dir: &Path, url: &str) -> Result<Remote> {
+        if has_session(dir) {
+            return Remote::open(dir, url);
+        }
+        let url = server_url(url)?;
+        let client = Client::new(
+            Endpoint {
+                url: url.clone(),
+                connect: None,
+                ca_file: set("JIG_CA_FILE"),
+                token_file: Session::token_file(dir),
+            },
+            Key::ephemeral()?,
+        )?
+        .anonymous();
+        Ok(Remote {
+            client,
+            url,
+            dir: dir.to_path_buf(),
+            renewed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.client.is_anonymous()
+    }
+
     /// The session's directory.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -187,34 +223,54 @@ impl Remote {
     }
 
     /// The whole answer to one request, repeated with the same `id` while there is none or the server is
-    /// busy: whatever entered the first time is answered again, not done again.
+    /// busy: whatever entered the first time is answered again, not done again. A server that says it
+    /// is stopping is waited for much longer (see [`crate::retry`]). An anonymous `429` is
+    /// answered as it is: its budget comes back after the time it says, not by asking again.
     pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
         let mut attempt = 0u32;
+        let mut wait = retry::Wait::default();
         let mut renewals = 0;
         loop {
             attempt += 1;
+            let mut hint = None;
+            let mut grace = None;
             let sent = self.client.token().ok();
-            match self.client.request(id, op, args.clone()) {
-                // Only this request goes again: what was uploaded before it stays on the server.
-                Ok((_, reply))
-                    if token_expired(&reply)
-                        && renewals < MAX_RENEWALS
+            let last = match self.client.request(id, op, args.clone()) {
+                Ok((status, reply)) => {
+                    // Only this request goes again: what was uploaded before it stays on the server.
+                    if retry::token_expired(&reply)
+                        && renewals < retry::MAX_RENEWALS
                         && sent
                             .as_deref()
-                            .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false)) =>
-                {
-                    renewals += 1;
-                    continue;
+                            .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false))
+                    {
+                        renewals += 1;
+                        continue;
+                    }
+                    hint = retry::shutting_down(&reply);
+                    grace = retry::grace(&reply);
+                    if hint.is_none() && (status != 429 || self.is_anonymous()) {
+                        return Ok(reply);
+                    }
+                    Ok(reply)
                 }
-                Ok((status, reply)) if status != 429 => return Ok(reply),
-                Ok((_, reply)) if attempt >= attempts_of(op) => return Ok(reply),
-                Ok(_) => {}
-                Err(e) if attempt >= attempts_of(op) || e.details["reason"] == "login_revoked" => {
-                    return Err(e);
-                }
-                Err(_) => {}
+                Err(e) if e.details["reason"] == "login_revoked" => return Err(e),
+                Err(e) => Err(e),
+            };
+            if hint.is_some() {
+                wait.restarting(grace);
             }
-            std::thread::sleep(pause_after(op, attempt));
+            let (pause, more) = match wait.until() {
+                Some(until) => {
+                    let pause = retry::pause(attempt, hint);
+                    (pause, Instant::now() + pause < until)
+                }
+                None => (pause_after(op, attempt), attempt < attempts_of(op)),
+            };
+            if !more {
+                return last;
+            }
+            std::thread::sleep(pause);
         }
     }
 }
@@ -238,21 +294,24 @@ pub fn pause_after(op: &str, attempt: u32) -> Duration {
     }
 }
 
-/// Whether `reply` says the token expired before the write was applied: nothing entered, and the
-/// same request goes again with a renewed one.
-fn token_expired(reply: &Value) -> bool {
-    reply["ok"] != true && reply["error"]["details"]["reason"] == "token_expired"
-}
-
-/// The most times one request renews an expired token: a server slower than a token lives would
-/// otherwise be asked for ever.
-const MAX_RENEWALS: u32 = 3;
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_reader_without_a_session_is_anonymous_and_writes_nothing() {
+        if set("JIG_TOKEN_FILE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::open_reader(dir.path(), "https://a.dev").unwrap();
+        assert!(remote.is_anonymous());
+        assert!(!has_session(dir.path()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(Remote::open(dir.path(), "https://a.dev").is_err());
+    }
 
     #[test]
     fn an_upload_that_gets_no_answer_is_tried_a_few_times_further_apart() {

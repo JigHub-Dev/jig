@@ -498,6 +498,7 @@ impl Project {
                 "este proyecto es una copia: su tronco solo lo escribe el servidor",
             ));
         }
+        let charge = crate::identity_caps::charge(self.base_name(), &[job.mine.len()])?;
         let _pinned = self.pin(job.contents());
         let who = json!({
             "folder": job.folder,
@@ -521,12 +522,21 @@ impl Project {
         if first {
             self.lead(true);
         }
-        self.await_verdict(rx, who)
+        let verdict = self.await_verdict(rx, who);
+        if matches!(verdict, Ok(Outcome::Landed(_))) {
+            charge.keep();
+        }
+        verdict
     }
 
     /// Queues the jobs of one group together and waits for the verdict of each, in order. They share
     /// a `group`, so the batch that takes them holds nothing else.
     pub(crate) fn submit_group(&self, jobs: Vec<(Job, Receiver<Msg>)>) -> Vec<Result<Outcome>> {
+        let files: Vec<usize> = jobs.iter().map(|(job, _)| job.mine.len()).collect();
+        let charge = match crate::identity_caps::charge(self.base_name(), &files) {
+            Ok(charge) => charge,
+            Err(e) => return vec![Err(e)],
+        };
         let _pinned = self.pin(jobs.iter().flat_map(|(job, _)| job.contents()));
         let mut waiting = Vec::with_capacity(jobs.len());
         let first = {
@@ -547,10 +557,15 @@ impl Project {
         if first {
             self.lead(true);
         }
-        waiting
+        let verdicts: Vec<Result<Outcome>> = waiting
             .into_iter()
             .map(|(rx, who)| self.await_verdict(&rx, who))
-            .collect()
+            .collect();
+        // A group enters whole or not at all.
+        if verdicts.iter().any(|v| matches!(v, Ok(Outcome::Landed(_)))) {
+            charge.keep();
+        }
+        verdicts
     }
 
     /// Waits for the verdict of one queued job, leading a batch when asked to.
@@ -725,7 +740,11 @@ impl Project {
         for i in undecided {
             let job = &jobs[i];
             // Asked here too so that one refusal does not take its batch down with it.
-            if let Err(e) = job.writer.admit() {
+            if let Err(e) = job
+                .writer
+                .admit(&self.home, self.base_name(), self.trunk())
+                .and_then(|()| job.writer.admit_paths(job.mine.iter()))
+            {
                 batch.answer(i, Err(e));
                 continue;
             }
@@ -1251,21 +1270,29 @@ impl Project {
                 }
                 return Ok(Pass::TipMoved);
             }
-            for (member, record) in c.members.iter().zip(&records) {
-                let _as = jobs[member.job].writer.clone().enter();
-                match self.store.append(record) {
-                    Ok(()) => appended += 1,
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
+            // The steps of one group go in with one write: a `jigd` killed midway keeps none.
+            if jobs[c.members[0].job].group.is_some() {
+                let _as = jobs[c.members[0].job].writer.clone().enter();
+                match self.store.append_all(&records) {
+                    Ok(()) => appended = records.len(),
+                    Err(e) => failure = Some(e),
+                }
+            } else {
+                for (member, record) in c.members.iter().zip(&records) {
+                    let _as = jobs[member.job].writer.clone().enter();
+                    match self.store.append(record) {
+                        Ok(()) => appended += 1,
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
                     }
                 }
             }
-            // A token that lapsed since the admission: what did not enter is not remembered as if it had.
-            if failure
-                .as_ref()
-                .is_some_and(|e| e.code == ErrorCode::Unauthenticated)
-            {
+            // A window that opened since the admission: what did not enter is not remembered as if it had.
+            if failure.as_ref().is_some_and(|e| {
+                matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated)
+            }) {
                 for member in c.members.iter().skip(appended) {
                     ledger::forget(&self.home, &jobs[member.job].request_id);
                 }

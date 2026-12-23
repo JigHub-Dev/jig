@@ -40,6 +40,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("expect.rs", "net"),
     ("gc.rs", "jig_scan"),
     ("gitbridge.rs", "jig_scan"),
+    ("gitupload.rs", "jig_scan"),
     ("inline_land.rs", "jig_scan"),
     ("land.rs", "jig_scan"),
     ("land.rs", "replica"),
@@ -50,6 +51,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("project.rs", "resolve"),
     ("read.rs", "jig_scan"),
     ("server.rs", "jig_resolver"),
+    ("server.rs", "feed"),
     ("server.rs", "jig_scan"),
     ("server.rs", "net"),
     ("server.rs", "subagent"),
@@ -57,6 +59,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("server/approvals.rs", "project_exec"),
     ("server/health.rs", "net"),
     ("server/health.rs", "project_exec"),
+    ("token_revoke.rs", "runners"),
     ("verify/mod.rs", "repair"),
     ("verify/ops.rs", "local_exec"),
 ];

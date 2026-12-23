@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use crate::area::{Area, job_env, write_new};
 use crate::client::Client;
-use crate::exec::{self, Scope, Workspace};
+use crate::exec::{self, Scope, Task, Workspace};
+use crate::job::{self, SECRETS_LABEL, TASKS_LABEL, is_reserved_label};
 use crate::queue::{GROUPS_LABEL, JobResult, JobSpec, own_labels};
 use crate::shell::{CommandOutcome, ExecPermit, PID_DIR, RunSpec, reap_leftovers, run_shell};
 
@@ -38,6 +39,26 @@ pub struct Limits {
     pub allow_env: Vec<String>,
     /// Passed as `JIG_JOBS`, `CARGO_BUILD_JOBS` and `GOMAXPROCS`.
     pub cpus: Option<u32>,
+    /// `--tasks`: take jobs of `[tasks]`.
+    pub tasks: bool,
+    /// `--secrets`: take the jobs that ask for secrets.
+    pub secrets: bool,
+    /// `--tasks-unconfined`: run jobs although this program cannot confine them.
+    pub tasks_unconfined: bool,
+    /// `--allow-local-outbox`: the outbox of a job may be `http`, this machine or a private network.
+    pub local_outbox: bool,
+}
+
+impl Limits {
+    /// Refuses `--tasks` where the command of a job would run unconfined and its owner did not say so.
+    pub fn check(&self) -> Result<()> {
+        if self.tasks && !self.tasks_unconfined && !job::sandbox_available() {
+            return Err(JigError::invalid(
+                "--tasks necesita aislar las órdenes y este runner aún no puede: añade --tasks-unconfined solo si esta máquina o usuario son desechables",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The longest pause between attempts after errors.
@@ -166,9 +187,17 @@ impl Worker {
     /// Waits up to `wait_ms` for a job and, if one comes, runs and reports it. A revocation learnt while
     /// the job runs stops it and is the error returned.
     pub fn run_once(&self, wait_ms: u64) -> Result<Option<Report>> {
+        self.limits.check()?;
         let mut labels = own_labels();
-        labels.extend(self.limits.labels.iter().cloned());
+        let extra = self.limits.labels.iter().filter(|l| !is_reserved_label(l));
+        labels.extend(extra.cloned());
         labels.push(GROUPS_LABEL.to_string());
+        if self.limits.tasks {
+            labels.push(TASKS_LABEL.to_string());
+        }
+        if self.limits.secrets {
+            labels.push(SECRETS_LABEL.to_string());
+        }
         let claimed = self.client.call(
             "runner_claim",
             json!({"labels": labels, "projects": self.limits.projects, "wait_ms": wait_ms}),
@@ -255,8 +284,28 @@ impl Worker {
             job.group_generation,
         );
         let trunk = plain_name(&job.trunk)?;
-        let root = area.work(trunk);
         area.refuse_links()?;
+        let one = match &job.task {
+            Task::Job(task) => Some(&**task),
+            _ => None,
+        };
+        // Checked here too: a machine never takes on what its owner did not turn on.
+        if let Some(task) = one
+            && (!self.limits.tasks || task.secrets && !self.limits.secrets)
+        {
+            return Err(JigError::invalid(
+                "este runner no admite ese trabajo: arráncalo con --tasks (y --secrets)",
+            ));
+        }
+        // Secrets never run where something is kept afterwards.
+        let place = match one {
+            Some(t) => Some(area.job_place(plain_name(&t.name)?, t.fresh || t.secrets)?),
+            None => None,
+        };
+        let (root, written, home) = match &place {
+            Some(p) => (p.work.clone(), p.written.clone(), p.home.clone()),
+            None => (area.work(trunk), area.written(trunk), area.home()),
+        };
         // A job may have left a link where the runner writes: it is removed, not followed.
         for path in [
             root.clone(),
@@ -269,25 +318,58 @@ impl Worker {
         }
         std::fs::create_dir_all(root.join(".jig"))?;
         reap_leftovers(&root);
-        self.materialize(job, lease, &area, &root, &area.written(trunk))?;
-        let mut env = job.env.clone();
+        self.materialize(job, lease, &area, &root, &written)?;
+        let mut own = Vec::new();
         if let Some(cpus) = self.limits.cpus {
             for name in ["JIG_JOBS", "CARGO_BUILD_JOBS", "GOMAXPROCS"] {
-                env.push((name.to_string(), cpus.to_string()));
+                own.push((name.to_string(), cpus.to_string()));
             }
         }
         // Always, whatever `isolated_home` says: this machine runs more than one project.
-        let home = area.home();
         std::fs::create_dir_all(&home)?;
         // Removed when the job ends.
         let tmp = tempfile::Builder::new().prefix("jig-job-").tempdir()?;
-        env.extend(job_env(&area, tmp.path())?);
+        own.extend(job_env(&area, tmp.path())?);
+        if let Some((_, value)) = own.iter_mut().find(|(name, _)| name == "HOME") {
+            *value = home.to_string_lossy().into_owned();
+        }
         let passthrough = job
             .env_passthrough
             .iter()
             .filter(|name| self.limits.allow_env.contains(name))
             .cloned()
             .collect();
+        if let Some(task) = one {
+            let out = job::run(
+                job::Place {
+                    client: &self.client,
+                    root,
+                    home,
+                    env: job.env.clone(),
+                    own,
+                    passthrough,
+                    cancel,
+                    local_outbox: self.limits.local_outbox,
+                },
+                task,
+            )?;
+            return Ok(JobResult {
+                job_id: job.job_id.clone(),
+                manifest: job.manifest.clone(),
+                ran: true,
+                exit_code: out.exit_code,
+                timed_out: out.timed_out,
+                duration_ms: out.duration_ms,
+                output: out.output,
+                command: task.line.clone(),
+                scope: Scope::Given,
+                fallback: None,
+                env: String::new(),
+                selected: Vec::new(),
+            });
+        }
+        let mut env = job.env.clone();
+        env.extend(own);
         let ran = exec::execute(
             &mut Folder {
                 root,
@@ -561,6 +643,18 @@ mod tests {
         assert!(matches!(beat(gone), Beat::Revoked(_)));
         let offline = Err(JigError::new(ErrorCode::Io, "sin red"));
         assert!(matches!(beat(offline), Beat::Keep));
+    }
+
+    #[test]
+    fn jobs_without_a_sandbox_need_the_owners_word() {
+        let mut limits = Limits {
+            tasks: true,
+            ..Limits::default()
+        };
+        assert_eq!(limits.check().is_ok(), job::sandbox_available());
+        limits.tasks_unconfined = true;
+        assert!(limits.check().is_ok());
+        assert!(Limits::default().check().is_ok());
     }
 
     #[test]

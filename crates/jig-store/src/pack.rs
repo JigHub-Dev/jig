@@ -791,6 +791,7 @@ impl BlobStore {
         let loose = self.get_path(hash);
         match jig_fs::lstat(&loose) {
             Ok(st) => {
+                self.check_loose(hash)?;
                 jig_fs::clone_or_copy_file(&loose, dest)?;
                 return Ok(st.mtime_ns);
             }
@@ -816,6 +817,7 @@ impl BlobStore {
     pub fn readable_path(&self, hash: &Hash) -> Result<PathBuf> {
         let loose = self.get_path(hash);
         if fs::symlink_metadata(&loose).is_ok() {
+            self.check_loose(hash)?;
             return Ok(loose);
         }
         let Some(bytes) = self.read_packed(hash)? else {
@@ -838,6 +840,7 @@ impl BlobStore {
             .mode(0o444)
             .open(&tmp)?;
         f.write_all(&bytes)?;
+        jig_fs::fsync_submit(&f)?;
         drop(f);
         fs::rename(&tmp, &path)?;
         Ok(path)

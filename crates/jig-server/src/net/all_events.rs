@@ -377,6 +377,10 @@ pub(super) async fn serve(
         let types = Arc::new(types);
         let mut sent_at = Instant::now();
         while !leave.left() {
+            if sh.server.draining() {
+                send!(Bytes::from_static(super::http::SHUTTING_DOWN_FRAME));
+                return;
+            }
             if let Some(why) = closed(&sh, &who) {
                 send!(reauth(why));
                 return;

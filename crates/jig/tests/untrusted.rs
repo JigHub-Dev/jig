@@ -555,3 +555,22 @@ fn keys_of_an_answer_and_content_that_looks_like_json_are_escaped() {
     );
     one_line(&said(&out));
 }
+
+#[test]
+fn login_trusts_the_authority_of_jig_ca_file() {
+    let server = issuer(|base| (200, code("BCDF-GHJK", &format!("{base}/device"), None)));
+    // This issuer refuses the machine: reaching that answer takes a trusted certificate.
+    let home = temp();
+    let ca = server.cfg.path().join("cert.pem");
+    let out = jig(
+        home.path(),
+        home.path(),
+        &["login", &server.url],
+        &[("JIG_CA_FILE", &ca)],
+    );
+    let text = said(&out);
+    assert!(
+        text.contains("BCDF-GHJK") && text.contains("se rechazó la aprobación"),
+        "{text}"
+    );
+}

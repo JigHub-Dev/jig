@@ -177,7 +177,7 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
 
 impl Project {
     fn config_at(&self, tx: u64) -> Option<ProjectConfig> {
-        let manifest = self.store.manifest(TxId(tx)).ok()?;
+        let manifest = self.store.manifest_at(TxId(tx)).ok()?;
         ProjectConfig::from_manifest(&self.store, &manifest).ok()
     }
 
@@ -311,7 +311,7 @@ impl Project {
                 })
                 .collect()
         });
-        let Ok(manifest) = self.store.manifest(self.store.tip()) else {
+        let Ok(manifest) = self.store.manifest_at(self.store.tip()) else {
             return gaps;
         };
         let Ok(cfg) = ProjectConfig::from_manifest(&self.store, &manifest) else {

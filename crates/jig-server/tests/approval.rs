@@ -176,7 +176,10 @@ fn a_rejection_returns_to_the_author_with_the_reason_and_reclaim_brings_it_back(
         "approvals",
         json!({"project": "p", "agent": "a1", "ack": true, "state": "all"}),
     );
-    d.ok("release", json!({"folder": folder, "agent": "a1"}));
+    d.ok(
+        "release",
+        json!({"folder": folder, "agent": "a1", "discard": true}),
+    );
     let quiet = d.ok(
         "start",
         json!({"project": "p", "task": "tercera", "agent": "a1"}),
@@ -1187,4 +1190,62 @@ fn a_padded_name_that_is_cut_down_to_the_daemons_decides_nothing() {
         assert_eq!(e["details"]["reason"], "reserved_agent_name", "{e}");
     }
     assert_eq!(approval_state(&d, id), "pending");
+}
+
+#[test]
+fn approvals_of_all_trunks_name_each_trunk_and_cap_the_total() {
+    let (d, _p) = setup(&[]);
+    let pong = d.ok("ping", json!({}));
+    let capabilities = pong["capabilities"].as_array().unwrap();
+    for name in ["approval_diff", "approvals_all_trunks"] {
+        assert!(capabilities.contains(&json!(name)), "{pong}");
+    }
+    let (_, first) = held(&d, &[("money/ledger.txt", "uno\n")], "a1", "en principal");
+    for name in ["v1", "v2"] {
+        d.ok(
+            "trunk_create",
+            json!({"project": "p", "name": name, "origin": "principal@1", "purpose": "x"}),
+        );
+        let started = d.ok(
+            "start",
+            json!({"project": "p", "task": name, "agent": name, "trunk": name}),
+        );
+        write(
+            Path::new(started["path"].as_str().unwrap()),
+            "money/ledger.txt",
+            "dos\n",
+        );
+        let r = land(&d, started["folder"].as_str().unwrap(), name, name);
+        assert_eq!(r["pending"], true, "{r}");
+    }
+    d.ok("trunk_close", json!({"project": "p", "name": "v2"}));
+
+    let list = d.ok("approvals", json!({"project": "p", "all_trunks": true}));
+    assert_eq!(list["all_trunks"], true, "{list}");
+    assert!(list.get("trunk").is_none(), "{list}");
+    assert_eq!(list["matching"], 2);
+    assert_eq!(list["truncated"], false);
+    // Newest first; the closed trunk is out.
+    assert_eq!(list["approvals"][0]["trunk"], "v1", "{list}");
+    assert_eq!(list["approvals"][1]["trunk"], "principal");
+    assert_eq!(list["approvals"][1]["id"], first["approval"]);
+
+    let one = d.ok(
+        "approvals",
+        json!({"project": "p", "all_trunks": true, "limit": 1}),
+    );
+    assert_eq!(one["approvals"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["truncated"], true);
+    d.err(
+        "approvals",
+        json!({"project": "p", "all_trunks": true, "trunk": "v1"}),
+    );
+
+    let diff = d.ok(
+        "approval",
+        json!({"project": "p", "trunk": "v1", "id": list["approvals"][0]["id"], "diff": true}),
+    );
+    assert_eq!(diff["trunk"], "v1", "{diff}");
+    assert_eq!(diff["matching"], 1);
+    assert_eq!(diff["files"][0]["op"], "modify");
 }

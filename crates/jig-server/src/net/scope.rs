@@ -6,14 +6,17 @@
 //!
 //! - `all:<what>`: every project, and the operations of the whole server.
 //! - `project:<name>:<what>`: that one project.
+//! - `project:<name>:land:<trunk>`: the class `land`, but writing only that trunk (see `trunk_limit`).
 //!
-//! `<what>` is a class (`read`, `note`, `approve`, `land`, `run`, `create`, `runners`, `trunk`, `redact`, `admin`), one operation
+//! `<what>` is a class (`read`, `note`, `approve`, `land`, `run`, `create`, `runners`, `jobs`, `tokens`, `trunk`, `redact`, `admin`), one operation
 //! (`log`) or `*`; `admin` grants every class. Examples: `all:read`, `project:demo:land`,
 //! `project:demo:cat`, `project:all:read` (the project named `all`).
 //!
 //! A project name has no `:` (see `valid_project_name`), so the number of segments and the keyword
 //! decide the meaning; nothing is guessed. Anything else is an unknown scope: it grants nothing and is no
 //! error. The grammar is `jig_net::scope`; the classes are this program's.
+
+use std::collections::BTreeMap;
 
 /// A group of operations that a scope grants together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,12 @@ pub(crate) enum Class {
     Create,
     /// Revoking the runners of a project (`runner_revoke`), so that nobody needs `admin` for it.
     Runners,
+    /// Asking the project's runners to run a command of its `[tasks]`, and following or cancelling
+    /// that job; it grants nothing else.
+    Jobs,
+    /// Revoking the tokens of an identity (`token_revoke`): whoever does it for an issuer needs no
+    /// other power over the server. Only `all:tokens` reaches it.
+    Tokens,
     /// Creating, moving and deleting markers (`mark_create`, `mark_move`, `mark_delete`; P2), and
     /// creating, closing and grafting trunks (`trunk_create`, `trunk_close`, `graft`; P1). Moving or deleting a protected marker also needs the operation `mark_protected`
     /// (`project:<name>:mark_protected`, or `admin`).
@@ -55,6 +64,8 @@ impl Class {
             Class::Run => "run",
             Class::Create => "create",
             Class::Runners => "runners",
+            Class::Jobs => "jobs",
+            Class::Tokens => "tokens",
             Class::Trunk => "trunk",
             Class::Redact => "redact",
             Class::Admin => "admin",
@@ -69,20 +80,23 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "resolver_status" | "concerns" | "log" | "show" | "diff" | "cat" | "tree" | "blame"
         | "why" | "search" | "events" | "approvals" | "approval" | "approval_policy"
         | "zone_for" | "verify_status" | "photos" | "status" | "git_mirror" | "git_index"
-        | "git_bundle"
+        | "git_bundle" | "history_base"
         | "markers" | "derivatives" | "project_info" | "project_copy" | "stats" | "cuts"
         | "cuts_report" | "trunks" | "import_status" | "usage" | "trunk_tree" | "trunk_records"
-        | "trunk_blobs" => Class::Read,
+        | "trunk_blobs" | "freezes" | "task_list" => Class::Read,
+        "job_submit" | "job_status" | "job_cancel" => Class::Jobs,
         "blob_missing" | "blob_put" => Class::Land,
         "runner_list" | "notices" => Class::Read,
         "runner_claim" | "runner_heartbeat" | "job_tree" | "blob_get" | "runner_result" => {
             Class::Run
         }
         "runner_revoke" => Class::Runners,
+        "token_revoke" => Class::Tokens,
         "runner_allow" | "project_group" => Class::Admin,
         "project_create" | "import" | "git_import" => Class::Create,
         // To a project that exists; with `new` they make it (`class_of_request`).
-        "git_bundle_put" | "git_bundle_apply" => Class::Land,
+        "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put"
+        | "history_apply" => Class::Land,
         "mark_create" | "mark_move" | "mark_delete" | "trunk_create" | "trunk_close" | "graft" => {
             Class::Trunk
         }
@@ -102,6 +116,8 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "repair"
         | "reapply"
         | "gc"
+        | "freeze_set"
+        | "freeze_remove"
         | "dash"
         | "project_access"
         | "project_quota"
@@ -122,9 +138,11 @@ pub(crate) fn class_of_request(op: &str, args: &serde_json::Value) -> Option<Cla
     let action = args.get("action").and_then(serde_json::Value::as_str);
     match (op, action) {
         ("child", Some("list" | "find")) => Some(Class::Read),
-        ("git_bundle_put" | "git_bundle_apply", _)
-            if args.get("new").and_then(serde_json::Value::as_bool) == Some(true) =>
-        {
+        (
+            "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put"
+            | "history_apply",
+            _,
+        ) if args.get("new").and_then(serde_json::Value::as_bool) == Some(true) => {
             Some(Class::Create)
         }
         // Rebuilding an index is work of the server, not a look at it.
@@ -152,7 +170,8 @@ pub(crate) fn also_needs(op: &str) -> Option<Class> {
     }
 }
 
-/// What an anonymous reader (no token) may ask of a public project, and what each costs.
+/// What an anonymous reader (no token) may ask of a public project, and what each costs. A token
+/// without the scope of a public project may ask exactly the same.
 ///
 /// A closed list of reads of the trunk at a fixed `@N`. Left out on purpose: everything about working
 /// folders, approvals, review notes, zones, `events` (they carry folders and who works on what),
@@ -167,6 +186,14 @@ pub(crate) fn anonymous_cost(op: &str, args: &serde_json::Value) -> Option<u32> 
         "show" if flag("diff") && flag("all") => 60,
         "show" if flag("diff") => 3,
         "projects" | "show" | "tree" | "derivatives" | "markers" => 1,
+        // A text search reads every record: what it costs a member.
+        "log"
+            if ["text", "task"]
+                .iter()
+                .any(|k| args.get(k).is_some_and(|v| !v.is_null())) =>
+        {
+            20
+        }
         "log" => 2,
         "cat" if flag("inline") => 4,
         "cat" => 1,
@@ -174,6 +201,8 @@ pub(crate) fn anonymous_cost(op: &str, args: &serde_json::Value) -> Option<u32> 
         "diff" => 3,
         "why" => 4,
         "blame" => 8,
+        // What a clone downloads; each answer is a page of at most 2 MiB.
+        "trunk_tree" | "trunk_records" | "trunk_blobs" => 4,
         _ => return None,
     })
 }
@@ -226,7 +255,25 @@ pub(crate) fn local_only(op: &str) -> bool {
 
 /// Whether `scopes` allow `op` (of class `class`) on `project`.
 pub(crate) fn permits(scopes: &[String], class: Class, op: &str, at: Where<'_>) -> bool {
-    jig_net::scope::permits(scopes, &[class.name(), op], at)
+    // Exact: `Server::canonical_scopes` has written each name as stored.
+    jig_net::scope::permits_exact(scopes, &[class.name(), op], at)
+        || matches!((class, at), (Class::Land, Where::Project(p))
+            if !jig_net::scope::trunks_of_exact(scopes, p).is_empty())
+}
+
+/// By project, the only trunks a request for `op` may write, for the projects whose `scopes` name
+/// trunks one by one and grant nothing wider. The append point of the trunk asks, whatever `op` is.
+pub(crate) fn trunk_limit<'a>(scopes: &'a [String], op: &str) -> BTreeMap<&'a str, Vec<&'a str>> {
+    // `project:<p>:approve` is the class that decides approvals: it widens nothing here.
+    let what = if op == "approve" { "land" } else { op };
+    let mut limit = BTreeMap::new();
+    for (project, trunk) in jig_net::scope::trunk_scopes(scopes) {
+        let at = Where::Project(project);
+        if !jig_net::scope::permits_exact(scopes, &[Class::Land.name(), what], at) {
+            limit.entry(project).or_insert_with(Vec::new).push(trunk);
+        }
+    }
+    limit
 }
 
 /// Where a request acts, for matching the place of a scope.
@@ -235,6 +282,18 @@ pub(crate) use jig_net::scope::At as Where;
 /// Whether `scopes` allow reading `project`.
 pub(crate) fn can_read(scopes: &[String], project: &str) -> bool {
     permits(scopes, Class::Read, "projects", Where::Project(project))
+}
+
+/// Whether a holder of `scopes` may know that `project` (as stored) exists: it reads it, or one of
+/// its scopes names it.
+pub(crate) fn knows(scopes: &[String], project: &str) -> bool {
+    let base = project.split('~').next().unwrap_or(project);
+    can_read(scopes, base)
+        || scopes.iter().any(|s| {
+            (s.strip_prefix("project:"))
+                .and_then(|rest| rest.strip_prefix(base))
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
 }
 
 /// The scope a refusal tells the caller it lacked.
@@ -263,6 +322,86 @@ mod tests {
             );
         }
         assert!(class_of("nope").is_none());
+    }
+
+    /// Reads a public project answers to who has no scope on it. Each one is filtered: the server gets
+    /// `public_view` and `finish_anonymous` takes out what belongs to the swarm or is private.
+    const FILTERED_FOR_OUTSIDERS: &[&str] = &[
+        "projects",
+        "log",
+        "show",
+        "diff",
+        "cat",
+        "tree",
+        "blame",
+        "why",
+        "markers",
+        "derivatives",
+        "trunk_tree",
+        "trunk_records",
+        "trunk_blobs",
+    ];
+    /// Reads whose answer needs no filter to reach an outsider. None today.
+    const PUBLIC_SAFE: &[&str] = &[];
+    /// Reads that take a scope on the project.
+    const REFUSED_FOR_OUTSIDERS: &[&str] = &[
+        "ping",
+        "folders",
+        "queue",
+        "runs",
+        "tests",
+        "board",
+        "resolver_status",
+        "concerns",
+        "search",
+        "events",
+        "approvals",
+        "approval",
+        "approval_policy",
+        "zone_for",
+        "verify_status",
+        "photos",
+        "status",
+        "git_mirror",
+        "git_index",
+        "project_info",
+        "project_copy",
+        "stats",
+        "cuts",
+        "cuts_report",
+        "trunks",
+        "import_status",
+        "usage",
+        "runner_list",
+        "notices",
+        "task_list",
+        "freezes",
+        "git_bundle",
+        "history_base",
+    ];
+
+    /// A new read has to be put in one of the three lists before it enters.
+    #[test]
+    fn every_read_is_classified_for_outsiders() {
+        let lists = [FILTERED_FOR_OUTSIDERS, PUBLIC_SAFE, REFUSED_FOR_OUTSIDERS];
+        for op in crate::server::OPERATIONS {
+            let listed = lists.iter().filter(|l| l.contains(op)).count();
+            let read = class_of(op) == Some(Class::Read);
+            assert_eq!(
+                listed,
+                usize::from(read),
+                "lectura sin clasificar para quien no tiene alcance: {op}"
+            );
+            let open = FILTERED_FOR_OUTSIDERS.contains(op) || PUBLIC_SAFE.contains(op);
+            assert_eq!(
+                anonymous_cost(op, &serde_json::json!({})).is_some(),
+                open,
+                "{op}"
+            );
+        }
+        for op in lists.concat() {
+            assert!(crate::server::OPERATIONS.contains(&op), "{op}");
+        }
     }
 
     #[test]
@@ -353,6 +492,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn asking_for_a_job_needs_jobs_and_jobs_gives_nothing_else() {
+        let jobs = s(&["project:demo:jobs"]);
+        let demo = Where::Project("demo");
+        for op in ["job_submit", "job_status", "job_cancel"] {
+            assert_eq!(class_of(op), Some(Class::Jobs));
+            assert!(permits(&jobs, Class::Jobs, op, demo));
+            assert!(!permits(&jobs, Class::Jobs, op, Where::Project("other")));
+            for less in ["project:demo:read", "project:demo:land", "project:demo:run"] {
+                assert!(!permits(&s(&[less]), Class::Jobs, op, demo), "{less}");
+            }
+        }
+        for class in [Class::Read, Class::Land, Class::Run, Class::Admin] {
+            assert!(!permits(&jobs, class, "x", demo), "{class:?}");
+        }
+        assert_eq!(class_of("task_list"), Some(Class::Read));
+        let args = serde_json::json!({});
+        assert_eq!(anonymous_cost("task_list", &args), None);
+        assert_eq!(anonymous_cost("job_status", &args), None);
+    }
+
+    #[test]
+    fn a_trunk_scope_lands_on_its_trunks_only() {
+        let one = s(&["project:demo:land:v1", "project:demo:land:propuesta/ana-1"]);
+        let at = Where::Project("demo");
+        assert!(permits(&one, Class::Land, "land", at));
+        assert!(!permits(&one, Class::Land, "land", Where::Project("other")));
+        assert!(!permits(&one, Class::Land, "blob_put", Where::Global));
+        assert!(!permits(&one, Class::Trunk, "graft", at));
+        assert!(!permits(&one, Class::Read, "log", at));
+        for op in [
+            "land",
+            "revert",
+            "graft",
+            "approve",
+            "trunk_close",
+            "a_new_one",
+        ] {
+            let limit = trunk_limit(&one, op);
+            assert_eq!(limit["demo"], ["v1", "propuesta/ana-1"], "{op}");
+        }
+        for whole in [
+            "project:demo:land",
+            "all:land",
+            "project:demo:admin",
+            "all:*",
+        ] {
+            let both = s(&["project:demo:land:v1", whole]);
+            assert!(trunk_limit(&both, "land").is_empty(), "{whole}");
+        }
+        // Neither the class `trunk` (graft) nor `approve` lifts the limit.
+        for (class, op) in [("trunk", "graft"), ("approve", "approve")] {
+            let other = s(&["project:demo:land:v1", &format!("project:demo:{class}")]);
+            assert_eq!(trunk_limit(&other, op)["demo"], ["v1"], "{op}");
+        }
+    }
+
     /// A project may be called `jig`, `all`, `project`... and a scope of that project reaches only it.
     #[test]
     fn a_project_named_like_a_keyword_is_one_project() {
@@ -415,6 +611,12 @@ mod tests {
             "project:.hidden:read",
             "project:a:b:c",
             "project:demo:read:extra",
+            "project:demo:land:",
+            "project:demo:land:v1:x",
+            "project:demo:land:V1",
+            "project:demo:land:a..b",
+            "project:demo:read:v1",
+            "all:land:v1",
             "ALL:read",
             "project:a/b:read",
             "all:*:*",

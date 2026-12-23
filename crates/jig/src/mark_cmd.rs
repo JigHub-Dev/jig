@@ -278,7 +278,9 @@ fn show(r: &Value) -> String {
         out.push_str(&format!(
             "  {} {what}{}{}\n",
             h["time_ms"].as_u64().unwrap_or(0),
-            if by.is_empty() {
+            if by.is_empty() && r["public_view"] == true {
+                " por «(oculto)»".to_string()
+            } else if by.is_empty() {
                 String::new()
             } else {
                 format!(" por {by}")
@@ -296,6 +298,13 @@ fn show(r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_reader_of_a_marker_is_told_who_is_hidden() {
+        let answer = json!({"public_view": true, "marker": {"name": "v1", "kind": "fixed", "tx": 2,
+            "history": [{"op": "create", "tx": 2, "time_ms": 1, "reason": "r"}]}});
+        assert!(show(&answer).contains("por «(oculto)»"));
+    }
 
     fn p(args: &[&str], fixed: bool, moving: bool) -> Result<MarkCmd, String> {
         let rest: Vec<String> = args.iter().map(|s| s.to_string()).collect();

@@ -196,6 +196,32 @@ fn init(env: &Env, base: &Path, name: &str, files: &[&str]) -> (PathBuf, PathBuf
 }
 
 #[test]
+fn release_of_unlanded_work_needs_discard() {
+    let env = Env::new();
+    let base = tempfile::tempdir().unwrap();
+    let (_, folder) = init(&env, base.path(), "suelta", &["a.txt"]);
+    write(&folder, "a.txt", "mio\n");
+    let refused = env.jig(&folder, &["release"]);
+    assert_eq!(refused.code, 16, "{}{}", refused.stdout, refused.stderr);
+    for needle in ["1 archivo sin entrar", "a.txt", "jig release --discard"] {
+        assert!(
+            refused.stderr.contains(needle),
+            "{needle}: {}",
+            refused.stderr
+        );
+    }
+    let asked = env.jig(&folder, &["release", "--json"]);
+    assert_eq!(asked.code, 16, "{}", asked.stdout);
+    assert!(asked.stdout.contains("\"Unlanded\""), "{}", asked.stdout);
+    assert_eq!(read(&folder, "a.txt"), "mio\n");
+    let elsewhere = env.jig(&folder, &["status", "--discard"]);
+    assert_eq!(elsewhere.code, 2, "{}", elsewhere.stderr);
+    let gone = env.jig(&folder, &["release", "--discard"]);
+    assert_eq!(gone.code, 0, "{}", gone.stderr);
+    assert!(gone.stdout.contains("liberada"), "{}", gone.stdout);
+}
+
+#[test]
 fn init_takes_an_empty_directory_and_one_with_files() {
     let env = Env::new();
     let base = tempfile::tempdir().unwrap();
@@ -1090,4 +1116,52 @@ fn jig_diff_with_many_files_lists_all_and_says_how_to_ask_for_the_rest() {
     let json = env.jig(&folder, &["diff", "--all", "--json"]);
     let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).unwrap();
     assert_eq!(v["result"]["files"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn log_searches_the_reasons_of_a_trunk_other_than_the_folders() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    let imported = env.jig(
+        project.path(),
+        &["import", ".", "--project", "demo", "--template"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    let folder = start(&env, project.path(), "demo", "en principal");
+    let made = env.jig(
+        &folder,
+        &[
+            "trunk",
+            "create",
+            "v1",
+            "--from",
+            "principal@1",
+            "--purpose",
+            "arreglos",
+        ],
+    );
+    assert_eq!(made.code, 0, "{}{}", made.stdout, made.stderr);
+    let out = env.jig(
+        project.path(),
+        &["--trunk", "v1", "--project", "demo", "start", "en v1"],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let other = PathBuf::from(out.stdout.lines().next().unwrap());
+    write(&other, "src/azul.txt", "x\n");
+    let landed = env.jig(&other, &["land", "arregla el sello azul"]);
+    assert_eq!(landed.code, 0, "{}{}", landed.stdout, landed.stderr);
+
+    let found = env.jig(&folder, &["log", "--trunk", "v1", "--text", "SELLO azul"]);
+    assert_eq!(found.code, 0, "{}{}", found.stdout, found.stderr);
+    assert!(
+        found.stdout.contains("arregla el sello azul"),
+        "{}",
+        found.stdout
+    );
+    let here = env.jig(&folder, &["log", "--text", "sello azul"]);
+    assert!(
+        !here.stdout.contains("arregla el sello azul"),
+        "{}",
+        here.stdout
+    );
 }

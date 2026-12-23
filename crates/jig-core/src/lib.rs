@@ -24,7 +24,7 @@ pub use glob::Glob;
 pub use jsonkeys::{KeysMerge, merge_keys};
 pub use lines::{
     ConflictHunk, LineHunk, Merge3, Span, line_hunks, merge3_lines, merge3_lines_marked,
-    merge3_lines_union, split_lines,
+    merge3_lines_union, merge3_lines_union_marked, split_lines,
 };
 pub use merge::{
     ConflictInfo, ConflictKind, ContentMerge, ContentMerger, FileConflict, MergeNote, MergeResult,
@@ -37,6 +37,7 @@ pub use plan::{
 };
 pub use rules::{
     Blobs, DEFAULT_MAX_BYTES, Rule, RuleMerger, RuleSet, RuleSpec, STRUCTURED_MAX_BYTES,
+    looks_generated,
 };
 pub use sequence::{OnDuplicate, Renumbered, SequenceOutcome, SequenceRule};
 pub use setlines::merge_set_lines;

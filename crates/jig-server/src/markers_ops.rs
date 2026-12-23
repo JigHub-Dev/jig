@@ -14,12 +14,12 @@ use crate::project::Project;
 use crate::util::{Args, Result, now_ms};
 
 /// The arguments that may hold a reference to a change, written as `@N`, `@name` or a range of them.
-pub(crate) const REF_KEYS: [&str; 8] = [
+pub const REF_KEYS: [&str; 8] = [
     "tx", "from", "to", "before", "after", "since", "until", "marker",
 ];
 
 /// Whether `key` of `op` names a change. The `after` of `tree` is an entry name (`@types`).
-pub(crate) fn is_ref_key(op: &str, key: &str) -> bool {
+pub fn is_ref_key(op: &str, key: &str) -> bool {
     !(op == "tree" && key == "after")
 }
 

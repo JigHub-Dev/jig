@@ -1092,7 +1092,9 @@ pub fn error(e: &Value) -> (String, u8) {
             )
         }
         ("InvalidArgument", _) => (format!("Argumento inválido: {message}\n"), 2),
-        ("Busy" | "TooBusy", _) => (format!("Ocupado: {message}. Se puede reintentar.\n"), 5),
+        ("Busy" | "TooBusy" | "Unavailable", _) => {
+            (format!("Ocupado: {message}. Se puede reintentar.\n"), 5)
+        }
         ("NotFound", _) => {
             let next = match s(details, "next") {
                 "" => {
@@ -1131,6 +1133,8 @@ pub fn error(e: &Value) -> (String, u8) {
             12,
         ),
         ("QuotaExceeded", _) => (format!("Sin espacio: {message}\n"), 13),
+        ("Clobber", _) => (format!("No entró: {message}\n"), 15),
+        ("Unlanded", _) => (format!("jig: {message}\n"), 16),
         ("Gone", _) => (
             format!(
                 "Ya no está: {message}\nSiguiente paso: vuelve a leer el estado actual y sigue desde el cursor que el error indica (jig events --json sin --after da el cursor de ahora).\n"
@@ -1516,8 +1520,16 @@ pub fn show(r: &Value) -> String {
             .unwrap_or_default(),
         format_time(n(r, "time_unix_ms")),
     );
+    // Read only because the project is public: the server leaves fields out.
+    let public = r["public_view"] == true;
     if let Some(label) = responsible_label(&r["responsible"]) {
         out.push_str(&format!("Responsable del agente: {label}\n"));
+    } else if public && r["responsible"].is_object() {
+        let name = r["responsible"]["display"].as_str().unwrap_or("«(oculto)»");
+        out.push_str(&format!("Responsable del agente: {name}\n"));
+    }
+    if public {
+        out.push_str("Carpeta y quién lo unió: «(oculto)»\n");
     }
     if let Some(by) = r["merged_by"].as_str() {
         out.push_str(&format!(

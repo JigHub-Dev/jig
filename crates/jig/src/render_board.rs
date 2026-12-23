@@ -1,6 +1,7 @@
 //! Text (Spanish) for the zone board, the zone notices and the resolver (contract F3).
 
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -204,6 +205,10 @@ fn board_extras(r: &Value) -> String {
 
 /// What `jig sync`, `jig status` and `jig test` say when your draft touches what another folder changes.
 pub fn overlaps(r: &Value) -> String {
+    let entries: usize = list(r, "overlaps").map(|z| list(z, "others").count()).sum();
+    if entries > OVERLAPS_IN_FULL && r["detail"] != true {
+        return overlaps_summary(r);
+    }
     let mut out = String::new();
     for z in list(r, "overlaps") {
         for o in list(z, "others") {
@@ -225,6 +230,50 @@ pub fn overlaps(r: &Value) -> String {
         }
     }
     out
+}
+
+/// Up to here the notices are read one by one; past it they bury the rest of the answer.
+const OVERLAPS_IN_FULL: usize = 3;
+
+/// One line for many notices: how many agents, the zones most of them are in and the files both
+/// sides change.
+fn overlaps_summary(r: &Value) -> String {
+    let mut agents = BTreeSet::new();
+    let mut zones: Vec<(&str, usize)> = Vec::new();
+    let mut same = BTreeSet::new();
+    for z in list(r, "overlaps") {
+        zones.push((s(z, "zone"), list(z, "others").count()));
+        for o in list(z, "others") {
+            agents.insert(s(o, "agent"));
+            same.extend(list(o, "same_paths").filter_map(Value::as_str));
+        }
+    }
+    zones.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let top: Vec<String> = zones
+        .iter()
+        .take(3)
+        .map(|(zone, n)| format!("{zone} {n}"))
+        .collect();
+    let mut line = format!(
+        "{} también están cambiando tus zonas ({}{})",
+        plural(agents.len() as u64, "agente", "agentes"),
+        top.join(", "),
+        if zones.len() > 3 { ", …" } else { "" },
+    );
+    if !same.is_empty() {
+        let shown: Vec<&str> = same.iter().take(3).copied().collect();
+        line.push_str(&format!(
+            "; los mismos archivos: {}{}",
+            shown.join(", "),
+            if same.len() > 3 {
+                format!(" y {} más", same.len() - 3)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    line.push_str(". Quién y cuándo: jig status --detail.\n");
+    line
 }
 
 /// A `land` or `sync` response that held a resolution by the resolver.
@@ -429,6 +478,24 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn many_notices_take_one_line_unless_the_detail_is_asked_for() {
+        let others: Vec<Value> = (0..40)
+            .map(|i| {
+                let same = if i == 0 { vec!["docs/B.md"] } else { vec![] };
+                json!({"agent": format!("a{i}"), "files": 1, "same_paths": same, "idle_s": 1})
+            })
+            .collect();
+        let mut r = json!({"overlaps": [{"zone": "docs", "mine": 1, "others": others}]});
+        let text = overlaps(&r);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        for needle in ["40 agentes", "docs 40", "docs/B.md", "--detail"] {
+            assert!(text.contains(needle), "missing {needle:?} in: {text}");
+        }
+        r["detail"] = json!(true);
+        assert_eq!(overlaps(&r).lines().count(), 40);
     }
 
     #[test]

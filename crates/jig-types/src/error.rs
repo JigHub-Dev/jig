@@ -36,6 +36,14 @@ pub enum ErrorCode {
     QuotaExceeded,
     /// The project behind the name is not the one the request expects (`expect_project_id`).
     ProjectMismatch,
+    /// `release` of a folder whose draft has not entered; `details.unlanded` lists it.
+    Unlanded,
+    /// The change replaces most of an existing file (someone else's content) and the file was not
+    /// named in `replace`; `details.files`.
+    Clobber,
+    /// The server does not take this request now and the same one will be answered soon;
+    /// `details.reason` (`shutting_down`) and `details.retry_after_s` say why and when.
+    Unavailable,
     /// The credentials stopped being good before the write was applied (`details.reason`:
     /// `token_expired`, after which the same request goes again with a renewed token, or
     /// `token_revoked`). Only over the network.
@@ -66,6 +74,9 @@ impl ErrorCode {
             ErrorCode::TrunkLimit => "TrunkLimit",
             ErrorCode::QuotaExceeded => "QuotaExceeded",
             ErrorCode::ProjectMismatch => "ProjectMismatch",
+            ErrorCode::Unlanded => "Unlanded",
+            ErrorCode::Clobber => "Clobber",
+            ErrorCode::Unavailable => "Unavailable",
             ErrorCode::Unauthenticated => "Unauthenticated",
             ErrorCode::Corrupt => "Corrupt",
             ErrorCode::Io => "Io",
@@ -117,6 +128,14 @@ impl JigError {
     /// Records that `path`, a path of this disk, is written in the error.
     pub fn server_path(mut self, path: impl AsRef<std::path::Path>) -> Self {
         self.server_paths.push(path.as_ref().display().to_string());
+        self
+    }
+
+    /// Names the file of the tree whose stored content is damaged.
+    pub fn in_file(mut self, path: &str) -> Self {
+        if self.code == ErrorCode::Corrupt {
+            self.message = format!("{path}: {}", self.message);
+        }
         self
     }
 
@@ -214,6 +233,8 @@ mod tests {
             ErrorCode::TrunkLimit,
             ErrorCode::QuotaExceeded,
             ErrorCode::ProjectMismatch,
+            ErrorCode::Unlanded,
+            ErrorCode::Unavailable,
             ErrorCode::Unauthenticated,
             ErrorCode::Corrupt,
             ErrorCode::Io,

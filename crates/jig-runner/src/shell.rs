@@ -100,6 +100,15 @@ fn clean_env(spec: &RunSpec<'_>) -> Vec<(std::ffi::OsString, std::ffi::OsString)
 /// tail of the output and the lines that report a failure are kept in memory (see [`Capture`]). A process that escaped the group keeps its
 /// pipe but is no longer waited for.
 pub fn run_shell(spec: &RunSpec<'_>) -> Result<CommandOutcome> {
+    run_shell_tee(spec, None)
+}
+
+/// Who reads the output while the command runs.
+pub type Tee = Box<dyn Fn(&[u8]) + Send>;
+
+/// [`run_shell`] that also hands every piece of output to `tee` as it arrives. `tee` must not block:
+/// the command would wait for it. It may be called after this returns, by a process that escaped.
+pub fn run_shell_tee(spec: &RunSpec<'_>, tee: Option<Tee>) -> Result<CommandOutcome> {
     let started = Instant::now();
     let (mut reader, writer) = std::io::pipe()?;
     let mut cmd = Command::new("sh");
@@ -137,6 +146,9 @@ pub fn run_shell(spec: &RunSpec<'_>) -> Result<CommandOutcome> {
             sink.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .feed(&chunk[..n]);
+            if let Some(tee) = &tee {
+                tee(&chunk[..n]);
+            }
         }
         let _ = done_tx.send(());
     });

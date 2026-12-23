@@ -377,6 +377,7 @@ impl Project {
         }
         let mut meta = root.store.trunk_meta(self.trunk())?;
         if meta.is_open() {
+            self.admit_writer()?;
             meta.closed_unix_ms = Some(now_ms());
             meta.closed_reason = Some(reason.to_string());
             meta.grafted_to = grafted_to.map(str::to_string);
@@ -466,9 +467,9 @@ impl Server {
         // Before anything else: the trunk is never served with less than the root is.
         instance.ext.hooks = root.ext.hooks.clone();
         instance.ext.policy = root.ext.policy;
+        instance.ext.server_since_ms = root.ext.server_since_ms;
         instance.ext.unconfined = root.ext.unconfined;
-        let folders = Arc::clone(&instance.ext.hooks.folders);
-        let (killed, abandoned, released) = folders.recover(&instance)?;
+        let (killed, abandoned, released) = self.recover_folders(&instance)?;
         self.log_event(json!({
             "event": "recovery",
             "project": root.name,
@@ -788,6 +789,8 @@ impl Server {
 
     /// The pass of [`Server::close_idle_trunks_if_due`] at a given time (tests set the clock).
     pub(crate) fn close_idle_trunks(&self, now: u64) -> Vec<String> {
+        // Closed by the server: never with the identity of whoever's request came along.
+        let _daemon = crate::writer::Writer::default().enter();
         let mut closed = Vec::new();
         for root in self.all_projects() {
             let Ok(metas) = root.store.trunk_metas() else {
@@ -845,9 +848,18 @@ impl Project {
 
 /// Operations about the project as a whole or about the trunks themselves: a `trunk` argument means
 /// nothing to them (or is theirs to read), so the request is not pointed at an instance.
-const NOT_ROUTED: [&str; 24] = [
+const NOT_ROUTED: [&str; 35] = [
+    // Jobs come only from the main trunk, and the operations say so.
+    "task_list",
+    "job_submit",
+    "job_status",
+    "job_cancel",
     "git_bundle_put",
     "git_bundle_apply",
+    "history_base",
+    "history_missing",
+    "history_put",
+    "history_apply",
     "notices",
     "notice_claim",
     "notice_close",
@@ -870,6 +882,10 @@ const NOT_ROUTED: [&str; 24] = [
     "trunks",
     "trunk_create",
     "trunk_close",
+    // Their `trunk` is what they freeze, not where the request goes.
+    "freeze_set",
+    "freeze_remove",
+    "freezes",
 ];
 
 /// What routing a request to a trunk came to.
@@ -906,6 +922,11 @@ impl Server {
             .opt_str("trunk")?
             .map(str::trim)
             .filter(|t| !t.is_empty());
+        if op == "approvals" && args.flag("all_trunks") && explicit.is_some() {
+            return Err(JigError::invalid(
+                "approvals: 'trunk' no va con 'all_trunks'",
+            ));
+        }
         // Every reference may be written `trunk@N`; take the trunk out and remember it.
         let mut out = map.clone();
         let mut named: Vec<(String, String)> = Vec::new(); // (key, trunk)
@@ -1029,10 +1050,16 @@ impl Server {
             "trunks"
                 | "trunk_create"
                 | "trunk_close"
+                | "freeze_set"
+                | "freeze_remove"
+                | "freezes"
                 | "import"
                 | "git_import"
                 | "git_bundle_put"
                 | "git_bundle_apply"
+                | "history_missing"
+                | "history_put"
+                | "history_apply"
                 | "project_create"
                 | "project_delete"
                 | "import_status"
@@ -1044,6 +1071,10 @@ impl Server {
         };
         if map.get("project").and_then(Value::as_str) == Some(p.name.as_str()) {
             map.insert("project".into(), json!(p.base_name()));
+        }
+        // A list across trunks names the trunk of each item, not one for the answer.
+        if op == "approvals" && map.contains_key("all_trunks") {
+            return;
         }
         // The verifier's health view already uses `trunk` as an object in some answers (start, land…).
         // `folders` is read by programs: there `trunk` is that object or absent, never the name.

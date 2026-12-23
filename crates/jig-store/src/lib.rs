@@ -8,6 +8,7 @@
 
 mod backup;
 mod blobs;
+mod cache;
 mod copy;
 mod delta;
 mod log;
@@ -31,6 +32,7 @@ pub use backup::{
 };
 pub use blobs::{BlobCounters, BlobStore};
 pub use blobs::{BlobUsage, Reservation, Trial};
+pub use cache::ByteLru;
 pub use copy::{CopyOptions, CopyReport};
 pub use log::Recovery;
 pub use origin::{
@@ -214,6 +216,25 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
 }
 
+/// Refuses a new project whose name differs from one of `projects` only in ASCII case.
+fn refuse_case_sibling(projects: &Path, name: &str) -> Result<()> {
+    let Ok(all) = std::fs::read_dir(projects) else {
+        return Ok(());
+    };
+    for entry in all.flatten() {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        if other != name && other.eq_ignore_ascii_case(name) {
+            return Err(JigError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "project {other} already exists: names do not tell upper from lower case, so {name} cannot be made"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -236,11 +257,35 @@ pub struct Store {
     log: log::TrunkLog,
     guard: Option<AppendGuard>,
     /// The tree a trunk other than `principal` was born with (its `@1`), read once.
-    origin: std::sync::OnceLock<Manifest>,
+    origin: std::sync::OnceLock<std::sync::Arc<Manifest>>,
+    manifest_reads: std::sync::atomic::AtomicU64,
+}
+
+/// Default ceiling of the parsed manifests kept in memory, for all projects together.
+pub const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 128 << 20;
+
+/// Parsed manifests by project directory and hash: a content never changes under its name.
+static MANIFESTS: std::sync::LazyLock<ByteLru<(PathBuf, Hash), Manifest>> =
+    std::sync::LazyLock::new(|| ByteLru::new(DEFAULT_MANIFEST_CACHE_BYTES));
+
+/// Changes that ceiling.
+pub fn set_manifest_cache_bytes(bytes: u64) {
+    MANIFESTS.set_cap(bytes);
+}
+
+/// What a parsed manifest takes in memory, roughly.
+fn manifest_weight(manifest: &Manifest) -> u64 {
+    manifest
+        .entries
+        .keys()
+        .map(|path| path.as_str().len() as u64 + 112)
+        .sum()
 }
 
 /// Asked before every durable append, so that a server refuses a write whoever makes it.
-struct AppendGuard(Box<dyn Fn() -> Result<()> + Send + Sync>);
+struct AppendGuard(Box<Guard>);
+
+type Guard = dyn Fn(&TxRecord) -> Result<()> + Send + Sync;
 
 impl std::fmt::Debug for AppendGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -251,7 +296,10 @@ impl std::fmt::Debug for AppendGuard {
 impl Store {
     /// Makes [`Store::append`] ask `guard` first. [`Store::append_unsynced`], which only builds copies
     /// and projects nobody can open yet, does not.
-    pub fn guard_appends(&mut self, guard: impl Fn() -> Result<()> + Send + Sync + 'static) {
+    pub fn guard_appends(
+        &mut self,
+        guard: impl Fn(&TxRecord) -> Result<()> + Send + Sync + 'static,
+    ) {
         self.guard = Some(AppendGuard(Box::new(guard)));
     }
 
@@ -268,6 +316,7 @@ impl Store {
     pub fn stage(home: &Path, name: &str) -> Result<Store> {
         static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         validate_name(name)?;
+        refuse_case_sibling(&home.join("projects"), name)?;
         if project_dir(home, name).exists() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
@@ -323,6 +372,13 @@ impl Store {
             .ok_or_else(|| JigError::internal("a staged project has no parent directory"))?
             .to_path_buf();
         let dest = projects.join(&name);
+        // One publish at a time: two names that differ only in case must not both get through.
+        static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = refuse_case_sibling(&projects, &name) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
         let moved = jig_fs::sync_dir(&staging)
             .and_then(|()| std::fs::rename(&staging, &dest))
             .and_then(|()| jig_fs::sync_dir(&projects));
@@ -382,6 +438,7 @@ impl Store {
             log,
             guard: None,
             origin: Default::default(),
+            manifest_reads: Default::default(),
         };
         store.verify_tip()?;
         let mut store = store;
@@ -527,7 +584,39 @@ impl Store {
 
     /// Reads and verifies a manifest blob.
     pub fn read_manifest(&self, hash: &Hash) -> Result<Manifest> {
+        self.manifest_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Manifest::from_bytes(&self.blobs.read_verified(hash)?)
+    }
+
+    /// How many times [`Store::read_manifest`] has been called: each one reads, hashes and parses a
+    /// whole tree, so tests use it to pin what a request costs.
+    pub fn manifest_reads(&self) -> u64 {
+        self.manifest_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Like [`Store::read_manifest`], shared with whoever else reads the same one and parsed once
+    /// while it stays in the cache. For readers: what changes the tree takes its own copy.
+    pub fn manifest_shared(&self, hash: &Hash) -> Result<std::sync::Arc<Manifest>> {
+        let key = (self.root.clone(), *hash);
+        if let Some(kept) = MANIFESTS.get(&key) {
+            if self.blobs.contains(hash) {
+                return Ok(kept);
+            }
+            MANIFESTS.remove(&key);
+        }
+        let read = std::sync::Arc::new(self.read_manifest(hash)?);
+        MANIFESTS.insert(key, std::sync::Arc::clone(&read), manifest_weight(&read));
+        Ok(read)
+    }
+
+    /// [`Store::manifest`], shared as [`Store::manifest_shared`].
+    pub fn manifest_at(&self, id: TxId) -> Result<std::sync::Arc<Manifest>> {
+        if id.0 == 0 {
+            return Ok(Default::default());
+        }
+        self.manifest_shared(&self.record(id)?.manifest)
     }
 
     /// Whether the blob exists and has `size` bytes (see [`BlobStore::has_content`]).
@@ -549,6 +638,7 @@ impl Store {
             return Ok(());
         }
         let record = self.record(tip)?;
+        // From disk, not from the cache: this is the check that the file is sound.
         let manifest = self.read_manifest(&record.manifest).map_err(|e| {
             JigError::corrupt(format!(
                 "the manifest of {tip} cannot be read: {}",
@@ -564,6 +654,9 @@ impl Store {
         }
         let counted = self.counted(&manifest)?;
         self.blobs.set_trunk_entries(&self.trunk, counted);
+        let weight = manifest_weight(&manifest);
+        let key = (self.root.clone(), record.manifest);
+        MANIFESTS.insert(key, std::sync::Arc::new(manifest), weight);
         Ok(())
     }
 
@@ -583,7 +676,7 @@ impl Store {
         if let Some(origin) = self.origin.get() {
             return Ok(origin);
         }
-        let read = self.manifest(TxId(1))?;
+        let read = self.manifest_at(TxId(1))?;
         Ok(self.origin.get_or_init(|| read))
     }
 
@@ -652,7 +745,7 @@ impl Store {
         }
         // Every change enters here; what only copies history uses `append_unsynced`.
         if let Some(guard) = &self.guard {
-            (guard.0)()?;
+            (guard.0)(record)?;
         }
         if record.id.0 == self.tip().0 + 1 {
             let next = self.read_manifest(&record.manifest)?;
@@ -661,6 +754,47 @@ impl Store {
         let entries = self.entries_after(record)?;
         self.log.append(record)?;
         self.blobs.set_trunk_entries(&self.trunk, entries);
+        Ok(())
+    }
+
+    /// [`Store::append`] of consecutive records that enter all together or not at all, also when
+    /// the process dies midway.
+    pub fn append_all(&self, records: &[TxRecord]) -> Result<()> {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let appended = self
+            .admit_all(records)
+            .and_then(|()| self.log.append_all(records));
+        if appended.is_err() {
+            self.blobs.set_trunk_entries(&self.trunk, held);
+        }
+        appended
+    }
+
+    /// The checks of [`Store::append`] for each record, counting what the ones before it add.
+    fn admit_all(&self, records: &[TxRecord]) -> Result<()> {
+        let mut before: Option<Manifest> = None;
+        for record in records {
+            if !self.blobs.contains(&record.manifest) {
+                return Err(JigError::not_found(format!(
+                    "manifest blob {} does not exist",
+                    record.manifest
+                )));
+            }
+            if let Some(guard) = &self.guard {
+                (guard.0)(record)?;
+            }
+            let previous = match before.take() {
+                Some(previous) => previous,
+                None => self.manifest(self.tip())?,
+            };
+            let next = self.read_manifest(&record.manifest)?;
+            if next.has_questionable_names() {
+                next.check_new_names(&previous)?;
+            }
+            before = Some(next);
+            let entries = self.entries_after(record)?;
+            self.blobs.set_trunk_entries(&self.trunk, entries);
+        }
         Ok(())
     }
 
@@ -733,6 +867,12 @@ impl Store {
     pub fn tip_manifest(&self) -> Result<(TxId, Manifest)> {
         let tip = self.tip();
         Ok((tip, self.manifest(tip)?))
+    }
+
+    /// [`Store::tip_manifest`], shared as [`Store::manifest_shared`].
+    pub fn tip_manifest_shared(&self) -> Result<(TxId, std::sync::Arc<Manifest>)> {
+        let tip = self.tip();
+        Ok((tip, self.manifest_at(tip)?))
     }
 }
 

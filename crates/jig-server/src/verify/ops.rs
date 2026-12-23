@@ -491,6 +491,36 @@ impl Project {
 /// How many of the latest reversions a `land` looks at for content that comes back.
 const REVERTS_CHECKED: usize = 500;
 
+impl Project {
+    /// The reverted changes whose very content `mine` puts back in some path.
+    pub(crate) fn reverted_hits(&self, mine: &[Change]) -> Result<std::collections::BTreeSet<u64>> {
+        let mut hits = std::collections::BTreeSet::new();
+        let list = self.reverts_in_force()?;
+        if list.is_empty() || mine.is_empty() {
+            return Ok(hits);
+        }
+        let mut wanted: std::collections::BTreeMap<(String, Hash), u64> = Default::default();
+        for (_, of) in list.iter().rev().take(REVERTS_CHECKED) {
+            let Ok(record) = self.store.record(TxId(*of)) else {
+                continue;
+            };
+            for change in &record.changes {
+                if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op {
+                    wanted.insert((change.path.as_str().to_string(), e.hash), *of);
+                }
+            }
+        }
+        for change in mine {
+            if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op
+                && let Some(of) = wanted.get(&(change.path.as_str().to_string(), e.hash))
+            {
+                hits.insert(*of);
+            }
+        }
+        Ok(hits)
+    }
+}
+
 impl FolderCtx<'_> {
     /// A content the verifier reverted does not enter again without passing the test that failed
     /// (contract F4 §3.2, review): when the draft holds, for any path, the very content a reverted
@@ -507,29 +537,7 @@ impl FolderCtx<'_> {
         if self.p.ext.repair.is_vetted(&self.card.id) {
             return Ok(());
         }
-        let list = self.p.reverts_in_force()?;
-        if list.is_empty() || mine.is_empty() {
-            return Ok(());
-        }
-        let mut wanted: std::collections::BTreeMap<(String, Hash), u64> = Default::default();
-        for (_, of) in list.iter().rev().take(REVERTS_CHECKED) {
-            let Ok(record) = self.p.store.record(TxId(*of)) else {
-                continue;
-            };
-            for change in &record.changes {
-                if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op {
-                    wanted.insert((change.path.as_str().to_string(), e.hash), *of);
-                }
-            }
-        }
-        let mut hits = std::collections::BTreeSet::new();
-        for change in mine {
-            if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op
-                && let Some(of) = wanted.get(&(change.path.as_str().to_string(), e.hash))
-            {
-                hits.insert(*of);
-            }
-        }
+        let hits = self.p.reverted_hits(mine)?;
         // Where the server runs no command it enters untested like any other: the runner tests it afterwards.
         if hits.is_empty() || !self.p.runs_commands() {
             return Ok(());

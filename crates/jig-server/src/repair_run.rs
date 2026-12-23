@@ -1304,7 +1304,7 @@ impl Project {
     ) -> Result<Landed> {
         let of = job.of;
         let task = format!("reparar @{of}: {}", clip(&original.motive, 120));
-        let started = self.start(&task, Some(REPAIR_AGENT), None)?;
+        let started = self.start_marked(&task, Some(REPAIR_AGENT), None, None, None, true)?;
         let folder = started["folder"]
             .as_str()
             .ok_or_else(|| JigError::internal("start no devolvió la carpeta"))?
@@ -1312,7 +1312,7 @@ impl Project {
         let result = self.repair_land_in(&folder, &task, job, original, package_tip, accepted, cfg);
         self.ext.repair.unvet(&folder);
         self.dossier.clear_extras(&folder);
-        let _ = self.release(&folder, Some(REPAIR_AGENT));
+        let _ = self.release_discarding(&folder, Some(REPAIR_AGENT));
         result
     }
 

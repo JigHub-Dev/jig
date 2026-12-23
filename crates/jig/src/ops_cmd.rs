@@ -309,7 +309,7 @@ impl App {
             err(&format!("Error: {}\n", crate::term::line(&e.message)));
         }
         match e.code {
-            jig_types::ErrorCode::Busy => EXIT_RETRY,
+            jig_types::ErrorCode::Busy | jig_types::ErrorCode::Unavailable => EXIT_RETRY,
             jig_types::ErrorCode::InvalidArgument => EXIT_USAGE,
             _ => EXIT_OTHER,
         }
@@ -551,11 +551,17 @@ impl App {
 
     fn health_cmd(&self, backups: Option<&str>, max_age_s: Option<u64>) -> u8 {
         // Never start the server from here: a monitor that revives what it watches hides the failure.
-        let client = Client {
+        let local = Client {
             socket: self.client.socket.clone(),
             home: self.client.home.clone(),
             autostart: false,
             remote: None,
+        };
+        // With `--server` it is that server that answers for itself.
+        let asked = self.client.remote.as_ref().map(|r| r.url().to_string());
+        let client = match asked {
+            Some(_) => &self.client,
+            None => &local,
         };
         let mut args = json!({});
         if let Some(dir) = backups {
@@ -579,8 +585,11 @@ impl App {
                 json!({"status": "crit", "server": null,
                     "problems": [{"level": "crit", "text": format!("jigd respondió con un error: {message}")}]})
             }
-            Err(u) => json!({"status": "crit", "server": null,
-                "problems": [{"level": "crit", "text": format!("jigd no responde: {}", u.0)}]}),
+            Err(u) => {
+                let who = asked.as_deref().unwrap_or("jigd");
+                json!({"status": "crit", "server": null,
+                    "problems": [{"level": "crit", "text": format!("{who} no responde: {}", u.0)}]})
+            }
         };
         // Standing permissions of cloned projects are files of this user: shown even with `jigd` down.
         let mut homes = vec![self.client.home.clone()];
@@ -594,12 +603,18 @@ impl App {
         if self.cli.json {
             let mut v = health;
             v["exit_code"] = json!(code);
+            if let Some(url) = &asked {
+                v["remote"] = json!(url);
+            }
             v["trust_always"] = grants
                 .iter()
                 .map(|(server, project)| json!({"server": server, "project": project}))
                 .collect();
             out(&format!("{v}\n"));
         } else {
+            if let Some(url) = &asked {
+                out(&format!("Servidor consultado: {url}\n"));
+            }
             out(&health_text(&health));
             for (server, project) in &grants {
                 let (server, project) = (crate::term::line(server), crate::term::line(project));
@@ -607,7 +622,9 @@ impl App {
                     "Permiso permanente: las órdenes de {project} de {server} corren sin preguntar (se quita con jig --server {server} --project {project} trust --revoke).\n"
                 ));
             }
-            if let Some(hint) = crate::permit::hint() {
+            if asked.is_none()
+                && let Some(hint) = crate::permit::hint()
+            {
                 out(&hint);
             }
         }

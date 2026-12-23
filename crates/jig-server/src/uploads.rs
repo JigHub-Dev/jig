@@ -27,7 +27,7 @@ const KEEP: Duration = Duration::from_secs(3600);
 const MAX_WAITING: usize = 25_000;
 
 /// The lock of one project's uploads: one writer at a time in each.
-fn writer_of(dir: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn writer_of(dir: &Path) -> Arc<Mutex<()>> {
     static WRITING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
         LazyLock::new(Default::default);
     Arc::clone(lock(&WRITING).entry(dir.to_path_buf()).or_default())
@@ -60,7 +60,9 @@ fn sweep(dir: &Path) -> (u64, usize) {
 
 /// What the uploads of `project` take, dropping the ones whose hour has passed.
 pub(crate) fn waiting_bytes(home: &Path, project: &Project) -> u64 {
-    sweep(&directory(home, project)).0
+    sweep(&directory(home, project))
+        .0
+        .saturating_add(crate::history::waiting_bytes(home, project.base_name()))
 }
 
 /// Drops the expired uploads of every project, at most once a minute.
@@ -215,7 +217,6 @@ impl Part {
         admit: &dyn Fn() -> Result<()>,
         room: &dyn Fn(u64) -> Result<()>,
     ) -> Result<Value> {
-        let done = dir.join(name);
         let part = dir.join(format!("{name}.part"));
         let writer = writer_of(dir);
         let _one = lock(&writer);
@@ -229,6 +230,19 @@ impl Part {
                 "hay demasiadas subidas sin entrar en este proyecto; entra lo que subiste o espera una hora",
             ));
         }
+        self.store_in(dir, name, room)
+    }
+
+    /// Writes the part into `<dir>/<name>` with nothing else looked at; the caller holds the writer
+    /// of `dir`.
+    pub(crate) fn store_in(
+        &self,
+        dir: &Path,
+        name: &str,
+        room: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<Value> {
+        let done = dir.join(name);
+        let part = dir.join(format!("{name}.part"));
         if done.is_file() {
             return Ok(json!({"stored": true}));
         }
@@ -259,6 +273,7 @@ impl Part {
             )
             .with_details(json!({"reason": "hash_mismatch"})));
         }
+        jig_fs::fsync_submit(&file)?;
         std::fs::rename(&part, &done)?;
         Ok(json!({"stored": true}))
     }

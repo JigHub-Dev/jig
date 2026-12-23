@@ -577,8 +577,18 @@ fn emit_marked(
 /// The whole merged file with conflict markers around every stretch that clashes (`None` when the
 /// merge is clean). Meant for showing a conflict to a resolver: what does not clash is already merged.
 pub fn merge3_lines_marked(base: &[u8], mine: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    marked_by(base, mine, theirs, false)
+}
+
+/// [`merge3_lines_marked`] for a file under the `union` rule: additions of both sides at one point
+/// are joined, and only what still clashes is marked.
+pub fn merge3_lines_union_marked(base: &[u8], mine: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    marked_by(base, mine, theirs, true)
+}
+
+fn marked_by(base: &[u8], mine: &[u8], theirs: &[u8], union: bool) -> Option<Vec<u8>> {
     let mut marked = Vec::new();
-    match merge3_core(base, mine, theirs, false, Some(&mut marked)) {
+    match merge3_core(base, mine, theirs, union, Some(&mut marked)) {
         Merge3::Clean(_) => None,
         Merge3::Conflict(_) => Some(marked),
     }

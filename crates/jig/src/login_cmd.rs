@@ -66,6 +66,14 @@ fn start(args: &[String]) -> Result<()> {
     let home = default_home(home.as_deref()).ok_or_else(|| JigError::invalid("falta HOME"))?;
     let dir = session_dir(&home, &server);
     let key = Key::load_or_create(&key_file(&dir))?;
+    // As the other commands, and saved in the session: absolute, to be read from any directory.
+    let ca_file = ca_file
+        .or_else(|| {
+            std::env::var_os("JIG_CA_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .map(|p| std::path::absolute(&p).unwrap_or(p));
     let request = LoginRequest {
         server: server.clone(),
         issuer,

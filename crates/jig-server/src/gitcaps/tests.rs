@@ -161,7 +161,11 @@ fn too_many_commits_says_how_many_and_the_most() {
     fx.server.intake.push_commits = 1;
     fx.ok("project_create", json!({"project": "p"}));
     write(&fx, "a", b"a\n");
+    // A project with nothing in it takes any history, so it takes one commit before the cap counts.
+    let made = fx.upload("p", "main", false);
+    assert_eq!(made["ok"], true, "{made}");
     write(&fx, "b", b"b\n");
+    write(&fx, "c", b"c\n");
     let refused = fx.upload("p", "main", false);
     let message = refused["error"]["message"].as_str().unwrap_or("");
     assert!(

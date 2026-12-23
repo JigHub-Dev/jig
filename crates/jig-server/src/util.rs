@@ -141,3 +141,15 @@ pub fn valid_folder_id(s: &str) -> bool {
 pub fn busy(message: impl Into<String>) -> JigError {
     JigError::new(ErrorCode::Busy, message)
 }
+
+/// A number of its own for each value, for what is kept about it in a cache of the process (a name
+/// or a path can be used again by another project).
+#[derive(Debug)]
+pub(crate) struct InstanceId(pub(crate) u64);
+
+impl Default for InstanceId {
+    fn default() -> InstanceId {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        InstanceId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}

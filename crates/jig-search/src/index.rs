@@ -8,7 +8,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -146,6 +146,16 @@ pub struct Hit {
 }
 
 impl Index {
+    /// What it takes in memory, roughly.
+    pub fn weight(&self) -> u64 {
+        let items: usize = (self.meta.items.iter())
+            .map(|i| std::mem::size_of::<Item>() + i.p.len() + i.x.len())
+            .sum();
+        let files: usize = (self.meta.files.iter())
+            .map(|(path, hash)| path.len() + hash.len() + 64)
+            .sum();
+        (self.matrix.len() * 4 + items + files) as u64
+    }
     /// Rows.
     pub fn rows(&self) -> usize {
         self.meta.items.len()
@@ -262,6 +272,33 @@ fn hash_hex(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+/// The vectors of a file, read a piece at a time (never a second copy of all of them), with how many
+/// bytes it has and their checksum.
+fn read_matrix(path: &Path, floats: usize) -> std::io::Result<(Vec<f32>, u64, blake3::Hash)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut matrix = Vec::with_capacity(floats.min(file.metadata()?.len() as usize / 4));
+    let mut hasher = blake3::Hasher::new();
+    let mut piece = vec![0u8; 1 << 16];
+    let (mut bytes, mut held) = (0u64, 0);
+    loop {
+        let read = match file.read(&mut piece[held..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&piece[held..held + read]);
+        bytes += read as u64;
+        held += read;
+        let (whole, rest) = piece[..held].as_chunks::<4>();
+        matrix.extend(whole.iter().map(|b| f32::from_le_bytes(*b)));
+        let rest = rest.len();
+        piece.copy_within(held - rest..held, 0);
+        held = rest;
+    }
+    Ok((matrix, bytes, hasher.finalize()))
+}
+
 /// Reads the index in `dir` if it was built by embedder `embedder_id` with `dim` dimensions.
 pub fn load(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
     let bytes = match std::fs::read(dir.join(META_FILE)) {
@@ -276,30 +313,23 @@ pub fn load(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
     if meta.version != FORMAT_VERSION || meta.embedder != embedder_id || meta.dim != dim {
         return Loaded::Missing;
     }
-    let raw = match std::fs::read(dir.join(&meta.vectors)) {
+    let (matrix, bytes, sum) = match read_matrix(&dir.join(&meta.vectors), meta.items.len() * dim) {
         Ok(b) => b,
         Err(e) => return Loaded::Damaged(format!("{}: {e}", meta.vectors)),
     };
-    if raw.len() != meta.items.len() * dim * 4 {
+    if bytes != (meta.items.len() * dim * 4) as u64 {
         return Loaded::Damaged(format!(
-            "{} mide {} bytes y debería medir {}",
+            "{} mide {bytes} bytes y debería medir {}",
             meta.vectors,
-            raw.len(),
             meta.items.len() * dim * 4
         ));
     }
-    if blake3::hash(&raw).to_hex().as_str() != meta.vectors_blake3 {
+    if sum.to_hex().as_str() != meta.vectors_blake3 {
         return Loaded::Damaged(format!(
             "{} no coincide con su suma de control",
             meta.vectors
         ));
     }
-    let matrix = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
     Loaded::Ready(Index { meta, matrix })
 }
 
@@ -448,7 +478,7 @@ pub fn update(
     }
 
     let total = texts.len();
-    let mut new_vectors: Vec<Vec<f32>> = Vec::with_capacity(total);
+    let mut fresh: Vec<f32> = Vec::with_capacity(total * dim);
     progress(0, total);
     for batch in texts.chunks(BATCH) {
         let got = embedder.embed(batch, Role::Passage)?;
@@ -458,63 +488,88 @@ pub fn update(
                 embedder.id()
             )));
         }
-        new_vectors.extend(got);
-        progress(new_vectors.len(), total);
+        fresh.extend(got.into_iter().flatten());
+        progress(fresh.len() / dim.max(1), total);
     }
     stats.embedded = total;
 
-    let mut matrix = Vec::with_capacity(plan.len() * dim);
-    let mut items = Vec::with_capacity(plan.len());
-    for (item, src) in plan {
-        match src {
-            Src::Old(row) => {
-                let p = prev.ok_or_else(|| SearchError("índice previo perdido".into()))?;
-                matrix.extend_from_slice(p.vector(row));
-                stats.reused += 1;
+    drop(texts);
+    drop(text_of_key);
+    // A first build asks for every row, in order: what the embedder gave is the matrix.
+    let as_given = plan.len() == total
+        && (plan.iter().enumerate()).all(|(i, (_, src))| matches!(src, Src::New(n) if *n == i));
+    let (matrix, items) = if as_given {
+        (fresh, plan.into_iter().map(|(item, _)| item).collect())
+    } else {
+        let mut matrix = Vec::with_capacity(plan.len() * dim);
+        let mut items = Vec::with_capacity(plan.len());
+        for (item, src) in plan {
+            match src {
+                Src::Old(row) => {
+                    let p = prev.ok_or_else(|| SearchError("índice previo perdido".into()))?;
+                    matrix.extend_from_slice(p.vector(row));
+                    stats.reused += 1;
+                }
+                Src::New(idx) => matrix.extend_from_slice(&fresh[idx * dim..(idx + 1) * dim]),
             }
-            Src::New(idx) => matrix.extend_from_slice(&new_vectors[idx]),
+            items.push(item);
         }
-        items.push(item);
-    }
+        (matrix, items)
+    };
+    let items: Vec<Item> = items;
     stats.rows = items.len();
 
     let generation = prev.map_or(1, |p| p.meta.generation + 1);
-    let mut raw = Vec::with_capacity(matrix.len() * 4);
-    for x in &matrix {
-        raw.extend_from_slice(&x.to_le_bytes());
-    }
+    let mut hasher = blake3::Hasher::new();
+    for_raw(&matrix, |bytes| {
+        hasher.update(bytes);
+        Ok(())
+    })?;
     let meta = Meta {
         version: FORMAT_VERSION,
         embedder: embedder.id(),
         dim,
         generation,
         vectors: format!("vectors.{generation}.f32"),
-        vectors_blake3: blake3::hash(&raw).to_hex().to_string(),
+        vectors_blake3: hasher.finalize().to_hex().to_string(),
         tip,
         files: new_files,
         items,
     };
-    write_generation(dir, &meta, &raw)?;
+    write_generation(dir, &meta, &matrix)?;
     stats.ms = started.elapsed().as_millis() as u64;
     Ok((Index { meta, matrix }, stats))
 }
 
-fn write_generation(dir: &Path, meta: &Meta, raw: &[u8]) -> Result<()> {
+/// The bytes of the matrix, a piece at a time: never a second copy of all of it.
+fn for_raw(matrix: &[f32], mut take: impl FnMut(&[u8]) -> std::io::Result<()>) -> Result<()> {
+    let mut piece = Vec::with_capacity(1 << 16);
+    for part in matrix.chunks(1 << 14) {
+        piece.clear();
+        for x in part {
+            piece.extend_from_slice(&x.to_le_bytes());
+        }
+        take(&piece)?;
+    }
+    Ok(())
+}
+
+fn write_generation(dir: &Path, meta: &Meta, matrix: &[f32]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let vectors = dir.join(&meta.vectors);
     let tmp = dir.join(format!(".{}.tmp", meta.vectors));
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(raw)?;
+        for_raw(matrix, |bytes| f.write_all(bytes))?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &vectors)?;
     let tmp_meta = dir.join(".meta.json.tmp");
-    std::fs::write(
-        &tmp_meta,
-        serde_json::to_vec(meta)
-            .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?,
-    )?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp_meta)?);
+    serde_json::to_writer(&mut out, meta)
+        .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
     std::fs::rename(&tmp_meta, dir.join(META_FILE))?;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let name = entry.file_name();

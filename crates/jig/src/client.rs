@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use jig_runner::remote::{Remote, forget_local_reasons};
+use jig_runner::retry;
 use serde_json::{Value, json};
 
 /// The file that marks a jig home as the one of a server's clones, with the server's URL.
@@ -38,15 +39,38 @@ pub struct Client {
 #[derive(Debug)]
 pub struct Unavailable(pub String);
 
+/// An attempt without an answer.
+struct Failed {
+    why: String,
+    /// The connection was open and was lost: a server that restarts.
+    dropped: bool,
+}
+
+impl Failed {
+    fn unreached(why: String) -> Failed {
+        Failed {
+            why,
+            dropped: false,
+        }
+    }
+
+    fn dropped(why: String) -> Failed {
+        Failed { why, dropped: true }
+    }
+}
+
 /// A server's refusal of this machine's session, said with the server, the project and what to do.
 fn readable(mut reply: Value, url: &str, project: Option<&str>) -> Value {
     let scope = reply["error"]["details"]["reason"] == "scope";
     // A scope of the project itself: not said whether it exists or the account does not reach it.
     let unreached = project.filter(|p| {
+        // The server names the project as it is stored, which may be another casing of `p`.
+        let prefix = format!("project:{p}:");
         scope
             && reply["error"]["details"]["needed"]
                 .as_str()
-                .is_some_and(|n| n.starts_with(&format!("project:{p}:")))
+                .and_then(|n| n.get(..prefix.len()))
+                .is_some_and(|n| n.eq_ignore_ascii_case(&prefix))
     });
     if let Some(details) = reply.pointer_mut("/error/details") {
         forget_local_reasons(details);
@@ -114,52 +138,85 @@ impl Client {
             };
         }
         let line = format!("{}\n", json!({"id": id, "op": op, "args": &args}));
-        let mut last = String::from("sin respuesta");
-        let attempts = jig_runner::remote::attempts_of(op).min(ATTEMPTS);
-        for attempt in 0..attempts {
-            match self.try_once(&line) {
-                Ok(response) => {
-                    // The server is there: hand over the stumbles it could not see (see `cuts_local`).
-                    crate::cuts_local::flush(self);
-                    return Ok(response);
+        let mut attempt = 0u32;
+        // Set once `jigd` shows it is restarting: then it is waited for much longer.
+        let mut wait = retry::Wait::default();
+        loop {
+            attempt += 1;
+            let mut grace = None;
+            let (outcome, hint, restarting) = match self.try_once(&line) {
+                Ok(response) => match retry::shutting_down(&response) {
+                    Some(hint) => {
+                        grace = retry::grace(&response);
+                        (Ok(response), Some(hint), true)
+                    }
+                    None => {
+                        // The server is there: hand over the stumbles it could not see (see `cuts_local`).
+                        crate::cuts_local::flush(self);
+                        return Ok(response);
+                    }
+                },
+                Err(e) => (Err(e.why), None, e.dropped),
+            };
+            if restarting && let Some(budget) = wait.restarting(grace) {
+                crate::err(&format!(
+                    "jigd se está reiniciando: se repite la petición hasta {} s (JIG_RETRY_S).\n",
+                    budget.as_secs()
+                ));
+            }
+            let (pause, more) = match wait.until() {
+                Some(until) => {
+                    let pause = retry::pause(attempt, hint);
+                    (pause, Instant::now() + pause < until)
                 }
-                Err(e) => last = e,
+                None => (
+                    jig_runner::remote::pause_after(op, attempt),
+                    attempt < jig_runner::remote::attempts_of(op).min(ATTEMPTS),
+                ),
+            };
+            if !more {
+                return outcome.map_err(|last| {
+                    crate::cuts_local::record(&self.home, op, &args, "Unavailable", &last);
+                    Unavailable(last)
+                });
             }
-            if attempt + 1 < attempts {
-                std::thread::sleep(jig_runner::remote::pause_after(op, attempt + 1));
-            }
+            std::thread::sleep(pause);
         }
-        crate::cuts_local::record(&self.home, op, &args, "Unavailable", &last);
-        Err(Unavailable(last))
     }
 
     /// One attempt, no retries and no bookkeeping: for what the client sends about itself.
     pub fn call_once(&self, id: &str, op: &str, args: Value) -> Result<Value, String> {
         self.try_once(&format!("{}\n", json!({"id": id, "op": op, "args": args})))
+            .map_err(|e| e.why)
     }
 
-    fn try_once(&self, line: &str) -> Result<Value, String> {
-        let stream = self.connect()?;
+    fn try_once(&self, line: &str) -> Result<Value, Failed> {
+        let stream = self.connect().map_err(Failed::unreached)?;
         // `&UnixStream` writes and reads: one descriptor for the connection, not two.
         let mut writer = &stream;
         writer
             .write_all(line.as_bytes())
-            .map_err(|e| format!("no se pudo enviar la petición: {e}"))?;
+            .map_err(|e| Failed::dropped(format!("no se pudo enviar la petición: {e}")))?;
         let mut reply = String::new();
         let n = BufReader::new(&stream)
             .read_line(&mut reply)
-            .map_err(|e| format!("se perdió la conexión: {e}"))?;
+            .map_err(|e| Failed::dropped(format!("se perdió la conexión: {e}")))?;
         if n == 0 {
-            return Err("jigd cerró la conexión sin responder".into());
+            return Err(Failed::dropped(
+                "jigd cerró la conexión sin responder".into(),
+            ));
         }
-        let response: Value =
-            serde_json::from_str(&reply).map_err(|e| format!("respuesta ilegible: {e}"))?;
+        // Half a line is what a server that ended while answering leaves.
+        let response: Value = serde_json::from_str(&reply)
+            .map_err(|e| Failed::dropped(format!("respuesta ilegible: {e}")))?;
         // A refusal at the door (too many connections) has no request id: try again shortly.
         if response["id"].is_null() && response["error"]["code"] == "Busy" {
-            return Err(response["error"]["message"]
-                .as_str()
-                .unwrap_or("jigd está ocupado")
-                .to_string());
+            return Err(Failed::unreached(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("jigd está ocupado")
+                    .to_string(),
+            ));
         }
         Ok(response)
     }

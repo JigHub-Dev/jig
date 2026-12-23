@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::{Scope, Task};
 
+mod one_shot;
+use one_shot::OneShot;
+pub use one_shot::{
+    JOB_RETAIN_MS, JobCaps, JobView, Known, MAX_ENDED_JOBS, MAX_ENDED_JOBS_TOTAL, Submitter,
+};
+
 /// How long a lease lives without a heartbeat.
 pub const LEASE_MS: u64 = 60_000;
 /// Leases a job may lose before it ends without a result.
@@ -34,7 +40,7 @@ pub fn required_labels(task: &Task, runs_on: &[String]) -> Vec<String> {
         Task::Select(b) | Task::Ask(b) => !b.groups.is_empty(),
         // A repeat of a run that had groups.
         Task::Command { line, .. } => line.contains(crate::affected::STEP),
-        Task::Check { .. } => false,
+        Task::Check { .. } | Task::Job(_) => false,
     };
     if groups {
         need.push(GROUPS_LABEL.to_string());
@@ -218,6 +224,8 @@ struct Entry {
     excluded: Vec<Named>,
     /// Runners that held it past its deadline: they do not get it again.
     overdue: Vec<String>,
+    /// Set for a job somebody asked for (`Task::Job`): leased once, never queued again.
+    one: Option<OneShot>,
 }
 
 #[derive(Debug, Default)]
@@ -261,12 +269,19 @@ impl State {
     }
 
     fn reap(&mut self, now_ms: u64) {
+        let grace = self.grace_ms.unwrap_or(one_shot::GRACE_MS);
         for entry in self.jobs.values_mut() {
-            if entry.lease.as_ref().is_some_and(|l| l.until_ms <= now_ms) {
-                entry.lease = None;
+            let limit = entry.job.spec.task.limit_ms().saturating_add(grace);
+            let one = entry.one.is_some();
+            let expired = entry.lease.as_ref().is_some_and(|l| {
+                l.until_ms <= now_ms || one && now_ms.saturating_sub(l.claimed_ms) >= limit
+            });
+            if expired {
+                entry.drop_lease();
                 entry.losses += 1;
             }
         }
+        self.purge_one_shots(now_ms);
     }
 
     fn cooling(&self, runner: &str, now_ms: u64) -> bool {
@@ -319,6 +334,8 @@ impl State {
         self.runners.iter().any(|(id, p)| {
             !self.denies(id)
                 && !overdue.iter().any(|r| r == runner_of(id).as_str())
+                // Running a job somebody asked for, it takes no verification until it ends.
+                && !self.on_a_job(id)
                 && !self.cooling(id, now_ms)
                 && self.may_check(id, excluded)
                 && now_ms.saturating_sub(p.last_seen_ms) < PRESENCE_MS
@@ -398,7 +415,7 @@ fn lease_lost() -> JigError {
 /// Whether a result of `task` may say that nothing was run: only when nothing had to be.
 fn may_run_nothing(task: &Task, scope: Scope) -> bool {
     match task {
-        Task::Command { .. } => false,
+        Task::Command { .. } | Task::Job(_) => false,
         Task::Check { command, .. } => command.is_none(),
         Task::Ask(_) => true,
         Task::Select(b) => b.affected.is_some() && !b.full_due && scope == Scope::Unchanged,
@@ -619,6 +636,7 @@ impl Queue {
                 result: None,
                 excluded,
                 overdue: Vec::new(),
+                one: None,
             },
         );
         s.order.push_back(id.clone());
@@ -655,18 +673,25 @@ impl Queue {
             return Ok(None);
         }
         let lease_ms = s.lease_ms();
-        let found = s.order.iter().find(|id| {
+        let takes = |id: &&String| {
             let checks = |e: &Entry| s.may_check(runner, &e.excluded);
             s.jobs.get(*id).is_some_and(|e| {
                 e.lease.is_none()
                     && e.result.is_none()
+                    && !e.ended()
                     && e.losses < MAX_LOSSES
                     && projects.contains(&e.job.spec.project)
                     && labels_cover(labels, &e.job.runs_on)
                     && checks(e)
                     && !e.overdue.iter().any(|r| *r == runner_of(runner))
             })
-        });
+        };
+        // Verification goes before the jobs somebody asked for; within each, the oldest.
+        let found = s
+            .order
+            .iter()
+            .filter(takes)
+            .min_by_key(|id| s.jobs.get(*id).is_some_and(|e| e.one.is_some()));
         let Some(id) = found.cloned() else {
             return Ok(None);
         };
@@ -676,6 +701,9 @@ impl Queue {
         let Some(entry) = s.jobs.get_mut(&id) else {
             return Ok(None);
         };
+        if let Some(one) = &mut entry.one {
+            one.claimed(public_id(runner), now_ms);
+        }
         entry.lease = Some(Lease {
             runner: runner.to_string(),
             token: token.clone(),
@@ -696,6 +724,9 @@ impl Queue {
         s.reap(now_ms);
         // A job that is not there says nothing: it does not keep its runner "connected".
         if !s.jobs.contains_key(job_id) {
+            return Ok(true);
+        }
+        if s.jobs.get(job_id).is_some_and(Entry::canceled) {
             return Ok(true);
         }
         let lease_ms = s.lease_ms();
@@ -767,6 +798,14 @@ impl Queue {
             .with_details(serde_json::json!({"reason": "tree_mismatch"})));
         }
         let job_id = result.job_id.clone();
+        // Nobody waits for it in the server and it confirms nothing: no author is recorded.
+        if let Some(one) = &mut entry.one {
+            one.done(&result, now_ms);
+            entry.lease = None;
+            drop(s);
+            self.changed.notify_all();
+            return Ok(());
+        }
         let who = entry.lease.take().and_then(|l| l.who);
         entry.result = Some(Box::new(result));
         if !s.cooling(runner, now_ms) {
@@ -833,10 +872,12 @@ impl Queue {
         let mut s = self.lock();
         let mut back = 0;
         for entry in s.jobs.values_mut() {
-            if entry.job.spec.project == project
-                && let Some(lease) = entry.lease.take()
-            {
-                entry.withdrawn = Some((lease.runner, lease.token));
+            let was = entry
+                .lease
+                .as_ref()
+                .map(|l| (l.runner.clone(), l.token.clone()));
+            if entry.job.spec.project == project && entry.drop_lease() {
+                entry.withdrawn = was;
                 back += 1;
             }
         }
@@ -851,7 +892,7 @@ impl Queue {
         if let Some(entry) = s.jobs.get_mut(job_id)
             && entry.lease.as_ref().is_some_and(|l| l.token == token)
         {
-            entry.lease = None;
+            entry.drop_lease();
         }
         drop(s);
         self.changed.notify_all();
@@ -863,7 +904,11 @@ impl Queue {
         for entry in s.jobs.values_mut() {
             let held = entry.lease.as_ref();
             if held.is_some_and(|l| is_named(&l.runner, key)) && lost(&entry.job.spec.project) {
-                entry.withdrawn = entry.lease.take().map(|l| (l.runner, l.token));
+                entry.withdrawn = entry
+                    .lease
+                    .as_ref()
+                    .map(|l| (l.runner.clone(), l.token.clone()));
+                entry.drop_lease();
             }
         }
         drop(s);
@@ -895,6 +940,8 @@ impl Queue {
         s.order
             .iter()
             .filter_map(|id| s.jobs.get(id).map(|e| (id, e)))
+            // Only verification: `verify_status` and whoever cancels a round see no other jobs.
+            .filter(|(_, e)| e.one.is_none())
             .filter(|(_, e)| {
                 e.result.is_none() && e.job.spec.project == project && e.job.spec.trunk == trunk
             })
@@ -973,7 +1020,9 @@ impl Queue {
         let queued = s
             .jobs
             .values()
-            .filter(|e| e.lease.is_none() && e.result.is_none() && wanted(&e.job.spec.project))
+            .filter(|e| {
+                e.lease.is_none() && e.result.is_none() && !e.ended() && wanted(&e.job.spec.project)
+            })
             .count();
         (list, queued)
     }
@@ -995,8 +1044,9 @@ impl Queue {
                 .as_ref()
                 .is_some_and(|l| is_named(&l.runner, key))
             {
-                entry.lease = None;
-                back += 1;
+                entry.drop_lease();
+                // A job somebody asked for does not go back: it is lost.
+                back += usize::from(entry.one.is_none());
             }
         }
         drop(s);

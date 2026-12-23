@@ -502,7 +502,7 @@ fn preview(
     refuse_over_quota(project, files)?;
     let old = match base {
         Some(n) => started_from(store, &tip_manifest, files, n)?,
-        None => tip_manifest.clone(),
+        None => (*tip_manifest).clone(),
     };
     let next = edited(store, &old, files)?;
     next.check_new_names(&old)?;
@@ -521,6 +521,9 @@ fn preview(
         .collect::<Result<Vec<_>>>()?;
     crate::land::check_unchanged(store, &expect, tip)?;
     crate::land::guard_mass_delete(&mine, old.len(), settings, allow_mass_delete)?;
+    if extras.clobber_guard && extras.git.is_none() {
+        crate::clobber::guard(project, &cfg, base.unwrap_or(tip.0), &mine, &extras.replace)?;
+    }
     let kit = MergeKit::new(store, &cfg)?;
     let merged = merge_files(&old, &next, &tip_manifest, &kit.merger());
     let since = base.unwrap_or(tip.0);
@@ -619,7 +622,7 @@ impl Server {
         refuse_over_quota(project, files)?;
         let old = match base {
             Some(n) => started_from(store, &tip_manifest, files, n)?,
-            None => tip_manifest,
+            None => (*tip_manifest).clone(),
         };
         let next = edited(store, &old, files)?;
         check_sent(project, &next, files)?;
@@ -639,6 +642,10 @@ impl Server {
             .collect::<Result<Vec<_>>>()?;
         crate::land::check_unchanged(store, &expect, tip)?;
         crate::land::guard_mass_delete(&mine, old.len(), settings, args.flag("allow_mass_delete"))?;
+        // A commit sent from Git has no way to confirm, and a person wrote it there.
+        if extras.clobber_guard && extras.git.is_none() {
+            crate::clobber::guard(project, &cfg, base.unwrap_or(tip.0), &mine, &extras.replace)?;
+        }
         let mut dossier = project.prepare_dossier(&extras)?;
         if let Some(by) = &extras.merged_by {
             dossier
@@ -663,18 +670,19 @@ impl Server {
                 .warnings = codes;
         }
         let task = extras.record_task.clone().unwrap_or_default();
-        let author = crate::gitbridge::author_for(
-            &dossier,
-            Author {
-                agent: declared("agent")?.unwrap_or_else(|| "agent".into()),
-                model: declared("model")?,
-                human: match extras.author.clone() {
-                    Some(author) => Some(author),
-                    None => declared("human")?,
-                },
-                responsible,
+        let uploader = Author {
+            agent: declared("agent")?.unwrap_or_else(|| "agent".into()),
+            model: declared("model")?,
+            human: match extras.author.clone() {
+                Some(author) => Some(author),
+                None => declared("human")?,
             },
-        );
+            responsible,
+        };
+        let author = match extras.keep_author {
+            true => uploader,
+            false => crate::gitbridge::author_for(&dossier, uploader),
+        };
         let base_hash = store.put_manifest(&old)?;
         let photo_hash = store.put_manifest(&next)?;
         store.sync_blobs()?;

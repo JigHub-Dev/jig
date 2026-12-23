@@ -1,9 +1,10 @@
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -39,6 +40,13 @@ pub fn drive_flushes() -> u64 {
 }
 
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// How many [`fsync_submit`] calls this process has made: for tests of write ordering.
+pub fn submitted_syncs() -> u64 {
+    SUBMITS.load(Ordering::SeqCst)
+}
+
+static SUBMITS: AtomicU64 = AtomicU64::new(0);
 
 /// Progress of the shared drive flush: `started` flushes have begun, `finished` have completed.
 #[derive(Default)]
@@ -127,6 +135,7 @@ fn drive_flush(file: &File) -> io::Result<()> {
 /// Cheaper than [`full_fsync`]. A batch of files is made durable by calling this on each and then
 /// [`full_fsync`] once: the final drive flush covers everything already submitted to the device.
 pub fn fsync_submit(file: &File) -> io::Result<()> {
+    SUBMITS.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the descriptor is valid for the lifetime of `file`; fsync takes no other argument.
     let rc = unsafe { libc::fsync(file.as_raw_fd()) };
     if rc == 0 {
@@ -136,9 +145,48 @@ pub fn fsync_submit(file: &File) -> io::Result<()> {
     }
 }
 
+/// Flushes `file` and keeps the drive from writing what comes later ahead of it.
+///
+/// For data that must not be overtaken by the write that follows it (the rename over a file). On
+/// macOS a plain `fsync` leaves the drive free to reorder its cache; `F_BARRIERFSYNC` does not, and
+/// is far cheaper than [`full_fsync`]. It does not by itself make anything survive a power cut.
+/// Where the volume does not take it, and elsewhere (Linux `fsync` already flushes the cache), this
+/// is [`fsync_submit`].
+pub fn barrier_fsync(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the descriptor is valid for the lifetime of `file`; F_BARRIERFSYNC takes no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            SUBMITS.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+    }
+    fsync_submit(file)
+}
+
 /// Opens `path` (file or directory) read-only and flushes it with [`full_fsync`].
 pub fn full_fsync_path(path: &Path) -> io::Result<()> {
     full_fsync(&File::open(path)?)
+}
+
+/// Makes a batch of writes under `root` durable with one drive flush: each of `files` and `dirs` is
+/// submitted with a plain `fsync`, then `root` is flushed with [`full_fsync`]. A path that is gone,
+/// became a link or cannot be opened is passed over: there is nothing of ours to flush in it.
+pub fn flush_batch(root: &Path, files: &[PathBuf], dirs: &[PathBuf]) -> io::Result<()> {
+    for path in files.iter().chain(dirs) {
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path);
+        match opened {
+            Ok(file) => fsync_submit(&file)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    full_fsync_path(root)
 }
 
 /// Makes the entries of directory `dir` (creations, renames, unlinks) durable.

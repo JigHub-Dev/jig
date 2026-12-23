@@ -534,6 +534,8 @@ fn trust_config(dir: &Path) -> Result<Vec<u8>> {
         }
         text.extend_from_slice(b"\"\n");
     }
+    // The limits of git's memory and threads, which only reach that `upload-pack` from here.
+    text.extend_from_slice(jig_git::limits_config().as_bytes());
     Ok(text)
 }
 

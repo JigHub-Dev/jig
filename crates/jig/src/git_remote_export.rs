@@ -233,6 +233,20 @@ impl App {
             ));
         }
 
+        let bare = found.bare;
+        if !found.exists {
+            std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            git(dest, &["init", "-q"])?;
+            git(dest, &["symbolic-ref", "HEAD", MAIN])?;
+        }
+        if size > 0 {
+            let git_dir = PathBuf::from(git(dest, &["rev-parse", "--absolute-git-dir"])?);
+            let file = git_dir.join("jig-download.bundle");
+            std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+            let fetched = git(dest, &["fetch", "-q", &file.to_string_lossy(), MAIN]);
+            let _ = std::fs::remove_file(&file);
+            fetched?;
+        }
         let last = first["head_commit"].as_str().unwrap_or("");
         let at = |n: u64| {
             git(
@@ -240,59 +254,27 @@ impl App {
                 &["rev-parse", "--verify", &format!("{last}~{}", tip - n)],
             )
         };
-        let bare = found.bare;
-        let had_dir = dest.exists();
-        // A repository that could not be written whole is not left behind.
-        let written = (|| -> Result<String, Stop> {
-            if !found.exists {
-                std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-                git(dest, &["init", "-q"])?;
-                git(dest, &["symbolic-ref", "HEAD", MAIN])?;
-            }
-            if size > 0 {
-                let git_dir = PathBuf::from(git(dest, &["rev-parse", "--absolute-git-dir"])?);
-                let file = git_dir.join("jig-download.bundle");
-                std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-                let fetched = git(dest, &["fetch", "-q", &file.to_string_lossy(), MAIN]);
-                let _ = std::fs::remove_file(&file);
-                fetched?;
-            }
-            let head = at(target)?;
-            if found.done < target {
-                if !bare {
-                    // The checkout would put two such names into one file.
-                    let listed = git(dest, &["ls-tree", "-r", "-z", "--name-only", &head])?;
-                    let paths: Vec<RelPath> = listed
-                        .split('\0')
-                        .filter_map(|p| RelPath::new(p).ok())
-                        .collect();
-                    let pairs = jig_types::same_key_pairs(paths.iter());
-                    if let Some((a, b)) =
-                        jig_fs::merged_by_disk(dest, pairs).map_err(|e| e.to_string())?
-                    {
-                        return Err(jig_types::merged_on_disk(a, b).message.into());
-                    }
-                }
-                git(dest, &["update-ref", MAIN, &head])?;
-                if !bare {
-                    git(dest, &["reset", "-q", "--hard", MAIN])?;
+        let head = at(target)?;
+        if found.done < target {
+            if !bare {
+                // The checkout would put two such names into one file.
+                let listed = git(dest, &["ls-tree", "-r", "-z", "--name-only", &head])?;
+                let paths: Vec<RelPath> = listed
+                    .split('\0')
+                    .filter_map(|p| RelPath::new(p).ok())
+                    .collect();
+                let pairs = jig_types::same_key_pairs(paths.iter());
+                if let Some((a, b)) =
+                    jig_fs::merged_by_disk(dest, pairs).map_err(|e| e.to_string())?
+                {
+                    return Err(jig_types::merged_on_disk(a, b).message.into());
                 }
             }
-            Ok(head)
-        })();
-        let head = match written {
-            Ok(head) => head,
-            Err(stop) => {
-                if !found.exists {
-                    let _ = if had_dir {
-                        std::fs::remove_dir_all(dest.join(".git"))
-                    } else {
-                        std::fs::remove_dir_all(dest)
-                    };
-                }
-                return Err(stop);
+            git(dest, &["update-ref", MAIN, &head])?;
+            if !bare {
+                git(dest, &["reset", "-q", "--hard", MAIN])?;
             }
-        };
+        }
         let mut tagged = Vec::new();
         for tag in first["tags"].as_array().into_iter().flatten() {
             let (Some(name), Some(n)) = (tag["ref"].as_str(), tag["tx"].as_u64()) else {

@@ -160,6 +160,8 @@ pub(crate) struct Ext {
     pub policy: crate::policy::EnginePolicy,
     /// `[projects.<name>.sandbox] unconfined`: `jig.toml` may turn the isolation off.
     pub unconfined: bool,
+    /// When the server that serves this trunk started (0: none does).
+    pub server_since_ms: u64,
     /// An ignored `sandbox = false` was already written to the activity log.
     pub unconfined_warned: AtomicBool,
     /// The server's queue of runner jobs, shared by every project (P16).

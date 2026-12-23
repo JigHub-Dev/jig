@@ -527,6 +527,10 @@ impl Server {
         let turns: Vec<_> = instances.iter().map(|(_, p)| p.approval_turn()).collect();
         let mut held: Vec<_> = turns.iter().map(|t| lock(t)).collect();
         held.extend(instances.iter().map(|(_, p)| lock(&p.commit)));
+        // Deleting takes every trunk with it.
+        for (_, p) in &instances {
+            p.admit_writer()?;
+        }
         if let Some(expected) = &expect_head {
             check_head(name, expected, &instances, force_pending)?;
         }

@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jig_types::{EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
+use jig_types::{ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::pack::{Cache, PackSet, read_in};
@@ -68,9 +68,11 @@ const STATE_DIRS: [&str; 6] = [
     "receipts", "verify", "dossier", "repair", "markers", "folders",
 ];
 /// Files of a project copied as they are.
-const STATE_FILES: [&str; 4] = [
+const STATE_FILES: [&str; 5] = [
     "project.json",
     "server.json",
+    // Freeze windows (`jigd`): a restored project is still frozen.
+    "freezes.json",
     crate::SERVER_EXEC_FILE,
     crate::ORIGIN_FILE,
 ];
@@ -926,6 +928,19 @@ fn verify_packs(view: &BlobView, deep: bool, report: &mut VerifyReport, name: &s
     }
 }
 
+/// A path the records give to the blob that `problem` names.
+fn path_of<'a>(records: &'a [TxRecord], problem: &str) -> Option<&'a str> {
+    records.iter().flat_map(|r| &r.changes).find_map(|c| {
+        let entry = match &c.op {
+            ChangeOp::Add(e) | ChangeOp::Delete(e) => e,
+            ChangeOp::Modify { to, .. } => to,
+        };
+        problem
+            .contains(&entry.hash.to_hex())
+            .then(|| c.path.as_str())
+    })
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
@@ -1094,7 +1109,10 @@ fn verify_project(
         report.hashed += files.len() as u64 - bad.len() as u64;
         report.hashed_bytes += bytes;
         for b in bad {
-            report.problem(format!("{name}: {b}"));
+            match path_of(&all_records, &b) {
+                Some(path) => report.problem(format!("{name}: {b} ({path})")),
+                None => report.problem(format!("{name}: {b}")),
+            }
         }
     }
     report.projects.push(ProjectVerify {
@@ -1687,7 +1705,11 @@ fn restore_into(
         for t in &project.trunks {
             let tdir = crate::trunks::trunk_dir(&dst, &t.name);
             if !options.folders {
-                let _ = fs::remove_dir_all(tdir.join("folders"));
+                let cards = tdir.join("folders");
+                let _ = fs::remove_dir_all(&cards);
+                // What was copied and removed again is not there to be flushed.
+                counts.to_sync.retain(|p| !p.starts_with(&cards));
+                counts.dirs.retain(|p| !p.starts_with(&cards));
             }
             fs::create_dir_all(tdir.join("folders"))?;
         }

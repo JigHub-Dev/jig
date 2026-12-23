@@ -350,9 +350,12 @@ impl Walk {
         if tree.files > max && max < self.caps.per_commit {
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!("el árbol tiene más de {max} archivos y un proyecto no admite más ([quota] files_per_project de jigd.toml)"),
+                format!(
+                    "el repositorio trae al menos {} archivos: el tope de este servidor es {max} archivos por proyecto",
+                    tree.files
+                ),
             )
-            .with_details(json!({"reason": "files_per_project", "max": max})));
+            .with_details(json!({"reason": "files_per_project", "files": tree.files, "max": max})));
         }
         // Also directories that hold no file: git walks them too.
         let entries = self.caps.max_changes() as u64;

@@ -176,7 +176,7 @@ fn is_binary(data: &[u8]) -> bool {
 
 /// Whether the head of the file carries a "generated" mark in a comment line (review RA11: prose
 /// such as "DO NOT EDIT THIS SECTION" in a README is not a generated file).
-fn looks_generated(data: &[u8]) -> bool {
+pub fn looks_generated(data: &[u8]) -> bool {
     const LEADERS: [&str; 7] = ["//", "#", "/*", "*", "--", "<!--", ";"];
     let head = &data[..data.len().min(SNIFF_GENERATED)];
     let text = String::from_utf8_lossy(head);

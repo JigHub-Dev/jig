@@ -12,7 +12,7 @@ use crate::util::{Args, Result, list_limit};
 /// The most records one `log` page returns.
 const PAGE_CAP: u64 = 1000;
 /// The most records one page examines before it gives up and hands back a cursor.
-const SCAN_BUDGET: usize = 20_000;
+pub(super) const SCAN_BUDGET: usize = 20_000;
 /// The most records `count` examines.
 const COUNT_BUDGET: usize = 500_000;
 /// The longest file `blame` answers for.
@@ -72,6 +72,8 @@ struct Query {
     floor_ms: u64,
     ceil_ms: u64,
     count: bool,
+    /// Asked by a public reader: free text is matched against what that reader is shown.
+    public: bool,
 }
 
 impl Query {
@@ -94,8 +96,15 @@ impl Query {
         {
             return false;
         }
+        let read = |text: &str| {
+            if self.public {
+                crate::redact::emails(text).to_lowercase()
+            } else {
+                text.to_lowercase()
+            }
+        };
         if let Some(t) = &self.task
-            && !r.task.to_lowercase().contains(t)
+            && !read(&r.task).contains(t)
         {
             return false;
         }
@@ -111,8 +120,8 @@ impl Query {
             }
         }
         if let Some(t) = &self.text
-            && !r.motive.to_lowercase().contains(t)
-            && !r.task.to_lowercase().contains(t)
+            && !read(&r.motive).contains(t)
+            && !read(&r.task).contains(t)
         {
             return false;
         }
@@ -211,8 +220,25 @@ impl Project {
             floor_ms,
             ceil_ms,
             count: args.flag("count"),
+            public: args.flag("public_view"),
         };
+        let public = q.public;
+        let mut privacy = public.then(|| self.privacy()).transpose()?;
         let mut candidates = self.candidates(&q)?;
+        // A public reader does not ask about people (it would confirm a guess) nor about sub-agents:
+        // the answer is the one for a value nothing matches.
+        if public
+            && (q.human.is_some()
+                || q.responsible.is_some()
+                || q.agent.as_deref().is_some_and(|a| a.contains('/')))
+        {
+            candidates.clear();
+        }
+        if let (Some(privacy), Some(path)) = (&privacy, &q.path)
+            && privacy.hidden_today(path.as_str())
+        {
+            candidates.clear();
+        }
         // The range, by binary search over the sorted candidates.
         let start = candidates.partition_point(|t| *t < q.lo);
         let end = candidates.partition_point(|t| *t <= q.hi);
@@ -232,8 +258,17 @@ impl Project {
                 break;
             }
             last_examined = Some(*tx);
-            let r = self.store.record(TxId(*tx))?;
+            let mut r = self.store.record(TxId(*tx))?;
             if !q.matches(&r) {
+                continue;
+            }
+            if let Some(privacy) = &mut privacy {
+                privacy.strip(&mut r)?;
+            }
+            if public
+                && let Some(path) = &q.path
+                && !r.changes.iter().any(|c| c.path == *path)
+            {
                 continue;
             }
             if records.len() == q.limit {
@@ -264,7 +299,7 @@ impl Project {
             "next_after": if q.desc { Value::Null } else { json!(cursor) },
         });
         if q.count {
-            out["total_matching"] = self.count_matching(&q, &candidates)?;
+            out["total_matching"] = self.count_matching(&q, &candidates, privacy.as_mut())?;
         }
         Ok(out)
     }
@@ -297,11 +332,27 @@ impl Project {
         Ok(list)
     }
 
-    fn count_matching(&self, q: &Query, candidates: &[u64]) -> Result<Value> {
+    fn count_matching(
+        &self,
+        q: &Query,
+        candidates: &[u64],
+        mut privacy: Option<&mut crate::read::Privacy<'_>>,
+    ) -> Result<Value> {
         let mut total = 0u64;
         for (i, tx) in candidates.iter().enumerate() {
-            if i >= COUNT_BUDGET {
+            // A public reader counting along a path gets the scan budget of the records.
+            let budget = if q.public && q.path.is_some() {
+                SCAN_BUDGET
+            } else {
+                COUNT_BUDGET
+            };
+            if i >= budget {
                 return Ok(json!({"at_least": total}));
+            }
+            if let (Some(privacy), Some(path)) = (privacy.as_deref_mut(), &q.path)
+                && privacy.hides(*tx, path.as_str())?
+            {
+                continue;
             }
             if q.matches(&self.store.record(TxId(*tx))?) {
                 total += 1;
@@ -321,6 +372,7 @@ impl Project {
         tx: Option<u64>,
         limit: Option<u64>,
         after: Option<&str>,
+        public: bool,
     ) -> Result<Value> {
         let paged = limit.is_some() || after.is_some();
         let limit = limit.map(list_limit).transpose()?;
@@ -343,7 +395,8 @@ impl Project {
             RelPath::new(dir)?;
             format!("{dir}/")
         };
-        let manifest = self.store.manifest(at)?;
+        let hidden = self.hidden_from(public, &[Some(at.0)])?;
+        let manifest = hidden.tree_shared(self.store.manifest_at(at)?);
         if !dir.is_empty() {
             let here = RelPath::new(dir)?;
             if let Some(e) = manifest.get(&here)
@@ -404,6 +457,9 @@ impl Project {
         let last: std::collections::HashMap<String, u64> = self.with_index(|ix| {
             let mut last = std::collections::HashMap::new();
             for (key, txs) in &ix.paths {
+                if hidden.hides(key) {
+                    continue;
+                }
                 let Some(rest) = key.strip_prefix(prefix.as_str()) else {
                     continue;
                 };
@@ -464,14 +520,21 @@ impl Project {
         path: &str,
         tx: Option<u64>,
         follow_renames: bool,
+        public: bool,
     ) -> Result<Value> {
         let at = self.tx_id(tx)?;
         let rel = RelPath::new(path.trim_start_matches("./"))?;
+        let hidden = self.hidden_from(public, &[Some(at.0)])?;
         let key = (at.0, rel.as_str().to_string(), follow_renames);
-        if let Some(hit) = super::lock(&self.dossier.blame_cache).get(&key) {
+        // What a public reader is told also depends on the rules of each older change: such an
+        // answer is neither taken from the memory nor kept in it.
+        let mut privacy = public.then(|| self.privacy()).transpose()?;
+        // The changes made while the file was private: they place lines and are not named.
+        let mut concealed = std::collections::HashSet::new();
+        if !public && let Some(hit) = super::lock(&self.dossier.blame_cache).get(&key) {
             return Ok(hit.clone());
         }
-        let manifest = self.store.manifest(at)?;
+        let manifest = hidden.tree_shared(self.store.manifest_at(at)?);
         let entry = manifest.get(&rel).ok_or_else(|| {
             JigError::not_found(format!(
                 "{rel} no existe en {at}; jig log --path {rel} dice qué cambios la tocaron"
@@ -518,12 +581,23 @@ impl Project {
                 let Some(change) = r.changes.iter().find(|c| c.path == walking) else {
                     continue;
                 };
+                if let Some(privacy) = &mut privacy
+                    && privacy.hides(*t, walking.as_str())?
+                {
+                    concealed.insert(*t);
+                }
                 let before = match &change.op {
                     ChangeOp::Add(_) => {
                         // Born by a rename: what it had before is the old file, and the walk goes on there.
                         let source = follow_renames
                             .then(|| self.rename_source(&r.changes, walking.as_str()))
                             .flatten()
+                            .filter(|(old, _)| !hidden.hides(old))
+                            .filter(|(old, _)| {
+                                privacy
+                                    .as_mut()
+                                    .is_none_or(|p| !p.hides(t - 1, old).unwrap_or(true))
+                            })
                             .filter(|_| renamed_from.len() < MAX_RENAME_HOPS);
                         match source {
                             Some((old_path, old)) => {
@@ -558,6 +632,7 @@ impl Project {
                 end += 1;
             }
             let mut range = match who {
+                Some(t) if concealed.contains(&t) => json!({"tx": null}),
                 Some(t) => {
                     if let std::collections::hash_map::Entry::Vacant(slot) = infos.entry(t) {
                         let r = self.store.record(TxId(t))?;
@@ -593,11 +668,13 @@ impl Project {
             "follow_renames": follow_renames,
             "renamed_from": renamed_from,
         });
-        let mut cache = super::lock(&self.dossier.blame_cache);
-        if cache.len() >= BLAME_CACHE {
-            cache.clear();
+        if !public {
+            let mut cache = super::lock(&self.dossier.blame_cache);
+            if cache.len() >= BLAME_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, out.clone());
         }
-        cache.insert(key, out.clone());
         Ok(out)
     }
 }

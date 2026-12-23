@@ -61,6 +61,7 @@ los hogares conocidos). ext4 sirve para probar o para proyectos pequeños.
 | `sandbox-exec` | `bwrap`; sin él, el resolutor **no se ejecuta** (salvo la opción `allow_landlock_only`) |
 | `LOCAL_PEERPID`, `proc_pidinfo` | `SO_PEERCRED` y `/proc` |
 | `F_FULLFSYNC` | `fsync` (en Linux ya vacía la caché del disco) |
+| `F_BARRIERFSYNC` (datos antes del `rename`) | `fsync` |
 | `renamex_np` (intercambio atómico) | `renameat2(RENAME_EXCHANGE)` |
 | `open` | `xdg-open` |
 
@@ -164,6 +165,21 @@ Probado en la VM (Ubuntu 24.04, systemd 255) con las dos modalidades; el detalle
 - Logs en `<hogar>/jigd.out` y `jigd.err` y en `journalctl [--user] -u jigd`.
 - `jig backup` clona con `FICLONE` en btrfs/XFS (las pruebas pasan con `TMPDIR=/mnt/btrfs/tmp`, reflink, y en ext4, copia). `jig health` usa `df -Pk`.
 - Programar el respaldo: `jig-backup.service` + `jig-backup.timer` (texto en `docs/PUESTA-EN-SERVICIO.md`).
+
+### Memoria
+
+Lo que `jigd` guarda parseado tiene un tope común a todos los proyectos, en `jigd.toml`:
+
+```toml
+[memory]
+manifest_cache_mb = 128   # árboles de los troncos
+index_cache_mb = 384      # índices de búsqueda; un proyecto cuyo índice no cabe no se indexa (`search_too_large`)
+```
+
+Lo que no cabe se suelta empezando por lo que hace más que nadie pide, y se vuelve a leer del disco. Con glibc,
+`jigd` se limita a dos arenas (manda `MALLOC_ARENA_MAX` si la pones) y devuelve al sistema lo liberado después de
+las peticiones lentas. Construir un índice usa bastante más de lo que luego ocupa: en una unidad con poca memoria
+baja `index_cache_mb` o apaga la búsqueda con `JIG_SEARCH=off` (por red responde entonces `search_off`).
 
 ## Límites conocidos
 

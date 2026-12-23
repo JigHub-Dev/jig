@@ -289,12 +289,13 @@ impl Project {
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
+            for_request_ms: None,
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
         };
         self.store.sync_blobs()?;
-        card.save(&self.cards_dir(), true)?;
+        card.save(&self.cards_dir())?;
         let made = {
             let _gate = self.ext.gate.enter();
             self.with_folder(VERIFY_ID, |ctx| ctx.populate())
@@ -340,12 +341,13 @@ impl Project {
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
+            for_request_ms: None,
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
         };
         self.store.sync_blobs()?;
-        card.save(&self.cards_dir(), true)?;
+        card.save(&self.cards_dir())?;
         let made = self.with_folder(BATCH_ID, |ctx| ctx.populate());
         if made.is_err() {
             let _ = std::fs::remove_dir_all(&path);
@@ -385,6 +387,7 @@ impl LandRoute for LocalLand {
             args.opt_str("model")?,
             args.opt_str("human")?,
             crate::caller::responsible_of(args)?.as_ref(),
+            true,
         )?;
         let folder = started["folder"]
             .as_str()

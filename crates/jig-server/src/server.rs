@@ -53,7 +53,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Operations whose result the server remembers by request id (the generic path of `execute`).
-const REMEMBERED_OPS: [&str; 8] = [
+const REMEMBERED_OPS: [&str; 10] = [
     "start",
     "photo",
     "sync",
@@ -62,6 +62,8 @@ const REMEMBERED_OPS: [&str; 8] = [
     "discard",
     "release",
     "project_delete",
+    "freeze_set",
+    "freeze_remove",
 ];
 /// Operations that remember and verify their own results (their replay depends on the state they
 /// changed); like the remembered ones, one request id never runs twice at once.
@@ -76,8 +78,14 @@ const REMEMBERED_OPS: [&str; 8] = [
 /// `expect_project_id`: every operation takes it, and refuses with `ProjectMismatch` when the
 /// project behind the name is not that one.
 /// `delete_expect_head`: `project_delete` takes `expect_head` and `force_pending`.
+/// `land_trunk_scope`: the scope `project:<p>:land:<trunk>` grants, and limits writing to that trunk.
+/// `token_paths`: the `paths` claim of a token limits the paths it may change in any trunk.
+/// `freeze_windows`: `freeze_set`, `freeze_remove` and `freezes`, and the writes they refuse.
+/// `freeze_except`: `freeze_set` takes `except`, the trunk patterns a project-wide window leaves out.
+/// `approval_diff`: `approval` takes `diff: true` and answers the held change as a diff.
+/// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 8] = [
+pub const CAPABILITIES: [&str; 15] = [
     "land_files_base",
     "blob_put",
     "revert",
@@ -86,10 +94,18 @@ pub const CAPABILITIES: [&str; 8] = [
     "diff_stat_limit",
     "expect_project_id",
     "delete_expect_head",
+    "land_trunk_scope",
+    "token_paths",
+    "freeze_windows",
+    "freeze_except",
+    "approval_diff",
+    "approvals_all_trunks",
+    "history_upload",
 ];
 
-const SELF_RECORDING_OPS: [&str; 8] = [
+const SELF_RECORDING_OPS: [&str; 9] = [
     "git_bundle_apply",
+    "history_apply",
     "import",
     "project_create",
     "git_import",
@@ -195,6 +211,10 @@ pub const OPERATIONS: &[&str] = &[
     "blob_put",
     "git_bundle_put",
     "git_bundle_apply",
+    "history_base",
+    "history_missing",
+    "history_put",
+    "history_apply",
     "remote_clone",
     "trunk_tree",
     "trunk_records",
@@ -233,6 +253,9 @@ pub const OPERATIONS: &[&str] = &[
     "mark_create",
     "mark_move",
     "mark_delete",
+    "freeze_set",
+    "freeze_remove",
+    "freezes",
     "approvals",
     "approval",
     "approval_policy",
@@ -282,8 +305,13 @@ pub const OPERATIONS: &[&str] = &[
     "runner_result",
     "runner_list",
     "runner_revoke",
+    "token_revoke",
     "runner_allow",
     "project_group",
+    "task_list",
+    "job_submit",
+    "job_status",
+    "job_cancel",
 ];
 
 /// Separates the id a client sent from the scope the server adds to it.
@@ -299,8 +327,49 @@ fn scoped_request_id(id: &str, caller: Option<&Value>, op: &str, args: &Value) -
         return format!("{SCOPE_MARK}{}-{}-{n}", std::process::id(), now_ms());
     }
     let who = caller.and_then(|c| c["id"].as_str()).unwrap_or("");
+    // Asking what a `land` answered is the same request as that `land`.
+    let mut args = args.clone();
+    if op == "land"
+        && let Some(map) = args.as_object_mut()
+    {
+        map.remove("resume_only");
+        // And a resend may declare what the first one did not (`resume_land`).
+        map.remove("clobber_guard");
+    }
     let scope = Hash::of(json!([who, op, args]).to_string().as_bytes()).to_hex();
     format!("{id}{SCOPE_MARK}{scope}")
+}
+
+/// The seconds a client is told to wait before it asks a server that is stopping again.
+const RETRY_AFTER_S: u64 = 2;
+/// Left before a drained server ends: responses still being written, the notice of each open stream.
+const FLUSH: Duration = Duration::from_secs(1);
+/// Operations that only wait: a stop does not wait for them.
+const WAITING_OPS: [&str; 2] = ["events", "runner_claim"];
+
+/// What a request gets while the server stops.
+pub(crate) fn shutting_down() -> JigError {
+    JigError::new(
+        ErrorCode::Unavailable,
+        "jigd se está parando: repite la misma petición en unos segundos",
+    )
+    .with_details(json!({"reason": "shutting_down", "retry_after_s": RETRY_AFTER_S}))
+}
+
+/// One operation being served.
+struct Working<'a>(&'a AtomicUsize);
+
+impl<'a> Working<'a> {
+    fn new(count: &'a AtomicUsize) -> Working<'a> {
+        count.fetch_add(1, Ordering::SeqCst);
+        Working(count)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The id the client sent, out of a scoped request id.
@@ -329,6 +398,10 @@ pub struct Server {
     pub(crate) imports: crate::lifecycle::Imports,
     /// The verification jobs waiting for a runner, and the runners connected (P16).
     pub(crate) runners: Arc<jig_runner::queue::Queue>,
+    /// The `sub`s whose older tokens are refused (`token_revoke`); the network layer asks it.
+    pub(crate) token_cutoffs: Arc<jig_net::auth::Cutoffs>,
+    /// The changes of the last hour of each identity whose token caps them.
+    change_counts: Arc<crate::identity_caps::Counts>,
     /// `[net.limits]`, once the network is served; `health` judges by them.
     pub(crate) net_limits: OnceLock<crate::net::Limits>,
     /// `(label, iss)` of every `[auth.issuers.*]`, once the network is served.
@@ -352,6 +425,8 @@ pub struct Server {
     pub(crate) delete_backups: crate::lifecycle::DeleteBackups,
     /// `[server] host_only` (P16 §3).
     host_only: bool,
+    /// Opened with [`Server::open_hosting`].
+    pub(crate) hosting: bool,
     /// Where `host_only` comes from, when `jigd` read it from its configuration.
     pub(crate) host_only_why: Option<&'static str>,
     /// What the engine of every project is told.
@@ -374,8 +449,16 @@ pub struct Server {
     started: AtomicBool,
     /// [`Server::shutdown`] was called.
     stopping: AtomicBool,
+    /// [`Server::drain`] was called: no new operation is taken.
+    draining: AtomicBool,
+    /// The grace of the [`Server::drain`] under way, in seconds: a refused client is told.
+    grace_s: AtomicU64,
+    /// Operations being served, but the ones that only wait.
+    working: AtomicUsize,
     /// The places of `project_copy`; the network listener sets its caps.
     pub(crate) copies: crate::copy_slots::CopySlots,
+    /// The turns of the reads of the copies (`trunk_*`).
+    pub(crate) reads: crate::feed::ReadSlots,
     /// The places taken by projects being made (`[net.limits]` on what one identity owns).
     pub(crate) owner_slots: crate::owner_caps::OwnerSlots,
     /// What the backups of deleted projects take, and since when that is known.
@@ -411,7 +494,8 @@ impl Server {
             host_only: true,
             ..cfg.policy.clone()
         };
-        let server = Server::open_under(&cfg.home, &cfg.work, policy, Hooks::hosting_only())?;
+        let mut server = Server::open_under(&cfg.home, &cfg.work, policy, Hooks::hosting_only())?;
+        server.hosting = true;
         Ok(server.configured(cfg))
     }
 
@@ -476,6 +560,8 @@ impl Server {
             cuts: crate::cuts::CutsLog::open(home),
             imports: Default::default(),
             runners: Default::default(),
+            token_cutoffs: Default::default(),
+            change_counts: Default::default(),
             owner_slots: Default::default(),
             backup_bytes: Default::default(),
             net_limits: Default::default(),
@@ -490,6 +576,7 @@ impl Server {
             net_config: None,
             auto_gc: Default::default(),
             host_only: policy.host_only,
+            hosting: false,
             host_only_why: None,
             delete_backups: Default::default(),
             engine,
@@ -502,7 +589,11 @@ impl Server {
             me: OnceLock::new(),
             started: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            grace_s: AtomicU64::new(0),
+            working: AtomicUsize::new(0),
             copies: Default::default(),
+            reads: Default::default(),
             dpop_clock: OnceLock::new(),
             started_ms: now_ms(),
             _lock: lock_file,
@@ -520,9 +611,19 @@ impl Server {
             match Project::open(home, work_default, &name) {
                 Ok(mut project) => {
                     server.apply_policy(&mut project);
-                    // Leftover commands first: their pid files live in the folders the recovery may remove.
-                    let folders = Arc::clone(&project.ext.hooks.folders);
-                    let (killed, abandoned, released) = folders.recover(&project)?;
+                    // One project that cannot recover is flagged; the others are served.
+                    let (killed, abandoned, released) = match server.recover_folders(&project) {
+                        Ok(done) => done,
+                        Err(e) => {
+                            server.log_event(json!({
+                                "event": "project_failed",
+                                "project": name,
+                                "code": e.code,
+                            }));
+                            lock(&server.broken).insert(name, e);
+                            continue;
+                        }
+                    };
                     server.log_event(json!({
                         "event": "recovery",
                         "project": name,
@@ -567,6 +668,8 @@ impl Server {
                 }
             }
         }
+        // Opening parsed every tip once; what that left behind goes back to the system.
+        jig_fs::trim_heap();
         // Changes a person approved that a crash left half-way enter now, once (same request id).
         for project in server
             .projects
@@ -584,6 +687,20 @@ impl Server {
         Ok(server)
     }
 
+    /// Sets the unreadable folder cards aside, saying so in the log, then recovers the folders.
+    pub(crate) fn recover_folders(&self, project: &Project) -> Result<(usize, usize, usize)> {
+        for (folder, at) in project.set_aside_bad_cards()? {
+            self.log_event(json!({
+                "event": "folder_card_set_aside",
+                "project": project.base_name(),
+                "trunk": project.trunk(),
+                "folder": folder,
+                "warning": project.lost_card_warning(&folder, at),
+            }));
+        }
+        project.ext.hooks.folders.recover(project)
+    }
+
     /// Makes an error that leaves by the network fit to leave: the paths it marked as this disk's
     /// and the secrets of the environment are replaced, as [`jig_runner::redact`] says.
     pub fn scrub(&self, error: &mut Value) {
@@ -598,7 +715,7 @@ impl Server {
 
     /// [`Server::scrub`] for every error a successful answer or an event keeps: the objects that
     /// [`kept_error`] marked. Nothing else of `value` is touched.
-    pub(crate) fn scrub_kept(&self, value: &mut Value) {
+    pub fn scrub_kept(&self, value: &mut Value) {
         match value {
             Value::Object(map) if map.contains_key(jig_runner::redact::SERVER_PATHS) => {
                 self.scrub(value);
@@ -610,7 +727,7 @@ impl Server {
     }
 
     /// What the successful answer to `op` says of errors, made fit to leave by the network.
-    pub(crate) fn scrub_result(&self, op: &str, result: &mut Value) {
+    pub fn scrub_result(&self, op: &str, result: &mut Value) {
         self.scrub_kept(result);
         // Lists that are error messages written as plain text.
         let (list, key) = match op {
@@ -724,6 +841,31 @@ impl Server {
         });
     }
 
+    /// `[net.limits]` from a transport that serves the network itself, as [`Server::start_net`] does
+    /// for `jigd`: the disk caps and what `health` says of them depend on it. The first value stays.
+    pub fn set_net_limits(&self, limits: crate::net::Limits) {
+        let _ = self.net_limits.set(limits);
+    }
+
+    /// `(label, iss)` of every issuer such a transport accepts, for `health`. The first value stays.
+    pub fn set_net_issuers(&self, issuers: Vec<(String, String)>) {
+        let _ = self.net_issuers.set(issuers);
+    }
+
+    /// The `clock_notice` of the transport's DPoP checks, for `health`. The first value stays.
+    pub fn set_dpop_clock(&self, notice: jig_net::dpop::ClockNotice) {
+        let _ = self.dpop_clock.set(notice);
+    }
+
+    /// An authenticated request, compared with each `[[net.limits.identity]]` of
+    /// [`Server::set_net_limits`] so that `health` can point at a mistyped one.
+    pub fn note_net_identity(&self, issuer: (&str, &str), client_id: Option<&str>, sub: &str) {
+        if let Some(limits) = self.net_limits.get() {
+            let mut seen = crate::util::lock(&self.net_seen);
+            limits.observe(&mut seen, issuer, client_id, sub);
+        }
+    }
+
     /// Whether this server only hosts (`[server] host_only`).
     pub fn hosts_only(&self) -> bool {
         self.host_only
@@ -733,6 +875,7 @@ impl Server {
     fn apply_policy(&self, project: &mut Project) {
         project.ext.hooks = self.hooks.clone();
         project.ext.policy = self.engine;
+        project.ext.server_since_ms = self.started_ms;
         project.ext.unconfined = self.unconfined.contains(project.base_name());
         project.tree_caps = self.intake.tree_caps();
         self.intake.apply_entry_rules(project.store.blobs());
@@ -836,6 +979,55 @@ impl Server {
         let _ = UnixStream::connect(self.socket_path());
     }
 
+    /// The revocations of `token_revoke`: a network layer refuses what they refuse (hand them to
+    /// its `jig_net::auth::Authenticator::follow`).
+    pub fn token_cutoffs(&self) -> Arc<jig_net::auth::Cutoffs> {
+        Arc::clone(&self.token_cutoffs)
+    }
+
+    /// Whether the server is stopping and takes no new operation.
+    pub fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Stops in order: from now on every operation but `ping` and `health` is answered
+    /// `Unavailable` (`details.reason = "shutting_down"`), what is being served gets up to `grace`
+    /// to finish, and [`Server::serve`] ends. `false` when something was still running: ending the
+    /// process then is what a crash is, which recovery handles.
+    pub fn drain(&self, grace: Duration) -> bool {
+        self.grace_s.store(grace.as_secs(), Ordering::SeqCst);
+        self.draining.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + grace;
+        while self.working.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let finished = self.working.load(Ordering::SeqCst) == 0;
+        std::thread::sleep(FLUSH);
+        self.shutdown();
+        finished
+    }
+
+    /// From now on `SIGTERM`, `SIGINT` and `SIGHUP` [`Server::drain`] the server, so that
+    /// [`Server::serve`] returns and the program ends; a second signal ends it at once. For the
+    /// program that serves (`jigd`), once per process, before `serve`.
+    pub fn drain_on_termination(self: &Arc<Self>, grace: Duration) -> std::io::Result<()> {
+        jig_fs::catch_termination()?;
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("jig-stop".into())
+            .spawn(move || {
+                while !jig_fs::termination_requested() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let Some(server) = weak.upgrade() else { return };
+                server.log_event(json!({"event": "stopping", "grace_s": grace.as_secs()}));
+                if !server.drain(grace) {
+                    server.log_event(json!({"event": "stop_grace_expired"}));
+                }
+            })?;
+        Ok(())
+    }
+
     /// Accepts connections until [`Server::shutdown`], one thread per connection; above the cap a connection is
     /// answered `Busy` and closed without reading from it.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
@@ -863,7 +1055,7 @@ impl Server {
                 }
             };
             if self.stopping.load(Ordering::SeqCst) {
-                return;
+                break;
             }
             if self.connections.fetch_add(1, Ordering::SeqCst) >= cap {
                 self.connections.fetch_sub(1, Ordering::SeqCst);
@@ -883,6 +1075,10 @@ impl Server {
             if spawned.is_err() {
                 self.connections.fetch_sub(1, Ordering::SeqCst);
             }
+        }
+        // Whoever comes next finds no socket and starts another server.
+        if self.draining() {
+            let _ = std::fs::remove_file(self.socket_path());
         }
     }
 
@@ -1036,6 +1232,7 @@ impl Server {
             // Only the network transport, from a token with `run`, says who a runner is.
             map.remove("runner");
             map.remove("revoker");
+            map.remove("identity_caps");
             map.remove("writes_project");
             if let Some(caller) = caller {
                 map.insert("caller".into(), caller.to_value());
@@ -1055,6 +1252,14 @@ impl Server {
             return reply;
         }
         let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        // Counted before `draining` is read, so that `drain` sees it or it sees `drain`.
+        let _working = (!WAITING_OPS.contains(&op)).then(|| Working::new(&self.working));
+        if self.draining() && !matches!(op, "ping" | "health") {
+            let mut refused = shutting_down();
+            refused.details["grace_s"] = json!(self.grace_s.load(Ordering::SeqCst));
+            return error_response(id, &refused);
+        }
         let started = Instant::now();
         let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(&request)))
             .unwrap_or_else(|_| Err(JigError::internal("error interno al atender la petición")));
@@ -1095,6 +1300,16 @@ impl Server {
                 if let Some(p) = request.get("person").filter(|p| p.is_string()) {
                     map.insert("person".into(), p.clone());
                 }
+                // And which trunks a token may write.
+                map.remove("trunk_limit");
+                if let Some(t) = request.get("trunk_limit").filter(|t| t.is_object()) {
+                    map.insert("trunk_limit".into(), t.clone());
+                }
+                // And which paths it may change.
+                map.remove("path_limit");
+                if let Some(p) = request.get("path_limit").filter(|p| p.is_object()) {
+                    map.insert("path_limit".into(), p.clone());
+                }
                 // And what a token may revoke.
                 map.remove("revoker");
                 if let Some(r) = request.get("revoker").filter(|r| r.is_object()) {
@@ -1104,9 +1319,14 @@ impl Server {
                     map.insert("caller".into(), c.clone());
                 }
             }
+            // The name as it is stored, whatever casing asked for it.
+            self.canonical_project(&mut owned);
             verified = owned;
             &verified
         };
+        // What the append point of every trunk asks about, for as long as this request runs.
+        let _writer = crate::writer::Writer::of(&Args(args)).enter();
+        let _caps = crate::identity_caps::enter(&self.change_counts, request.get("identity_caps"));
         self.prune_ledger_if_due();
         self.close_idle_trunks_if_due();
         self.sweep_inboxes_if_due();
@@ -1264,7 +1484,12 @@ impl Server {
         // What a client keeps to send back as `expect_project_id`.
         if matches!(
             op,
-            "project_create" | "import" | "git_import" | "git_bundle_apply" | "project_copy"
+            "project_create"
+                | "import"
+                | "git_import"
+                | "git_bundle_apply"
+                | "history_apply"
+                | "project_copy"
         ) && let Some(map) = result.as_object_mut()
             && let Some(id) = map
                 .get("project")
@@ -1299,6 +1524,7 @@ impl Server {
                 "pid": std::process::id(),
                 "home": self.home,
                 "projects": self.project_names(),
+                "limits": self.limits(),
             })),
             "projects" => Ok(self.projects_view()),
             "project_copy" => self.project_copy(args),
@@ -1320,9 +1546,17 @@ impl Server {
             "runner_result" => self.runner_op("runner_result", args),
             "runner_list" => self.runner_list(args),
             "runner_revoke" => self.runner_revoke(args),
+            "token_revoke" => self.token_revoke(args),
             "runner_allow" => self.runner_allow(args),
             "project_group" => self.project_group(args),
+            "task_list" => self.task_list(args),
+            "job_submit" => self.job_submit(args),
+            "job_status" => self.job_status(args),
+            "job_cancel" => self.job_cancel(args),
             "trunks" => self.trunks_op(args),
+            "freeze_set" => self.freeze_set(args),
+            "freeze_remove" => self.freeze_remove(args),
+            "freezes" => self.freezes_op(args),
             "trunk_create" => self.trunk_create_op(args),
             "trunk_close" => self.trunk_close_op(args),
             "graft" => self.graft_op(request_id, args),
@@ -1340,13 +1574,21 @@ impl Server {
             "blob_put" => self.blob_put(args),
             "git_bundle_put" => self.git_bundle_put(args),
             "git_bundle_apply" => self.git_bundle_apply(request_id, args),
+            "history_base" => self.history_base(args),
+            "history_missing" => self.history_missing(args),
+            "history_put" => self.history_put(args),
+            "history_apply" => self.history_apply(request_id, args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),
             "trunk_blobs" => self.trunk_blobs(args),
             "git_mirror" => self.git_capped(|| {
-                self.project(args.str("project")?)?
-                    .git_mirror(args.flag("sync"))
+                let project = self.project(args.str("project")?)?;
+                match args.0["known_of"].as_array() {
+                    Some(shas) => project
+                        .git_common(&shas.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
+                    None => project.git_mirror(args.flag("sync")),
+                }
             }),
             "git_index" => self.project(args.str("project")?)?.git_index_op(args),
             "git_bundle" => self.git_capped(|| {
@@ -1422,6 +1664,14 @@ impl Server {
             ),
             "land" if args.0.get("files").is_some_and(|f| !f.is_null()) => {
                 self.land_inline(request_id, args)
+            }
+            "land" if args.flag("resume_only") => {
+                let folder = args.str("folder")?;
+                self.folder_project(folder)?.resume_land_request(
+                    request_id,
+                    folder,
+                    args.opt_str("agent")?,
+                )
             }
             "land" => self.land_folder(request_id, args, args.str("folder")?, land_extras(args)?),
             "child" => {
@@ -1506,6 +1756,8 @@ impl Server {
                     args.str("folder")?,
                     args.opt_str("agent")?,
                     &groups,
+                    &replace_arg(args),
+                    args.flag("clobber_guard"),
                     args.flag("dry_run"),
                 )
             }
@@ -1533,6 +1785,7 @@ impl Server {
                 args.opt_str("mode")?.unwrap_or("both"),
                 args.opt_u64("n")?,
                 args.flag("reindex"),
+                args.flag("over_network"),
             ),
             "why" if args.0.get("folder").is_some_and(|f| !f.is_null()) => {
                 self.folder_project(args.str("folder")?)?.why_draft(
@@ -1546,6 +1799,7 @@ impl Server {
                 args.str("path")?,
                 args.opt_u64("line")?,
                 tx_arg(args)?,
+                args.flag("public_view"),
             ),
             "test_result" => {
                 let exit_code = args
@@ -1581,9 +1835,11 @@ impl Server {
                     args.flag("all"),
                 )
             }
-            "release" => self
-                .folder_project(args.str("folder")?)?
-                .release(args.str("folder")?, args.opt_str("agent")?),
+            "release" => self.folder_project(args.str("folder")?)?.release_with(
+                args.str("folder")?,
+                args.opt_str("agent")?,
+                args.flag("discard"),
+            ),
             "status" => self.folder_project(args.str("folder")?)?.status(
                 args.str("folder")?,
                 args.opt_str("agent")?,
@@ -1625,6 +1881,7 @@ impl Server {
                 args.str("path")?,
                 tx_arg(args)?,
                 args.flag("follow_renames"),
+                args.flag("public_view"),
             ),
             "log"
                 if ["path", "agent", "since"]
@@ -1636,23 +1893,30 @@ impl Server {
                     args.opt_str("agent")?,
                     args.opt_str("since")?,
                     args.opt_u64("limit")?.unwrap_or(20),
+                    args.flag("public_view"),
                 )
             }
             "log" => self.project(args.str("project")?)?.log(
                 args.opt_u64("from")?,
                 args.opt_u64("to")?,
                 args.opt_u64("limit")?.unwrap_or(20),
+                args.flag("public_view"),
             ),
             "show" => {
                 let project = self.project(args.str("project")?)?;
-                let mut shown = project.show(tx_arg(args)?)?;
+                let mut shown = project.show(tx_arg(args)?, args.flag("public_view"))?;
                 // The network drops it for readers without a token.
                 let tx = tx_arg(args)?.unwrap_or_else(|| project.store.tip().0);
                 shown["verification"] = project.verification_of(tx);
                 if args.flag("diff") {
                     let mut opts = crate::diffs::DiffOpts::from_args(args)?;
                     opts.hunks = true;
-                    shown["diff"] = project.diff_tx(Some(tx), args.opt_str("path")?, opts)?;
+                    shown["diff"] = project.diff_tx(
+                        Some(tx),
+                        args.opt_str("path")?,
+                        opts,
+                        args.flag("public_view"),
+                    )?;
                 }
                 if !args.flag("hide_group")
                     && let Some(group) = self.group_of_project(args.str("project")?)?
@@ -1677,8 +1941,10 @@ impl Server {
                     crate::diffs::DiffOpts::from_args(args)?,
                 );
                 match range_arg(args)? {
-                    Some((from, to)) => project.diff_range(from, to, only, opts),
-                    None => project.diff_tx(tx_arg(args)?, only, opts),
+                    Some((from, to)) => {
+                        project.diff_range(from, to, only, opts, args.flag("public_view"))
+                    }
+                    None => project.diff_tx(tx_arg(args)?, only, opts, args.flag("public_view")),
                 }
             }
             "cat" => {
@@ -1690,7 +1956,9 @@ impl Server {
                 };
                 let mut out = match folder {
                     Some(f) => project.cat_base(f, args.opt_str("agent")?, args.str("path")?)?,
-                    None => project.cat(tx_arg(args)?, args.str("path")?)?,
+                    None => {
+                        project.cat(tx_arg(args)?, args.str("path")?, args.flag("public_view"))?
+                    }
                 };
                 if args.flag("inline") || args.0.get("offset").is_some_and(|v| !v.is_null()) {
                     project.cat_content(
@@ -1706,6 +1974,7 @@ impl Server {
                 tx_arg(args)?,
                 args.opt_u64("limit")?,
                 args.opt_str("after")?,
+                args.flag("public_view"),
             ),
             "git_export" => self.project(args.str("project")?)?.git_export(
                 tx_arg(args)?,
@@ -1751,6 +2020,11 @@ impl Server {
         }
         if let Some(e) = lock(&self.broken).get(name) {
             return Err(e.clone());
+        }
+        if let Some(stored) = self.stored_name(name)?
+            && stored != name
+        {
+            return self.project(&stored);
         }
         Err(JigError::not_found(format!("el proyecto {name} no existe")))
     }
@@ -2152,8 +2426,10 @@ impl Server {
         };
         let owner = crate::project::Owner::of(args);
         crate::project::init_settings(staged.dir(), owner, group, quota)?;
-        // Made over the network: nothing of it runs here until an administrator allows it (D79).
-        jig_store::write_server_exec(staged.dir(), !args.flag("over_network"), false)?;
+        // Made over the network, or on a server opened to host: nothing of it runs here until an
+        // administrator allows it (D79).
+        let allow = !self.hosting && !args.flag("over_network");
+        jig_store::write_server_exec(staged.dir(), allow, false)?;
         Ok(slot)
     }
 
@@ -2276,6 +2552,10 @@ impl Server {
             "code": outcome.as_ref().err().map(|e| e.code),
             "ms": duration_ms,
         }));
+        // A slow request parsed something big: what it freed goes back to the system.
+        if duration_ms >= 100 {
+            jig_fs::trim_heap();
+        }
     }
 }
 
@@ -2427,6 +2707,7 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
         links,
         notes_file: args.opt_str("notes_file")?.map(str::to_string),
         git: crate::gitbridge::origin_arg(args)?,
+        keep_author: false,
         unchanged_since: crate::inline_land::since_of(args.0.get("if_unchanged_since"))?,
         unchanged_paths: Vec::new(),
         paths: args
@@ -2452,7 +2733,19 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
         },
         with_shared: args.flag("with_shared"),
         review: review_arg(args)?,
+        replace: replace_arg(args),
+        clobber_guard: args.flag("clobber_guard"),
     })
+}
+
+fn replace_arg(args: &Args<'_>) -> Vec<String> {
+    args.0
+        .get("replace")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect()
 }
 
 /// `review: true` or `review_reason`: the author asks for the change to be held for a person.
@@ -2523,7 +2816,7 @@ pub(crate) fn kept_error(mut said: Value, e: &JigError) -> Value {
 
 /// An error with the paths it marked, for [`Server::scrub`] to take out. Every transport either
 /// scrubs it or drops them.
-pub(crate) fn error_value(e: &JigError) -> Value {
+pub fn error_value(e: &JigError) -> Value {
     let mut value = json!(e);
     if !e.server_paths.is_empty() {
         value[jig_runner::redact::SERVER_PATHS] = json!(e.server_paths);

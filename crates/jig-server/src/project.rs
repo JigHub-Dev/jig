@@ -19,7 +19,7 @@ use crate::batch::{BATCH_ID, Batcher};
 use crate::card::{FolderCard, FolderState, PendingApply};
 use crate::config::ProjectConfig;
 use crate::run::{CommandOutcome, ExecPermit, PID_DIR, RunSpec, reap_leftovers};
-use crate::util::{Result, lock, valid_folder_id};
+use crate::util::{Result, lock, now_ms, valid_folder_id};
 
 /// Server-side settings of a project that are not part of the trunk (`server.json`).
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -221,8 +221,6 @@ pub(crate) fn write_template(store_dir: &Path, dir: &Path) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct FolderRuntime {
     cache: Option<StatCache>,
-    /// The folder's parsed base manifest (content-addressed, so it never goes stale).
-    base: std::cell::RefCell<Option<(Hash, Manifest)>>,
     /// When the stat cache was last written to disk.
     last_cache_save: Option<std::time::Instant>,
 }
@@ -232,7 +230,10 @@ pub struct FolderRuntime {
 const CACHE_SAVE_EVERY: Duration = Duration::from_secs(5);
 
 /// One photo of the trunk: its tip, the tip's manifest and the configuration it holds.
-pub type TipState = (TxId, Manifest, ProjectConfig);
+pub type TipState = (TxId, Arc<Manifest>, ProjectConfig);
+
+/// Drafts by the hashes of the base and the photo they were worked out from.
+pub(crate) type Drafts = HashMap<(Hash, Hash), Arc<Vec<jig_types::Change>>>;
 
 /// An open project: its store, its locks and its folders.
 #[derive(Debug)]
@@ -284,6 +285,10 @@ pub struct Project {
     pub(crate) presence: Mutex<crate::presence::Registry>,
     /// Held while the notices of this trunk are read and written (P16 R4).
     pub(crate) inbox: Mutex<()>,
+    /// The drafts already worked out, by `(base, photo)`. Every `status`, `sync`, `start` and
+    /// `folders` asks for the draft of every busy folder, and both trees of a large project cost
+    /// more to read than all the rest of the request.
+    pub(crate) drafts: Mutex<Drafts>,
     runtimes: Mutex<HashMap<String, Arc<Mutex<FolderRuntime>>>>,
 }
 
@@ -358,7 +363,16 @@ impl Project {
         closed: bool,
     ) -> Project {
         let mut store = store;
-        store.guard_appends(|| crate::writer::Writer::current().admit());
+        let (of, base, trunk) = (
+            home.to_path_buf(),
+            family.name.clone(),
+            store.trunk().to_string(),
+        );
+        store.guard_appends(move |record| {
+            let writer = crate::writer::Writer::current();
+            writer.admit(&of, &base, &trunk)?;
+            writer.admit_paths(record.changes.iter().map(|c| &c.path))
+        });
         let settings = settings_cell(store.root_dir());
         {
             let _write = lock(&settings.write);
@@ -389,6 +403,7 @@ impl Project {
             grafts: Mutex::default(),
             presence: Mutex::default(),
             inbox: Mutex::default(),
+            drafts: Mutex::default(),
             runtimes: Mutex::new(HashMap::new()),
         };
         project.apply_quota();
@@ -465,6 +480,86 @@ impl Project {
         jig_fs::socket_path(&self.home)
     }
 
+    /// Moves aside every folder card that no longer parses (a power cut can leave one full of
+    /// zeros), and the files of its folder, which nothing can place without the card. Nothing is
+    /// deleted; the folder's slot is free again. Returns `(folder, time)` of what was set aside.
+    pub(crate) fn set_aside_bad_cards(&self) -> Result<Vec<(String, u64)>> {
+        let mut lost = Vec::new();
+        let cards = self.cards_dir();
+        for entry in std::fs::read_dir(&cards)? {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            // Any other error stays where it is: the project says it and is not served.
+            if !valid_folder_id(id)
+                || !matches!(FolderCard::load(&cards, id), Err(e) if e.code == ErrorCode::Corrupt)
+            {
+                continue;
+            }
+            let at = now_ms();
+            // The server's own folders are made again from nothing.
+            if id != BATCH_ID && id != crate::verify::VERIFY_ID {
+                let folder = self.work_default.join(&self.name).join(id);
+                if std::fs::symlink_metadata(&folder).is_ok() {
+                    reap_leftovers(&folder);
+                    std::fs::rename(&folder, folder.with_file_name(format!("{id}.corrupt-{at}")))?;
+                }
+            }
+            let _ = std::fs::remove_file(self.cache_dir().join(format!("{id}.json")));
+            let rename = cards.join(format!("{id}.rename"));
+            if rename.exists() {
+                std::fs::rename(&rename, cards.join(format!("{id}.rename.corrupt-{at}")))?;
+            }
+            // Last: cut short before this, the next start does it all again.
+            std::fs::rename(
+                cards.join(format!("{id}.json")),
+                cards.join(format!("{id}.json.corrupt-{at}")),
+            )?;
+            jig_fs::sync_dir(&cards)?;
+            lost.push((id.to_string(), at));
+        }
+        Ok(lost)
+    }
+
+    /// The cards set aside that are still there, as `(folder, time)`.
+    pub(crate) fn set_aside_cards(&self) -> Vec<(String, u64)> {
+        let Ok(dir) = std::fs::read_dir(self.cards_dir()) else {
+            return Vec::new();
+        };
+        let mut lost: Vec<(String, u64)> = dir
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let (id, at) = name.split_once(".json.corrupt-")?;
+                Some((id.to_string(), at.parse().ok()?))
+            })
+            .collect();
+        lost.sort();
+        lost
+    }
+
+    /// What `health` and the log say of a card set aside.
+    pub(crate) fn lost_card_warning(&self, id: &str, at: u64) -> String {
+        let card = self.cards_dir().join(format!("{id}.json.corrupt-{at}"));
+        let files = self
+            .work_default
+            .join(&self.name)
+            .join(format!("{id}.corrupt-{at}"));
+        let draft = if files.is_dir() {
+            format!(
+                "sus archivos quedaron en {} y su borrador sin entrar ya no está en jig",
+                files.display()
+            )
+        } else {
+            "su borrador sin entrar puede haberse perdido".to_string()
+        };
+        format!(
+            "la ficha de la carpeta {id} estaba dañada y se apartó en {}: {draft}; lo entrado en el tronco no se tocó (borra la ficha apartada para quitar este aviso)",
+            card.display()
+        )
+    }
+
     /// Every card, ordered by slot.
     pub fn list_cards(&self) -> Result<Vec<FolderCard>> {
         let mut cards = Vec::new();
@@ -495,14 +590,15 @@ impl Project {
 
     /// The tip, its manifest and the configuration it holds.
     pub fn tip_state(&self) -> Result<TipState> {
-        let (tip, manifest) = self.store.tip_manifest()?;
+        let (tip, manifest) = self.store.tip_manifest_shared()?;
         let cfg = ProjectConfig::from_manifest(&self.store, &manifest)?;
         Ok((tip, manifest, cfg))
     }
 
     /// Undoes what a crash left half-done in `start`, before the server accepts requests: a folder
     /// whose creation never finished is removed, a free folder that was being reset to a new task
-    /// is free again (an interrupted write into it is finished when it is next opened). Returns
+    /// is free again (an interrupted write into it is finished when it is next opened). A folder the
+    /// server took for a request before it started is released, its draft in a photo. Returns
     /// `(abandoned creations, reservations released)`.
     pub fn recover_reservations(&self) -> Result<(usize, usize)> {
         let (mut removed, mut released) = (0, 0);
@@ -515,8 +611,20 @@ impl Project {
                 }
                 FolderState::Assigning => {
                     card.free();
-                    card.save(&self.cards_dir(), true)?;
+                    card.save(&self.cards_dir())?;
                     released += 1;
+                }
+                // Only what was taken before this server started: a later one is being served.
+                FolderState::Busy
+                    if card
+                        .for_request_ms
+                        .is_some_and(|at| at <= self.ext.server_since_ms) =>
+                {
+                    match self.release_scratch(&card.id, card.agent.as_deref()) {
+                        Ok(_) => released += 1,
+                        // It stays busy: not a reason for the server not to start.
+                        Err(e) => eprintln!("jig: no se pudo soltar {}: {}", card.id, e.message),
+                    }
                 }
                 FolderState::Free | FolderState::Busy => {}
             }
@@ -699,13 +807,7 @@ impl FolderCtx<'_> {
     /// Persists the card, after making durable the contents it refers to.
     pub fn save(&self) -> Result<()> {
         self.p.store.sync_blobs()?;
-        self.card.save(&self.p.cards_dir(), false)
-    }
-
-    /// Persists the card so that it survives a power cut: for the intent of a write into the folder.
-    pub fn save_durable(&self) -> Result<()> {
-        self.p.store.sync_blobs()?;
-        self.card.save(&self.p.cards_dir(), true)
+        self.card.save(&self.p.cards_dir())
     }
 
     /// Drops what the last scans remember, on disk too: they name contents by hash.
@@ -778,15 +880,8 @@ impl FolderCtx<'_> {
 
     /// The folder's per-path base manifest.
     pub fn base(&self) -> Result<Manifest> {
-        let mut slot = self.rt.base.borrow_mut();
-        if let Some((hash, manifest)) = slot.as_ref()
-            && *hash == self.card.base
-        {
-            return Ok(manifest.clone());
-        }
-        let manifest = self.p.store.read_manifest(&self.card.base)?;
-        *slot = Some((self.card.base, manifest.clone()));
-        Ok(manifest)
+        // A copy of the caller's own; the parsed one is kept once for everybody.
+        Ok((*self.p.store.manifest_shared(&self.card.base)?).clone())
     }
 
     /// Frees what the server keeps in memory about this folder (the folder was released).
@@ -797,7 +892,6 @@ impl FolderCtx<'_> {
             cache.drop_warm();
         }
         self.rt.last_cache_save = None;
-        *self.rt.base.borrow_mut() = None;
     }
 
     /// Makes `manifest` the folder's base, recorded as brought to trunk transaction `tx`.
@@ -896,7 +990,7 @@ impl FolderCtx<'_> {
             base_tx: base_tx.0,
         };
         self.card.pending = Some(pending.clone());
-        self.save_durable()?;
+        self.save()?;
         let out = self.finish_pending(&pending)?;
         // The latest photo must describe the folder as it is now: `folders` computes the draft
         // from it against the new base, and a photo older than this write would count what the
@@ -1121,12 +1215,13 @@ mod tests {
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,
+            for_request_ms: None,
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
         };
         project.store.sync_blobs().unwrap();
-        card.save(&project.cards_dir(), true).unwrap();
+        card.save(&project.cards_dir()).unwrap();
         (home, work, project, "p-01".into())
     }
 
@@ -1157,6 +1252,27 @@ mod tests {
     }
 
     #[test]
+    fn every_card_save_reaches_the_disk() {
+        let (_h, _w, project, id) = project_with_folder();
+        project
+            .with_folder(&id, |ctx| {
+                let before = jig_fs::drive_flushes();
+                ctx.save()?;
+                assert!(jig_fs::drive_flushes() > before);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_blob_is_synced_before_it_takes_its_name() {
+        let (_h, _w, project, _id) = project_with_folder();
+        let before = jig_fs::submitted_syncs();
+        project.store.put_bytes(b"synced, then renamed").unwrap();
+        assert!(jig_fs::submitted_syncs() > before);
+    }
+
+    #[test]
     fn start_up_recovery_removes_abandoned_creations_and_frees_reserved_folders() {
         let (_h, work, project, id) = project_with_folder();
         let mut reserved = FolderCard::load(&project.cards_dir(), &id).unwrap();
@@ -1164,7 +1280,7 @@ mod tests {
         reserved.task = Some("a medias".into());
         reserved.agent = Some("a1".into());
         reserved.agent_explicit = true;
-        reserved.save(&project.cards_dir(), true).unwrap();
+        reserved.save(&project.cards_dir()).unwrap();
 
         let mut half = reserved.clone();
         half.id = "p-02".into();
@@ -1172,7 +1288,7 @@ mod tests {
         half.state = FolderState::Creating;
         half.path = work.path().join("p-02").to_string_lossy().into_owned();
         std::fs::create_dir_all(&half.path).unwrap();
-        half.save(&project.cards_dir(), true).unwrap();
+        half.save(&project.cards_dir()).unwrap();
 
         assert_eq!(project.recover_reservations().unwrap(), (1, 1));
         let back = FolderCard::load(&project.cards_dir(), &id).unwrap();

@@ -35,20 +35,32 @@ Referencia de todas las operaciones del servidor. Una prueba (`protocol_doc_test
 | `Forbidden` | La identidad del llamador no tiene un permiso (`act_as`, `trunk`…); `details.needed` lo nombra y `details.next` dice qué hacer. | 10 |
 | `Closed` | El tronco está cerrado (P1): solo responde lecturas; `details.trunk` y `details.reason`. | 11 |
 | `TrunkLimit` | El proyecto ya tiene el máximo de troncos abiertos (`[trunks] max`); `details.open` y `details.closable`. | 12 |
+| `Unlanded` | `release` de una carpeta con cambios sin entrar y sin `discard`; no se soltó. `details.unlanded` los lista y `details.photo` es la foto que los guarda. | 16 |
 | `QuotaExceeded` | El proyecto ocupa más que su tope (`project_quota`): no entra contenido nuevo (los borrados sí) y el trabajo sigue en la carpeta; `details.used_bytes` y `details.quota_bytes`. | 13 |
+| `Clobber` | El cambio quita casi todo un archivo que ya existía y `replace` no lo nombra (freno de pisada); `details.reason = "likely_clobber"`, `details.files` (`path`, `removed`, `total`, `kept_percent`, `authors: [{tx, agent, lines}]`). | 15. Solo se aplica a quien lo declara con `args.clobber_guard: true` en `land` y `split` (lo hace `jig` desde 304); sin eso no hay freno (`jig` 302 y 303 tomaban la negativa por una conexión caída y repetían el mismo `land` para siempre) |
 | `ProjectMismatch` | El proyecto de ese nombre no es el de `expect_project_id`; no se hizo nada. `details.expected` y `details.actual` (su `project_id` actual, o `null` si no existe). | 1 |
+| `Unavailable` | El servidor no toma la petición ahora: repite la misma, con el mismo `id`; `details.reason` (`shutting_down`) y `details.retry_after_s` («Parada ordenada»). | 5 |
 | `Corrupt` | Una comprobación de integridad del almacén falló. | 1 |
 | `Io` | Error del sistema operativo. | 1 |
 | `Internal` | Error o estado inesperado. | 1 |
 
-La CLI sale con 0 si todo fue bien, 6 si un `land` queda pendiente de aprobación, 7 si no había nada que entrar y 14 si las órdenes de un proyecto clonado esperan la aprobación de una persona (`trust`). Con `--json`
+La CLI sale con 0 si todo fue bien, 6 si un `land` queda pendiente de aprobación, 7 si no había nada que entrar, 14 si las órdenes de un proyecto clonado esperan la aprobación de una persona (`trust`) y 16 si `release` se niega porque queda trabajo sin entrar. Con `--json`
 imprime el objeto de respuesta completo, `{"ok": …}` incluido.
+
+## Parada ordenada
+
+Con `SIGTERM` (o `SIGINT`, `SIGHUP`), `jigd` deja de tomar operaciones: todas salvo `ping` y `health` responden `Unavailable` con `details = {reason: "shutting_down", retry_after_s, grace_s}` (por red, `503` con `Retry-After`). Lo que ya se estaba atendiendo (un `land`, un trozo de `blob_put` o `git_bundle_put`, una importación, `git_bundle_apply`) tiene hasta `[server] shutdown_grace_s` de `jigd.toml` (30) para terminar; después el proceso sale con 0 y quita su socket. Las esperas (`events`, `runner_claim`) no lo retienen, y cada flujo de eventos se cierra con `event: shutting_down` sin `id`: se vuelve a abrir desde el mismo cursor. Una segunda señal lo termina al momento, y lo que quede a medias es como una caída. El servicio de `jig service` espera 45 s antes de matarlo: un plazo mayor pide subir `ExitTimeOut` o `TimeoutStopSec`.
+
+La CLI repite sola, con el mismo `id`, lo que recibe `shutting_down` o pierde la conexión: con esperas crecientes (hasta 10 s cada una, y nunca menos que `retry_after_s`) hasta 120 s en total (o `grace_s` + 30 s, si es más), o lo que diga `JIG_RETRY_S` (`0`: sin espera larga). Contra un servidor por red la espera larga empieza cuando este dice `shutting_down`.
+
+Si `jigd` muere a medias: al arrancar suelta la carpeta que él mismo había tomado para una petición (`land` con `files`, `git push`, una reparación), dejando su borrador en una foto; las de `jig start` no se tocan. Un `graft` de varios cambios que entran juntos queda entero en el tronco o no queda nada. Sin carpeta, un `graft` que trae de vuelta contenido revertido se rechaza (`CheckFailed`, `reverted_content_needs_test`) si hay pruebas que correr: injértalo desde una carpeta. Desde una carpeta, los primeros pasos sin choque, sin zona que los retenga y sin contenido revertido entran así, juntos; el resto, uno a uno.
 
 ## Operaciones
 
 Salvo que se diga otra cosa, `project` es el nombre del proyecto y `folder` el identificador `<proyecto>-NN` de una carpeta de trabajo.
 `agent` identifica al llamador: si la carpeta ya es de otro agente, la petición es `InvalidArgument` con `details.reason = "not_owner"`.
 El nombre `jigd` es del servidor: ningún llamador puede usarlo en `agent`, `as` (en `land`), `by` (también tras recortarlo), `agent_path`, `agent_parent`, ni como `sub` de un token o nombre de un runner → `InvalidArgument`, `details.reason = "reserved_agent_name"`. Se compara como se lee: cada parte entre `/`, en forma NFKC, sin espacios ni caracteres invisibles y sin distinguir mayúsculas. `log`, `search`, `stats` y `cuts` pueden filtrar por él.
+En esos mismos nombres se rechazan los saltos de línea, los caracteres de control y «(persona:» → `InvalidArgument`, `details.reason = "invalid_agent_name"`. Un commit de Git cuyo `Jig-Agent` sea `jigd` entra como de `git`, y un nombre `jigd` guardado antes en una carpeta o aprobación entra como `agent`.
 
 **`expect_project_id`** (capacidad `expect_project_id` de `ping`; pregúntalo antes, porque un servidor anterior ignora el argumento). Todas las operaciones lo aceptan: es el `project_id` del proyecto al que va la petición. Si el proyecto de `project` (y el de `folder`) no es ese, o no existe, la petición se rechaza sin efecto con `ProjectMismatch` y `details = {expected, actual}`; `actual` es el id de ahora, o `null`. Vale para cualquier `trunk` del proyecto. Lo comprobado se mantiene hasta que la petición termina: `project_delete` espera (hasta 5 s; después `Busy`), así que no cabe un borrado y una creación entre medias (`events` solo lo comprueba al empezar). En una operación que no es de solo lectura, darlo sin `project` ni `folder` es `InvalidArgument`. En una copia clonada se compara con el `project_id` de la copia. Sirve a quien recuerda el id de un proyecto: sin él, tras borrar y crear otro con el mismo nombre escribiría en el nuevo.
 
@@ -58,10 +70,10 @@ En esos mismos nombres se rechazan los saltos de línea, los caracteres de contr
 **Largo de los campos cortos.** En caracteres (cada uno, 4 bytes como mucho): nombre de agente 64 por parte entre `/` y 256 la ruta entera (`agent`, `agent_path`, `agent_parent`, `as` en `land`, `by` en los marcadores); `task`, `record_task`, `subtask` 200; `motive`, `reason`, `purpose`, `note` 500 (también `task` y `motive` de cada grupo de `split`); `author`, `human` 128; `model`, `session` 128. Una petición que se pase, por el socket, la red o el tablero → `InvalidArgument`, `details: {reason: "field_too_long", field, limit, length}`, con un mensaje como «el nombre de agente tiene 300 caracteres; el máximo es 64». `log`, `search`, `stats` y `cuts` no lo comprueban: solo filtran. `by` de `approve`, `reject` y el tablero se recorta a 40. Lo que viene de la historia de Git (`git_import`, `git_push`, `land` con `git`) no se rechaza, para no perder ninguna confirmación: el motivo, la tarea, el agente, el modelo, la persona y `Jig-Merged-By` se recortan en un límite de carácter y el registro lo anota (`show`: `server_saw.truncated: [{field, length}]`, con el largo original). El mensaje y las identidades de la confirmación se guardan tal cual, así el espejo conserva el SHA. Si al recortar un `Jig-Agent` queda `jigd`, el cambio entra como de `git`.
 
 ### `ping`
-Sin argumentos. Devuelve `{pid, home, projects, capabilities, version, built_from}` (`version`: la del binario; `built_from`: el `@N` del que se compiló si quien lo compiló puso `JIG_BUILD_TX`, o `null`). `revert` = existe la operación `revert`. `blob_put` = existen `blob_missing`, `blob_put` y `files[].blob`. `capabilities` nombra lo que un `jigd` entiende además de las operaciones (uno viejo ignora los argumentos que no conoce): `land_files_base` = `land` con `files` une contra `base` y su `dry_run` responde `{clean, tip, conflicts, zones}`. `project_group` = existen la operación `project_group` y los argumentos `org`/`issuer` al crear un proyecto. `tree_pages` = `tree` entiende `limit` y `after`. `diff_stat_limit` = `diff` con `stat: true` entiende `limit`. `expect_project_id` = toda operación lo comprueba (ver «Operaciones»). `delete_expect_head` = `project_delete` entiende `expect_head` y `force_pending`.
+Sin argumentos. Devuelve `{pid, home, projects, capabilities, version, built_from}` (`version`: la del binario; `built_from`: el `@N` del que se compiló si quien lo compiló puso `JIG_BUILD_TX`, o `null`). `revert` = existe la operación `revert`. `blob_put` = existen `blob_missing`, `blob_put` y `files[].blob`. `capabilities` nombra lo que un `jigd` entiende además de las operaciones (uno viejo ignora los argumentos que no conoce): `land_files_base` = `land` con `files` une contra `base` y su `dry_run` responde `{clean, tip, conflicts, zones}`. `project_group` = existen la operación `project_group` y los argumentos `org`/`issuer` al crear un proyecto. `tree_pages` = `tree` entiende `limit` y `after`. `diff_stat_limit` = `diff` con `stat: true` entiende `limit`. `expect_project_id` = toda operación lo comprueba (ver «Operaciones»). `delete_expect_head` = `project_delete` entiende `expect_head` y `force_pending`. `land_trunk_scope` = concede y hace cumplir el alcance `project:<nombre>:land:<tronco>` (ver «Alcances»); un emisor lo pregunta antes de darlo, porque un `jigd` anterior no concede nada por él. `freeze_windows` = existen `freeze_set`, `freeze_remove` y `freezes` y `jigd` hace cumplir las ventanas. `freeze_except` = `freeze_set` entiende `except`. `approval_diff` = `approval` entiende `diff: true`. `approvals_all_trunks` = `approvals` entiende `all_trunks`. `history_upload` = existen `history_base` y `history_apply`.
 
 ### `projects`
-Sin argumentos. Devuelve `{projects: [nombre…], public: [nombre…], origins: {derivado: origin}, ids: {nombre: project_id}}`: `ids` da el `project_id` de cada proyecto listado (también en una lectura sin token, solo de los públicos: no es secreto), `public` son los legibles sin token (P11) y `origins` el `origin.json` de cada proyecto que es una copia (P6). Por red solo trae lo que el token puede leer; sin token, solo los públicos.
+Sin argumentos. Devuelve `{projects: [nombre…], public: [nombre…], origins: {derivado: origin}, ids: {nombre: project_id}}`: `ids` da el `project_id` de cada proyecto listado (también en una lectura sin token, solo de los públicos: no es secreto), `public` son los legibles sin token (P11) y `origins` el `origin.json` de cada proyecto que es una copia (P6). Por red solo trae lo que el token puede leer, más los públicos; sin token, solo los públicos.
 
 ### `health`
 Opcionales `backup_dir`, `max_backup_age_s`. Devuelve el estado del servidor (`status`: `ok|warn|crit`, `problems`, disco, cola de `land` por proyecto, último `@verde`, incidente abierto).
@@ -80,6 +92,8 @@ Opcionales `backup_dir`, `max_backup_age_s`. Devuelve el estado del servidor (`s
 
 ### `git_mirror`
 `project`, `sync?`. Dónde está el espejo Git desnudo que el servidor guarda del tronco (el que lee `git-remote-jig`) y hasta dónde llega (P4.7). Sin `sync` no exporta nada: lee la nota que dejó la última exportación. Con `sync: true` primero lo pone al día (lo que pide `git-remote-jig`). Respuesta: `{project, path, head_commit, exported_up_to, tip, lag, last_export_ms, branches, synced}`; antes de la primera exportación `path`, `head_commit` y `last_export_ms` son `null`, `exported_up_to` 0 y `branches` vacío. Por la red la respuesta no lleva `path` (es una ruta del disco del servidor); solo la da el socket local. `lag = tip - exported_up_to`. El espejo es lineal y determinista: la confirmación número `n` de `main` es `@n`.
+
+Con `known_of: [sha, …]` (confirmaciones de un repositorio; lo usa `jig git upload --dry-run`) no sincroniza nada más que el espejo y responde `{tx, pristine, base: {commit, tx} | null, jig_only: {count, changes: [{tx, motive}]}}`: la base es la confirmación de la lista que el tronco conoce en su `@N` más nuevo; `changes` nombra 100 como mucho.
 
 ### `git_index`
 `project`, `from?` (1), `to?` (la punta), o `origin`. Qué confirmación Git es cada `@N` (P4.7): `{project, from, to, tip, exported_up_to, entries: [{tx, commit, exported, origin_commit, origin_merged?}], more, next_from}`, hasta 1000 por página. `commit` es la del espejo; `origin_commit` es el SHA que el cambio tenía en el repositorio del que llegó (`git_import` o `git_push`), `null` si nació en jig, y `origin_merged` los SHA que trajo una fusión importada. Con historia lineal `commit` y `origin_commit` coinciden; con fusiones no. La dirección contraria es `origin`: un SHA o una lista de hasta 1000 (enteros o el comienzo, desde 7 cifras); responde `{project, tip, matches: [{origin, origin_commit, tx, merged}], missing}`, con `merged: true` cuando el SHA llegó dentro de la fusión `@tx`. Un comienzo que vale para varios SHA es `InvalidArgument`. Se busca en el tronco que se pide. Un cambio que el espejo aún no tiene sale con `commit: null, exported: false`, nunca un SHA inventado. Lee solo el tramo pedido del espejo y no exporta. `log` y `show` rellenan con ese índice `git_commit` y `git_exported` de cada registro, y con lo guardado `origin_commit` y `origin_merged`.
@@ -156,8 +170,20 @@ Antes de que `git` escriba ninguna ruta, el servidor cuenta los árboles de cada
 
 Antes de guardar nada se miden los contenidos de la historia: un archivo de más de `git_blob_max_mb` es `file_too_large` (`details.path`, `size`, `max`), y todos los distintos juntos no pasan de lo que queda de cuota ni de `import_max_mb` (`QuotaExceeded`, `unpacked_too_large`). El bundle y los contenidos se leen a trozos.
 
+### `history_base`
+`project`, `commits` (nombres de commits de Git, hasta 2000) → `{project, tx, pristine, base: {commit, tx} | null, jig_only: {count, changes: [{tx, motive}]}}`. `base` es la confirmación del cambio más nuevo del tronco que vino de Git, si está entre las preguntadas; `jig_only`, los cambios posteriores a ella (hasta 100 listados); `pristine`, un proyecto recién creado y vacío. Solo lee los registros. Clase `read`. Capacidad `history_upload`.
+
+### `history_missing`
+`project`, `hashes`, `new?`, `files?` → `{missing, excluded?, kept_by_filter?}`: los que una historia todavía no puede nombrar. Con `files` (`[{path, size, link, commit, head, deleted}]`, `head` en base64: los primeros bytes, o entero un archivo de reglas o `jig.toml`) `excluded` dice qué dejaría fuera `history_apply`, sin subir nada. Con `new: true` el proyecto no existe (`project_exists`). Clase `land`; con `new`, `create`.
+
+### `history_put`
+`project`, `hash`, `offset`, `data` (base64), `last`, `new?`, `quota_bytes?` → como `blob_put`. Espera en `<hogar>/uploads/.history/<identidad>.<proyecto>/`, que se borra a la hora de la **última** parte: una subida larga o cortada se reanuda con `history_missing`. No pasa de 200 000 objetos ni de `[intake] import_max_mb` (con `new`, ni de la cuota que tendrá el proyecto: `QuotaExceeded`); cada contenido, de `[intake] land_max_mb`. En un proyecto que existe cuenta en su cuota (`upload_bytes`). Con `new`, una sola subida pendiente por identidad (`upload_pending`). Clase `land`; con `new`, `create`.
+
+### `history_apply`
+`project`, `hash`, `new?`, `allow_mass_delete?` → como `git_bundle_apply` (`{project, tx, commits, head, up_to_date, entered, excluded_count?, excluded?}`; con `new`, como `git_import`). Lo que un `land` no dejaría entrar (secretos, archivos grandes, binarios, lo ignorado) no rechaza la subida: se deja fuera y `excluded` lo lista entero con `{path, why, commit, exposed_in_git}`. Lo que jig ya tiene y deja de pasar se queda como estaba y va en `kept_by_filter` (mismos campos); en jig solo se borra si se borró en git. `branch` y `alone: true` (con `new`: el árbol de una sola confirmación, sin historia) son los de `jig git import`. Clase `land`; con `new`, `create`. El `hash` nombra el archivo de historia, subido con `history_put` como los objetos que nombra (`docs/diseno/GIT-EN-CLIENTE.md`): JSON por líneas, una por confirmación de primer padre, la más vieja primero, `{commit, trees, blobs: {<objeto de git>: <hash>}, merged?, base?}`; `base` (el commit de la base) solo en la primera. El servidor no ejecuta `git`: calcula el nombre de cada objeto (`bad_object` si no coincide o falta), sigue la cadena de padres (`non_fast_forward`; también si la punta del tronco no viene de la base: jig tiene cambios encima), deduce los cambios de los árboles y pide a cada confirmación lo que pide un `land`, a todas antes de que entre la primera. En un proyecto, de una en una: de dos subidas a la vez entra una y la otra recibe `non_fast_forward`. Un contenido que falta es `NotFound` `unknown_blob`, y lo subido se conserva. El autor de cada cambio es quien sube; el autor y el comprometedor de Git quedan en `dossier.git`.
+
 ### `remote_clone`
-`url`, `project`. Solo por el socket: es lo que hace `jig clone`. Deja en este hogar una copia del proyecto del servidor (el árbol de su punta, bajo los mismos `@N`) o la pone al día. En una copia, `land` envía el cambio al servidor, `start` y `sync` traen antes lo que entró, `log`, `show`, `diff`, `cat`, `tree`, `blame` y `why` (sin `folder`) los responde el servidor, y lo que escribe o juzga el tronco responde `Unsupported`.
+`url`, `project`. Solo por el socket: es lo que hace `jig clone`. Sin sesión guardada en ese hogar lee como anónimo («Clonar sin cuenta»). Deja en este hogar una copia del proyecto del servidor (el árbol de su punta, bajo los mismos `@N`) o la pone al día. En una copia, `land` envía el cambio al servidor, `start` y `sync` traen antes lo que entró, `log`, `show`, `diff`, `cat`, `tree`, `blame` y `why` (sin `folder`) los responde el servidor, y lo que escribe o juzga el tronco responde `Unsupported`.
 
 ### `trunk_tree`
 `project`, `tx?` (por defecto la punta), `offset?` → `{tx, tip, manifest, data, next}`: el manifiesto de `@tx` en base64, por páginas de 2 MiB. Con `trunk_blobs` es lo que baja `jig clone`: el árbol de la base, sin historia.
@@ -187,13 +213,15 @@ Antes de guardar nada se miden los contenidos de la historia: un archivo de más
 `folder`, `agent?`, `path`, `take` (`edited`, `mine` o `theirs`). Cierra un choque marcado.
 
 ### `land`
-`folder`, `agent?`, `motive`, `allow_mass_delete?`, `retry_resolver?`, `notes?`, `notes_file?`, `links?` (`[{kind, to}]`), `model?`, `human?` (sustituyen lo declarado en `start`), `responsible?`, `responsible_kind?` (como en `start`; sustituyen lo declarado), `author?` (P3 §3.1: el autor de un cambio que escribió otra persona; solo con permiso `act_as`, si no `Forbidden`). Con `author`, `human` del registro es ese autor (declarado) y `server_saw.merged_by` es quien lo unió, la identidad que el servidor comprobó (`local:<usuario>` en el socket, el `sub` del token por red). Entra el cambio como `@N`. Devuelve `{landed: true, tx, parent, folder, manifest, changes, entered, joined, checked, check, check_skipped?, batch…}` (`checked`: corrió `[commands] check`; si es `false`, el cambio entró sin él y `check_skipped` dice por qué: `host_only`, `server_exec_off` o `no_check_declared`, que el proyecto no declara ninguno. Lo mismo dicen `land` con `files`, `graft` y cada elemento de `grafted`, `revert`, `git_push` y cada elemento de `entered`, y el evento `land_entered`); `{nothing_to_land: true, base_moved}` si no había nada; `{pending: …}` si una zona lo retiene para aprobación. Errores: `Conflict`, `CheckFailed`, `BlockedPath`, `Busy`, `InvalidArgument` con `details.reason = "mass_delete"` (freno de borrado masivo; `details` trae `deleted`, `lost`, `moved`, `base_files` y `limit`; `allow_mass_delete: true` lo salta, `[land]` en `jig.toml` lo ajusta). `author.human` es lo declarado y nunca cuenta como aprobación: la aprobación es `server_saw.approved_by` en `show`.
+`folder`, `agent?`, `motive`, `allow_mass_delete?`, `replace?` (rutas cuyo reemplazo se confirma; sin ellas, `Clobber`; ajustes `[land] clobber_*`), `retry_resolver?`, `notes?`, `notes_file?`, `links?` (`[{kind, to}]`), `model?`, `human?` (sustituyen lo declarado en `start`), `responsible?`, `responsible_kind?` (como en `start`; sustituyen lo declarado), `author?` (P3 §3.1: el autor de un cambio que escribió otra persona; solo con permiso `act_as`, si no `Forbidden`). Con `author`, `human` del registro es ese autor (declarado) y `server_saw.merged_by` es quien lo unió, la identidad que el servidor comprobó (`local:<usuario>` en el socket, el `sub` del token por red). Entra el cambio como `@N`. Devuelve `{landed: true, tx, parent, folder, manifest, changes, entered, joined, checked, check, check_skipped?, batch…}` (`checked`: corrió `[commands] check`; si es `false`, el cambio entró sin él y `check_skipped` dice por qué: `host_only`, `server_exec_off` o `no_check_declared`, que el proyecto no declara ninguno. Lo mismo dicen `land` con `files`, `graft` y cada elemento de `grafted`, `revert`, `git_push` y cada elemento de `entered`, y el evento `land_entered`); `{nothing_to_land: true, base_moved}` si no había nada; `{pending: …}` si una zona lo retiene para aprobación. Errores: `Conflict`, `CheckFailed`, `BlockedPath`, `Busy`, `InvalidArgument` con `details.reason = "mass_delete"` (freno de borrado masivo; `details` trae `deleted`, `lost`, `moved`, `base_files` y `limit`; `allow_mass_delete: true` lo salta, `[land]` en `jig.toml` lo ajusta). `author.human` es lo declarado y nunca cuenta como aprobación: la aprobación es `server_saw.approved_by` en `show`.
 
 La respuesta de `land` (como las de `start`, `status`, `sync` y `folders`) lleva `will_verify` (booleano): si el proyecto tiene sus cambios probados (verificación pedida con `enabled = true` o `mode`, con comando, y este servidor o un runner conectado pueden correrlo); cuándo lo dice el modo. En una copia solo lo dice `land`, con lo que responde su servidor.
 
 **`land` condicionado.** `if_unchanged_since` (`@N`): entra solo si ninguna ruta del cambio fue tocada por un `@N` posterior en el tronco. Si alguna cambió, no entra nada y falla con `Conflict`, `details.reason = "changed_since"`, `details.tip` y `details.changed: [{path, tx, since}]` (`tx` es el último `@N` que la tocó). Se comprueba contra la punta sobre la que se une, así que no queda ventana entre comprobar y entrar, y vuelve a comprobarse cuando entra un cambio que esperaba aprobación (queda `blocked`). Un `@N` mayor que la punta es `InvalidArgument`.
 
-**`land` con el contenido dentro**, para guardar sin compartir disco con `jigd`: en vez de `folder` se pasan `project`, `motive` y `files`, una lista de `{path, content | content_base64 | blob | delete: true, executable?, symlink?, base?, if_unchanged_since?}` (solo un `dry_run` admite la lista vacía: pregunta si quien llama puede entrar) (uno y solo uno de los tres primeros; renombrar es borrar y crear; sin `executable` un archivo conserva el que tenía). `trunk?`, `task?` y todo lo demás de `land` valen igual, salvo `folder`, `paths`, `mine` y `notes_file`; `agent`, `model`, `human`, `responsible` y `author` siguen las mismas reglas (por red los pone el token), y la clase es la misma, `land`. El `if_unchanged_since` de un archivo manda sobre el de la petición. El servidor ocupa una carpeta mientras dura la petición, escribe los archivos, los entra como cualquier cambio (filtro de «solo entra código fuente», `[intake]` y cuota, zonas, aprobaciones, `check`, cola) y la libera, haya entrado o no. Límites: 20 000 archivos y 3 MiB de contenido dentro de la petición (`InvalidArgument`, `details.reason = "too_large"`), además de los 4 MiB de la petición. Lo que no quepa va por `blob_put` y se nombra con `blob` (el hash); si falta alguno, `details = {reason: "unknown_blob", missing[]}`. Se rechazan las rutas bajo `.jig` o `.git`, las repetidas, las que el proyecto ignora (`details.reason = "ignored_path"`) y borrar lo que no existe (`NotFound`). Repetir el mismo `id` devuelve la respuesta del cambio que ya entró o espera aprobación.
+**`land` sin respuesta.** `resume_only: true`, con el mismo `id` y los mismos argumentos que aquel `land` (ese argumento no cuenta para saber si es la misma petición): no entra nada. Si el cambio entró o espera aprobación, devuelve aquella respuesta y pone al día la carpeta; si no, `{resumed: false}`. La CLI guarda la petición de cada `land` en `.jig/land-request.json` de la carpeta hasta tener la respuesta, y el siguiente `jig land` o `jig sync` pregunta primero por ella: así una migración renumerada o un archivo `union` no entran dos veces. Un cliente propio debe hacer lo mismo.
+
+**`land` con el contenido dentro**, para guardar sin compartir disco con `jigd`: en vez de `folder` se pasan `project`, `motive` y `files`, una lista de `{path, content | content_base64 | blob | delete: true, executable?, symlink?, base?, if_unchanged_since?}` (solo un `dry_run` admite la lista vacía: pregunta si quien llama puede entrar) (uno y solo uno de los tres primeros; renombrar es borrar y crear; sin `executable` un archivo conserva el que tenía). `trunk?`, `task?` y todo lo demás de `land` valen igual, salvo `folder`, `paths`, `mine` y `notes_file`; `agent`, `model`, `human`, `responsible` y `author` siguen las mismas reglas (por red los pone el token), y la clase es la misma, `land`. El `if_unchanged_since` de un archivo manda sobre el de la petición. El servidor ocupa una carpeta mientras dura la petición, escribe los archivos, los entra como cualquier cambio (filtro de «solo entra código fuente», `[intake]` y cuota, zonas, aprobaciones, `check`, cola) y la libera, haya entrado o no. Límites: 20 000 archivos y 3 MiB de contenido dentro de la petición (`InvalidArgument`, `details.reason = "too_large"`), además de los 4 MiB de la petición. Lo que no quepa va por `blob_put` y se nombra con `blob` (el hash); si falta alguno, `details = {reason: "unknown_blob", missing[]}`. Se rechazan las rutas bajo `.jig` o `.git`, las repetidas, las que el proyecto ignora (`details.reason = "ignored_path"`) y borrar lo que no existe (`NotFound`). Repetir el mismo `id` devuelve la respuesta del cambio que ya entró o espera aprobación. Quien repite tras no recibir respuesta **tiene que reutilizar el `id`**: con uno nuevo es otro cambio (sin `base`, pisa lo que otros hayan puesto después en esos archivos).
 Con `base: "@N"` se une en tres vías contra la punta, como una carpeta que se quedó en `@N`: de cada ruta, la edición partió de lo que hay en `@N` o de lo que diga el `base` del archivo (`{hash, size, executable?, symlink?}`, o `null` si no estaba). `symlink: true` hace del contenido el destino de un enlace. Sin `base`, los archivos se escriben sobre la punta: quien edite en paralelo debe mandarlo (y antes mirar en `ping` que `capabilities` traiga `land_files_base`).
 
 **Contrato de `land` con `files` y de `graft` sin carpeta** (lo mismo por el socket y por red, también con `host_only`; por red `land` pide la clase `land` y `graft` la clase `trunk`, y `agent` es siempre el `sub` del token).
@@ -242,7 +270,7 @@ Los topes de `git` valen para todo lo que `jigd` arranca al atender `git_bundle_
 `folder`, `agent?`, y `paths` (lista, relativas a la raíz de la carpeta o absolutas dentro de ella; una carpeta vale por todo lo de dentro) o `all: true`. Devuelve esos archivos a la **base** de la carpeta (no a la punta): restaura lo modificado y lo borrado y quita lo nuevo. Antes guarda una foto. Lo ignorado no se toca. Una ruta fuera de la carpeta es `InvalidArgument`; una que no está ni en la base ni en el disco, `NotFound`; en ambos casos no se escribe nada. Devuelve `{folder, discarded: [{path, change: new|modified|deleted}], total, written, deleted, safety_photo, undo, ignored, skipped}` (`undo` es la orden que lo recupera, `null` si no había nada).
 
 ### `release`
-`folder`, `agent?`. Libera la carpeta (guarda una foto antes). Devuelve `{folder, photo, unlanded}`.
+`folder`, `agent?`, `discard?`. Libera la carpeta (guarda una foto antes). Devuelve `{folder, photo, unlanded}`. Con cambios sin entrar y sin `discard: true` responde `Unlanded` y la carpeta sigue ocupada (`details = {reason: "unlanded", folder, photo, unlanded, next}`); un `nota.md` suelto no cuenta.
 
 ### `test_result`
 `folder`, `agent?`, `command`, `exit_code`, `duration_ms?`, `manifest_before`, `manifest_after`. Guarda el recibo de `jig test` que corrió el cliente.
@@ -328,7 +356,7 @@ Al añadir devuelve `{id, tx, kind, human, person, time_unix_ms}`; al cerrar, `{
 
 ### `events`
 `project`, `trunk?`, `after?`, `limit?` (200, máx. 1000), `wait_ms?` (máx. 30.000). Diario de eventos con cursor (P4.1). **Cada tronco tiene su propio diario**, con su propio `seq`: sin `trunk` (o con `principal`) es el de `principal`; con `trunk` es el de ese tronco (sus `land_entered`, `conflict`, `note_added`, `verify_finished`, `tx_reverted`…; su `tip` y cada `tx` son suyos), que se sigue leyendo cerrado. Para indexar todos los troncos se lleva un cursor por tronco. `trunk_created`, `trunk_closed` y `trunk_idle_warning` van en el de `principal`, que es donde se sabe qué troncos hay que seguir. Sin `after`: no devuelve eventos, solo `cursor` = el último `seq` (para empezar desde ahora). Con `after: N`: los eventos con `seq > N` en orden, sin huecos (`after: 0` lee desde el más viejo que se conserva). Con `wait_ms`, si no hay ninguno espera (long-poll) y contesta en cuanto llega el primero, o vacío al vencer. Por red la espera acaba como muy tarde al caducar el token (`exp` más `leeway_s`), y la respuesta lleva entonces `reauth: "token_expired"` (o `"token_revoked"`): renueva el token y vuelve a pedir desde `cursor`. Respuesta: `{project, events, cursor, head, oldest, more, tip}`; pasa `cursor` como `after` en la siguiente lectura. `Gone` (con `details.resync_from.seq`) si `after` es anterior a lo que se conserva (entre 25.000 y 50.000 eventos por proyecto) o posterior al último.
-Cada evento: `{seq, time_unix_ms, project, trunk, type, …}` con estos `type` (también `marker_created {name, kind, tx, by}`, `marker_moved {name, from, tx, by}` y `marker_deleted {name, tx, by}`, y `batch_id` en `land_batch_started` y `land_entered`): `folder_started`, `folder_released`, `folder_photo` (como mucho uno por carpeta por segundo), `land_queued`, `land_batch_started`, `land_entered {tx, batch_size, first_tx, checked, check_skipped?}`, `land_rejected {code, reason, message}`, `conflict {paths}`, `approval_pending`, `approval_decided`, `note_added`, `concern_resolved {tx, id, agent, human}`, `verify_started`, `verify_finished {ok, scope, tip}`, `incident_opened`, `incident_closed {incident, closed_by | dismissed_by, reason, opened_ms, closed_ms, tip, green, suspects, responsible, tests, summary, revert_tx}`, `tx_reverted {tx, revert_tx, incident_id}`, `verify_queued {job_id, tx, level}`, `verify_claimed {job_id, tx, runner}`, `notice_created`, `notice_claimed`, `notice_escalated`, `notice_closed` (`{id, tx, claimed_by?}`), `child_started {folder, parent_folder, agent, agent_parent, session, subtask, task, started_ms}` y `child_finished {folder, parent_folder, agent, agent_parent, session, subtask, task, started_ms, finished_ms, duration_ms, entered, unlanded}` (cuando la carpeta de un subagente se libera, con `id`, `parent`, `since_ms` y `expired: false`; los de `presence` están en esa operación: `entered` son los `@N` que entraron desde ella y `unlanded` los archivos que quedaron sin entrar). Casi todos llevan `folder`, `agent` y `task`. El diario sobrevive a un reinicio o un `kill -9` sin perder ni repetir eventos confirmados. Leerlo no cambia el estado.
+Cada evento: `{seq, time_unix_ms, project, trunk, type, …}` con estos `type` (también `marker_created {name, kind, tx, by}`, `marker_moved {name, from, tx, by}` y `marker_deleted {name, tx, by}`, y `batch_id` en `land_batch_started` y `land_entered`): `folder_started`, `folder_released`, `folder_photo` (como mucho uno por carpeta por segundo), `land_queued`, `land_batch_started`, `land_entered {tx, batch_size, first_tx, checked, check_skipped?}`, `land_rejected {code, reason, message}`, `conflict {paths}`, `approval_pending`, `approval_decided`, `note_added`, `concern_resolved {tx, id, agent, human}`, `verify_started`, `verify_finished {ok, result, tx, tip, scope, duration_ms}` (una por cada final de una corrida: `result` es `pass`, `fail` o `cancel`; `ok` es `true`, `false` o, cancelada, `null`; `tx` y `tip` son el `@N` verificado; `duration_ms` es 0 cuando la prueba ya existía; el tronco es el `trunk` del evento), `incident_opened`, `incident_closed {incident, closed_by | dismissed_by, reason, opened_ms, closed_ms, tip, green, suspects, responsible, tests, summary, revert_tx}`, `tx_reverted {tx, revert_tx, incident_id}`, `verify_queued {job_id, tx, level}`, `verify_claimed {job_id, tx, runner}`, `notice_created`, `notice_claimed`, `notice_escalated`, `notice_closed` (`{id, tx, claimed_by?}`), `child_started {folder, parent_folder, agent, agent_parent, session, subtask, task, started_ms}` y `child_finished {folder, parent_folder, agent, agent_parent, session, subtask, task, started_ms, finished_ms, duration_ms, entered, unlanded}` (cuando la carpeta de un subagente se libera, con `id`, `parent`, `since_ms` y `expired: false`; los de `presence` están en esa operación: `entered` son los `@N` que entraron desde ella y `unlanded` los archivos que quedaron sin entrar). Casi todos llevan `folder`, `agent` y `task`. El diario sobrevive a un reinicio o un `kill -9` sin perder ni repetir eventos confirmados. Leerlo no cambia el estado.
 
 ### `markers`
 `project`, `name?`. Marcadores del tronco (P2). Sin `name`: `{project, tip, reserved: [{name, tx}], markers: [{name, kind: fixed|moving, tx, created_by, created_ms, reason, protected, rule, reverted_by, warning?}], deleted: [nombres]}`; `reserved` son `verde`, `verde-completo` y `punta` (el `tx` es `null` si aún no hay verde). Con `name`: `{project, marker}` con la `history` completa (`{seq, time_ms, op: create|move|delete, tx, from?, by, reason}`; para un reservado, `[{time_ms, tx}]` de cuándo se movió). Un marcador cuyo `tx` fue revertido trae `reverted_by` y un `warning`: no se mueve solo. Al leer se reevalúan las reglas `[markers]` de `jig.toml` (ver abajo).
@@ -353,11 +381,41 @@ protected = true             # moverlo o borrarlo a mano exige mark_protected
 ```
 El servidor reevalúa las reglas cuando se mueve el verde, al leer o crear marcadores y una vez por minuto (para `min_age`), y cada movimiento queda con `by = "regla:<nombre>"`. Una regla crea el marcador la primera vez que hay a qué seguir, no mueve uno fijo, no recrea un nombre borrado y nunca apunta a un cambio revertido. `min_age` no vale con `follow = "punta"`. Una tabla `[markers]` inválida no entra al tronco.
 
+### `freeze_set`
+`project`, `trunk?` (sin él, todos los troncos del proyecto, también los que se creen después), `except?` (ver abajo), `from_ms?` (ahora), `until_ms`, `exempt?` (hasta 20 identidades), `reason?`. Pone una ventana de congelación: entre `from_ms` y `until_ms` (milisegundos Unix) ningún cambio entra en ese tronco, por red ni por el socket local. Devuelve `{project, freeze}` con `freeze = {id, trunk, except, from_ms, until_ms, exempt, reason, by}`. Las ventanas no se editan: se quitan y se ponen otras; como mucho 20 sin acabar por proyecto. Se guardan en `freezes.json` del proyecto y van en los respaldos. Por red pide `admin` del proyecto.
+
+`except` es una lista de hasta 20 patrones de nombre de tronco que una ventana sin `trunk` deja fuera, también para los troncos que se creen después: con `{"except": ["propuesta/*"]}` se congela todo menos las propuestas. `*` vale por cualquier secuencia de caracteres de un segmento (`v*` cubre `v1`, no `v1/x`); un `/*` al final vale por todo lo que cuelgue del prefijo, a cualquier profundidad (`propuesta/*` cubre `propuesta/x` y `propuesta/ana/x`, no `propuesta`). Cada patrón cumple las reglas de un nombre de tronco, admitiendo además `*`. Con `trunk` y un `except` no vacío responde `InvalidRequest`. Una ventana no abre lo que otra cierra: si otra ventana vigente cubre el tronco, sigue congelado. La respuesta y `freezes` traen siempre `except` (`[]` sin patrones). Un `jigd` con `freeze_windows` pero sin la capacidad `freeze_except` no rechaza el argumento: lo ignora y congela todos los troncos.
+
+Lo que se niega (ver «Dónde se comprueba quién escribe un tronco») responde `Forbidden` con `details {reason: "frozen", trunk, freeze, until_ms}`. El verificador tampoco revierte en un tronco congelado: abre un incidente `frozen` y el cambio se queda hasta que una persona actúe.
+
+`exempt` se compara con la identidad que el transporte verificó, nunca con lo que declare el cliente: el `sub` del token por red, `local:<usuario>` por el socket (todos los procesos de ese usuario del sistema, agentes incluidos, son la misma identidad). Un `jigd` anterior no conoce estas operaciones: se pregunta por la capacidad `freeze_windows` de `ping`.
+
+### `freeze_remove`
+`project`, `id`. Quita una ventana: `{project, removed}`. `NotFound` si no existe. Por red pide `admin` del proyecto.
+
+### `freezes`
+`project`. Las ventanas sin acabar: `{project, now_ms, freezes[]}`. Lectura.
+
 ### `approvals`
 `project`, `state?`, `agent?`, `ack?`, `limit?` (20). Cambios retenidos por una zona. Cada aprobación trae `reasons` (P4.6): `{kind: zone|command|policy|config, trigger: path|command|policy|config, …}`; la de zona dice `zone`, `rule` (los patrones de la zona), `matched_paths` (hasta 12) y `omitted`; la de comando, `what`, `from` y `to`. Y `decision: {by, human, reason, time}` (`human` es la persona que autentica el token de red, si la hay; `reason` es el motivo, siempre en un rechazo) y `reclaimed_unix_ms`. `show` de un cambio que entró por aprobación la trae en `server_saw.approval`.
 
+Responde `{project, trunk, approvals: [...]}`, las de un solo tronco (`principal`, o el de `trunk`), de mayor a menor número: todas las abiertas (`pending`, `approved`, `blocked`) y las últimas `limit` ya decididas. `state` es `all`, `open` o uno de `pending`, `approved`, `landed`, `rejected`, `blocked`. Cada una: `{id, state, motive, task, agent, author, responsible, folder, base_tx, created_unix_ms, reasons, requested_by_author, files_total, paths: [{path, op, secret_like}], decision, tx, report, reclaimed_unix_ms, acked_unix_ms}`.
+
+**Con `all_trunks: true`** (`project`, `all_trunks`, `state?`, `agent?`, `limit?`): las de `principal` y las de cada tronco abierto, en `{project, all_trunks: true, matching, truncated, approvals: [...]}`. Cada una lleva además su `trunk` (los `A<n>` se repiten entre troncos: para `approval`, `approve` o `reject` pasa los dos). Orden: `created_unix_ms` de la más nueva a la más vieja (empate: nombre del tronco y número). `limit` (20) es sobre el total, abiertas incluidas; `matching` cuenta las que cumplen el filtro y `truncated` dice que faltan (`state: "open"` deja solo lo que espera). No va con `trunk` ni con `ack` (`InvalidArgument`). Un servidor anterior ignora `all_trunks` y responde solo `principal`, sin `all_trunks` en la respuesta (`capabilities`: `approvals_all_trunks`).
+
 ### `approval`
-`project`, `id` (`A3`). Una aprobación completa.
+`project`, `id` (`A3`), `trunk?`. Una aprobación completa: lo de cada elemento de `approvals` (incluido `paths`, los primeros) más `files: [{path, op, size, secret_like}]` (todos), `history: [{time, event, by, note?}]`, `request_id`, `model`, `base`, `photo`, `landed_unix_ms` y `trunk`.
+
+**Con `diff: true`** (`project`, `id`, `trunk?`, `diff`, `path?`, `stat?`, `all?`, `from?`, `limit?`): el cambio retenido contra la base sobre la que se hizo, con la forma de `diff` (mismos topes, renombrados y argumentos). Responde:
+
+`{trunk, label: {kind: "approval", id, motive}, files: [{path, op, added?, removed?, diff?, from?, similarity?, note?}], added, removed, matching, shown, hidden, path, cap_bytes, rename_limited, stat_only}`
+
+- `op`: `add`, `modify`, `delete` o `rename` (solo este trae `from`, la ruta anterior, y `similarity`, en %).
+- `note` explica un archivo sin texto (binario, enlace, demasiado grande, carpeta vacía, solo permisos…); ese archivo no trae `added`, `removed` ni `diff`. Tampoco trae `diff` el que no cambió de contenido al renombrarse, ni el que no cupo (`hidden` los cuenta).
+- `stat: true` quita el texto. `limit` (1..=10000) solo va con `stat: true` y sin `all`, y añade `files_total` y `truncated`.
+- `all: true` da todo el texto por páginas: `from` es el índice del primer archivo y `next` el de la página siguiente (o `null`); esa respuesta no trae `stat_only`.
+
+Es clase `read` y nunca anónima: sin permiso de lectura sobre el proyecto se niega, aunque sea público.
 
 ### `approval_policy`
 `project`. La política de aprobación vigente (P4.6): `{project, enabled, zones: [{name, paths}], sensitive_commands, source: {file: "jig.toml", tx}}`, tal como está en el `jig.toml` de la punta (`tx` es el cambio desde el que se leyó). Quién puede decidir no es de proyecto: lo fija la red (`approvers`, sección «Alcances»).
@@ -428,7 +486,7 @@ Petición P14: carpetas de subagentes. `action`: `start` (por defecto), `find`, 
 `folder` (el padre), `child` (carpeta hija), `agent?`. El padre toma el borrador de la hija como borrador propio (unión de tres vías; no entra nada) y la hija se libera. `Conflict` con `details.reason = "adopt_conflict"` y las rutas si los dos borradores chocan; no cambia nada.
 
 ### `split`
-`folder`, `agent?`, `groups` (`[{paths, task?, motive}]`), `dry_run?`. Entra un borrador mezclado como varios `land`, cada uno con su tarea y motivo; lo que ningún grupo toma sigue como borrador. Todo se comprueba antes de entrar nada (ruta sin coincidencia: `split_unknown_path`; archivo en dos grupos: `split_overlap`); si un grupo falla, los anteriores ya entraron (`split_partial`, con `details.entered`). `paths` admite rutas exactas, directorios y patrones `*`/`**`.
+`folder`, `agent?`, `groups` (`[{paths, task?, motive}]`), `replace?` (como en `land`; el freno de pisada se comprueba en todos los grupos antes de entrar ninguno), `dry_run?`. Entra un borrador mezclado como varios `land`, cada uno con su tarea y motivo; lo que ningún grupo toma sigue como borrador. Todo se comprueba antes de entrar nada (ruta sin coincidencia: `split_unknown_path`; archivo en dos grupos: `split_overlap`); si un grupo falla, los anteriores ya entraron (`split_partial`, con `details.entered`). `paths` admite rutas exactas, directorios y patrones `*`/`**`.
 
 `land` acepta además (P14) `paths?` (entra solo esas rutas del borrador; `stays_as_draft` lista el resto), `task?` (la tarea que dice tener el cambio; si no es la de la carpeta sale `warnings[{code: "task_mismatch"}]` o `task_mismatch` con `[start] task_mismatch = "refuse"`) y `dry_run?`. La respuesta puede traer `warnings[]` (`task_mismatch`, `mixed_areas`), que también quedan en `server_saw.warnings` de la ficha. `start` trae `other_busy_folders` y un aviso `identity_busy` si la misma identidad ya tenía otra carpeta ocupada con otra tarea (`[start] one_busy_per_identity = "refuse"` se niega). `status` trae `lineage` y `children`.
 
@@ -511,7 +569,7 @@ Respuesta: `{landed: true, tx, trunk, manifest, changes, reverts}`. Si la punta 
 `project`, `id`, `lease`, `tx` (el `@N` que lo arregla) o `dismissed: true` con `reason`. `{notice}`. `Gone` (`lease_lost`), `Conflict` (`notice_closed`), `NotFound`. Clase `land`.
 
 ### `runner_claim`
-`labels`, `projects?`, `wait_ms?` (hasta 25 000). Solo por red, con un token con `project:<n>:run`: el runner es el `sub` del token dentro de su `iss` (el mismo `sub` de dos emisores son dos runners, con sus arrendamientos, esperas y revocaciones). Da el trabajo de verificación más antiguo que puede tomar y lo arrienda: `{job, lease, lease_s}`; sin trabajo, `{job: null, projects}`; si además ningún proyecto del servidor es del grupo del runner (o su token no trae `group`), `{job: null, projects: [], reason: "no_group_match", group}`, y `jig runner` lo dice. `job`: `{job_id, project, project_id, group_generation, trunk, tx, manifest, task, env, env_passthrough, isolated_home}`. Mientras un runner conectado pueda tomar un proyecto, `jigd` no lo prueba él. `Forbidden` (`runner_revoked`). Clase `run`, como `runner_heartbeat`, `job_tree`, `blob_get` y `runner_result`. Estas cinco rutas las atiende la capa de red común (`jig-net`), antes que cualquier otra: no cuentan en las cuotas por identidad ni por organización de `[net.limits]`, solo tienen un tope de peticiones en curso, en total (`requests`) y por runner (`per_identity_requests`).
+`labels`, `projects?`, `wait_ms?` (hasta 25 000). Solo por red, con un token con `project:<n>:run`: el runner es el `sub` del token dentro de su `iss` (el mismo `sub` de dos emisores son dos runners, con sus arrendamientos, esperas y revocaciones). Da el trabajo de verificación más antiguo que puede tomar (o, si no hay, el de `job_submit` más antiguo) y lo arrienda: `{job, lease, lease_s}`; sin trabajo, `{job: null, projects}`; si además ningún proyecto del servidor es del grupo del runner (o su token no trae `group`), `{job: null, projects: [], reason: "no_group_match", group}`, y `jig runner` lo dice. `job`: `{job_id, project, project_id, group_generation, trunk, tx, manifest, task, env, env_passthrough, isolated_home}`. Mientras un runner conectado pueda tomar un proyecto, `jigd` no lo prueba él. `Forbidden` (`runner_revoked`). Clase `run`, como `runner_heartbeat`, `job_tree`, `blob_get` y `runner_result`. Estas cinco rutas las atiende la capa de red común (`jig-net`), antes que cualquier otra: no cuentan en las cuotas por identidad ni por organización de `[net.limits]`, solo tienen un tope de peticiones en curso, en total (`requests`) y por runner (`per_identity_requests`).
 
 Un runner responde solo de los proyectos de su grupo; no conectes máquinas de quien no confíes. El del runner es la
 reclamación de su token que el emisor nombra en `[auth.issuers.<nombre>] group_claim`, una cadena opaca que `jig` compara
@@ -553,6 +611,9 @@ Quien no puede servir el proyecto de un trabajo recibe de él la misma respuesta
 ### `runner_revoke`
 `id` (el `sub` entero del token del runner, p. ej. `runner:mini`), `issuer?` (su `iss`; por la red, si falta, el de quien pide; por el socket local sin él, ese `sub` de cualquier emisor). Deja de atender a ese runner (en cada petición suya desde entonces, `Forbidden` con `details.reason = runner_revoked`, aunque su token siga vigente y aunque `jigd` se reinicie) y devuelve a la cola lo que tenía: `{revoked, requeued}`. Se guarda en `projects/.runners/denied` antes de aplicarse y va en los respaldos. Si no se puede guardar, se aplica igual en el servidor en marcha y la respuesta es un error con `details` `{reason: "revocation_not_saved", applied: true, requeued}`: no sobrevive a un reinicio hasta que se arregle el archivo y se repita. Quien revoca por el socket o con `all:runners` no depende de que `seen.json` se pueda leer. La clave usa el `iss` literal: si el emisor configurado cambia de cadena (otra URL, una barra final), las revocaciones anteriores dejan de aplicarse a sus tokens y hay que repetirlas. Clase `runners`: `all:runners` revoca cualquiera; con alcances por proyecto el token debe cubrir todos los proyectos que el runner sirve (`Forbidden` si le falta alguno). `NotFound` si el id nunca pidió trabajo ni estaba revocado, o si el token no cubre ninguno de sus proyectos. `jig runner` sale con código 10 al verse revocado, también con `--once`; si se entera por el latido de un trabajo en curso, lo mata y no envía resultado. Ante otros errores reintenta esperando cada vez más (1 s a 5 min, con variación).
 
+### `token_revoke`
+`sub` (la identidad), `before` (segundos desde 1970). Desde ese momento, sin esperar a que caduquen, todo token de ese `sub` con `iat` anterior a `before` es `401` (`Unauthenticated`), sea del emisor que sea; uno con `iat` igual o posterior vale. Para alcanzar también los emitidos en este mismo segundo, `before` es el segundo siguiente; más de 60 s en el futuro es `InvalidArgument`. Los flujos de eventos abiertos con un token revocado terminan con `reauth` (`reason: "token_revoked"`) en menos de un segundo, y cada petición nueva se comprueba, también las de un runner y las de una conexión ya abierta; una petición que ya se estaba atendiendo termina. Un token sin `iat` no se acepta nunca. Responde `{revoked, sub, before}`. Repetirla solo puede alargar el corte: un `before` anterior al guardado no lo acorta. Se guarda junto a los runners revocados (`projects/.runners/denied`), va en los respaldos y sobrevive a un reinicio; una entrada se olvida cuando ya caducó todo token que rechaza (`before` + la mayor `max_lifetime_s` + `leeway_s` de los emisores). Si no se puede guardar, se aplica igual y la respuesta es un error con `details` `{reason: "revocation_not_saved", applied: true}`. Clase `tokens`: solo `all:tokens` (o `all:admin`); por el socket local, el dueño.
+
 ### `runner_allow`
 `project`, `issuer`, `id` (el `sub` del runner), `remove?`. Admite (o deja de admitir) en un proyecto a un runner de otro grupo (o sin grupo): `{issuer, runner, project, group, allowed}`. Vale mientras el proyecto siga siendo del mismo grupo, y cada cambio queda en `projects/.runners/allow.log` con quién lo hizo. Por red pide `all:admin` y una persona acreditada (claim `human`); en la máquina del servidor, `jig --project <nombre> runner allow|deny <emisor> <id>`.
 
@@ -570,6 +631,41 @@ El emisor se nombra siempre por su `iss` (la URL que el token trae y que se veri
 **Condición para conectar un runner:** esta separación no es un sandbox. Un trabajo corre con el usuario del runner y puede escribir todo lo que ese usuario puede, incluidos `~/.rustup`, `~/.cargo/bin` y las carpetas de otros proyectos: conecta un runner solo en un usuario o máquina dedicados a proyectos en los que confías. Tampoco termina con el trabajo lo que se desprende de él (demonios de caché de compilación y similares): puede seguir vivo y ser reutilizado por el trabajo de otro proyecto. Hasta que llegue el sandbox, usa un usuario o máquina dedicados y solo proyectos en los que confías. La selección de `affected` que hace un runner se toma por su palabra (se le cree por su nombre): la regla del segundo ejecutor compara quién corrió, no qué pruebas eligió.
 
 `runner_revoke` por CLI: `jig runner revoke <iss-url> <sub>`. Por la red, un `issuer` que falta, está vacío o no es texto se sustituye por el de quien pide; por el socket local, uno vacío se rechaza.
+
+### `task_list`
+`project`, `tx?` (por defecto, la punta). `{tx, tasks: [{name, table}]}`: las tablas `[tasks.<nombre>]` del `jig.toml` de ese `@tx` del tronco principal, enteras, con las claves que jig ignora. Un `jig.toml` que no se lee es `InvalidArgument` con su línea. Clase `read`; sin token no se sirve.
+
+De cada tabla jig lee `run` (obligatorio), `timeout_s` (900; de 1 a 604800), `runs_on` (hasta 16 etiquetas) y `files` (hasta 20 patrones relativos, sin `..`). El nombre son letras, cifras, `-` y `_`. Lo demás es del cliente. `[tasks]` no está entre los ajustes inocuos: con `[approval]`, cambiarlo retiene el `land` para una persona.
+
+### `job_submit`
+`project`, `task`, `key`, `tx?`, `env?`, `needs?`, `fresh?`, `outbox?: {url, token}`. `{job_id}` (con una `key` ya usada, además el estado; ver abajo). Encola para los runners del proyecto la orden `run` de `[tasks.<task>]` en `@tx` del tronco principal (`NotFound` si no está). La orden sale del árbol: la petición no puede darla. Clase `jobs` (`project:<n>:jobs`), que no da nada más.
+
+- `env`: hasta 32 variables y 4 KiB. No se admiten `JIG_*`, `LD_*`, `DYLD_*`, `PATH`, `HOME`, `SHELL`, `TMPDIR`, `RUSTUP_HOME`, `BASH_ENV`, `ENV` ni `IFS`. La orden recibe además `JIG_PROJECT`, `JIG_TASK` y `JIG_TX`.
+- `key` (hasta 128 bytes), por proyecto e identidad (`iss` y `sub` de quien pide): una `key` ya usada contesta el mismo `job_id` y su estado actual (lo de `job_status`), diga lo que diga el resto de la petición, que ni se valida; nunca es un conflicto y no encola ni cambia nada. Si pide otra cosa, además `reused: true` y `differs`, los campos distintos entre `task`, `tx`, `env`, `needs`, `fresh` y `outbox` (de este solo la `url`), comparados como se escribieron (`tx` ausente y `tip` son lo mismo). La `key` se recuerda tanto como su trabajo: esperando, corriendo y la hora después de terminar.
+- **`jigd` nunca lo ejecuta.** Lo toma solo un runner que pueda servir el proyecto (su mismo `group`, o admitido con `runner_allow`; ver `runner_claim`) y que anuncie `jig-tasks`, las etiquetas de `runs_on` y las de `needs`; sin él, espera. La verificación pasa antes.
+- Un solo arrendamiento: si se pierde (60 s sin latido, pasado el límite de la orden más 30 minutos, runner revocado o sin permiso) termina `lost` y no vuelve a la cola.
+- Topes (`QuotaExceeded`, `details.reason` dice cuál; en `[net.limits]`): `jobs_waiting_per_identity` (200 esperando por identidad **y proyecto**: un servicio pide con una sola identidad para todos), `jobs_waiting_per_project` (500), `jobs_waiting_total` (5000, del servidor entero) y `jobs_waiting_bytes_total` (64 MiB de `env`, `outbox.url` y `outbox.token` de las que esperan, del servidor entero). Los mensajes de los dos del servidor no dan cifras. Además, fijos, 500 terminadas por proyecto y 5000 en total recordadas durante la hora (`jobs_ended_per_project`, `jobs_ended_total`).
+- Un proyecto que cambia de grupo o se crea de nuevo cancela lo que esperaba.
+- Su resultado no es una verificación: no cambia ningún verde ni deja comprobante.
+
+### `job_status`
+`project` y `job_id`, o `project` y `key` (la de la misma identidad; entonces contesta además `job_id`). `{state, runner, claimed_ms, exit_code?, timed_out?, duration_ms?, output?}`, con `state` en `queued`, `claimed`, `done`, `lost` o `canceled`. Un trabajo terminado se puede consultar durante 1 h. `NotFound` (`unknown_job`) si `jigd` no lo conoce: la cola está en memoria. Clase `jobs`.
+
+### `job_cancel`
+`project` y `job_id`, o `project` y `key` como en `job_status`. Idempotente; contesta como `job_status`. Si está tomado, el siguiente latido del runner contesta `cancel: true`. Clase `jobs`.
+
+#### El runner y el buzón
+**Las tareas no se pueden activar en una versión publicada sin que el aislamiento de comandos (la carpeta jig-02) envuelva `run_shell_tee`, la llamada que corre la orden.** Mientras no lo haga, `jig runner --tasks` se niega a arrancar salvo con `--tasks-unconfined`, que pone el dueño de la máquina.
+
+`jig runner --tasks` anuncia `jig-tasks` y `--secrets` anuncia `jig-secrets`; `--label` no puede darlas. Mientras corre una tarea, ese runner no cuenta como disponible para verificar. El trabajo corre en una carpeta y un `HOME` de la tarea, aparte de los de la verificación; con `fresh`, o si pide secretos, en unos nuevos que se borran al terminar.
+
+`outbox.url` es `https`, o `http` a `localhost`, `127.0.0.1` o `::1`, sin usuario, consulta ni fragmento. Por defecto el runner solo se conecta por `https` a direcciones públicas: rechaza `http`, bucle local, enlace local y redes privadas mirando las direcciones a las que resuelve el nombre (y se conecta a esas mismas), y el trabajo termina con error sin correr. Solo el dueño de la máquina lo permite, con `--allow-local-outbox`. Cada petición lleva `Authorization: Bearer <token>` y una prueba DPoP de la clave del runner. `jigd` solo guarda la dirección y el token en memoria y no se conecta a ellos; con `--ca`, el runner usa esa autoridad también para el buzón.
+
+- `GET <url>/secrets` → `{env: {NOMBRE: valor}}`, antes de correr y solo si el trabajo pidió `jig-secrets`. Si falla o trae una variable no admitida, el trabajo termina con error sin correr.
+- `POST <url>/log` `{offset, data}` (base64, hasta 64 KiB), cada segundo, por líneas enteras, con cada secreto cambiado por `***` (literal, cada línea de 4 bytes o más y base64). `{stop: true}` deja de enviar. Un corte no detiene la orden. El `output` del resultado va igual de tapado.
+- `PUT <url>/files/<ruta>` al terminar, por cada archivo de `files`: solo archivos normales, sin enlaces; hasta 20, 25 MiB cada uno y 100 MiB en total. Uno que contenga un secreto no se envía.
+
+El tapado es una red, no una barrera: la orden puede sacar un secreto de otra forma. El runner no es un aislamiento (ver `runner_claim`).
 
 ## Troncos (P1)
 
@@ -694,18 +790,6 @@ si no se puede leer, no quedan claves al vencer la caché. No hay otra forma de 
   (`import` y `git_import` solo `create`, restringidos);
   `dash` no se atiende por red. La respuesta de `ping` no trae `home` ni `pid`; `projects` solo lista lo que el token puede leer.
 
-### Un token que deja de valer a mitad de una petición
-
-`jigd` comprueba el token al recibir las cabeceras y otra vez, con la misma holgura de reloj (`leeway_s` del emisor), antes de aplicar una escritura: tras leer el cuerpo y, para lo
-que entra en un tronco, en el punto de entrada al tronco (así cuenta también el tiempo en la
-cola). Si caducó o se revocó entre medias responde `401` `Unauthenticated` con `details.reason` = `token_expired` o
-`token_revoked`, y no entra nada. Con `token_expired` se renueva el token y se repite **la misma petición con el mismo `id`**
-(la CLI lo hace sola, hasta 3 veces): no entra dos veces, y lo subido con `blob_put` o `git_bundle_put` sigue ahí. Esas dos
-operaciones solo se comprueban al llegar, así que una subida grande por una conexión lenta acaba entrando: solo el último paso
-necesita un token vigente. Un cuerpo grande (un `land` con `content`) que tarde más que la vida del token no entra: sube el
-contenido con `blob_put`. La CLI ya lo hace: en el `land` de una copia clonada solo viajan dentro los archivos de hasta 64 KiB, y
-1 MiB entre todos; el resto va antes por `blob_put` en trozos de 2 MiB. Tampoco entra lo que el servidor tarde en comprobar más de lo que le queda al token.
-
 ### Autenticación
 
 Por petición, sin estado: `Authorization: DPoP <token>` y la cabecera `DPoP: <prueba>` (RFC 9449; con `dpop = "optional"` o `"off"`
@@ -737,20 +821,21 @@ lista de usuarios con permiso es `[delegates] allow = ["alice"]` en `<hogar>/jig
 
 ### Alcances
 
-Dos formas, con una palabra fija delante para que un nombre de proyecto nunca pueda confundirse con un comodín:
+Tres formas, con una palabra fija delante para que un nombre de proyecto nunca pueda confundirse con un comodín:
 
 - `all:<qué>`: todos los proyectos y las operaciones del servidor entero.
 - `project:<nombre>:<qué>`: solo ese proyecto.
+- `project:<nombre>:land:<tronco>`: la clase `land` de ese proyecto, pero escribiendo solo en ese tronco (abajo).
 
 Qué: una clase, una operación o `*`; `admin` concede todas las clases. El nombre de un proyecto no puede llevar `:` (solo letras,
 cifras, `-`, `_` y `.`, sin empezar por `.`), así que lo que va entre `project:` y el último `:` es siempre el proyecto, se llame
 `jig`, `all`, `project` o `read`: `project:all:read` es el proyecto llamado `all`, no todos. Un alcance de un proyecto nunca vale para
-una operación sin proyecto. Todo lo que no sea exactamente una de las dos formas (más segmentos, vacíos, mayúsculas, `project:*:…`)
-no concede nada.
+una operación sin proyecto. Todo lo que no sea exactamente una de las tres formas (segmentos de más, vacíos, mayúsculas en una clase,
+`project:*:…`) no concede nada y no es un error: se queda en el token.
 
 | Clase | Operaciones |
 |---|---|
-| `read` | `trunk_tree`, `trunk_records`, `trunk_blobs`, `usage`, `ping`, `projects`, `folders`, `queue`, `runs`, `tests`, `board`, `resolver_status`, `concerns`, `log`, `show`, `diff`, `cat`, `tree`, `blame`, `why`, `search`, `events`, `markers`, `approvals`, `approval`, `approval_policy`, `zone_for`, `verify_status`, `photos`, `status`, `git_mirror`, `git_index`, `git_bundle`, `derivatives`, `project_info`, `project_copy`, `stats`, `cuts`, `cuts_report`, `trunks`, `import_status`, `runner_list`, `notices`, `child` (`list`, `find`) |
+| `read` | `trunk_tree`, `trunk_records`, `trunk_blobs`, `usage`, `ping`, `projects`, `folders`, `queue`, `runs`, `tests`, `board`, `resolver_status`, `concerns`, `log`, `show`, `diff`, `cat`, `tree`, `blame`, `why`, `search`, `events`, `markers`, `approvals`, `approval`, `approval_policy`, `zone_for`, `verify_status`, `photos`, `status`, `git_mirror`, `git_index`, `git_bundle`, `freezes`, `derivatives`, `project_info`, `project_copy`, `stats`, `cuts`, `cuts_report`, `trunks`, `import_status`, `runner_list`, `notices`, `task_list`, `child` (`list`, `find`) |
 | `note` | `note` |
 | `approve` | `approve`, `reject` (además, con `approvers = "human"`, el token debe traer `human`) |
 | `land` | `start`, `photo`, `sync`, `resolve`, `land`, `revert`, `undo`, `release`, `test_result`, `kit`, `reclaim`, `child`, `adopt`, `split`, `cuts_resolve`, `presence`, `notice_claim`, `notice_close` |
@@ -758,11 +843,59 @@ no concede nada.
 | `trunk` | `mark_create`, `mark_move`, `mark_delete`, `trunk_create`, `trunk_close`, `graft`. Mover o borrar un marcador protegido pide además la operación `mark_protected` (`project:<nombre>:mark_protected`, o `admin`) |
 | `redact` | reservada (lápidas, P10) |
 | `runners` | `runner_revoke` |
-| `admin` | `git_push`, `git_export`, `export`, `verify_now`, `verify_cancel`, `verify_dismiss`, `verify_forget`, `repair`, `reapply`, `gc`, `project_access`, `project_quota` (además `all:admin`), `project_server_exec` (además `all:admin`), `project_delete`, `runner_allow` (además `all:`), `project_group` (además `all:`), `dash` (nunca por red), `health` |
+| `jobs` | `job_submit`, `job_status`, `job_cancel` |
+| `tokens` | `token_revoke` (solo `all:`) |
+| `admin` | `git_push`, `git_export`, `export`, `verify_now`, `verify_cancel`, `verify_dismiss`, `verify_forget`, `repair`, `reapply`, `gc`, `project_access`, `project_quota` (además `all:admin`), `project_server_exec` (además `all:admin`), `project_delete`, `runner_allow` (además `all:`), `project_group` (además `all:`), `dash` (nunca por red), `health`, `freeze_set`, `freeze_remove` |
 
 Ejemplos: `all:read`, `project:demo:land`, `project:demo:cat`, `project:jig:read`. Una operación sin proyecto (`health`, `gc` sin
 proyecto…) pide un alcance `all:`; `ping` y `projects` valen con cualquiera y responden solo con los proyectos que el alcance lee. Una
 negativa dice qué faltaba: `details.needed` es `all:<clase>` o `project:<nombre>:<clase>`.
+
+**Entrar limitado a un tronco.** En `project:<nombre>:land:<tronco>`, `<tronco>` es un nombre de tronco válido (`principal`
+incluido; 1 a 64 de `a-z`, `0-9`, `.`, `_`, `-`, `/`, nunca `:`). Solo `land` admite ese cuarto segmento y no hay forma `all:`.
+Se suman: con varios, vale cualquiera de esos troncos.
+
+- Da las operaciones de la clase `land` en el proyecto; las que no escriben un tronco (`start`, `sync`, `release`, `blob_put`…)
+  valen en cualquiera.
+- Lo que escribe un tronco solo vale en los nombrados (ver «Dónde se comprueba»). Cada operación sigue pidiendo además lo suyo
+  (`graft`, la clase `trunk`; `approve`, la clase `approve`; `revert`, `read`). Las vistas previas no escriben y no se limitan.
+- No limita nada a quien además tenga `project:<nombre>:land`, `all:land`, `admin` o `*`, ni la operación misma
+  (`project:<nombre>:revert`). El socket local tampoco se limita.
+- La negativa es `Forbidden` con `details: {reason: "trunk_scope", trunk, needed: "project:<nombre>:land:<tronco>"}`.
+- Un `jigd` anterior a este alcance no lo conoce y no concede `land` por él. El que sí lo entiende anuncia la capacidad
+  `land_trunk_scope` en `ping`: quien emite tokens solo da este alcance a un servidor que la anuncie.
+
+### Dónde se comprueba quién escribe un tronco
+
+El alcance `land:<tronco>` y las ventanas de congelación (`freeze_set`) se comprueban en un solo sitio: el punto donde un
+registro se añade al registro del tronco (`Store::append`), con la identidad verificada de quien pidió el cambio. No hay lista de
+operaciones que mantener: hoy llegan ahí `land` (carpeta o `files`), `graft` (se mira el destino), `revert`, `approve`, `git_push`
+(también `pull`), `git_bundle_apply` en un proyecto que existe, y las reversiones del verificador. Además se niegan, con la misma
+respuesta, `trunk_close` (también el cierre por inactividad) y `project_delete`, que retiran troncos sin añadirles nada.
+
+No cuentan: crear un proyecto o un tronco (no mueve ninguna punta que exista), los marcadores (señalan un `@N`, no lo mueven),
+un `land` retenido por una zona (queda pendiente, no entra; el `approve` sí pasa por la comprobación), `reapply` y `resolve` (solo cambian una carpeta), el espejo git (sale de jig) y las copias (`remote_clone` y la puesta al día de
+una réplica repiten lo que el servidor ya admitió).
+
+### Un token que deja de valer a mitad de una petición
+
+`jigd` comprueba el token al recibir las cabeceras y otra vez, con la misma holgura de reloj (`leeway_s` del emisor), antes de aplicar una escritura: tras leer el cuerpo y, para lo
+que entra en un tronco, en el mismo punto que el alcance por tronco y las congelaciones (así cuenta también el tiempo en la
+cola). Si caducó o se revocó entre medias responde `401` `Unauthenticated` con `details.reason` = `token_expired` o
+`token_revoked`, y no entra nada. Con `token_expired` se renueva el token y se repite **la misma petición con el mismo `id`**
+(la CLI lo hace sola, hasta 3 veces): no entra dos veces, y lo subido con `blob_put` o `git_bundle_put` sigue ahí. Esas dos
+operaciones solo se comprueban al llegar, así que una subida grande por una conexión lenta acaba entrando: solo el último paso
+necesita un token vigente. Un cuerpo grande (un `land` con `content`) que tarde más que la vida del token no entra: sube el
+contenido con `blob_put`. La CLI ya lo hace: en el `land` de una copia clonada solo viajan dentro los archivos de hasta 64 KiB, y
+1 MiB entre todos; el resto va antes por `blob_put` en trozos de 2 MiB. Tampoco entra lo que el servidor tarde en comprobar más de lo que le queda al token.
+
+### Topes dentro del token
+
+Dos reclamaciones opcionales, enteros, que el emisor pone para acotar a una identidad; `jigd` no sabe por qué. `max_changes_per_hour`: los cambios que ese `sub` puede meter en un proyecto en una hora (se cuentan por `sub` y proyecto, sumando sus troncos, en la memoria del servidor: un reinicio empieza la hora de nuevo). `max_files_per_change`: los archivos de cada cambio (un renombrado cuenta dos). Se hacen cumplir en `land`, `graft`, `revert`, `git_push` y `git_bundle_apply` sobre un proyecto que existe (cada confirmación es un cambio; si no caben todas en la hora no entra ninguna; con una confirmación de demasiados archivos, `git_bundle_apply` no mete ninguna y `git_push` deja entradas las anteriores). Crear un proyecto nuevo (importar o `git_bundle_apply` con `new`) no cuenta. Un cambio retenido para una persona cuenta al retenerse, no al aprobarse. Lo que se niega o no entra no cuenta. La negativa es `QuotaExceeded` con `details` `{reason: "identity_limit", limit: "max_changes_per_hour"|"max_files_per_change", max, count, retry_after_s?}` (`retry_after_s` solo con el tope por hora). Una reclamación de estas que no es un entero invalida el token. Cualquier otra reclamación desconocida no concede ni acota nada.
+
+### Rutas dentro del token
+
+La reclamación `paths` (opcional, lista de patrones como los de `[[approval.zones]]`) acota las rutas que ese token puede cambiar en cualquier tronco; `!patrón` deja rutas fuera. Sin ella no hay límite; una lista vacía no deja entrar nada; una que no es una lista de textos, o con un patrón mal escrito, invalida el token (`401`). Con varios patrones, una ruta vale si casa alguno de los que conceden (o no hay ninguno que conceda) y ninguno de los `!`. Cuenta todo lo que el cambio añade, edita o borra (un renombrado, las dos rutas). Se comprueba donde un registro entra en el tronco, así que vale para `land`, `graft`, `revert`, `approve`, `git_push`, `git_bundle_apply` y `history_apply`; `resolve` y `reapply` solo cambian una carpeta y se comprueban al entrar. La negativa es `Forbidden` con `details: {reason: "path_scope", count, paths?}`: `paths` (hasta 20) solo para un token que puede leer el proyecto. El socket local no tiene este límite. El servidor anuncia `token_paths` en `ping`: quien emite tokens solo pone `paths` a un servidor que la anuncie.
 
 ### Límites a la vez
 
@@ -787,9 +920,16 @@ projects_per_org = 50        # proyectos de todas las identidades de una organiz
 projects_per_org_quota_gb = 500
 projects_total = 500         # proyectos de todo el servidor
 projects_total_quota_gb = 2000
+jobs_waiting_per_identity = 200   # tareas esperando de una identidad en un proyecto
+jobs_waiting_per_project = 500
+jobs_waiting_total = 5000
+jobs_waiting_bytes_total = 67108864   # `env` y buzón de las que esperan
 copies = 4                   # `project_copy` a la vez en todo el servidor
 copies_per_identity = 1      # por persona
 copy_wait_s = 5              # cuánto espera sitio antes de `Busy`; como mucho 60
+copy_reads_per_identity = 2  # lecturas de una copia (`clone`, `trunk_*`) a la vez por persona; por defecto, la mitad de los turnos
+per_ip_outsider_reads = 16   # proyectos públicos leídos sin alcance, a la vez por dirección
+per_ip_outsider_units = 8000 # y unidades por minuto entre todos ellos
 
 [[net.limits.identity]]      # una excepción, con sus propios huecos
 issuer = "https://jigd.ejemplo.com"   # el `iss` de un [auth.issuers.*]
@@ -929,9 +1069,50 @@ copies = 3                   # cuando su token no nombra a ninguna persona; por 
 
 ### Lectura sin cuenta (P11)
 
-Una petición sin `Authorization` ni `DPoP` es una lectura anónima. Solo puede leer proyectos que un administrador declaró públicos (`project_access`), con una lista cerrada de operaciones, nunca una clase: `projects`, `show`, `tree`, `derivatives`, `log`, `cat`, `diff`, `why`, `blame`. Todo lo demás (carpetas, tablero, aprobaciones, notas de revisión, eventos, `search`, `project_info`, cualquier operación que cambie estado o administre) da `401` como si faltara el token. Un proyecto que no es público o no existe también da ese mismo `401`: el anónimo no averigua cuáles existen. Un argumento `folder` o `snapshot` siempre da `401` (el borrador de una carpeta nunca es público). Una petición con un token malo no es anónima: se rechaza como antes.
+Una petición sin `Authorization` ni `DPoP` es una lectura anónima. `[net] public_reads = false` apaga en todo el servidor las lecturas de quien está fuera de un proyecto (por defecto `true`): las anónimas responden el `401` de un proyecto privado y las de un token sin permiso sobre él, su `403`, y `projects` no le nombra los públicos; los miembros leen como siempre. Solo puede leer proyectos que un administrador declaró públicos (`project_access`), con una lista cerrada de operaciones, nunca una clase: `projects`, `show`, `tree`, `derivatives`, `log`, `cat`, `diff`, `why`, `blame`, `trunk_tree`, `trunk_records`, `trunk_blobs`. Todo lo demás (carpetas, tablero, aprobaciones, notas de revisión, eventos, `search`, `project_info`, cualquier operación que cambie estado o administre) da `401` como si faltara el token. Un proyecto que no es público o no existe también da ese mismo `401`: el anónimo no averigua cuáles existen. Un argumento `folder` o `snapshot` siempre da `401` (el borrador de una carpeta nunca es público). Una petición con un token malo no es anónima: se rechaza como antes.
 
-Las respuestas anónimas quitan, en cualquier parte, las claves `folder`, `folders`, `parent_folder`, `post_notes`, `approvals`, `approved_by`, `origin`, `blob`, `resolver`, `repair` y `concerns`; `projects` trae solo los públicos (sin ninguno público responde `401`, como sin token) y `derivatives` solo los públicos, sin `origin`. Las lecturas de un `@N` fijo llevan `ETag` y `Cache-Control: public, immutable` (una caché compartida puede guardarlas).
+**Solo el tronco principal es público.** Quien está fuera (anónimo o token sin permiso) que nombra otro tronco (`trunk`, `v1@12`, un `diff` entre troncos o `proyecto~v1`) recibe la misma respuesta que ante un proyecto que no existe. Los nombres de otros troncos (`born_from`, `grafted_from`, `grafted_to`, `graft`) no se le dan.
+
+**Historia de una ruta privada.** A cada cambio se le aplican a la vez las reglas `[export] private` de la punta del principal y las de su propio `jig.toml`: lo que se hizo mientras una ruta era privada no aparece en `log`, `why`, `blame`, `show` ni `diff`, aunque la ruta sea pública hoy. `log` con `path` examina como mucho 20000 cambios y, si llega al tope, responde `truncated: true`.
+
+**Clonar sin sesión y entrar después.** La copia hecha sin sesión (o sin permiso) no tiene los archivos privados. Tras `jig login` llegan con el siguiente cambio que entre en el tronco; clonar de nuevo los trae al momento.
+
+**`jig.toml` de un proyecto público es público**, entero, como un fichero de workflow en GitHub: comandos, zonas y reglas incluidas. No pongas secretos en él. Para ocultarlo, añade `"jig.toml"` a `[export] private` (también queda fuera de las exportaciones); `jig clone` funciona sin él.
+
+**Coste y registro.** Un token sin permiso paga además las copias `trunk_*` por el tamaño de la respuesta, como un anónimo. Nada suyo va a `access.log`: sus lecturas correctas no se anotan, y lo demás (`404`, `400`, `413`, `429`) va al registro de rechazos, como mucho una línea por minuto e identidad. De un cuerpo anónimo o sin permiso se descartan `caller`, `person`, `runner` y `revoker`.
+
+Las respuestas anónimas quitan, en cualquier parte, las claves `folder`, `folders`, `parent_folder`, `post_notes`, `approvals`, `approved_by`, `approval`, `merged_by`, `created_by`, `by`, `origin`, `blob`, `resolver`, `repair` y `concerns`; de `server_saw` solo dejan `reverted_by`, `batch_size` y `batch_id` (ni órdenes, recibos, avisos ni verde); de un agente `sesión/subagente/…` solo dicen la sesión; de `responsible` solo dejan `display` (en `trunk_records` el `id` va como `"oculto"`); `show` y `markers` añaden `public_view: true`, con lo que `jig show` y `jig mark` escriben «(oculto)» donde falta un dato; `projects` trae solo los públicos (sin ninguno público responde `401`, como sin token) y `derivatives` solo los públicos, sin `origin`. Las lecturas de un `@N` fijo llevan `ETag` y `Cache-Control: public, immutable` (una caché compartida puede guardarlas).
+
+Las tres `trunk_*` son lo que descarga una copia del tronco. En `trunk_records` los registros van en bytes, así que el servidor les quita antes de paginar la carpeta, el árbol de agentes (`origin` y lo que sigue a la primera `/` del agente) y, de lo que observó, todo menos el lote (quién aprobó o entró el cambio y cómo se verificó). Ejemplo sin cuenta:
+
+```
+POST /v1/trunk_tree
+{"id": "1", "op": "trunk_tree", "args": {"project": "demo"}}
+→ 200 {"id": "1", "ok": true, "result": {"tx": 7, "tip": 7, "manifest": "<hash>", "data": "<base64>", "next": null}}
+```
+
+Las `trunk_*` anónimas gastan además, por dirección (IPv6: /64), el presupuesto de lecturas costosas `[net.limits] read_units_per_min` (6000): sus unidades más 1 por cada 64 KiB de respuesta (`429`, `details.reason = "read_budget"`). Las conexiones abiertas de una dirección las topa `per_ip_connections`, y sus peticiones a la vez, `per_ip_public`.
+
+**Rutas privadas.** Las rutas de `[export] private` (las del `jig.toml` de la punta del principal y las del `@N` que se lee) no existen para quien lee sin alcance, con token o sin él: `tree`, `cat`, `diff`, `blame`, `why`, `log --path` y las `trunk_*` responden como con una ruta que no está. Los registros que las tocan las omiten (no hay marcador en su lugar) y cuentan solo lo que queda; el `manifest` de `show`, `trunk_tree` y `trunk_records` es el del árbol sin ellas, así que una copia cuadra. `search` no está entre las lecturas públicas. Un proyecto con rutas privadas no marca sus respuestas como `immutable`; lo que una caché guardó antes de marcar una ruta como privada sigue ahí. El propio `jig.toml`, con sus patrones, se lee como cualquier archivo salvo que se liste a sí mismo.
+
+**Filtros y texto libre.** Quien lee sin alcance no filtra `log` por `human`, `responsible` ni un subagente: la respuesta es la de un valor que no coincide con nada. `log` con `text` o `task` cuesta 20 unidades, y ambos se comparan con el texto ya sin direcciones de correo, el mismo que se entrega. El texto libre (motivos, tareas, notas, mensajes de Git) se entrega como está escrito, salvo las direcciones de correo: publicarlo es decisión del proyecto, que no debe poner en él nada que no quiera público.
+
+**Con token y sin alcance.** Un token válido sin alcance sobre un proyecto público hace en él exactamente lo mismo que un anónimo: la misma lista, las mismas respuestas recortadas, el mismo tope de tamaño y las mismas unidades, contadas por persona (`human`, o `responsible`, o `sub`) y no por dirección. Como toda lectura con token, además ocupan un sitio de los de `[net.limits]`. Y se cuentan también por dirección (la de `trusted_proxies`; IPv6, el /64), para que muchas cuentas detrás de una no sumen: `per_ip_outsider_reads` (16) lecturas a la vez, que se suman a las anónimas de esa dirección, y `per_ip_outsider_units` (8000) unidades por minuto entre todas: ocho personas al ritmo máximo de una; clonar 200 MiB son unas 400. Una identidad de `[[net.limits.identity]]` no cuenta por dirección.
+
+**Correos.** A quien lee sin alcance (con token o sin él) se le quitan las direcciones de correo de la historia (`show`, `log`, `why`, `blame`, `markers`, la etiqueta de `diff`, `trunk_records`): autores, confirmadores, motivos, notas y mensajes de Git; los nombres quedan (`Ana <>`). Los contenidos de los archivos no se tocan. Con alcance de lectura sobre el proyecto se ven.
+
+**Turnos de copia.** Las `trunk_*` se atienden por turnos (uno menos que los núcleos, al menos dos). Los lectores sin alcance ocupan como mucho la mitad; el resto queda siempre para quien tiene alcance. Así, quien ha entrado con `jig login` puede clonar un proyecto público ajeno. No da escritura, carpetas ni eventos, y no deja nada en el diario del proyecto (sí en el registro de accesos del servidor). `projects` incluye además los públicos. Un proyecto privado responde igual que uno que no existe: el `403` de siempre.
+
+```
+# token con project:otro:read; «demo» es público
+POST /v1/cat   {"id": "1", "op": "cat", "args": {"project": "demo", "path": "README.md", "inline": true}}
+→ 200
+POST /v1/start {"id": "2", "op": "start", "args": {"project": "demo", "task": "t"}}
+→ 403 {"error": {"code": "Forbidden", "details": {"reason": "scope", "needed": "project:demo:land"}, ...}}
+# «reservado» es privado, «nada» no existe: la misma respuesta, salvo el nombre que pediste
+POST /v1/cat   {"id": "3", "op": "cat", "args": {"project": "reservado", "path": "README.md"}}
+→ 403 {"error": {"code": "Forbidden", "details": {"reason": "scope", "needed": "project:reservado:read"}, ...}}
+```
 
 Límites, en `jigd.toml`:
 
@@ -943,7 +1124,7 @@ subnet_factor = 4            # el bloque (IPv4 /24, IPv6 /48) gasta hasta 4 vece
 max_response_bytes = 4194304 # una respuesta más grande da 413
 ```
 
-Cada lectura gasta unidades: 1 para `projects`, `show`, `tree`, `derivatives`, `cat` sin contenido; 2 `log`; 3 `diff`; 4 `why` y `cat` con `inline`; 8 `blame`; 60 `diff` con `all`. Sin saldo: `429` con `Retry-After` y `details.retry_after_s`. La dirección es la del socket, o la que escribió un proxy de `trusted_proxies` («Detrás de un proxy»); en IPv6 cuenta el /64. `access.log` guarda `anonymous: true` y nunca la dirección.
+Cada lectura gasta unidades: 1 para `projects`, `show`, `tree`, `derivatives`, `cat` sin contenido; 2 `log` (20 con `text` o `task`); 3 `diff`; 4 `why` y `cat` con `inline`; 8 `blame`; 60 `diff` con `all`. Sin saldo: `429` con `Retry-After` y `details.retry_after_s`. La dirección es la del socket, o la que escribió un proxy de `trusted_proxies` («Detrás de un proxy»); en IPv6 cuenta el /64. `access.log` guarda `anonymous: true` y nunca la dirección.
 
 Aún no: el oyente público aparte (`--listen-public`), el espejo git sin cuenta (cuando entre el índice P4.7 se añade su lectura a `scope::anonymous_cost`) y `trunks`/`markers` (P1, P2).
 
@@ -965,6 +1146,20 @@ marcado en la carpeta (`jig resolve`). Si el servidor deja de admitir a la máqu
 queda en la carpeta.
 
 ### Descubrimiento de proyecto
+
+#### Clonar sin cuenta
+
+Sin `session.json` en `~/.jig/remotes/<servidor>/` (y sin `JIG_TOKEN_FILE`), `jig clone` y el `jigd` de la copia piden sin
+`Authorization` ni `DPoP`, y no crean claves. Solo mandan `trunk_tree`, `trunk_records`, `trunk_blobs`, `log`, `show`,
+`diff`, `cat`, `tree`, `blame` y `why`; el servidor las acepta solo para proyectos públicos. `land` se niega en la propia
+máquina, antes de foto y pruebas, con `Forbidden` (`details.reason` = `access`): «este clon es de solo lectura; para
+proponer cambios inicia sesión: `jig login <servidor>`». La sesión se mira en cada petición: tras `jig login`, la misma
+copia escribe.
+
+- `401` o `403`: privado, inexistente, borrado o servidor sin lecturas anónimas (también la respuesta no JSON de un proxy).
+  El servidor no los distingue, y el aviso nombra los casos. No se borra nada del equipo.
+- `429`: no se reintenta antes de `details.retry_after_s`. `clone` y `sync` esperan ese tiempo mientras quepa en cinco
+  minutos; las lecturas de historia responden enseguida con los segundos.
 
 `jig clone https://servidor/<ruta>` con un solo tramo toma ese tramo como nombre del proyecto. Con más de uno, `jig` no
 interpreta la ruta: la pregunta al servidor, con la sesión de `jig login` de ese origen.

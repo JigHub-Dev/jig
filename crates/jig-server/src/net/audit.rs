@@ -25,6 +25,8 @@ pub(crate) struct Access {
     requests: Log,
     denied: Log,
     window: Mutex<Window>,
+    /// Identity -> the last minute one of its refusals was written.
+    said: Mutex<HashMap<String, u64>>,
 }
 
 /// The refusals of one second.
@@ -40,6 +42,8 @@ struct Window {
 const DENIED_PER_SECOND: u32 = 50;
 const DENIED_PER_ADDRESS: u32 = 10;
 /// The most bytes of one text of a refusal; `reason` holds a method, a path and why, each cut first.
+/// The identities remembered for having been told of once this minute, before the old ones go.
+const MOST_SAID: usize = 10_000;
 const DENIED_TEXT: usize = 256;
 const DENIED_REASON: usize = 640;
 
@@ -86,6 +90,7 @@ impl Access {
             requests: log(ACCESS_LOG)?,
             denied: log(DENIED_LOG)?,
             window: Mutex::default(),
+            said: Mutex::default(),
         })
     }
 
@@ -112,11 +117,31 @@ impl Access {
         }
     }
 
+    fn first_this_minute(&self, record: &Value) -> bool {
+        let minute = record["time_unix_ms"].as_u64().unwrap_or(0) / 60_000;
+        let identity = format!("{}\n{}", record["issuer"], record["sub"]);
+        let mut said = lock(&self.said);
+        if said.len() >= MOST_SAID {
+            said.retain(|_, when| *when >= minute);
+        }
+        said.insert(identity, minute) != Some(minute)
+    }
+
     /// Appends one record, `address` being who asked when nobody signed it. A failure to write never
     /// fails the request.
     pub(crate) fn append(&self, record: &Value, address: Option<&str>) {
+        // A token with no permission is no member: nothing of it goes in their record. Its reads that
+        // went well are not written, and the rest goes apart, once a minute for each identity.
+        let outsider = record["reason"] == super::anonymous::OUTSIDER;
+        if outsider
+            && (record["status"].as_u64().is_some_and(|s| s < 400)
+                || !self.first_this_minute(record))
+        {
+            return;
+        }
         // What anyone can cause without an account goes apart, and only so many lines a second.
-        let nobodys = record["status"] == 401
+        let nobodys = outsider
+            || record["status"] == 401
             || record["anonymous"] == true && (record["status"] == 413 || record["status"] == 429);
         let mut window = self.turn(record["time_unix_ms"].as_u64().unwrap_or(0));
         if !nobodys {

@@ -31,8 +31,9 @@ use jig_types::JigError;
 use tokio::sync::Semaphore;
 
 pub use audit::ACCESS_LOG;
+pub(crate) use config::EntrySeen;
 pub use config::{Approvers, NET_CONFIG_FILE, NetConfig};
-pub(crate) use config::{EntrySeen, Limits};
+pub use config::{Exempt, Limits};
 pub(crate) use config::{agent_reads_file, load_agent_reads};
 pub(crate) use scope::{can_read, only_reads};
 
@@ -99,6 +100,16 @@ pub fn load_trust_own_org_runners(home: &Path, explicit: Option<&Path>) -> Resul
     config::load_trust_own_org_runners(home, explicit)
 }
 
+/// `[memory]` of `jigd.toml`; see [`crate::set_memory_limits`].
+pub fn load_memory(home: &Path, explicit: Option<&Path>) -> Result<(u64, u64)> {
+    config::load_memory(home, explicit)
+}
+
+/// `[server] shutdown_grace_s`: how long [`Server::drain`] lets what is being served finish.
+pub fn load_shutdown_grace(home: &Path, explicit: Option<&Path>) -> Result<std::time::Duration> {
+    config::load_shutdown_grace(home, explicit)
+}
+
 /// `[server] delete_backups_*`: what is kept of the backups of deleted projects.
 pub fn load_delete_backups(
     home: &Path,
@@ -126,9 +137,19 @@ impl Server {
     /// configuration (keys that cannot be read, a certificate that does not match, an address in use)
     /// is an error here, before any client is served.
     pub fn start_net(self: &Arc<Self>, cfg: NetConfig) -> Result<NetHandle> {
+        self.start_net_stoppable(cfg).map(|(handle, _)| handle)
+    }
+
+    /// Like [`Server::start_net`], with the handle that stops the listeners.
+    pub(crate) fn start_net_stoppable(
+        self: &Arc<Self>,
+        cfg: NetConfig,
+    ) -> Result<(NetHandle, jig_net::serve::NetHandle)> {
         let mut auth = auth::Authenticator::new(&cfg.issuers);
         auth.remember_at_most(cfg.max_dpop_proofs);
+        auth.follow(Arc::clone(&self.token_cutoffs));
         self.copies.configure(cfg.limits.copies);
+        self.reads.configure(cfg.limits.copy_reads_per_identity);
         // A second listener of the same server would leave the first one's: both see one clock.
         let _ = self.dpop_clock.set(auth.clock_notice());
         auth.check_keys(http::wall_clock_ms())
@@ -193,14 +214,15 @@ impl Server {
             cfg,
         });
         let routes = Arc::new(http::Routes(shared));
-        let handle = jig_net::serve::serve(listen, auth, Arc::clone(self), routes)?;
-        let (listen, listen_http) = handle.addrs();
+        let serving = jig_net::serve::serve(listen, auth, Arc::clone(self), routes)?;
+        let (listen, listen_http) = serving.addrs();
         for addr in [listen, listen_http].into_iter().flatten() {
             crate::project_exec::note_listening(addr.port());
         }
-        Ok(NetHandle {
+        let handle = NetHandle {
             listen,
             listen_http,
-        })
+        };
+        Ok((handle, serving))
     }
 }

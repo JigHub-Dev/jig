@@ -564,3 +564,52 @@ fn a_backup_counts_what_it_copies_and_checks() {
             .is_empty()
     );
 }
+
+/// What a power cut can leave behind: the right length, all zeros.
+fn zero(blob: &Path) {
+    let len = fs::metadata(blob).unwrap().len() as usize;
+    fs::set_permissions(blob, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fs::write(blob, vec![0u8; len]).unwrap();
+}
+
+#[test]
+fn a_zeroed_blob_of_the_right_size_is_corruption_and_not_content() {
+    let (home, store) = make_home(2);
+    let body = "b".repeat(5002);
+    let hash = Hash::of(body.as_bytes());
+    let dest = tempfile::tempdir().unwrap();
+    let good = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    zero(&store.get_path(&hash));
+
+    let corrupt = |what: &str, e: jig_types::JigError| {
+        assert_eq!(e.code, jig_types::ErrorCode::Corrupt, "{what}: {e:?}");
+        assert!(e.message.contains(&hash.to_hex()), "{what}: {}", e.message);
+    };
+    corrupt("read", store.read(&hash).unwrap_err());
+    let out = dest.path().join("out");
+    corrupt("copy", store.copy_blob_to(&hash, &out).unwrap_err());
+    assert!(!out.exists());
+    corrupt("path", store.readable_path(&hash).unwrap_err());
+
+    let e = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap_err();
+    assert_eq!(e.code, jig_types::ErrorCode::Corrupt, "{e:?}");
+    assert!(e.message.contains("data/big.bin"), "{}", e.message);
+
+    // Storing the same content again repairs it.
+    assert_eq!(store.put_bytes(body.as_bytes()).unwrap(), hash);
+    assert_eq!(store.read(&hash).unwrap(), body.as_bytes());
+
+    // `restore --check` of a backup damaged later names the blob and the path.
+    let hex = hash.to_hex();
+    let copy = good.dir.join("projects/demo/blobs").join(&hex[..2]);
+    zero(&copy.join(&hex[2..]));
+    let report = verify_backup(&good.dir, false, &[]).unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains(&hex) && p.contains("data/big.bin")),
+        "{:?}",
+        report.problems
+    );
+}

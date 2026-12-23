@@ -156,6 +156,7 @@ impl Project {
             })?;
         let tip = req.inherit_tip.unwrap_or(tip_default);
         let who = Assignee {
+            for_request: false,
             task: &task,
             agent: req.agent_path,
             explicit: true,
@@ -363,7 +364,8 @@ impl Project {
             Ok(())
         });
         adopted?;
-        self.release(child, child_agent.as_deref())?;
+        // The child's draft is the parent's now.
+        self.release_discarding(child, child_agent.as_deref())?;
         Ok(json!({
             "adopted": child,
             "into": parent,
@@ -449,6 +451,8 @@ impl Project {
         folder: &str,
         caller: Option<&str>,
         groups: &[SplitGroup],
+        replace: &[String],
+        clobber_guard: bool,
         dry_run: bool,
     ) -> Result<Value> {
         if groups.is_empty() {
@@ -461,6 +465,7 @@ impl Project {
             ctx.require_busy()?;
             let photo = ctx.photo("split")?;
             let mine = draft(&ctx.base()?, &photo.manifest);
+            let cfg = ctx.p.tip_config()?;
             let mut taken: BTreeSet<String> = BTreeSet::new();
             let mut out = Vec::new();
             for (i, g) in groups.iter().enumerate() {
@@ -485,6 +490,14 @@ impl Project {
                     ))
                     .with_details(json!({"reason": "split_overlap", "path": dup})));
                 }
+                let part: Vec<_> = mine
+                    .iter()
+                    .filter(|c| chosen.contains(c.path.as_str()))
+                    .cloned()
+                    .collect();
+                if clobber_guard {
+                    crate::clobber::guard(ctx.p, &cfg, ctx.card.base_tx, &part, replace)?;
+                }
                 taken.extend(chosen.iter().cloned());
                 out.push(chosen);
             }
@@ -503,6 +516,8 @@ impl Project {
             let extras = crate::dossier::LandExtras {
                 paths: g.paths.clone(),
                 record_task: g.task.clone(),
+                replace: replace.to_vec(),
+                clobber_guard,
                 ..Default::default()
             };
             self.dossier.set_extras(folder, extras);

@@ -1734,3 +1734,24 @@ fn an_apply_over_the_rule_budget_writes_and_removes_nothing() {
     assert!(!d.join("a.txt").exists());
     assert!(d.join("gone.txt").exists());
 }
+
+#[test]
+fn what_an_apply_writes_and_removes_is_flushed_before_it_returns() {
+    let fx = fx();
+    let from = fx.dir("from");
+    put(&from, "a.txt", "uno");
+    put(&from, "d/e/b.txt", "dos");
+    let to = fx.scan(&from);
+    let dst = fx.dir("dst");
+    crate::apply::FLUSHED.with_borrow_mut(Vec::clear);
+    apply(&dst, &Manifest::default(), &to, &fx.store).unwrap();
+    apply(&dst, &to, &Manifest::default(), &fx.store).unwrap();
+    apply(&dst, &Manifest::default(), &Manifest::default(), &fx.store).unwrap();
+    let dirs: Vec<String> = ["", "d", "d/e"].map(String::from).to_vec();
+    let written: Vec<String> = ["a.txt", "d/e/b.txt"].map(String::from).to_vec();
+    assert_eq!(
+        crate::apply::FLUSHED.with_borrow(Vec::clone),
+        [(written, dirs.clone()), (Vec::new(), dirs)],
+        "once per apply that changed something"
+    );
+}

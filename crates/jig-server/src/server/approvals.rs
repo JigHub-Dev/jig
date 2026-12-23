@@ -31,6 +31,7 @@ impl Server {
     /// The approval operations (`approvals`, `approval`, `approve`, `reject`, `reclaim`, `dash`).
     pub(super) fn approval_op(&self, op: &str, args: &Args<'_>) -> Result<Value> {
         match op {
+            "approvals" if args.flag("all_trunks") => self.approvals_of_all_trunks(args),
             "approvals" => self.project(args.str("project")?)?.approvals_list(
                 args.opt_str("state")?,
                 args.opt_str("agent")?,
@@ -100,6 +101,38 @@ impl Server {
             }
             other => Err(JigError::invalid(format!("operación desconocida: {other}"))),
         }
+    }
+
+    /// `approvals(project, all_trunks: true, state?, agent?, limit?)`: those of `principal` and of
+    /// every open trunk, newest first; `limit` caps the total.
+    fn approvals_of_all_trunks(&self, args: &Args<'_>) -> Result<Value> {
+        if args.flag("ack") {
+            return Err(JigError::invalid("approvals: 'ack' no va con 'all_trunks'"));
+        }
+        let name = args.str("project")?;
+        let (state, agent) = (args.opt_str("state")?, args.opt_str("agent")?);
+        let limit = args.opt_u64("limit")?.unwrap_or(20) as usize;
+        let root = self.project(name)?;
+        let mut rows = root.approval_rows(state, agent);
+        for meta in root.store.trunk_metas()?.iter().filter(|m| m.is_open()) {
+            // As in `trunks`: a trunk that cannot be opened has nothing to say.
+            if let Ok(trunk) = self.trunk_project(name, &meta.name) {
+                rows.extend(trunk.approval_rows(state, agent));
+            }
+        }
+        // Newest first; ids are per trunk, so the trunk settles ties of the same millisecond.
+        rows.sort_by(|a, b| {
+            (b.0, a.2["trunk"].as_str(), b.1).cmp(&(a.0, b.2["trunk"].as_str(), a.1))
+        });
+        let matching = rows.len();
+        rows.truncate(limit);
+        Ok(json!({
+            "project": name,
+            "all_trunks": true,
+            "matching": matching,
+            "truncated": rows.len() < matching,
+            "approvals": rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
+        }))
     }
 
     /// Who decided what and when, in the activity log (no contents).

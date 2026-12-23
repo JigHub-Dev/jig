@@ -273,10 +273,11 @@ fn import_with_history_flattens_merges_and_keeps_content_modes_dates_and_authors
             "E: borra"
         ]
     );
-    // Person = the Git author; dates = the commit's; the first change is the import.
+    // The author is who imports, never what Git declares; dates = the commit's; the first change is
+    // the import.
     let first = records.last().unwrap();
-    assert_eq!(first["human"], "Ana Pérez");
-    assert_eq!(first["agent"], "git");
+    assert_eq!(first["human"], serde_json::Value::Null);
+    assert_eq!(first["agent"], "prueba");
     assert_eq!(first["kind"]["type"], "import");
     assert_eq!(first["time_unix_ms"], 1_577_872_800_000u64);
     assert_eq!(records[0]["time_unix_ms"], 1_578_304_800_000u64);
@@ -419,7 +420,9 @@ fn jig_to_mirror_to_import_gives_the_same_manifests_and_authors() {
     assert_eq!(a.len(), 3);
     assert_eq!(b.len(), 3);
     for (x, y) in a.iter().zip(b) {
-        for key in ["agent", "model", "motive", "task", "tx"] {
+        // Who it was, by the message, is not believed: the author is who imports.
+        assert_eq!(y["agent"], "prueba", "@{}", y["tx"]);
+        for key in ["motive", "tx"] {
             assert_eq!(x[key], y[key], "{key} de @{}", x["tx"]);
         }
         let (mx, my) = (

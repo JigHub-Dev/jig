@@ -504,7 +504,7 @@ impl Server {
                 None => 0,
             },
             "import" | "git_import" | "git_push" | "git_bundle_apply" | "history_apply"
-            | "project_copy" => 0,
+            | "push_apply" | "project_copy" => 0,
             _ => return Ok(()),
         };
         let cap = limits.projects_total_quota_gb.saturating_mul(1 << 30);

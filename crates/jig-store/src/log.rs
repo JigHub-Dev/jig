@@ -119,7 +119,8 @@ fn remove_intent(log: &Path) -> Result<()> {
 /// The append-only trunk log: `u32 len | u32 crc32 | JSON payload` per record after a 12-byte header.
 #[derive(Debug)]
 pub(crate) struct TrunkLog {
-    file: File,
+    /// Behind a lock only for [`TrunkLog::replace`].
+    file: RwLock<File>,
     /// Start offset of record `n + 1` is `offsets[n]`; the vector length is the tip.
     index: RwLock<Index>,
     append_lock: Mutex<()>,
@@ -389,7 +390,7 @@ impl TrunkLog {
             jig_fs::full_fsync(&file)?;
         }
         Ok(TrunkLog {
-            file,
+            file: RwLock::new(file),
             index: RwLock::new(Index { offsets, end: pos }),
             append_lock: Mutex::new(()),
             path: path.to_path_buf(),
@@ -422,7 +423,62 @@ impl TrunkLog {
     /// Flushes everything appended so far (the closing step of a run of unsynced appends).
     pub(crate) fn sync(&self) -> Result<()> {
         let _guard = self.append_lock.lock().unwrap_or_else(|e| e.into_inner());
-        jig_fs::full_fsync(&self.file)?;
+        jig_fs::full_fsync(&*self.file())?;
+        Ok(())
+    }
+
+    fn file(&self) -> std::sync::RwLockReadGuard<'_, File> {
+        self.file.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts a log holding exactly `records` (ids from 1) in the place of this one: a new file
+    /// takes its name, so a crash leaves one log or the other, never a mix.
+    pub(crate) fn replace(&self, records: &[TxRecord]) -> Result<()> {
+        let mut bytes = header_bytes().to_vec();
+        let mut offsets = Vec::with_capacity(records.len());
+        for (at, record) in records.iter().enumerate() {
+            let id = TxId(at as u64 + 1);
+            if record.id != id || record.parent != TxId(at as u64) {
+                return Err(JigError::new(
+                    ErrorCode::Conflict,
+                    format!("{id} was expected, not {} of parent {}", record.id, record.parent),
+                ));
+            }
+            let payload = serde_json::to_vec(record)?;
+            if payload.len() as u64 > MAX_PAYLOAD {
+                return Err(JigError::invalid("record is too large"));
+            }
+            offsets.push(bytes.len() as u64);
+            bytes.extend_from_slice(&frame(&payload));
+        }
+        let _guard = self.append_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stale_intent.load(Ordering::SeqCst) {
+            remove_intent(&self.path)?;
+            self.stale_intent.store(false, Ordering::SeqCst);
+        }
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".new");
+        let new = PathBuf::from(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&new)?;
+        if !jig_fs::lock_exclusive_within(&file, LOCK_WAIT)? {
+            return Err(JigError::new(ErrorCode::Busy, "the new trunk log is in use"));
+        }
+        file.write_all_at(&bytes, 0)?;
+        jig_fs::full_fsync(&file)?;
+        let mut ix = self.index.write().unwrap_or_else(|e| e.into_inner());
+        std::fs::rename(&new, &self.path)?;
+        *self.file.write().unwrap_or_else(|e| e.into_inner()) = file;
+        ix.offsets = offsets;
+        ix.end = bytes.len() as u64;
+        drop(ix);
+        if let Some(dir) = self.path.parent() {
+            jig_fs::sync_dir(dir)?;
+        }
         Ok(())
     }
 
@@ -471,6 +527,7 @@ impl TrunkLog {
             }
             last = record.id;
         }
+        let file = self.file();
         let group = records.len() > 1;
         if group {
             Intent {
@@ -483,20 +540,20 @@ impl TrunkLog {
                 std::process::abort();
             }
             if faulted("group_between") {
-                let _ = self.file.write_all_at(&framed[..lengths[0] as usize], end);
-                let _ = jig_fs::full_fsync(&self.file);
+                let _ = file.write_all_at(&framed[..lengths[0] as usize], end);
+                let _ = jig_fs::full_fsync(&*file);
                 std::process::abort();
             }
         }
-        let written = self.file.write_all_at(&framed, end).and_then(|()| {
+        let written = file.write_all_at(&framed, end).and_then(|()| {
             if durable {
-                jig_fs::full_fsync(&self.file)
+                jig_fs::full_fsync(&*file)
             } else {
                 Ok(())
             }
         });
         if let Err(e) = written {
-            let _ = self.file.set_len(end);
+            let _ = file.set_len(end);
             if group && remove_intent(&self.path).is_err() {
                 self.stale_intent.store(true, Ordering::SeqCst);
             }
@@ -520,10 +577,11 @@ impl TrunkLog {
     }
 
     pub(crate) fn record(&self, id: TxId) -> Result<TxRecord> {
-        let offset = {
+        // The offset and the file it is of are taken together.
+        let (offset, file) = {
             let ix = self.index.read().unwrap_or_else(|e| e.into_inner());
             match id.0.checked_sub(1).and_then(|i| ix.offsets.get(i as usize)) {
-                Some(&o) => o,
+                Some(&o) => (o, self.file()),
                 None => {
                     return Err(JigError::not_found(format!(
                         "{id} is not in the trunk (tip is @{})",
@@ -533,7 +591,7 @@ impl TrunkLog {
             }
         };
         let mut head = [0u8; 8];
-        self.file.read_exact_at(&mut head, offset)?;
+        file.read_exact_at(&mut head, offset)?;
         let plen = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let crc = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         if plen as u64 > MAX_PAYLOAD {
@@ -542,7 +600,7 @@ impl TrunkLog {
             )));
         }
         let mut payload = vec![0u8; plen];
-        self.file.read_exact_at(&mut payload, offset + FRAME_HEAD)?;
+        file.read_exact_at(&mut payload, offset + FRAME_HEAD)?;
         if crc32fast::hash(&payload) != crc {
             return Err(JigError::corrupt(format!("record {id} fails its checksum")));
         }

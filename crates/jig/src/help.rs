@@ -193,9 +193,15 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
         "pruebas",
     ),
     (
+        "push",
+        "jig push <url> <destino> [--new] [--dry-run | --check-tip | --confirm <id>] [--allow-tip-omissions]",
+        "sube el proyecto a otro servidor jig, sin Git. La primera vez (y si cambian las reglas): --dry-run y repite con --confirm <id>; después, jig push <url> <destino> sube solo lo nuevo.",
+        "operacion",
+    ),
+    (
         "git",
         "jig git export <carpeta> | jig git import <repo> --project <nombre>",
-        "el puente con Git.",
+        "el puente con Git, opcional: si vienes de Git o quieres seguir usándolo.",
         "git",
     ),
     (
@@ -434,7 +440,8 @@ const OVERVIEW: &str = "jig es el control de versiones de este proyecto (no hay 
   2. edita ahí              con tus herramientas de siempre
   3. jig land \"por qué\"    entra tu cambio como @N; el servidor lo une con el tronco
 Proyecto nuevo: jig init (desde su carpeta). jig open dice dónde está tu carpeta. De otra máquina: jig login y jig clone.
-jig <comando> --help explica cada comando; jig --version, la versión. ¿Vienes de Git? jig help git.
+Subir el proyecto a otro servidor jig: jig push <url> <destino> (jig help push). No hace falta Git.
+jig <comando> --help explica cada comando; jig --version, la versión. ¿Vienes de Git o quieres seguir usándolo? jig help git.
 No compiles ni pruebes nada (ni cargo, ni clippy, ni fmt, ni jig test): solo el servidor compila y prueba, al verificar después de entrar según el modo del proyecto (jig verify lo dice), y solo si el proyecto tiene verificación ([verify] en jig.toml).
 Manda lo que diga tu proyecto: con [verify] agents_test = false sí puedes compilar y correr su comprobación o lint, pero no pruebas.
 En una copia de un servidor, jig avisa al terminar una orden si hay cambios nuevos; jig watch los muestra según entran, mientras corra.
@@ -571,6 +578,7 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
         <hogar>/config o JIG_UPDATE_URL (sin ella no hace nada). Exige la firma ed25519 del manifiesto (update_key o JIG_UPDATE_KEY, o la
         compilada) y el sha256 de cada binario; lo anterior queda como .old y solo reinicia jigd si lo lleva jig service.
   jig login <https://servidor>          entra en el servidor de otra máquina; después --server <url> o JIG_REMOTE para log, show, diff, cat
+  jig push <url> <destino> [--new]      sube el proyecto a otro servidor jig, sin Git: primero --dry-run y repite con --confirm <id>; luego, solo lo nuevo
   jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor; uno público se clona sin jig login, de solo lectura
         En una terminal y sin JIG_AGENT, además hace start y deja ./<proyecto> (o <carpeta>) como enlace a la carpeta: cd ahí, edita, jig land; jig release quita el enlace.
   jig service install|uninstall|status|print [--label L] [--work D] [--dash P] [--takeover] [--no-start] [--system] [--linger]
@@ -586,7 +594,9 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
         su cuenta. jig cuts resolve <id> @N lo marca arreglado por ese cambio; si reaparece en un binario nuevo se reabre solo.
         jig cuts reopen <id> lo abre a mano.\n"
             .to_string(),
-        Some("git") => "De Git a jig: init → jig init · clone → jig clone · add y commit → jig land · push → jig land · pull → jig sync ·
+        Some("git") => "Si vienes de Git o quieres seguir usándolo. jig no depende de Git: nada de lo de abajo hace falta para trabajar ni para subir
+(subir a otro servidor jig es jig push).
+De Git a jig: init → jig init · clone → jig clone · add y commit → jig land · push → jig land (a otro servidor: jig push) · pull → jig sync ·
 checkout/switch → jig start y jig open · branch → carpetas y troncos · merge/rebase → jig sync · stash → otra carpeta o jig undo ·
 restore/reset → jig discard · tag → jig mark · status, diff, log y blame existen igual.
 

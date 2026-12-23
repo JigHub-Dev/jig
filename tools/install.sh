@@ -11,7 +11,7 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='306'
+JIG_DEFAULT_VERSION='307'
 JIG_DEFAULT_BASE='https://github.com/jighub-dev/jig/releases/download'
 
 # The oldest glibc the Linux package runs on.

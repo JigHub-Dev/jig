@@ -848,7 +848,7 @@ impl Project {
 
 /// Operations about the project as a whole or about the trunks themselves: a `trunk` argument means
 /// nothing to them (or is theirs to read), so the request is not pointed at an instance.
-const NOT_ROUTED: [&str; 36] = [
+const NOT_ROUTED: [&str; 38] = [
     // Jobs come only from the main trunk, and the operations say so.
     "task_list",
     "job_submit",
@@ -857,10 +857,12 @@ const NOT_ROUTED: [&str; 36] = [
     "git_bundle_put",
     "git_bundle_apply",
     "history_base",
+    "push_state",
     "history_missing",
     "history_put",
     "history_pack",
     "history_apply",
+    "push_apply",
     "notices",
     "notice_claim",
     "notice_close",
@@ -1062,6 +1064,7 @@ impl Server {
                 | "history_put"
                 | "history_pack"
                 | "history_apply"
+                | "push_apply"
                 | "project_create"
                 | "project_delete"
                 | "import_status"

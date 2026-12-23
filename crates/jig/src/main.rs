@@ -26,6 +26,12 @@ mod notice;
 mod ops_cmd;
 mod pending_land;
 mod permit;
+mod push_cmd;
+mod push_content;
+mod push_fichas;
+mod push_limits;
+mod push_manifests;
+mod push_paths;
 mod remote_helper;
 mod render;
 mod render_board;
@@ -1107,6 +1113,21 @@ impl App {
                     json!({"project": p, "tx": tx, "dest": abs, "green": green, "level": level, "verify": verify, "include_private": self.cli.include_private, "skip_export_scan": self.cli.skip_export_scan, "queue_timeout_s": self.cli.queue_timeout}),
                 );
                 self.finish(r, render_verify::export)
+            }),
+            Command::Push {
+                target,
+                new,
+                check_tip,
+                allow_tip_omissions,
+                confirm,
+                report,
+            } => self.run_push(&push_cmd::Push {
+                target: target.as_ref().map(|(url, dest)| (url.as_str(), dest.as_str())),
+                new: *new,
+                check_tip: *check_tip,
+                allow_tip_omissions: *allow_tip_omissions,
+                confirm: confirm.as_deref(),
+                report: report.as_deref(),
             }),
             Command::GitPull { remote, branch } => {
                 self.run_git_pull(remote, branch.as_deref())

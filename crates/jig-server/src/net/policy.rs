@@ -91,6 +91,7 @@ fn acts_as_caller(op: &str) -> bool {
             | "git_import"
             | "git_bundle_apply"
             | "history_apply"
+            | "push_apply"
             | "project_delete"
             | "trunk_create"
             | "trunk_close"
@@ -249,8 +250,10 @@ pub(crate) fn prepare(
     }
     let server_admin = scope::permits(&who.scopes, Class::Admin, "gc", Where::Global);
     // Whose a project is, and so whose runners work for it: only the server's administrator says it.
-    let bundle_makes = matches!(op.as_str(), "git_bundle_apply" | "history_apply")
-        && args.get("new").and_then(Value::as_bool) == Some(true);
+    let bundle_makes = matches!(
+        op.as_str(),
+        "git_bundle_apply" | "history_apply" | "push_apply"
+    ) && args.get("new").and_then(Value::as_bool) == Some(true);
     let makes = bundle_makes
         || matches!(
             op.as_str(),
@@ -418,6 +421,7 @@ pub(crate) fn prepare(
             | "git_push"
             | "git_bundle_apply"
             | "history_apply"
+            | "push_apply"
             | "project_create"
             | "project_copy"
     ) {
@@ -439,6 +443,7 @@ pub(crate) fn prepare(
             | "history_put"
             | "history_pack"
             | "history_apply"
+            | "push_apply"
     ) {
         map.insert("over_network".into(), json!(true));
     }
@@ -467,7 +472,7 @@ pub(crate) fn prepare(
     }
     if matches!(
         op.as_str(),
-        "start" | "land" | "graft" | "revert" | "git_bundle_apply" | "history_apply"
+        "start" | "land" | "graft" | "revert" | "git_bundle_apply" | "history_apply" | "push_apply"
     ) {
         // What the token says replaces what the caller declares: the `human` of a network identity is
         // authenticated, not declared.
@@ -518,7 +523,13 @@ pub(crate) fn prepare(
     request.remove("identity_caps");
     if matches!(
         op.as_str(),
-        "land" | "graft" | "revert" | "git_push" | "git_bundle_apply" | "history_apply"
+        "land"
+            | "graft"
+            | "revert"
+            | "git_push"
+            | "git_bundle_apply"
+            | "history_apply"
+            | "push_apply"
     ) && (who.max_changes_per_hour.is_some() || who.max_files_per_change.is_some())
     {
         request.insert(

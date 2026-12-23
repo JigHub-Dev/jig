@@ -4219,3 +4219,114 @@ fn callers_that_hang_up_do_not_pile_loads_up() {
     assert_eq!(server.mirror_loads_peak(), 1);
     assert!(server.mirror_loads() <= 11, "{}", server.mirror_loads());
 }
+
+#[test]
+fn a_push_without_new_fills_a_project_just_created() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let made = cloud.server.handle_value(
+        json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let source = temp("o");
+    write(source.path(), "a.txt", "uno\n");
+    std::fs::create_dir(source.path().join("dir")).unwrap();
+    write(source.path(), "dir/b.txt", "dos\n");
+    let cwd = ana.scratch.path();
+    // `start` makes its folder under the real home: a name of its own for each run.
+    let origin = format!("origen-push-{}", std::process::id());
+    let from = source.path().to_str().unwrap();
+    ana.must(&cloud, cwd, &["import", from, "--project", origin.as_str()]);
+    let push = |more: &[&str]| {
+        let mut args = vec!["push", cloud.url.as_str(), "destino", "--project", origin.as_str()];
+        args.extend(more);
+        ana.must(&cloud, cwd, &args)
+    };
+    let dry = push(&["--dry-run", "--json"]);
+    let dry: Value = serde_json::from_str(dry.trim()).unwrap();
+    let id = dry["result"]["report_id"].as_str().unwrap();
+    push(&["--confirm", id]);
+
+    let received = cloud.server.received();
+    for op in ["push_state", "history_missing", "history_pack", "push_apply"] {
+        let name = format!("\"op\":\"{op}\"");
+        let sent: Vec<&String> = received.iter().filter(|r| r.contains(&name)).collect();
+        assert!(!sent.is_empty(), "{op}: {received:?}");
+        for request in sent {
+            assert!(request.contains("\"new\":false"), "{request}");
+            assert!(!request.contains("\\/"), "{request}");
+        }
+    }
+    let state = cloud
+        .server
+        .handle_value(json!({"id": "s", "op": "push_state", "args": {"project": "destino"}}));
+    assert_eq!(state["result"]["pushed_up_to"], 1, "{state}");
+    // A second push sends only what came after.
+    let folder = ana.must(
+        &cloud,
+        cwd,
+        &["--project", origin.as_str(), "--json", "start", "otro cambio"],
+    );
+    let folder: Value = serde_json::from_str(folder.trim()).unwrap();
+    let folder = PathBuf::from(folder["result"]["path"].as_str().unwrap());
+    write(&folder, "a.txt", "uno\ny tres\n");
+    ana.must(&cloud, &folder, &["land", "tres"]);
+    push(&[]);
+    let state = cloud
+        .server
+        .handle_value(json!({"id": "s2", "op": "push_state", "args": {"project": "destino"}}));
+    assert_eq!(state["result"]["pushed_up_to"], 2, "{state}");
+}
+
+/// A history with a `revert` of one of the changes sent with it: the tree goes back to one already
+/// sent, and what is undone has to be in the trunk of the receiver before the revert.
+#[test]
+fn a_push_of_a_history_with_a_revert_fills_a_project() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let made = cloud.server.handle_value(
+        json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let source = temp("o");
+    write(source.path(), "a.txt", "uno\n");
+    let cwd = ana.scratch.path();
+    // `start` makes its folder under the real home: a name of its own for each run.
+    let origin = format!("origen-revert-{}", std::process::id());
+    let from = source.path().to_str().unwrap();
+    ana.must(&cloud, cwd, &["import", from, "--project", origin.as_str()]);
+    let folder = ana.must(
+        &cloud,
+        cwd,
+        &["--project", origin.as_str(), "--json", "start", "cambios"],
+    );
+    let folder: Value = serde_json::from_str(folder.trim()).unwrap();
+    let folder = PathBuf::from(folder["result"]["path"].as_str().unwrap());
+    for name in ["b.txt", "c.txt"] {
+        write(&folder, name, "algo\n");
+        ana.must(&cloud, &folder, &["land", name]);
+    }
+    ana.must(&cloud, cwd, &[
+            "--project",
+            origin.as_str(),
+            "revert",
+            "@3",
+            "--reason",
+            "no iba",
+        ]);
+    ana.must(&cloud, &folder, &["sync"]);
+    write(&folder, "d.txt", "mas\n");
+    ana.must(&cloud, &folder, &["land", "d"]);
+    let push = |more: &[&str]| {
+        let mut args = vec!["push", cloud.url.as_str(), "destino", "--project", origin.as_str()];
+        args.extend(more);
+        ana.must(&cloud, cwd, &args)
+    };
+    let dry = push(&["--dry-run", "--json"]);
+    let dry: Value = serde_json::from_str(dry.trim()).unwrap();
+    push(&["--confirm", dry["result"]["report_id"].as_str().unwrap()]);
+    let state = cloud
+        .server
+        .handle_value(json!({"id": "s", "op": "push_state", "args": {"project": "destino"}}));
+    assert_eq!(state["result"]["pushed_up_to"], 5, "{state}");
+}

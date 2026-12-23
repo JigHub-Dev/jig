@@ -38,7 +38,7 @@ pub fn git_hint(verb: &str) -> Option<&'static str> {
         }
         "pull" | "fetch" => "`git pull` en jig es jig sync: trae el tronco a tu carpeta.",
         "push" => {
-            "no hay push: jig land \"por qué\" ya deja tu cambio en el tronco del servidor (para un repositorio Git: jig git export)."
+            "jig land \"por qué\" ya deja tu cambio en el tronco del servidor; para subir el proyecto a otro servidor jig: jig push (jig help push). Si además quieres un repositorio Git: jig git export."
         }
         "stash" => {
             "no hace falta stash: deja el borrador en su carpeta y abre otra con jig start \"tarea\"; para volver atrás en esta, jig photos y jig undo <foto>."

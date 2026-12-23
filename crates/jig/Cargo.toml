@@ -21,6 +21,9 @@ base64.workspace = true
 libc.workspace = true
 unicode-normalization.workspace = true
 jig-agentkit.workspace = true
+jig-core.workspace = true
+toml.workspace = true
+regex.workspace = true
 serde_json.workspace = true
 ring.workspace = true
 

@@ -600,6 +600,11 @@ impl Project {
     /// Removes, of `candidates`, the loose contents nothing refers to, without waiting for their
     /// grace time: what a refused operation stored.
     pub(crate) fn sweep(&self, candidates: &HashSet<Hash>) -> Result<()> {
+        self.sweep_with(candidates, None)
+    }
+
+    /// [`Project::sweep`]; `pack` holds only candidates and goes too when none is referred to.
+    pub(crate) fn sweep_with(&self, candidates: &HashSet<Hash>, pack: Option<&str>) -> Result<()> {
         if candidates.is_empty() {
             return Ok(());
         }
@@ -628,6 +633,11 @@ impl Project {
         let blobs = self.store.blobs();
         for hash in candidates.difference(&marks.roots) {
             blobs.remove_loose(hash);
+        }
+        if let Some(name) = pack
+            && candidates.is_disjoint(&marks.roots)
+        {
+            blobs.drop_pack(name)?;
         }
         blobs.forget_usage();
         Ok(())

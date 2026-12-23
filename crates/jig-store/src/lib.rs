@@ -894,6 +894,30 @@ impl Store {
         appended
     }
 
+    /// Puts `records` (ids from 1) in the place of the trunk of a project that holds nothing: at
+    /// most one record and an empty tree. All of them or none, with the checks of
+    /// [`Store::append_history`]; their manifests and contents are already stored and flushed.
+    pub fn replace_initial(&self, records: &[TxRecord]) -> Result<()> {
+        let tip = self.tip();
+        if tip.0 > 1 || !self.manifest(tip)?.is_empty() {
+            return Err(JigError::new(
+                jig_types::ErrorCode::Conflict,
+                format!("only an empty project takes a whole history, and its tip is {tip}"),
+            ));
+        }
+        if records.is_empty() {
+            return Err(JigError::invalid("there is no record to put in its place"));
+        }
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let replaced = self
+            .admit_all(records, true)
+            .and_then(|()| self.log.replace(records));
+        if replaced.is_err() {
+            self.blobs.set_trunk_entries(&self.trunk, held);
+        }
+        replaced
+    }
+
     /// The checks of [`Store::append`] for each record, counting what the ones before it add.
     fn admit_all(&self, records: &[TxRecord], names_checked: bool) -> Result<()> {
         let mut before: Option<Manifest> = None;

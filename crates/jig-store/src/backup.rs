@@ -69,13 +69,15 @@ const STATE_DIRS: [&str; 6] = [
     "receipts", "verify", "dossier", "repair", "markers", "folders",
 ];
 /// Files of a project copied as they are.
-const STATE_FILES: [&str; 5] = [
+const STATE_FILES: [&str; 6] = [
     "project.json",
     "server.json",
     // Freeze windows (`jigd`): a restored project is still frozen.
     "freezes.json",
     crate::SERVER_EXEC_FILE,
     crate::ORIGIN_FILE,
+    // The link of a project that receives `jig push` (`jigd`).
+    "pushed_from.json",
 ];
 /// Directories of the home (outside `projects/`) that are configuration and are saved.
 const HOME_DIRS: [&str; 2] = ["resolvers", "export-scan"];

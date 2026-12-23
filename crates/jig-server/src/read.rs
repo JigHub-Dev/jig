@@ -52,7 +52,7 @@ fn base64(data: &[u8]) -> String {
 const LOG_CAP: u64 = 1000;
 
 pub(crate) fn summary(r: &TxRecord) -> Value {
-    json!({
+    let mut out = json!({
         "tx": r.id.0,
         "parent": r.parent.0,
         "kind": r.kind,
@@ -71,7 +71,15 @@ pub(crate) fn summary(r: &TxRecord) -> Value {
         "git_commit": r.dossier.git.as_ref().map(|g| g.commit.as_str()),
         "claimed": r.dossier.git.as_ref().and_then(|g| g.claimed.as_ref()),
         "batch_id": r.dossier.evidence.as_ref().map(|e| e.batch_id).filter(|b| *b > 0),
-    })
+    });
+    // Only on a change that came from another jig server.
+    if let Some(origin) = &r.dossier.declared_origin {
+        out["declared_origin"] = origin.clone();
+    }
+    if !r.dossier.omitted.is_empty() {
+        out["omitted"] = json!(r.dossier.omitted);
+    }
+    out
 }
 
 /// The paths `[export] private` names, for whoever reads only because the project is public: to them

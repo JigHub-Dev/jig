@@ -767,22 +767,34 @@ impl Series<'_> {
     /// Makes what was added durable and readable. A series that becomes a pack then removes the
     /// loose copies of what it holds, so call it with the writers of the project held out (its
     /// gate), with [`crate::Store::mark_packs_allowed`] done; a tiny one is left loose.
-    pub fn publish(mut self) -> Result<()> {
+    pub fn publish(self) -> Result<()> {
+        self.publish_named().map(drop)
+    }
+
+    /// [`Series::publish`], naming the pack it became, if it did, for [`BlobStore::drop_pack`].
+    pub fn publish_named(mut self) -> Result<Option<String>> {
         let Some(writer) = self.writer.take() else {
-            return Ok(());
+            return Ok(None);
         };
         if self.written.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let (len, hash, entries) = writer.finish()?;
         let blobs = self.blobs;
         if self.written.len() < SERIES_MIN_BLOBS && self.held < SERIES_MIN_BYTES {
-            return blobs.unpack_series(&self.tmp, len, hash, &entries);
+            return blobs
+                .unpack_series(&self.tmp, len, hash, &entries)
+                .map(|()| None);
+        }
+        // The ceiling is checked against what the pack takes, not what its contents weigh.
+        if let Err(e) = blobs.reserve(len).map(drop) {
+            let _ = fs::remove_file(&self.tmp);
+            return Err(e);
         }
         let name = blobs.publish_pack(&self.tmp, len, hash, &entries, SERIES_CACHE)?;
         let mut in_use = blobs.packs.write().unwrap_or_else(|e| e.into_inner());
         let mut names: Vec<String> = in_use.packs.iter().map(|p| p.name.clone()).collect();
-        names.push(name);
+        names.push(name.clone());
         *in_use = Arc::new(PackSet::load(&blobs.packs_dir(), Some(&names)));
         drop(in_use);
         // The index is durable and in use: the loose copies are redundant.
@@ -794,7 +806,7 @@ impl Series<'_> {
             }
         }
         blobs.forget_usage();
-        Ok(())
+        Ok(Some(name))
     }
 }
 
@@ -1592,6 +1604,25 @@ impl BlobStore {
         }
         self.forget_usage();
         Ok(p.loose.is_empty())
+    }
+
+    /// Takes the pack `name` out of use and removes it. The caller has checked that nothing
+    /// refers to what it holds, with the writers of the project held out.
+    pub fn drop_pack(&self, name: &str) -> Result<()> {
+        let dir = self.packs_dir();
+        let mut in_use = self.packs.write().unwrap_or_else(|e| e.into_inner());
+        let names: Vec<String> = (in_use.packs.iter())
+            .map(|p| p.name.clone())
+            .filter(|n| n != name)
+            .collect();
+        *in_use = Arc::new(PackSet::load(&dir, Some(&names)));
+        drop(in_use);
+        // The index first: a pack without one is not read.
+        fs::remove_file(dir.join(format!("{name}.idx")))?;
+        fs::remove_file(dir.join(format!("{name}.pack")))?;
+        jig_fs::sync_dir(&dir)?;
+        self.forget_usage();
+        Ok(())
     }
 
     /// The stored bytes of every blob that is in a pack.

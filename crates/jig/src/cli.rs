@@ -175,6 +175,18 @@ pub enum Command {
     /// a Git repository (one `@N` per commit with `--history`, else one `@1` with the tree).
     /// `jig git upload [--branch <rama>] <repositorio local> --project <nombre>`: the history of a
     /// repository on this machine, sent to the server as a bundle.
+    /// `jig push [<url> <destino>] [--new] --dry-run | --check-tip`: what publishing this project
+    /// would send and what would stay; nothing is sent.
+    Push {
+        target: Option<(String, String)>,
+        new: bool,
+        check_tip: bool,
+        allow_tip_omissions: bool,
+        /// The id of the rehearsal that was read.
+        confirm: Option<String>,
+        /// Where the local report goes, instead of `<home>/push/`.
+        report: Option<String>,
+    },
     GitUpload {
         repo: String,
         branch: Option<String>,
@@ -454,7 +466,12 @@ fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<C
 /// Parses `args` (without the program name); the error is a one-line Spanish message.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     // Before the options: `git commit -m x` or `git pull --rebase` get the hint, not a complaint.
-    if let Some(hint) = args.first().and_then(|verb| git_hint(verb)) {
+    // `push` as Git says it is a habit; with a jig address or a flag of ours it is `jig push`.
+    let ours = args.iter().any(|a| {
+        matches!(a.as_str(), "--dry-run" | "--check-tip" | "--confirm") || a.starts_with("https://")
+    });
+    let hinted = args.first().filter(|verb| *verb != "push" || !ours);
+    if let Some(hint) = hinted.and_then(|verb| git_hint(verb)) {
         return Err(hint.into());
     }
     let (mut help_flag, mut version_flag) = (false, false);
@@ -518,6 +535,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut max_depth_flag: Option<u64> = None;
     let mut history_flag = false;
     let mut include_secrets = false;
+    let [mut push_new, mut check_tip, mut allow_tip_omissions] = [false; 3];
+    let mut confirm = None;
+    let mut confirm_given = false;
+    let mut report = None;
     let mut when_flag: Option<String> = None;
     let mut branch_flag: Option<String> = None;
     let mut notes_file: Option<String> = None;
@@ -688,6 +709,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--push" => push_remote = Some(value(&mut iter, "--push")?),
             "--history" => history_flag = true,
             "--include-secrets" => include_secrets = true,
+            "--new" => push_new = true,
+            "--informe" => {
+                report = Some(value(&mut iter, "--informe")?);
+                confirm_given = true;
+            }
+            "--confirm" => {
+                confirm = Some(value(&mut iter, "--confirm")?);
+                confirm_given = true;
+            }
+            "--check-tip" => check_tip = true,
+            "--allow-tip-omissions" => allow_tip_omissions = true,
             "--when" if positional.first().is_some_and(|c| c == "git") => {
                 when_flag = Some(value(&mut iter, "--when")?)
             }
@@ -1161,6 +1193,21 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             },
             _ => return Err("uso: jig export [@N | --green] <carpeta destino>".into()),
         },
+        Some("push") => {
+            let target = match rest.as_slice() {
+                [] => None,
+                [url, dest] => Some((url.clone(), dest.clone())),
+                _ => return Err("uso: jig push [<url> <destino>] [--new] [--dry-run | --check-tip | --confirm <id>] [--allow-tip-omissions]".into()),
+            };
+            Command::Push {
+                target,
+                new: push_new,
+                check_tip,
+                allow_tip_omissions,
+                confirm,
+                report,
+            }
+        }
         Some("git") => {
             const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] [--dry-run [--json]] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run";
             let setting = matches!(rest.as_slice(), [a, b, _] if a == "mirror" && b == "set");
@@ -1376,6 +1423,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--review solo va con jig land y jig graft".into());
     }
     let extra_task_for_land = task_cli;
+    if (push_new || check_tip || allow_tip_omissions || confirm_given)
+        && !matches!(command, Command::Push { .. })
+    {
+        return Err("--new, --check-tip, --confirm y --allow-tip-omissions son de jig push".into());
+    }
     let dry_run_for_cli = dry_run;
     Ok(Cli {
         command,

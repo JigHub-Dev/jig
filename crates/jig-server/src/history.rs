@@ -16,7 +16,8 @@ use jig_types::{Author, ErrorCode, Hash, JigError, RelPath, Spellings, TxId};
 use ring::digest;
 use serde_json::{Value, json};
 
-use crate::gitbridge::{Build, How};
+use crate::gc::Pinned;
+use crate::gitbridge::{Build, How, safe_path};
 use crate::gitupload::{Source, Tracked, hashes_of, uploader};
 use crate::landfilter::{ImportScreen, Offered, check_deadline};
 use crate::ledger::{self, LedgerEntry};
@@ -27,9 +28,12 @@ use crate::util::{Args, Result};
 
 #[path = "history_pack.rs"]
 mod pack;
+#[path = "history_push.rs"]
+mod push;
 #[path = "history_staging.rs"]
 mod staging;
 pub(crate) use pack::PACK_MAX_BYTES;
+pub(crate) use push::{LINK_FILE, link_dir, receive_only};
 
 /// Commits `history_base` takes in one question.
 const ASKED_MAX: usize = 2000;
@@ -883,10 +887,23 @@ impl Server {
     /// `hash`. On a project that exists, one `land` each, all of them checked before the first one
     /// enters; with `new`, the project is made with `@1..@N`.
     pub(crate) fn history_apply(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
+        self.apply_upload(request_id, args, false)
+    }
+
+    /// `push_apply`: as `history_apply`, with a file of fichas in place of the history.
+    pub(crate) fn push_apply(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
+        self.apply_upload(request_id, args, true)
+    }
+
+    fn apply_upload(&self, request_id: &str, args: &Args<'_>, push: bool) -> Result<Value> {
         let name = args.str("project")?;
         let hash = Hash::from_hex(args.str("hash")?)?;
         let new = args.flag("new");
-        let asked = json!({"project": name, "hash": hash.to_hex()});
+        let mut asked = json!({"project": name, "hash": hash.to_hex()});
+        if push {
+            asked["linked_origin"] = json!(args.opt_str("linked_origin")?);
+            asked["expected"] = json!(args.opt_u64("expect_pushed_up_to")?);
+        }
         if !new
             && !request_id.is_empty()
             && let Some(entry) = ledger::lookup(&self.home, request_id)?
@@ -915,7 +932,7 @@ impl Server {
         // A request asked again after the first one finished finds its history used up: it is told
         // what that one did. The same identity, project and history only.
         let done = format!(
-            "history_applied\0{}\0{name}\0{}",
+            "history_applied\0{push}\0{}\0{name}\0{}",
             uploader(args),
             hash.to_hex()
         );
@@ -926,7 +943,7 @@ impl Server {
         }
         #[cfg(feature = "test-rig")]
         let held = crate::rig::stall(&self.home);
-        let outcome = self.apply_from_room(request_id, args, &room, &hash, &mut named);
+        let outcome = self.apply_from_room(request_id, args, &room, &hash, &mut named, push);
         // Refused or failed: nothing of it stays. It stays to be sent again only when the server was
         // busy, or something of it is missing.
         // A token that ran out takes nothing away: a new one goes on.
@@ -993,6 +1010,7 @@ impl Server {
         room: &Path,
         hash: &Hash,
         named: &mut Vec<Hash>,
+        push: bool,
     ) -> Result<Value> {
         let project = self.room_project(args)?;
         let hash = *hash;
@@ -1000,6 +1018,14 @@ impl Server {
         let turn = (project.as_ref()).map(|p| crate::uploads::writer_of(&p.home.join(ROOMS)));
         let _turn = turn.as_deref().map(lock);
         let _marker = Applying::begin(room)?;
+        if push {
+            let project = project.as_deref();
+            let outcome = self.apply_push(request_id, args, project, room, &hash, named);
+            if outcome.is_ok() {
+                clear(room, named);
+            }
+            return outcome;
+        }
         let lines = match &project {
             Some(p) => parse_lines(&uploaded(&p.store, room, &hash)?)?,
             None => {
@@ -1194,7 +1220,10 @@ impl Server {
                 names.add(path.as_str())?;
             }
         }
-        let headers = commits.into_iter().map(|c| c.header).collect();
+        let headers: Vec<Header> = commits.into_iter().map(|c| c.header).collect();
+        // Before the checks read them: `content` then finds each one stored and writes nothing.
+        let wanted = added_by(project, &mut source, &headers, deadline)?;
+        let packed = pack_contents(project, room, &wanted, deadline)?;
         let mut tracked = Tracked::new(&mut source);
         let mut used = HashSet::new();
         let outcome = (|| -> Result<Value> {
@@ -1202,7 +1231,6 @@ impl Server {
             let (mut steps, _pinned, excluded) =
                 self.check_steps(args, project, names, headers, true, deadline, &mut tracked)?;
             used.extend(hashes_of(&steps));
-            let admitted: Vec<Hash> = hashes_of(&steps).collect();
             for (step, line) in steps.iter_mut().zip(lines) {
                 step.merged = texts(&line["merged"]).map(str::to_string).collect();
             }
@@ -1215,13 +1243,6 @@ impl Server {
                 .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
             let mut response =
                 self.land_bundle(args, project, tip, &head, steps, deadline, true)?;
-            // It has entered: what cannot be packed stays loose.
-            if let Err(e) = pack_admitted(project, room, &admitted) {
-                eprintln!(
-                    "jigd: {}: no se empaquetó lo subido: {}",
-                    project.name, e.message
-                );
-            }
             let (kept, excluded): (Vec<Value>, Vec<Value>) =
                 (excluded.into_iter()).partition(|f| f["kept_by_filter"] == true);
             if !excluded.is_empty() {
@@ -1234,23 +1255,114 @@ impl Server {
             Ok(response)
         })();
         tracked.forget(project, outcome.is_ok().then_some(&used));
+        if outcome.is_ok() {
+            packed.entered();
+        }
         outcome
     }
 }
 
-/// Writes into one pack, as the client built them, the records of the contents that entered.
-/// `admitted` is in history order, so a delta finds its base already written; one whose base is
-/// not there (the filters left it out) is kept whole. What no record came for stays loose.
-fn pack_admitted(project: &Project, room: &Path, admitted: &[Hash]) -> Result<()> {
-    let _gate = project.ext.gate.enter();
-    project.store.mark_packs_allowed()?;
-    let mut series = project.store.blobs().series()?;
-    for hash in admitted {
-        if let Some(record) = pack::record_of(room, hash) {
-            series.add_record(*hash, record, project.store.blobs().read_verified(hash)?)?;
+/// The contents the commits of a history add, in history order. Blocked paths are left out: they
+/// are never stored. What is wrong with a commit is left for the checks to report.
+fn added_by(
+    project: &Project,
+    source: &mut Converted<'_>,
+    commits: &[Header],
+    deadline: Instant,
+) -> Result<Vec<Hash>> {
+    let max = project.tree_caps.max_changes();
+    let mut seen = HashSet::new();
+    let mut added = Vec::new();
+    for commit in commits {
+        check_deadline(Some(deadline))?;
+        let Ok(raws) = source.changes(commit, max) else {
+            break;
+        };
+        for raw in raws {
+            if raw.status == b'D'
+                || !matches!(raw.new_mode.as_str(), "100644" | "100755" | "120000")
+                || safe_path(&raw.path).map_or(true, |path| jig_scan::is_blocked_path(&path))
+            {
+                continue;
+            }
+            if let Some(hash) = source.blobs.get(&raw.new_sha)
+                && seen.insert(*hash)
+            {
+                added.push(*hash);
+            }
         }
     }
-    series.publish()
+    Ok(added)
+}
+
+/// What [`pack_contents`] wrote, kept from `gc`. Dropped without [`Packed::entered`], what nothing
+/// refers to is removed again: a refused upload leaves none of its contents. Drop it outside the
+/// project's gate.
+pub(crate) struct Packed<'a> {
+    project: &'a Project,
+    pins: Option<Pinned>,
+    written: HashSet<Hash>,
+    pack: Option<String>,
+}
+
+impl Packed<'_> {
+    pub(crate) fn entered(mut self) {
+        self.written.clear();
+    }
+}
+
+impl Drop for Packed<'_> {
+    fn drop(&mut self) {
+        self.pins = None;
+        if let Err(e) = self.project.sweep_with(&self.written, self.pack.as_deref()) {
+            eprintln!(
+                "jigd: {}: lo de una subida rechazada queda hasta gc ({})",
+                self.project.name, e.message
+            );
+        }
+    }
+}
+
+/// Writes straight into one pack the contents `hashes` wait with in `room`, as the records the
+/// client built, so that applying them leaves no loose blob behind and the quota is charged what
+/// they take packed. `hashes` is in history order, so a delta finds its base already written. Each
+/// content is checked against its hash; a missing one is left for the checks to report. What the
+/// filters leave out of a history that enters stays unreferenced until `gc`. Call it before the
+/// checks, and [`Packed::entered`] once the history is in.
+pub(crate) fn pack_contents<'a>(
+    project: &'a Project,
+    room: &Path,
+    hashes: &[Hash],
+    deadline: Instant,
+) -> Result<Packed<'a>> {
+    let mut packed = Packed {
+        project,
+        pins: Some(project.pin(hashes.iter().copied())),
+        written: HashSet::new(),
+        pack: None,
+    };
+    let _gate = project.ext.gate.enter();
+    project.store.mark_packs_allowed()?;
+    let blobs = project.store.blobs();
+    let mut series = blobs.series()?;
+    for hash in hashes {
+        check_deadline(Some(deadline))?;
+        if blobs.contains(hash) {
+            continue;
+        }
+        let Some((content, _)) = pack::waiting_content(&project.store, room, hash, u8::MAX)? else {
+            continue;
+        };
+        packed.written.insert(*hash);
+        match pack::record_of(room, hash) {
+            Some(record) => series.add_record(*hash, record, content)?,
+            None => {
+                series.add(content)?;
+            }
+        }
+    }
+    packed.pack = series.publish_named()?;
+    Ok(packed)
 }
 
 /// A text the request declares, without its spaces.
@@ -1515,6 +1627,24 @@ mod tests {
             "{refused}"
         );
         assert_eq!(fx.tip("p"), 3);
+    }
+
+    #[test]
+    fn what_a_history_adds_goes_straight_to_a_pack_and_is_charged_as_packed() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let text = "una linea que se repite mucho\n".repeat(50_000);
+        let one = commit(&fx, "grande.txt", &text, "grande");
+        let project = fx.server.project("p").unwrap();
+        // The content as it is would not fit; packed, it does.
+        project.set_quota(Some(text.len() as u64 / 2)).unwrap();
+        let added = apply(&fx, None, &[&one]);
+        assert_eq!(added["ok"], true, "{added}");
+        let hash = Hash::of(text.as_bytes());
+        assert!(project.store.blobs().contains(&hash));
+        let usage = project.store.blobs().usage();
+        assert_eq!(usage.packs, 1, "{usage:?}");
+        assert!(usage.loose_bytes + usage.pack_bytes < text.len() as u64 / 2);
     }
 
     /// Bytes of the project that count and no change names: waiting uploads and loose leftovers.

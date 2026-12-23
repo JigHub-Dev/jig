@@ -80,7 +80,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "resolver_status" | "concerns" | "log" | "show" | "diff" | "cat" | "tree" | "blame"
         | "why" | "search" | "events" | "approvals" | "approval" | "approval_policy"
         | "zone_for" | "verify_status" | "photos" | "status" | "git_mirror" | "git_index"
-        | "git_bundle" | "history_base"
+        | "git_bundle" | "history_base" | "push_state"
         | "markers" | "derivatives" | "project_info" | "project_copy" | "stats" | "cuts"
         | "cuts_report" | "trunks" | "import_status" | "usage" | "trunk_tree" | "trunk_records"
         | "trunk_blobs" | "freezes" | "task_list" => Class::Read,
@@ -96,7 +96,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         "project_create" | "import" | "git_import" => Class::Create,
         // To a project that exists; with `new` they make it (`class_of_request`).
         "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put" | "history_pack"
-        | "history_apply" => Class::Land,
+        | "history_apply" | "push_apply" => Class::Land,
         "mark_create" | "mark_move" | "mark_delete" | "trunk_create" | "trunk_close" | "graft" => {
             Class::Trunk
         }
@@ -141,7 +141,7 @@ pub(crate) fn class_of_request(op: &str, args: &serde_json::Value) -> Option<Cla
         ("child", Some("list" | "find")) => Some(Class::Read),
         (
             "git_bundle_put" | "git_bundle_apply" | "history_missing" | "history_put"
-            | "history_pack" | "history_apply",
+            | "history_pack" | "history_apply" | "push_apply",
             _,
         ) if args.get("new").and_then(serde_json::Value::as_bool) == Some(true) => {
             Some(Class::Create)
@@ -379,6 +379,7 @@ mod tests {
         "freezes",
         "git_bundle",
         "history_base",
+        "push_state",
     ];
 
     /// A new read has to be put in one of the three lists before it enters.

@@ -50,11 +50,11 @@ pub(crate) fn lot_max(ping: &Value) -> Option<usize> {
 
 /// How far the upload is, said on stderr at most four times a second: with `--json`, one object
 /// per line, `{"progress":{"sent_bytes":…,"objects":…,"of":…}}`.
-struct Progress {
-    json: bool,
-    of: usize,
-    sent_bytes: AtomicU64,
-    said: Mutex<(usize, Option<Instant>)>,
+pub(crate) struct Progress {
+    pub(crate) json: bool,
+    pub(crate) of: usize,
+    pub(crate) sent_bytes: AtomicU64,
+    pub(crate) said: Mutex<(usize, Option<Instant>)>,
 }
 
 impl Progress {
@@ -85,13 +85,13 @@ impl Progress {
 
 /// One content to send.
 pub(crate) struct Item {
-    hash: Hash,
-    bytes: Vec<u8>,
+    pub(crate) hash: Hash,
+    pub(crate) bytes: Vec<u8>,
     /// The content it may be a delta against: earlier in its lot, or held by the server.
-    base: Option<(Hash, Base)>,
+    pub(crate) base: Option<(Hash, Base)>,
 }
 
-enum Base {
+pub(crate) enum Base {
     /// Its place in the lot.
     Lot(usize),
     /// The content of one the server has.
@@ -206,7 +206,7 @@ fn too_large(fail: &Fail) -> bool {
 impl App {
     /// Sends the records of one lot in order, in as many requests as they need, fewer in each
     /// while a proxy answers 413. A content that does not fit alone goes by `history_put`.
-    fn send_lot(
+    pub(crate) fn send_lot(
         &self,
         project: &str,
         items: &[Item],

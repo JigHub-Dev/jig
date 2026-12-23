@@ -1153,6 +1153,22 @@ mod tests {
     }
 
     impl Fixture {
+        /// Stops the server and opens another one on the same home, as a restarted `jigd` does.
+        pub(crate) fn restart(&mut self) {
+            let spare = tempfile::tempdir().unwrap();
+            let policy = || crate::policy::ServerPolicy {
+                host_only: true,
+                ..Default::default()
+            };
+            // The old one lets go of the home lock only when it is dropped.
+            drop(std::mem::replace(
+                &mut self.server,
+                Server::open_with(spare.path(), self._work.path(), policy()).unwrap(),
+            ));
+            self.server =
+                Server::open_with(self._home.path(), self._work.path(), policy()).unwrap();
+        }
+
         pub(crate) fn git(&self, args: &[&str]) -> String {
             let out = Command::new("git")
                 .arg("-C")

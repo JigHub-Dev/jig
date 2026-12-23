@@ -910,3 +910,28 @@ fn a_manifest_read_twice_is_parsed_once() {
     let b = store.tip_manifest_shared().unwrap().1;
     assert!(std::sync::Arc::ptr_eq(&a, &b));
 }
+
+#[test]
+fn a_whole_history_replaces_the_one_record_of_an_empty_project() {
+    let (home, store) = setup();
+    let empty = store.put_manifest(&Manifest::new()).unwrap();
+    let mut first = record_for(&store, 1);
+    first.manifest = empty;
+    first.changes = Vec::new();
+    store.append(&first).unwrap();
+
+    let records: Vec<TxRecord> = (1..=3).map(|id| record_for(&store, id)).collect();
+    assert!(store.replace_initial(&records[1..]).is_err(), "ids start at 1");
+    assert_eq!(store.record(TxId(1)).unwrap(), first);
+    store.replace_initial(&records).unwrap();
+    assert_eq!(store.tip(), TxId(3));
+    assert_eq!(store.record(TxId(1)).unwrap(), records[0]);
+    // Only an empty project takes it.
+    assert!(store.replace_initial(&records).is_err());
+    append_n(&store, 1);
+    drop(store);
+    let store = Store::open(home.path(), "demo").unwrap();
+    assert_eq!(store.tip(), TxId(4));
+    assert_eq!(store.record(TxId(2)).unwrap(), records[1]);
+    assert_eq!(store.recovery(), Recovery::default());
+}

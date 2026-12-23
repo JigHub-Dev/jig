@@ -914,6 +914,7 @@ async fn api(
             | "history_put"
             | "history_pack"
             | "history_apply"
+            | "push_apply"
     ) {
         request["caller"]["upload"] = serde_json::json!(person_of(&who));
     }

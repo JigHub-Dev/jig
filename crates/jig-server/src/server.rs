@@ -85,7 +85,8 @@ const REMEMBERED_OPS: [&str; 10] = [
 /// `approval_diff`: `approval` takes `diff: true` and answers the held change as a diff.
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 16] = [
+pub const CAPABILITIES: [&str; 17] = [
+    "history_push",
     "land_files_base",
     "blob_put",
     "revert",
@@ -104,7 +105,8 @@ pub const CAPABILITIES: [&str; 16] = [
     "history_pack",
 ];
 
-const SELF_RECORDING_OPS: [&str; 9] = [
+const SELF_RECORDING_OPS: [&str; 10] = [
+    "push_apply",
     "git_bundle_apply",
     "history_apply",
     "import",
@@ -212,10 +214,12 @@ pub const OPERATIONS: &[&str] = &[
     "blob_put",
     "git_bundle_put",
     "git_bundle_apply",
+    "push_state",
     "history_base",
     "history_missing",
     "history_put",
     "history_pack",
+    "push_apply",
     "history_apply",
     "remote_clone",
     "trunk_tree",
@@ -1347,8 +1351,9 @@ impl Server {
         // finds its stored result.
         // An apply to a project that exists takes minutes: its retry is not held meanwhile, a proxy
         // or an older `jig` gives up on it first. It is told to come back.
-        let patience = (op == "history_apply" && args.get("new") != Some(&json!(true)))
-            .then_some(self.applies.wait);
+        let patience = (matches!(op, "history_apply" | "push_apply")
+            && args.get("new") != Some(&json!(true)))
+        .then_some(self.applies.wait);
         self.with_request_lock(request_id, patience, || {
             if !remembered {
                 return self.dispatch(request_id, op, &Args(args));
@@ -1459,6 +1464,28 @@ impl Server {
                     .map(|(p, _)| p.to_string())
             })
             .and_then(|name| self.project(&name).ok());
+        let writes = matches!(
+            op,
+            "start"
+                | "child"
+                | "land"
+                | "graft"
+                | "revert"
+                | "reapply"
+                | "git_push"
+                | "git_bundle_put"
+                | "git_bundle_apply"
+                | "history_apply"
+                | "trunk_create"
+        ) || (op == "project_server_exec" && args.flag("allow"));
+        if writes
+            && let Some(project) = &project
+            && crate::history::link_dir(project)
+                .join(crate::history::LINK_FILE)
+                .exists()
+        {
+            return Err(crate::history::receive_only());
+        }
         let mut resolved = None;
         if let Some(project) = &project
             && let Some((rewritten, names)) = project.resolve_refs(op, args.0)?
@@ -1516,6 +1543,7 @@ impl Server {
                 | "git_import"
                 | "git_bundle_apply"
                 | "history_apply"
+                | "push_apply"
                 | "project_copy"
         ) && let Some(map) = result.as_object_mut()
             && let Some(id) = map
@@ -1608,6 +1636,8 @@ impl Server {
             "history_put" => self.history_put(args),
             "history_pack" => self.history_pack(args),
             "history_apply" => self.history_apply(request_id, args),
+            "push_apply" => self.push_apply(request_id, args),
+            "push_state" => self.push_state(args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),

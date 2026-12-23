@@ -364,6 +364,14 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
             "history_apply",
             vec![json!({"hash": "{H}"}), json!({"new": true, "hash": "{H}"})],
         ),
+        ("push_state", vec![none.clone()]),
+        (
+            "push_apply",
+            vec![
+                json!({"hash": "{H}", "linked_origin": "11111111-1111-4111-8111-111111111111"}),
+                json!({"new": true, "hash": "{H}", "linked_origin": "11111111-1111-4111-8111-111111111111"}),
+            ],
+        ),
         ("remote_clone", vec![none.clone()]),
         ("trunk_tree", vec![json!({"tx": 1})]),
         ("trunk_records", vec![json!({"from": 1})]),

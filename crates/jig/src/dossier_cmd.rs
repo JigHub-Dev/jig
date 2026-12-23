@@ -165,6 +165,27 @@ pub fn show(r: &Value, full: bool) -> String {
             out.push_str(&link_line(l, false));
         }
     }
+    let origin = &r["declared_origin"];
+    if origin.is_object() {
+        out.push_str("\n== Declarado por el servidor de origen, no comprobado aquí ==\n");
+        out.push_str(&format!("proyecto de origen: {}\n", flat(s(origin, "project_id"))));
+        if origin["check"].is_object() {
+            out.push_str(&format!(
+                "check: {} ({})\n",
+                flat(s(&origin["check"], "command")),
+                ms(&origin["check"]["duration_ms"])
+            ));
+        }
+        if let Some(green) = origin["green"].as_str() {
+            out.push_str(&format!("verde: {}\n", flat(green)));
+        }
+    }
+    let omitted: Vec<String> = list(r, "omitted")
+        .map(|f| flat(f.as_str().unwrap_or_default()))
+        .collect();
+    if !omitted.is_empty() {
+        out.push_str(&format!("No publicado por el origen: {}.\n", omitted.join(", ")));
+    }
     let seen = &r["server_saw"];
     if seen.is_object() && r["public_view"] == true {
         out.push_str("\n== Lo que comprobó el servidor ==\n");

@@ -170,6 +170,9 @@ Antes de que `git` escriba ninguna ruta, el servidor cuenta los árboles de cada
 
 Antes de guardar nada se miden los contenidos de la historia: un archivo de más de `git_blob_max_mb` es `file_too_large` (`details.path`, `size`, `max`), y todos los distintos juntos no pasan de lo que queda de cuota ni de `import_max_mb` (`QuotaExceeded`, `unpacked_too_large`). El bundle y los contenidos se leen a trozos.
 
+### `push_state`
+`project` → `{linked_origin, pushed_up_to, rules, manifest, empty}`: lo que un origen pregunta antes de `jig push`. `linked_origin` es `null` si nadie ha subido; `manifest`, el del `@` de la punta; `empty`, que solo tiene el cambio vacío de su creación. Un proyecto enlazado solo recibe: `land`, `graft`, `revert`, `reapply`, `git_push`, `git_bundle_apply`, `history_apply`, `trunk_create` y activar `project_server_exec` son `Conflict` con `details.reason` `linked_receive_only`. Clase `read`.
+
 ### `history_base`
 `project`, `commits` (nombres de commits de Git, hasta 2000) → `{project, tx, pristine, base: {commit, tx} | null, jig_only: {count, changes: [{tx, motive}]}}`. `base` es la confirmación del cambio más nuevo del tronco que vino de Git, si está entre las preguntadas; `jig_only`, los cambios posteriores a ella (hasta 100 listados); `pristine`, un proyecto recién creado y vacío. Solo lee los registros. Clase `read`. Capacidad `history_upload`.
 
@@ -188,6 +191,9 @@ Lo subido es de quien lo sube y del proyecto, no de un token: con uno nuevo se s
 Con `--json`, `jig git upload` dice por la salida de errores, como mucho cuatro veces por segundo, una línea `{"progress":{"sent_bytes":N,"objects":N,"of":N}}`.
 
 Lo que espera de una subida de historia no cuenta en la cuota del proyecto; el proyecto y lo que espera no pasan juntos de su cuota más la mayor de su cuota y 512 MiB, y lo que entra se sujeta a la cuota.
+
+### `push_apply`
+`project`, `new?`, `hash` (el JSONL de fichas, subido como un contenido más), `linked_origin`, `expect_pushed_up_to`, `replace_initial?`, `rules` → `{project, tx, created: {from, to} | null, pushed_up_to, up_to_date}`. Entran los `@N` de otro servidor jig, todos o ninguno, y el proyecto queda enlazado a su origen (`pushed_from.json`). `replace_initial` sustituye el `@1` vacío de un proyecto recién creado. Errores `Conflict` (`not_linked_or_empty`, `origin_mismatch`, `non_fast_forward`, `server_exec_on`) e `InvalidArgument`. Clase `land`; con `new`, `create`.
 
 ### `history_apply`
 Entra entero o no entra: todas las confirmaciones se hacen visibles de una vez. Si el servidor muere a medio aplicar, el siguiente intento con la misma subida se rechaza (`history_apply_crashed`) y la descarta. Aceptada la petición, que caduque el token no la corta; una revocación (`token_revoke`) o un congelado antes de ese último paso deja el tronco como estaba (lo mismo en `git_bundle_apply`).

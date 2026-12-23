@@ -127,8 +127,9 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
   brings the work back as a draft.
 - **Agent kit.** `jig start` installs instructions, a skill and Claude Code hooks outside the trunk. Folders are
   copy-on-write clones with their own ports and local files.
-- **Git bridge.** `jig git export` writes a deterministic repository (one commit per `@N`), `jig git import` creates a
-  project from one, and `git-remote-jig` makes `git clone jig::<project>`, `fetch` and `push` work.
+- **Push to another server.** `jig push <url> <project>` takes a project to another jig server with its whole history.
+  No Git involved. The first push (and any change of the publishing rules) is rehearsed with `--dry-run` and repeated with
+  `--confirm <id>`; later pushes send only what is new.
 - **Export.** `jig export <dir>` writes the tree to a plain folder, at `@N` or at the last green one (`--green`), and
   refuses paths marked `[export] private`.
 - **Source code only.** `land` and `push` reject dependency and build folders, compiled binaries and files over 10 MiB
@@ -142,6 +143,12 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
 - **Service and backups.** `jig service install` (launchd or systemd), `jig health`, `jig backup` and `jig restore`.
 - **Over the network.** Off by default. With `[net]`, `jigd` serves HTTPS with bearer tokens (it validates them, it
   does not issue them); `jig login`, `jig clone` and `jig runner` work against it.
+
+## Coming from Git, or want to keep using it
+
+jig never depends on Git. The bridge below is optional: `jig git export` writes a deterministic repository (one commit
+per `@N`), `jig git import` creates a project from one, and `git-remote-jig` makes `git clone jig::<project>`, `fetch`
+and `push` work.
 
 ## How it compares to git
 
@@ -160,7 +167,7 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
 - macOS or Linux (kernel 5.13 or later). No native Windows: use WSL2.
 - A copy-on-write filesystem (APFS, btrfs, XFS with reflink) is recommended; others fall back to plain copies.
 - From source: Rust 1.100 and a C compiler. Linux aarch64 builds this way.
-- Git only for `jig git export`, `jig git import` and `git-remote-jig`.
+- No Git needed. Only the optional bridge (`jig git …` and `git-remote-jig`) uses it.
 - On Linux, the resolver and repair need [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`). A weaker
   isolation is an explicit opt-in, `[resolver] allow_landlock_only = true` in `jigd.toml`; read
   [docs/LINUX.md](docs/LINUX.md) first.

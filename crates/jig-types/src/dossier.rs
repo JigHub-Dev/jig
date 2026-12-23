@@ -168,6 +168,13 @@ pub struct Dossier {
     /// it with `TxKind::Revert` and leaves this empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<TxId>,
+    /// On a change that came from another jig server (`jig push`): what that server says of it,
+    /// not checked here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_origin: Option<serde_json::Value>,
+    /// On such a change, the fields that server did not publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
     /// Fields cut to their limit because the commit the change came from had them longer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated: Vec<crate::limits::Truncated>,
@@ -283,6 +290,8 @@ impl Dossier {
             && self.born_from.is_none()
             && self.graft.is_none()
             && self.reverts.is_none()
+            && self.declared_origin.is_none()
+            && self.omitted.is_empty()
             && self.truncated.is_empty()
     }
 }
@@ -290,6 +299,19 @@ impl Dossier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_push_declares_is_not_empty() {
+        let declared = Dossier {
+            declared_origin: Some(serde_json::json!({"green": "full"})),
+            ..Dossier::default()
+        };
+        let omitted = Dossier {
+            omitted: vec!["reason".into()],
+            ..Dossier::default()
+        };
+        assert!(!declared.is_empty() && !omitted.is_empty());
+    }
 
     #[test]
     fn declared_kinds_accept_dashes_and_nothing_else() {

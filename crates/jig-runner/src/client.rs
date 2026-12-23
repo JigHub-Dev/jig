@@ -37,7 +37,7 @@ fn patience(op: &str, args: &Value) -> Duration {
     // piece of a download waits for the whole bundle to be written.
     let work = if matches!(op, "git_bundle_apply" | "git_bundle") {
         Duration::from_secs(3600)
-    } else if op == "history_apply" {
+    } else if matches!(op, "history_apply" | "push_apply") {
         // The proxy in front of a hosted server waits this long; past it the request is asked again
         // and the server answers what it already did.
         Duration::from_secs(540)

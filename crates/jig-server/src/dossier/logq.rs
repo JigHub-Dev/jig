@@ -531,8 +531,8 @@ impl Project {
         let mut privacy = public.then(|| self.privacy()).transpose()?;
         // The changes made while the file was private: they place lines and are not named.
         let mut concealed = std::collections::HashSet::new();
-        if !public && let Some(hit) = super::lock(&self.dossier.blame_cache).get(&key) {
-            return Ok(hit.clone());
+        if !public && let Some(hit) = self.dossier.kept_blame(&key) {
+            return Ok(hit);
         }
         let manifest = hidden.tree_shared(self.store.manifest_at(at)?);
         let entry = manifest.get(&rel).ok_or_else(|| {
@@ -673,7 +673,7 @@ impl Project {
             if cache.len() >= BLAME_CACHE {
                 cache.clear();
             }
-            cache.insert(key, out.clone());
+            cache.insert(key, (out.clone(), std::time::Instant::now()));
         }
         Ok(out)
     }

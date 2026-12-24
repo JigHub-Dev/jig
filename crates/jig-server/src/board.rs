@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::card::{FolderCard, FolderState};
 use crate::config::ProjectConfig;
 use crate::project::Project;
-use crate::util::{Result, now_ms};
+use crate::util::{Result, lock, now_ms};
 
 /// How many paths of a folder the board lists.
 const PATHS_CAP: usize = 30;
@@ -117,7 +117,7 @@ impl Project {
 
     fn board_inner(&self) -> Result<Value> {
         let now = now_ms();
-        let (tip, _, cfg) = self.tip_state()?;
+        let (tip, cfg) = self.tip_with_config()?;
         let occupants = self.occupants(None, now)?;
         let mut folders = Vec::new();
         // Who is in each zone and with which files: the folders of this server, and whoever only
@@ -205,8 +205,20 @@ impl Project {
             "now_ms": now,
             "folders": folders,
             "hot_zones": hot,
-            "recent": self.recent_by_zone(tip, &cfg)?,
+            "recent": self.recent_kept(tip, &cfg)?,
         }))
+    }
+
+    /// [`Project::recent_by_zone`], worked out once for each tip.
+    fn recent_kept(&self, tip: TxId, cfg: &ProjectConfig) -> Result<Value> {
+        if let Some((of, recent)) = &*lock(&self.recent)
+            && *of == tip
+        {
+            return Ok(recent.clone());
+        }
+        let recent = self.recent_by_zone(tip, cfg)?;
+        *lock(&self.recent) = Some((tip, recent.clone()));
+        Ok(recent)
     }
 
     /// The latest trunk records grouped by zone, newest first.

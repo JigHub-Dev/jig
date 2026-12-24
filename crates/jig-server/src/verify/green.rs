@@ -193,7 +193,7 @@ impl Project {
         if tx == 0 {
             return Some(ProjectConfig::default());
         }
-        let manifest = self.store.record(TxId(tx)).ok()?.manifest;
+        let manifest = self.store.record_head(TxId(tx)).ok()?.manifest;
         ProjectConfig::from_stored(&self.store, &manifest).ok()
     }
 

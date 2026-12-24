@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -277,6 +278,8 @@ pub struct Index {
     vectors: Arc<File>,
     /// All the vectors, after the first search of an index they fit.
     held: OnceLock<Vec<u8>>,
+    /// Bytes of vectors read from disk so far.
+    read: AtomicU64,
 }
 
 /// What `load` found.
@@ -288,6 +291,23 @@ pub enum Loaded {
     Damaged(String),
     /// Ready to use.
     Ready(Index),
+}
+
+/// One question to [`Index::search_many`].
+#[derive(Debug, Clone, Copy)]
+pub struct Ask {
+    /// Only rows of this kind; `None` for all.
+    pub kind: Option<ItemKind>,
+    /// How many rows at most.
+    pub n: usize,
+    /// How many chunks of one file at most.
+    pub per_file: usize,
+}
+
+impl Ask {
+    fn takes(&self, kind: ItemKind) -> bool {
+        self.kind.is_none_or(|k| k == kind)
+    }
 }
 
 /// One search result row.
@@ -344,11 +364,22 @@ impl Index {
         self.items.iter().filter(|i| i.k == kind).count()
     }
 
+    /// Bytes of vectors this index has read from disk, for its searches and its rows.
+    pub fn vector_bytes_read(&self) -> u64 {
+        self.read.load(AtomicOrdering::Relaxed)
+    }
+
+    fn read_vectors(&self, into: &mut [u8], from: u64) -> Result<()> {
+        self.vectors.read_exact_at(into, from)?;
+        self.read
+            .fetch_add(into.len() as u64, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
     fn record_of(&self, slot: u32) -> Result<Vec<u8>> {
         let size = self.head.encoding.record(self.head.dim);
         let mut record = vec![0u8; size];
-        self.vectors
-            .read_exact_at(&mut record, u64::from(slot) * size as u64)?;
+        self.read_vectors(&mut record, u64::from(slot) * size as u64)?;
         Ok(record)
     }
 
@@ -366,23 +397,27 @@ impl Index {
             return Ok(Some(all));
         }
         let mut all = vec![0u8; len];
-        self.vectors.read_exact_at(&mut all, 0)?;
+        self.read_vectors(&mut all, 0)?;
         Ok(Some(self.held.get_or_init(|| all)))
     }
 
-    /// One score per slot, reading the vectors a piece at a time.
-    fn streamed_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
+    /// The score of every slot in `wanted`, reading the vectors a piece at a time and leaving on disk
+    /// the pieces that hold none of them. The other slots are not to be looked at.
+    fn streamed_scores(&self, query: &[f32], wanted: &[bool]) -> Result<Vec<f32>> {
         let size = self.head.encoding.record(self.head.dim);
         let total = self.total as usize;
         let per = (PIECE / size).max(1);
         let mut piece = vec![0u8; per.min(total) * size];
-        let mut scores = Vec::with_capacity(total);
-        while scores.len() < total {
-            let n = per.min(total - scores.len());
-            let part = &mut piece[..n * size];
-            self.vectors
-                .read_exact_at(part, (scores.len() * size) as u64)?;
-            scores.extend((part.chunks_exact(size)).map(|r| self.head.encoding.score(query, r)));
+        let mut scores = vec![0f32; total];
+        for (i, wanted) in wanted.chunks(per).enumerate() {
+            if !wanted.contains(&true) {
+                continue;
+            }
+            let part = &mut piece[..wanted.len() * size];
+            self.read_vectors(part, (i * per * size) as u64)?;
+            for (k, record) in part.chunks_exact(size).enumerate() {
+                scores[i * per + k] = self.head.encoding.score(query, record);
+            }
         }
         Ok(scores)
     }
@@ -396,27 +431,51 @@ impl Index {
         n: usize,
         per_file: usize,
     ) -> Result<Vec<Hit>> {
-        if n == 0 || query.len() != self.head.dim {
-            return Ok(Vec::new());
+        let ask = Ask { kind, n, per_file };
+        Ok(self.search_many(query, &[ask])?.pop().unwrap_or_default())
+    }
+
+    /// One answer per ask, in order, as [`Index::search`] would give it. Vectors that are not held
+    /// are read once for all of them.
+    pub fn search_many(&self, query: &[f32], asks: &[Ask]) -> Result<Vec<Vec<Hit>>> {
+        if query.len() != self.head.dim {
+            return Ok(vec![Vec::new(); asks.len()]);
         }
-        let size = self.head.encoding.record(self.head.dim);
         let held = self.held()?;
         let streamed = match held {
             Some(_) => Vec::new(),
-            None => self.streamed_scores(query)?,
+            None => {
+                let mut wanted = vec![false; self.total as usize];
+                for (item, &slot) in self.items.iter().zip(&self.slots) {
+                    if asks.iter().any(|a| a.n > 0 && a.takes(item.k)) {
+                        wanted[slot as usize] = true;
+                    }
+                }
+                self.streamed_scores(query, &wanted)?
+            }
         };
+        let size = self.head.encoding.record(self.head.dim);
+        let score = |slot: usize| match held {
+            // Held vectors are scored only for the rows asked about.
+            Some(all) => self.head.encoding.score(query, &all[slot * size..][..size]),
+            None => streamed[slot],
+        };
+        Ok(asks.iter().map(|ask| self.best(ask, &score)).collect())
+    }
+
+    /// The answer to one ask, given the score of a slot.
+    fn best(&self, ask: &Ask, score: &impl Fn(usize) -> f32) -> Vec<Hit> {
+        let Ask { n, per_file, .. } = *ask;
+        if n == 0 {
+            return Vec::new();
+        }
         let keep = (n * per_file.max(1) * 3).max(64);
         let mut heap: BinaryHeap<Reverse<Scored>> = BinaryHeap::with_capacity(keep + 1);
         for (row, item) in self.items.iter().enumerate() {
-            if kind.is_some_and(|k| k != item.k) {
+            if !ask.takes(item.k) {
                 continue;
             }
-            let slot = self.slots[row] as usize;
-            // Held vectors are scored only for the rows asked about.
-            let score = match held {
-                Some(all) => self.head.encoding.score(query, &all[slot * size..][..size]),
-                None => streamed[slot],
-            };
+            let score = score(self.slots[row] as usize);
             if heap.len() < keep {
                 heap.push(Reverse(Scored(score, row)));
             } else if heap
@@ -445,7 +504,7 @@ impl Index {
                 break;
             }
         }
-        Ok(hits)
+        hits
     }
 }
 
@@ -591,6 +650,7 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
         journal_len,
         vectors: Arc::new(vectors),
         held: OnceLock::new(),
+        read: AtomicU64::new(0),
     })
 }
 
@@ -871,6 +931,7 @@ pub fn update(
             journal_len: p.journal_len,
             vectors: Arc::clone(&p.vectors),
             held: OnceLock::new(),
+            read: AtomicU64::new(0),
         };
         return Ok((same, stats));
     }
@@ -907,6 +968,7 @@ pub fn update(
         records,
         journal_len,
         held: OnceLock::new(),
+        read: AtomicU64::new(0),
     };
     let live = {
         let mut used = index.slots.clone();

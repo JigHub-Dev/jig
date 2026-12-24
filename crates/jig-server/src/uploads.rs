@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jig_types::{Hash, JigError};
+use jig_types::{ErrorCode, Hash, JigError};
 use serde_json::{Value, json};
 
 use crate::project::Project;
 use crate::server::Server;
+use crate::upload_events;
 use crate::util::{Args, Result, lock};
 
 /// The most bytes of content one `blob_put` carries.
@@ -201,21 +202,39 @@ impl Server {
     /// `blob_put(project, hash, offset, data, last)`: one part of one content. Sending a part again
     /// writes the same bytes in the same place.
     pub(crate) fn blob_put(&self, args: &Args<'_>) -> Result<Value> {
+        self.blob_part(args, "blob_put")
+    }
+
+    /// `blob_put`, said in the diary as `op` when it takes more than one part.
+    pub(crate) fn blob_part(&self, args: &Args<'_>, op: &'static str) -> Result<Value> {
         self.refuse_disk_full()?;
         let project = self.project(args.str("project")?)?;
         project.ensure_open()?;
         let part = Part::of(args)?;
         let max = project.land_max.load(Ordering::Relaxed);
         part.check_max(max)?;
-        if project.store.blobs().contains(&part.hash) {
-            return Ok(json!({"stored": true}));
-        }
         let dir = directory(&self.home, &project);
         let name = part.hash.to_hex();
+        let upload = dir.join(&name);
+        let held = part.offset.saturating_add(part.data.len() as u64);
+        if project.store.blobs().contains(&part.hash) {
+            upload_events::ended(&upload, "stored", held);
+            return Ok(json!({"stored": true}));
+        }
         let backstop = max.saturating_mul(2);
-        part.write(&self.home, &dir, &name, backstop, &|| Ok(()), &|more| {
+        let outcome = part.write(&self.home, &dir, &name, backstop, &|| Ok(()), &|more| {
             project.check_quota_with(more)
-        })
+        });
+        match &outcome {
+            Ok(answer) if answer["stored"] == true => upload_events::ended(&upload, "stored", held),
+            Ok(_) => upload_events::holds(&upload, &project, op, args, held),
+            Err(e) if e.code == ErrorCode::QuotaExceeded => {
+                upload_events::ended(&upload, "rejected", 0)
+            }
+            // A part that may be sent again.
+            Err(_) => {}
+        }
+        outcome
     }
 }
 

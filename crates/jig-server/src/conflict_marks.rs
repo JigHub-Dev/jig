@@ -294,7 +294,7 @@ impl FolderCtx<'_> {
             .flatten()
             .filter_map(|c| c["path"].as_str().map(str::to_string))
             .collect();
-        let kit = MergeKit::new(&self.p.store, cfg)?;
+        let kit = MergeKit::new(&self.p.store, cfg)?.by_hand(!self.p.runs_commands());
         let mut write = photo.manifest.clone();
         let marked_before = self.card.marked.clone();
         for file in &marked_before {

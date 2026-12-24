@@ -560,7 +560,7 @@ impl Project {
                 "el destino del export debe ser una ruta absoluta",
             ));
         }
-        let manifest = self.store.manifest_at(id)?;
+        let manifest = self.tree_at(id)?;
         if !include_private {
             self.refuse_private(id, manifest.entries.keys())?;
         }

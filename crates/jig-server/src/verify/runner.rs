@@ -35,6 +35,7 @@ use super::state::{
 };
 use super::{Mode, Running, Verify};
 use crate::affected::{shell_quote, zone_exports};
+use crate::background::{self, Lane, Next};
 use crate::config::ProjectConfig;
 use crate::land::validate_config_change;
 use crate::project::Project;
@@ -152,7 +153,7 @@ pub(crate) fn start_all(server: &Server) {
     }
 }
 
-/// Starts the verifier thread of `project` once, when the server is serving.
+/// Starts the verifier of `project` once, when the server is serving.
 pub(crate) fn start_if_serving(project: &Arc<Project>) {
     // A replica's trunk is judged in its server.
     if !super::serving(project)
@@ -166,25 +167,33 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
         return;
     }
     let p = Arc::clone(project);
-    let _ = std::thread::Builder::new()
-        .name(format!("verify-{}", p.name))
-        .spawn(move || p.verifier_loop());
+    let mut first = true;
+    let task = background::spawn(
+        Lane::Verify,
+        crate::trunks::rank_of(project.trunk()),
+        None,
+        move || {
+            if std::mem::take(&mut first) {
+                p.reconcile();
+            }
+            p.verifier_step()
+        },
+    );
+    // Woken only once it can be: a change that enters in between is not missed.
+    let _ = project.ext.verify.task.set(task);
+    task.wake();
     project.ext.hooks.verify.started(project);
     // Approved changes that could not enter (a trunk that moved too fast) are tried again now and
     // then, not only when the server starts (review RB17).
     let p = Arc::clone(project);
-    let _ = std::thread::Builder::new()
-        .name(format!("approvals-{}", p.name))
-        .spawn(move || {
-            loop {
-                std::thread::sleep(APPROVALS_RETRY);
-                if !p.is_retired() {
-                    p.redrive_approved();
-                } else if !p.store.dir().exists() {
-                    break;
-                }
-            }
-        });
+    background::spawn(Lane::Approvals, 0, Some(APPROVALS_RETRY), move || {
+        if !p.is_retired() {
+            p.redrive_approved();
+        } else if !p.store.dir().exists() {
+            return Next::Done;
+        }
+        Next::After(APPROVALS_RETRY)
+    });
 }
 
 pub(crate) fn changed_lines(from: &Manifest, to: &Manifest) -> Vec<String> {
@@ -558,7 +567,7 @@ impl Project {
         let since_ms = st.green.as_ref().map_or(1, |g| g.tx + 1);
         let since_ms = self
             .store
-            .record(TxId(since_ms))
+            .record_head(TxId(since_ms))
             .map(|r| r.time_unix_ms)
             .ok();
         let untested = (unverified > 0 && !self.embedded_may_run(&cfg) && !self.remote_ready(&cfg))
@@ -1507,51 +1516,51 @@ impl Project {
         Ok((name, tests))
     }
 
-    // ---- the loop ----
+    // ---- the task ----
 
-    fn verifier_loop(self: Arc<Self>) {
-        self.reconcile();
-        loop {
-            let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // One verifier looks at a tip at a time across the trunks of the machine (P1).
-                // The tick first: a round gives its turn away while a confirmation waits.
-                let _tick = lock(&self.tick);
-                let _turn = crate::trunks::HeavyTurn::wait(crate::trunks::rank_of(self.trunk()));
-                if self.is_retired() {
-                    return Ok(Duration::ZERO);
-                }
-                self.verify_tick()
-            }))
-                    .unwrap_or_else(|_| Err(JigError::internal("el verificador entró en pánico")))
-                    .inspect(|_| {
-                        self.ext
-                            .verify
-                            .errors
-                            .store(0, std::sync::atomic::Ordering::SeqCst);
-                    })
-                    .unwrap_or_else(|e| {
-                        // Consecutive errors wait longer each time, up to a cap: a full disk or an
-                        // unreadable record never turns into a loop of whole batteries (review RB10).
-                        let errors = self
-                            .ext
-                            .verify
-                            .errors
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                            + 1;
-                        let wait = error_wait(errors);
-                        let said = json!({"phase": "error", "code": e.code, "message": clip(&e.message, 300), "errors": errors, "retry_in_s": wait.as_secs()});
-                        self.vevent(crate::server::kept_error(said, &e));
-                        self.clear_running();
-                        wait
-                    });
-            if !wait.is_zero() {
-                self.ext.verify.wait(wait);
+    /// One look of the verifier, and when it wants the next.
+    fn verifier_step(&self) -> Next {
+        let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // One verifier looks at a tip at a time across the trunks of the machine (P1).
+            // The tick first: a round gives its turn away while a confirmation waits.
+            let _tick = lock(&self.tick);
+            let _turn = crate::trunks::HeavyTurn::wait(crate::trunks::rank_of(self.trunk()));
+            if self.is_retired() {
+                return Ok(Duration::ZERO);
             }
-            // `project_delete` holds `tick` while it decides, so a set flag seen here is final.
-            if self.is_retired() && !self.store.dir().exists() {
-                break;
+            self.verify_tick()
+        }))
+                .unwrap_or_else(|_| Err(JigError::internal("el verificador entró en pánico")))
+                .inspect(|_| {
+                    self.ext
+                        .verify
+                        .errors
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
+                })
+                .unwrap_or_else(|e| {
+                    // Consecutive errors wait longer each time, up to a cap: a full disk or an
+                    // unreadable record never turns into a loop of whole batteries (review RB10).
+                    let errors = self
+                        .ext
+                        .verify
+                        .errors
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let wait = error_wait(errors);
+                    let said = json!({"phase": "error", "code": e.code, "message": clip(&e.message, 300), "errors": errors, "retry_in_s": wait.as_secs()});
+                    self.vevent(crate::server::kept_error(said, &e));
+                    self.clear_running();
+                    wait
+                });
+        // `project_delete` holds `tick` while it decides, so a set flag seen here is final.
+        if self.is_retired() {
+            if !self.store.dir().exists() {
+                return Next::Done;
             }
+            // Its folder is still being moved or removed: the only worker is not held on it.
+            return Next::After(wait.max(Duration::from_millis(100)));
         }
+        Next::After(wait)
     }
 
     /// Drops a green that the log does not support (never happens unless the log is damaged).
@@ -1560,7 +1569,7 @@ impl Project {
         if let Some(g) = green {
             let ok = self
                 .store
-                .record(TxId(g.tx))
+                .record_head(TxId(g.tx))
                 .is_ok_and(|r| r.manifest == g.manifest);
             if !ok {
                 let _ = self.update_state(|s| s.green = None);
@@ -1570,7 +1579,7 @@ impl Project {
         if let Some(g) = tested
             && !self
                 .store
-                .record(TxId(g.tx))
+                .record_head(TxId(g.tx))
                 .is_ok_and(|r| r.manifest == g.manifest)
         {
             let _ = self.update_state(|s| s.green_tested = None);
@@ -1579,7 +1588,7 @@ impl Project {
         if let Some(g) = full {
             let ok = self
                 .store
-                .record(TxId(g.tx))
+                .record_head(TxId(g.tx))
                 .is_ok_and(|r| r.manifest == g.manifest);
             if !ok {
                 let _ = self.update_state(|s| s.green_full = None);

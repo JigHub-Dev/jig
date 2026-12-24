@@ -8,8 +8,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use jig_fs::{WriteOptions, write_atomic};
 use jig_types::{JigError, LinkKind, TxId, TxKind, TxRecord};
@@ -62,7 +61,8 @@ pub(crate) struct Job {
 #[derive(Debug, Default)]
 pub(crate) struct RepairRuntime {
     queue: Mutex<VecDeque<Job>>,
-    wake: Condvar,
+    /// The project whose jobs these are, once its repairer is on.
+    owner: OnceLock<Weak<Project>>,
     /// The changes with a repair queued or running: never two at once for the same one.
     active: Mutex<BTreeSet<u64>>,
     /// Folders whose `land` the repairer already vetted (the reverted-content gate does not run again).
@@ -78,21 +78,31 @@ impl RepairRuntime {
             return false;
         }
         lock(&self.queue).push_back(job);
-        self.wake.notify_one();
+        self.dispatch();
         true
     }
 
-    fn take(&self) -> Job {
+    /// Gives each queued job a thread of its own; they wait in the queue until the repairer is on.
+    fn dispatch(&self) {
+        let Some(p) = self.owner.get().and_then(Weak::upgrade) else {
+            return;
+        };
         let mut queue = lock(&self.queue);
-        loop {
-            if let Some(job) = queue.pop_front() {
-                return job;
+        while let Some(job) = queue.pop_front() {
+            let q = Arc::clone(&p);
+            let of = job.of;
+            let spawned = std::thread::Builder::new()
+                .name(format!("repair-{}-{of}", p.name))
+                .spawn(move || {
+                    let _mark = ActiveMark {
+                        runtime: &q.ext.repair,
+                        of: job.of,
+                    };
+                    q.run_repair(&job);
+                });
+            if spawned.is_err() {
+                lock(&self.active).remove(&of);
             }
-            queue = self
-                .wake
-                .wait_timeout(queue, Duration::from_secs(5))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
         }
     }
 
@@ -363,34 +373,14 @@ pub(crate) fn reason_text(reason: &str) -> &'static str {
     }
 }
 
-/// Starts the repairer's worker of `project` once.
+/// Turns the repairer of `project` on, once.
 pub(crate) fn start_worker(project: &Arc<Project>) {
     if project.ext.repair.started.swap(true, Ordering::SeqCst) {
         return;
     }
     project.repair_recover();
-    let p = Arc::clone(project);
-    let _ = std::thread::Builder::new()
-        .name(format!("repair-{}", p.name))
-        .spawn(move || {
-            loop {
-                let job = p.ext.repair.take();
-                let q = Arc::clone(&p);
-                let of = job.of;
-                let spawned = std::thread::Builder::new()
-                    .name(format!("repair-{}-{of}", p.name))
-                    .spawn(move || {
-                        let _mark = ActiveMark {
-                            runtime: &q.ext.repair,
-                            of: job.of,
-                        };
-                        q.run_repair(&job);
-                    });
-                if spawned.is_err() {
-                    lock(&p.ext.repair.active).remove(&of);
-                }
-            }
-        });
+    let _ = project.ext.repair.owner.set(Arc::downgrade(project));
+    project.ext.repair.dispatch();
 }
 
 impl Project {

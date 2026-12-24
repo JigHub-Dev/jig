@@ -369,6 +369,10 @@ fn rules_of(home: &Path, project: &str, scan: &Scan) -> Result<Rules, String> {
         let said = (scan.pass, scan.env, scan.key_files, &scan.allow);
         all.extend_from_slice(format!("scan:{said:?}\n").as_bytes());
     }
+    // A name admitted or no longer admitted is a change of rules too: what leaves is another thing.
+    if !scan.names.is_empty() {
+        all.extend_from_slice(format!("names:{:?}\n", scan.names).as_bytes());
+    }
     Ok(Rules {
         paths,
         content,
@@ -885,6 +889,7 @@ impl App {
                 home: dir,
                 autostart: false,
                 remote: Some(remote),
+                upstream: None,
             },
             folder: None,
         };
@@ -1149,6 +1154,18 @@ mod tests {
         assert!(message.contains("si el proyecto es público"), "{message}");
         let off = Scan::of(&json!({"source": "none", "public_warning": false}));
         assert!(off.warnings([".env"], unknown).is_empty());
+    }
+
+    #[test]
+    fn another_admitted_env_file_is_another_set_of_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let rules = |path: &str| {
+            let allow = json!([{"class": "env", "path": path}]);
+            let scan = Scan::of(&json!({"source": "jig.toml", "allow": allow}));
+            rules_of(home.path(), "p", &scan).unwrap().fingerprint
+        };
+        // Only the rehearsal of these rules may be confirmed.
+        assert_ne!(rules("a/.env"), rules("b/.env"));
     }
 
     #[test]

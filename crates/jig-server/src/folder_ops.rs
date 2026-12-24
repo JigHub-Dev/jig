@@ -583,7 +583,7 @@ impl FolderCtx<'_> {
         let (tip, tip_manifest) = (snap.0, &snap.1);
         self.check_respelling(&base, tip_manifest)?;
         let cfg = &draft_config(&self.p.store, &base, &photo.manifest, tip_manifest, &snap.2)?;
-        let kit = MergeKit::new(&self.p.store, cfg)?;
+        let kit = MergeKit::new(&self.p.store, cfg)?.by_hand(!self.p.runs_commands());
         // Files with conflict marks are planned as the folder's own lines; what the agent already
         // edited by hand waits for `jig resolve` untouched.
         let seen = self.plan_photo(&photo.manifest, tip_manifest)?;
@@ -625,16 +625,7 @@ impl FolderCtx<'_> {
             landed_tx,
         )?;
         let mut regenerated: Vec<String> = Vec::new();
-        // Where the server runs no command the folder keeps the trunk's version, for someone to regenerate.
-        let by_hand: Vec<Value> = if !self.p.runs_commands() {
-            plan.regenerate
-                .iter()
-                .map(|r| json!({"path": r.path.as_str(), "command": r.command}))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !plan.regenerate.is_empty() && by_hand.is_empty() {
+        if !plan.regenerate.is_empty() {
             let done = self.regenerate(cfg, &plan.regenerate)?;
             regenerated.extend(done.iter().map(|(p, _)| p.as_str().to_string()));
             self.photo("regenerate")?;
@@ -668,7 +659,6 @@ impl FolderCtx<'_> {
             "joined": joined_list(&plan.joined),
             "renumbered": renumbered_list(&plan.renumbered),
             "regenerated": regenerated,
-            "regenerate_by_hand": by_hand,
             "draft": my_draft.len(),
             "overlaps": self.p.overlap_notices(&self.card.id, cfg, &my_draft)?,
             "skipped": skipped,
@@ -1162,7 +1152,7 @@ impl Project {
             let base = ctx.base()?;
             let (tip, tip_manifest, cfg) = self.tip_state()?;
             let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
-            let kit = MergeKit::new(&self.store, &cfg)?;
+            let kit = MergeKit::new(&self.store, &cfg)?.by_hand(!self.runs_commands());
             // Resolved by hand and the trunk moved since: take in what does not touch the resolution.
             let followed = if edited {
                 ctx.follow_trunk(&path, &photo.manifest, &base, &tip_manifest, &cfg)?
@@ -1597,7 +1587,7 @@ impl Project {
             let base = ctx.base()?;
             let (tip, tip_manifest, cfg) = self.tip_state()?;
             let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
-            let kit = MergeKit::new(&self.store, &cfg)?;
+            let kit = MergeKit::new(&self.store, &cfg)?.by_hand(!self.runs_commands());
             let seen = ctx.plan_photo(&photo.manifest, &tip_manifest)?;
             let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
             let mut conflicts = self.conflict_list(ctx.card.base_tx, &merged.conflicts);

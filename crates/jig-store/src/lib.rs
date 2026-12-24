@@ -40,7 +40,7 @@ pub use blobs::{BlobCounters, BlobStore};
 pub use blobs::{BlobUsage, Reservation, Trial};
 pub use cache::ByteLru;
 pub use copy::{CopyOptions, CopyReport};
-pub use log::Recovery;
+pub use log::{Recovery, TxHead};
 pub use manifests::ManifestChain;
 pub use mlist::{
     FULL_EVERY, ManifestBase, ManifestRecord, manifest_from_record, manifest_name, manifest_record,
@@ -293,15 +293,17 @@ static PASSING: std::sync::LazyLock<ByteLru<(PathBuf, Hash), Manifest>> =
     std::sync::LazyLock::new(|| ByteLru::keeping(PASSING_BYTES, 1));
 const PASSING_BYTES: u64 = 6 << 20;
 
-/// Lets go of the parsed manifests and of the contents read from packs, of all the projects: all of
-/// it is read again from disk when asked for.
-pub fn release_caches() {
-    MANIFESTS.retain(|_| false);
-    PASSING.retain(|_| false);
-    pack::SHARED_CACHE
+/// Lets go of the parsed manifests and of the contents read from packs that nobody asked for in the
+/// last `after`, of any project: all of it is read again from disk when asked for. Whether anything
+/// left.
+pub fn release_unused(after: std::time::Duration) -> bool {
+    let manifests = MANIFESTS.release_unused(after);
+    let passing = PASSING.release_unused(after);
+    let contents = pack::SHARED_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clear();
+        .release_unused(after);
+    manifests || passing || contents
 }
 
 /// What the manifests in use take now, by [`set_manifest_cache_bytes`]'s count.
@@ -647,7 +649,7 @@ impl Store {
         self.mark_packs_allowed()?;
         let base = match previous {
             Some(hash) => Some(hash),
-            None if self.tip().0 > 0 => Some(self.record(self.tip())?.manifest),
+            None if self.tip().0 > 0 => Some(self.record_head(self.tip())?.manifest),
             None => None,
         };
         self.blobs.put_manifest(manifest, base.as_ref(), charged)
@@ -766,7 +768,7 @@ impl Store {
         if id.0 == 0 {
             return Ok(Default::default());
         }
-        self.manifest_shared(&self.record(id)?.manifest)
+        self.manifest_shared(&self.record_head(id)?.manifest)
     }
 
     /// Whether the blob exists and has `size` bytes (see [`BlobStore::has_content`]).
@@ -825,7 +827,7 @@ impl Store {
         loop {
             let kind = match earlier.iter().rev().find(|r| r.id == at) {
                 Some(record) => record.kind,
-                None => self.record(at)?.kind,
+                None => self.record_head(at)?.kind,
             };
             let jig_types::TxKind::Revert { of } = kind else {
                 return Ok(undoes);
@@ -1057,6 +1059,16 @@ impl Store {
         self.log.record(id)
     }
 
+    /// The manifest, time and kind of record `id`, without parsing its changes.
+    pub fn record_head(&self, id: TxId) -> Result<TxHead> {
+        self.log.head(id)
+    }
+
+    /// How many whole records have been parsed (tests use it to pin what a request costs).
+    pub fn record_reads(&self) -> u64 {
+        self.log.record_reads()
+    }
+
     /// Records whose ids fall in `range`, clamped to `1..=tip`, in order.
     pub fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
         self.log.records(range)
@@ -1067,7 +1079,7 @@ impl Store {
         if id.0 == 0 {
             return Ok(Manifest::new());
         }
-        self.read_manifest(&self.record(id)?.manifest)
+        self.read_manifest(&self.record_head(id)?.manifest)
     }
 
     /// The manifest at the current tip, together with the tip it belongs to.

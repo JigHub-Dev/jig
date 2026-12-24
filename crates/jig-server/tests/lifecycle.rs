@@ -766,3 +766,21 @@ fn a_network_push_over_the_quota_is_cut_while_it_is_read() {
     );
     assert_eq!(e["code"], "QuotaExceeded", "{e}");
 }
+
+#[test]
+fn a_folder_whose_marker_names_another_home_is_left_alone() {
+    let d = Daemon::launch();
+    let source = common::synthetic_project(&[]);
+    d.import("demo", source.path(), false);
+    let (folder, dir) = d.start("demo", "mine", "ana");
+    let other = tempfile::tempdir().unwrap();
+    let path = dir.join(".jig/folder.json");
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    marker["home"] = serde_json::json!(other.path());
+    let taken = serde_json::to_vec(&marker).unwrap();
+    std::fs::write(&path, &taken).unwrap();
+    let refused = d.call("sync", serde_json::json!({"folder": folder}));
+    assert_eq!(refused["error"]["code"], "Conflict", "{refused}");
+    assert_eq!(std::fs::read(&path).unwrap(), taken);
+}

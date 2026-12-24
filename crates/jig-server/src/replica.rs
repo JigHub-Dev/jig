@@ -13,6 +13,7 @@
 //! * the server is told that this copy is at work and on which files (`presence`);
 //! * history is not copied: `clone` brings the tree of the tip, and `log`, `diff` and the rest are asked
 //!   to the server;
+//! * another trunk of the server's is copied the first time a request names it;
 //! * without a session (`jig login`) a copy of a public project reads and syncs as anybody does, and
 //!   `land` is refused; after logging in, the same copy lands.
 
@@ -78,6 +79,9 @@ const BLOB_BATCH: usize = 500;
 pub(crate) struct Replica {
     pub url: String,
     pub project: String,
+    /// The trunk of the instance asking, when it is not the main one; never saved.
+    #[serde(skip)]
+    pub trunk: Option<String>,
 }
 
 /// A `land` sent and not yet answered: the exact request, and what it carries.
@@ -252,6 +256,11 @@ fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Resu
     if anonymous && !PUBLIC_READS.contains(&op) {
         return Err(read_only_clone(replica));
     }
+    let mut args = args.clone();
+    if let (Some(trunk), Some(map)) = (&replica.trunk, args.as_object_mut()) {
+        map.entry("trunk").or_insert_with(|| json!(trunk));
+    }
+    let args = &args;
     let reply = Remote::open_reader(home, &replica.url)
         .and_then(|remote| remote.request(id, op, args))
         .map_err(|e| {
@@ -638,7 +647,10 @@ impl Project {
     /// Where the trunk of this project is, when it is a server's.
     pub(crate) fn replica(&self) -> Option<Replica> {
         let bytes = std::fs::read(self.store.root_dir().join(REPLICA_FILE)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let mut replica: Replica = serde_json::from_slice(&bytes).ok()?;
+        replica.trunk =
+            (self.trunk() != jig_types::trunk::PRINCIPAL).then(|| self.trunk().to_string());
+        Some(replica)
     }
 
     /// Brings the replica up to the server's tip; nothing for a project of this machine.
@@ -660,7 +672,10 @@ impl Project {
         let path = format!(
             "/v1/tip?project={}&trunk={}",
             replica.project,
-            jig_types::trunk::PRINCIPAL
+            replica
+                .trunk
+                .as_deref()
+                .unwrap_or(jig_types::trunk::PRINCIPAL)
         );
         let etag = format!("\"tip-{}\"", self.store.tip().0);
         let asked = Remote::open_reader(&self.home, &replica.url)
@@ -857,6 +872,18 @@ impl Project {
         let (before, after) = (tree(of.saturating_sub(1).max(1))?, tree(of)?);
         self.store.sync_blobs()?;
         Ok((records, before, after))
+    }
+
+    /// The tree of `@tx`, with its contents here. A copy keeps no history: what it has for an `@N`
+    /// behind its tip is not that tree, so it is asked to the server.
+    pub(crate) fn tree_at(&self, tx: TxId) -> Result<std::sync::Arc<Manifest>> {
+        let Some(replica) = self.replica().filter(|_| tx != self.store.tip()) else {
+            return self.store.manifest_at(tx);
+        };
+        let tree = fetch_tree(&self.home, &replica, Some(tx.0))?.1;
+        fetch_blobs(&self.home, &replica, &self.store, tx.0, &tree)?;
+        self.store.sync_blobs()?;
+        Ok(std::sync::Arc::new(tree))
     }
 
     /// The health of the trunk as the server says it, in the shape of a `trunk` of this machine's
@@ -1200,7 +1227,8 @@ const SERVER_ONLY: [&str; 28] = [
 
 /// What writes the server's trunk or its cards from a copy: asked of the server with the copy's
 /// session.
-const FORWARDED: [&str; 7] = [
+const FORWARDED: [&str; 8] = [
+    "trunks",
     "verify_status",
     "revert",
     "note",
@@ -1257,14 +1285,16 @@ impl Server {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
                 format!("{op}: {name} es una copia de {url}; eso se hace en el servidor{run}"),
-            ));
+            )
+            .with_details(json!({"reason": "server_only"})));
         }
         // Before anything is photographed or checked: without a session nothing can enter.
         if op == "land" && !has_session(&project.home) {
             return Err(read_only_clone(&replica));
         }
-        // Without a session the markers are the copy's own: none.
-        let forwarded = FORWARDED.contains(&op) && (op != "markers" || has_session(&project.home));
+        // Without a session the markers are the copy's own: none; and the trunks are those copied.
+        let forwarded = FORWARDED.contains(&op)
+            && (!matches!(op, "markers" | "trunks") || has_session(&project.home));
         if forwarded || (HISTORY.contains(&op) && folder.is_none()) {
             // Where the caller's folder is was checked here; the server knows nothing of it.
             let mut sent = args.0.clone();
@@ -1273,6 +1303,10 @@ impl Server {
                 map.remove("folder_root");
                 // Already checked against this copy, whose id is not the server's.
                 map.remove("expect_project_id");
+                // The instance of another trunk has a name of this machine's.
+                if replica.trunk.is_some() && map.contains_key("project") {
+                    map.insert("project".into(), json!(replica.project));
+                }
             }
             let asked = project.ask_server(&replica, op, &sent);
             // Not knowing is not «there is no runner» nor «there is no green».
@@ -1286,7 +1320,7 @@ impl Server {
             if let Some(map) = answer.as_object_mut() {
                 map.remove("blob");
             }
-            if forwarded && !matches!(op, "markers" | "verify_status") {
+            if forwarded && !matches!(op, "markers" | "verify_status" | "trunks") {
                 // It is in the server either way; the next `sync` brings it otherwise.
                 let _ = project.pull();
             }
@@ -1297,6 +1331,61 @@ impl Server {
             project.pull()?;
         }
         Ok(None)
+    }
+
+    /// Makes the copy of a server's trunk that this home does not have yet: its tip's tree, under
+    /// the server's `@N`. Nothing for a project of this machine.
+    pub(crate) fn copy_server_trunk(&self, project: &str, trunk: &str) -> Result<()> {
+        let Ok(root) = self.project(project) else {
+            return Ok(());
+        };
+        let Some(mut replica) = root.replica() else {
+            return Ok(());
+        };
+        let key = crate::trunks::instance_key(&root.name, trunk);
+        let _one = one_pull();
+        if self.project(&key).is_ok() {
+            return Ok(());
+        }
+        jig_types::trunk::valid_name(trunk)?;
+        replica.trunk = Some(trunk.to_string());
+        let (tip, tree) = fetch_tree(&self.home, &replica, None)?;
+        fetch_blobs(&self.home, &replica, &root.store, tip, &tree)?;
+        root.store.put_bytes(&[])?;
+        let hash = root.store.put_manifest(&tree)?;
+        root.store.sync_blobs()?;
+        let record = |id: u64| {
+            let mut record = placeholder(id, hash);
+            if id == 1 {
+                record.kind = TxKind::Origin;
+            }
+            if id == tip {
+                record.changes = jig_core::diff(&Manifest::new(), &tree);
+            }
+            record
+        };
+        // Kept: the server says when a trunk closes, never this copy.
+        let meta = jig_store::TrunkMeta {
+            name: trunk.to_string(),
+            purpose: format!("copia del tronco {trunk} de {}", replica.url),
+            origin_trunk: jig_types::trunk::PRINCIPAL.to_string(),
+            origin_tx: 1,
+            created_by: None,
+            created_unix_ms: now_ms(),
+            keep: true,
+            closed_unix_ms: None,
+            closed_reason: None,
+            grafted_to: None,
+            warned_unix_ms: None,
+        };
+        let store = root.store.create_trunk(&meta, &record(1))?;
+        for id in 2..=tip {
+            store.append_unsynced(&record(id))?;
+        }
+        store.sync_log()?;
+        drop(store);
+        self.attach_trunk(&root, trunk)?;
+        Ok(())
     }
 
     /// `start` on a replica takes the server's tip; offline it starts from what there is and says so.
@@ -1315,6 +1404,7 @@ impl Server {
         let mut replica = Replica {
             url: server_url(args.str("url")?)?,
             project: args.str("project")?.to_string(),
+            trunk: None,
         };
         if let Ok(existing) = self.project(&replica.project) {
             if existing.replica().as_ref() != Some(&replica) {
@@ -1381,6 +1471,7 @@ mod tests {
         let replica = Replica {
             url: "https://a.dev".into(),
             project: "demo".into(),
+            trunk: None,
         };
         let refused = anonymous_error(&replica, &json!({"code": "Unauthenticated"}));
         assert_eq!(refused.details["reason"], "access");
@@ -1406,6 +1497,7 @@ mod tests {
         let replica = Replica {
             url: "https://a.dev".into(),
             project: "demo".into(),
+            trunk: None,
         };
         let reply = json!({"code": "Unsupported", "message": "x",
             "details": {"reason": "op_not_offered", "op": "verify_status"}});
@@ -1421,6 +1513,7 @@ mod tests {
         let replica = Replica {
             url: "https://a.dev".into(),
             project: "demo".into(),
+            trunk: None,
         };
         for reason in ["access", "offline", "login_revoked", "untrusted_commands"] {
             let e = server_error(

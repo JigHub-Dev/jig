@@ -11,17 +11,18 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jig_search::{
-    Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, ProcessEmbedder, Role, SearchError,
+    Ask, Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, ProcessEmbedder, Role, SearchError,
     SourceFile, UpdateStats, is_indexable_path,
 };
 use jig_store::ByteLru;
 use jig_types::{EntryKind, ErrorCode, Hash, JigError, TxId, TxRecord};
 use serde_json::{Value, json};
 
+use crate::background::{self, Handle, Lane, Next};
 use crate::project::Project;
 use crate::util::{InstanceId, Result, lock, now_ms};
 
@@ -41,8 +42,8 @@ const DEFAULT_N: usize = 8;
 const PER_FILE: usize = 2;
 /// Default ceiling of what one index may take, and so of how big a project can be searched.
 pub(crate) const DEFAULT_INDEX_CACHE_BYTES: u64 = 384 << 20;
-/// Ceiling of the indexes kept between searches, for all projects together. A quiet server lets
-/// them all go ([`release_indexes`]).
+/// Ceiling of the indexes kept between searches, for all projects together. One that
+/// is not searched for a while goes ([`release_unused`]).
 const KEPT_INDEX_BYTES: u64 = 128 << 20;
 /// What a row of an index takes while it is built, roughly: its item, its file and its vector.
 const ROW_BYTES: u64 = 1400;
@@ -63,9 +64,9 @@ pub fn set_memory_limits(manifest_bytes: u64, index_bytes: u64) {
     crate::dossier::set_path_cache_bytes(index_bytes / 4);
 }
 
-/// Lets every index in memory go: the next search reads it from disk.
-pub(crate) fn release_indexes() {
-    INDEXES.retain(|_| false);
+/// Lets go of the indexes not searched in the last `after`: the next search reads them from disk.
+pub(crate) fn release_unused(after: Duration) -> bool {
+    INDEXES.release_unused(after)
 }
 
 /// Bytes of the indexes kept in memory.
@@ -85,7 +86,8 @@ pub(crate) struct SearchState {
     /// A search asked the background to build the model's index.
     wanted: AtomicBool,
     dirty: Mutex<bool>,
-    wake: Condvar,
+    /// The background indexer, once the trunk is served.
+    task: OnceLock<Handle>,
     /// One update at a time.
     update: Mutex<()>,
     id: InstanceId,
@@ -121,7 +123,7 @@ impl Default for SearchState {
             wanted: AtomicBool::new(false),
             // Nothing is built or loaded until a change enters or somebody searches.
             dirty: Mutex::new(false),
-            wake: Condvar::new(),
+            task: OnceLock::new(),
             update: Mutex::new(()),
             id: Default::default(),
             model: Mutex::new(Model::Untried),
@@ -163,24 +165,29 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
         return;
     }
     let p = Arc::clone(project);
-    let _ = std::thread::Builder::new()
-        .name(format!("search-{}", p.name))
-        .spawn(move || {
-            let mut last = Instant::now() - MIN_GAP;
-            loop {
-                p.search_wait();
-                if p.is_retired() {
-                    break;
-                }
-                if let Some(wait) = MIN_GAP.checked_sub(last.elapsed()) {
-                    std::thread::sleep(wait);
-                }
-                if p.search_background() {
-                    jig_fs::trim_heap();
-                    last = Instant::now();
-                }
-            }
-        });
+    let mut last: Option<Instant> = None;
+    let task = background::spawn(Lane::Search, 0, None, move || {
+        if !*lock(&p.search.dirty) {
+            return Next::Sleep;
+        }
+        if p.is_retired() {
+            return Next::Done;
+        }
+        if let Some(wait) = last.and_then(|at| MIN_GAP.checked_sub(at.elapsed())) {
+            return Next::After(wait);
+        }
+        *lock(&p.search.dirty) = false;
+        if p.search_background() {
+            jig_fs::trim_heap();
+            last = Some(Instant::now());
+        }
+        Next::Sleep
+    });
+    let _ = project.search.task.set(task);
+    // What entered before the task was there.
+    if *lock(&project.search.dirty) {
+        task.wake_in(DEBOUNCE);
+    }
 }
 
 fn core_err(e: SearchError) -> JigError {
@@ -212,22 +219,9 @@ impl Project {
     /// what the trunk already records.
     pub(crate) fn search_notify(&self) {
         *lock(&self.search.dirty) = true;
-        self.search.wake.notify_one();
-    }
-
-    fn search_wait(&self) {
-        {
-            let mut dirty = lock(&self.search.dirty);
-            while !*dirty {
-                dirty = self
-                    .search
-                    .wake
-                    .wait(dirty)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
+        if let Some(task) = self.search.task.get() {
+            task.wake_in(DEBOUNCE);
         }
-        std::thread::sleep(DEBOUNCE);
-        *lock(&self.search.dirty) = false;
     }
 
     /// Folds what entered into the index of a trunk somebody has searched, or builds the model's index
@@ -274,7 +268,7 @@ impl Project {
             .unwrap_or_else(|| self.home.join("bin").join("jig-embed"));
         if !dir.is_dir() {
             return lexical(format!(
-                "no hay modelo de vectores instalado ({}): respondo con búsqueda léxica, que halla palabras parecidas pero no sinónimos; el contrato F10 explica cómo instalar el modelo",
+                "no hay modelo de vectores instalado ({}): respondo con búsqueda léxica, que halla palabras parecidas pero no sinónimos; para activarla, pon ahí config.json, tokenizer.json y model.safetensors y compila jig-embed (embed/)",
                 dir.display()
             ));
         }
@@ -583,12 +577,24 @@ impl Project {
             .pop()
             .unwrap_or_default();
         let manifest = self.store.manifest_at(self.store.tip())?;
+        // Both kinds are asked at once: vectors too big to hold are then read a single time.
+        let asks = [
+            Ask {
+                kind: Some(ItemKind::Code),
+                n: if mode == "changes" { 0 } else { n },
+                per_file: PER_FILE,
+            },
+            Ask {
+                kind: Some(ItemKind::Change),
+                n: if mode == "code" { 0 } else { n },
+                per_file: 1,
+            },
+        ];
+        let mut found = index.search_many(&q, &asks).map_err(core_err)?.into_iter();
+        let (code, changes) = (found.next(), found.next());
         if mode != "changes" {
             let mut list = Vec::new();
-            for hit in index
-                .search(&q, Some(ItemKind::Code), n, PER_FILE)
-                .map_err(core_err)?
-            {
+            for hit in code.unwrap_or_default() {
                 let item = &index.items()[hit.row];
                 let lines = self.snippet(&manifest, &item.p, item.s, item.e);
                 list.push(json!({
@@ -600,10 +606,7 @@ impl Project {
         }
         if mode != "code" {
             let mut list = Vec::new();
-            for hit in index
-                .search(&q, Some(ItemKind::Change), n, 1)
-                .map_err(core_err)?
-            {
+            for hit in changes.unwrap_or_default() {
                 let item = &index.items()[hit.row];
                 let Ok(r) = self.store.record(TxId(item.t)) else {
                     continue;

@@ -502,6 +502,129 @@ fn a_clone_of_a_trunk_with_an_env_file_gets_its_whole_folder() {
 }
 
 #[test]
+fn an_export_of_an_older_change_from_a_clone_writes_that_change() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let beto = Machine::new(&cloud, "beto");
+    ana.clone_demo(&cloud);
+    let hers = ana.start(&cloud, "otro texto");
+    write(&hers, "texto.txt", "cuatro\n");
+    ana.must(&cloud, &hers, &["land", "otro texto"]);
+    // His copy is made after it: `@1` is nowhere on his machine.
+    beto.clone_demo(&cloud);
+    let folder = beto.start(&cloud, "sacar");
+    let out = beto.scratch.path().join("antes");
+    beto.must(&cloud, &folder, &["export", "@1", out.to_str().unwrap()]);
+    assert_eq!(read(&out, "texto.txt"), "uno\ndos\ntres\n");
+}
+
+#[test]
+fn a_clone_lists_the_trunks_of_the_server_and_starts_on_one() {
+    let cloud = cloud();
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let made = cloud.server.handle_value(json!({"id": "v1", "op": "trunk_create", "args": {
+        "project": "demo", "name": "v1", "purpose": "la versión 1", "agent": "dueno",
+    }}));
+    assert_eq!(made["ok"], true, "{made}");
+    let before = tip(&cloud.server);
+    let folder = beto.start(&cloud, "mirar");
+    let listed = beto.must(&cloud, &folder, &["trunk", "list"]);
+    assert!(listed.contains("v1"), "{listed}");
+    let target = ["--server", &cloud.url, "--project", "demo", "--json"];
+    let args = [&target[..], &["start", "arreglo", "--trunk", "v1"][..]].concat();
+    let started: Value =
+        serde_json::from_str(&beto.must(&cloud, beto.scratch.path(), &args)).unwrap();
+    let on_v1 = PathBuf::from(started["result"]["path"].as_str().unwrap());
+    assert_eq!(read(&on_v1, "texto.txt"), "uno\ndos\ntres\n");
+    write(&on_v1, "texto.txt", "cuatro\n");
+    beto.must(&cloud, &on_v1, &["land", "en v1"]);
+    // A caller of the machine is answered where the content is, not with it.
+    let there = cloud.server.handle_value(
+        json!({"id": "c", "op": "cat", "args": {"project": "demo", "trunk": "v1", "path": "texto.txt"}}),
+    );
+    let blob = there["result"]["blob"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(blob).unwrap(), "cuatro\n", "{there}");
+    assert_eq!(tip(&cloud.server), before);
+}
+
+#[test]
+fn project_unlink_reaches_the_server_from_a_machine_that_cloned_the_project() {
+    let cloud = cloud();
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let args = ["--server", &cloud.url, "project", "unlink", "demo"];
+    let out = beto.jig(&cloud, beto.scratch.path(), &args);
+    // Whatever the server says of it, the copy of this machine is not who answers.
+    assert!(!out.text.contains("es una copia de"), "{}", out.text);
+}
+
+#[test]
+fn a_copy_does_not_follow_over_a_generated_file_it_cannot_regenerate() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let beto = Machine::new(&cloud, "beto");
+    ana.clone_demo(&cloud);
+    let hers = ana.start(&cloud, "generado");
+    write(
+        &hers,
+        "jig.toml",
+        "[[merge.rules]]\npaths = [\"gen.lock\"]\nrule = \"regenerate\"\ncommand = \"true\"\n",
+    );
+    write(&hers, "gen.lock", "base\n");
+    ana.must(&cloud, &hers, &["land", "generado"]);
+    beto.clone_demo(&cloud);
+    let his = beto.start(&cloud, "lo suyo");
+    write(&his, "gen.lock", "de beto\n");
+    write(&hers, "gen.lock", "de ana\n");
+    ana.must(&cloud, &hers, &["land", "otro"]);
+    beto.must(&cloud, &his, &["status"]);
+    assert_eq!(read(&his, "gen.lock"), "de beto\n");
+    let refused = beto.jig(&cloud, &his, &["land", "lo suyo"]);
+    assert!(!refused.ok, "{}", refused.text);
+}
+
+#[test]
+fn a_trunk_created_with_server_written_is_the_servers_even_with_a_copy_here() {
+    let cloud = cloud();
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    // Making trunks is its own permission.
+    let key = Key::load_or_create(&beto.replica_dir(&cloud).join("dpop.key")).unwrap();
+    beto.allow(&cloud, &key, "project:demo:read project:demo:land project:demo:trunk");
+    let target = ["--server", &cloud.url, "--project", "demo"];
+    let create = ["trunk", "create", "v1", "--purpose", "la versión 1"];
+    beto.must(&cloud, beto.scratch.path(), &[&target[..], &create[..]].concat());
+    let there = cloud
+        .server
+        .handle_value(json!({"id": "t", "op": "trunks", "args": {"project": "demo"}}));
+    assert!(there.to_string().contains("\"v1\""), "{there}");
+}
+
+#[test]
+fn visibility_and_execution_asked_of_the_server_are_not_answered_by_the_copy() {
+    let cloud = cloud();
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    for (verb, field) in [
+        (&["project", "public", "demo"][..], "public"),
+        (&["project", "server-exec", "demo", "on"][..], "server_exec"),
+    ] {
+        let args = [&["--server", cloud.url.as_str()][..], verb].concat();
+        let out = beto.jig(&cloud, beto.scratch.path(), &args);
+        let there = cloud
+            .server
+            .handle_value(json!({"id": field, "op": "project_info", "args": {"project": "demo"}}));
+        // Whatever the server allows, saying it was done means it was done there.
+        assert!(
+            !out.ok || there["result"][field] == true,
+            "{}: {there}",
+            out.text
+        );
+    }
+}
+
+#[test]
 fn a_clone_warns_once_about_files_that_other_tools_run() {
     let cloud = cloud();
     let ana = Machine::new(&cloud, "ana");

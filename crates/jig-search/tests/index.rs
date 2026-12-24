@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jig_search::{
-    Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, Result, Role, SourceFile, UpdateStats,
-    load, update,
+    Ask, Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, Result, Role, SourceFile,
+    UpdateStats, load, update,
 };
 
 /// A `HashEmbedder` that counts the texts it is asked for.
@@ -384,4 +384,92 @@ fn many_updates_are_compacted_and_answer_the_same() {
         panic!("a compacted index loads");
     };
     assert_eq!(seen(&loaded), seen(&scratch));
+}
+
+/// Vectors so long that a few hundred rows are more than an index holds in memory. The first
+/// number of a vector is the `rank N` of its text, the rest is zero.
+struct Wide;
+
+const WIDE_DIM: usize = 1 << 16;
+
+impl Embedder for Wide {
+    fn id(&self) -> String {
+        "wide".into()
+    }
+    fn dim(&self) -> usize {
+        WIDE_DIM
+    }
+    fn is_semantic(&self) -> bool {
+        false
+    }
+    fn embed(&self, texts: &[String], _: Role) -> Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let rank = t.split("rank ").nth(1).and_then(|r| {
+                    let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse::<u16>().ok()
+                });
+                let mut v = vec![0f32; WIDE_DIM];
+                v[0] = f32::from(rank.unwrap_or(0));
+                v
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn a_search_of_an_index_too_big_to_hold_reads_its_vectors_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Tree(
+        (0..400)
+            .map(|i| (format!("src/f{i:03}.rs"), format!("// rank {i}\n")))
+            .collect(),
+    );
+    let cards: Vec<Card> = (1..=3)
+        .map(|tx| Card {
+            tx,
+            text: format!("@{tx} rank {tx}"),
+        })
+        .collect();
+    let (index, _) = update(
+        dir.path(),
+        None,
+        &Wide,
+        &t.files(),
+        &|p| t.read(p),
+        &cards,
+        3,
+        &|_, _| {},
+    )
+    .unwrap();
+    let all = (index.rows() * WIDE_DIM * 4) as u64;
+    let mut query = vec![0f32; WIDE_DIM];
+    query[0] = 1.0;
+    let ask = |kind, n| Ask {
+        kind: Some(kind),
+        n,
+        per_file: 1,
+    };
+
+    let before = index.vector_bytes_read();
+    let both = index
+        .search_many(&query, &[ask(ItemKind::Code, 3), ask(ItemKind::Change, 3)])
+        .unwrap();
+    assert_eq!(index.vector_bytes_read() - before, all);
+    let paths: Vec<&str> = both[0]
+        .iter()
+        .map(|h| index.items()[h.row].p.as_str())
+        .collect();
+    assert_eq!(paths, ["src/f399.rs", "src/f398.rs", "src/f397.rs"]);
+    let txs: Vec<u64> = both[1].iter().map(|h| index.items()[h.row].t).collect();
+    assert_eq!(txs, [3, 2, 1]);
+
+    // Asking only for changes leaves the code on disk.
+    let before = index.vector_bytes_read();
+    let changes = index
+        .search_many(&query, &[ask(ItemKind::Code, 0), ask(ItemKind::Change, 3)])
+        .unwrap();
+    assert_eq!(changes[1], both[1]);
+    assert!(index.vector_bytes_read() - before < all / 50);
 }

@@ -268,6 +268,10 @@ pub struct Project {
     pub(crate) search: crate::search::SearchState,
     /// `(tip, bytes of its files)`, for `usage`.
     pub(crate) tip_size: Mutex<Option<(u64, u64)>>,
+    /// The configuration of the tip, by the hash of its manifest.
+    tip_cfg: Mutex<Option<(Hash, ProjectConfig)>>,
+    /// The `recent` of the board at the tip it was made from.
+    pub(crate) recent: Mutex<Option<(TxId, serde_json::Value)>>,
     /// The most new content one `land` may bring (`[intake]` of `jigd.toml`).
     pub(crate) land_max: AtomicU64,
     /// The bounds of the trees and commits a `git_push` may bring (`[intake]` of `jigd.toml`).
@@ -411,6 +415,8 @@ impl Project {
             presence: Mutex::default(),
             inbox: Mutex::default(),
             drafts: Mutex::default(),
+            tip_cfg: Mutex::new(None),
+            recent: Mutex::new(None),
             runtimes: Mutex::new(HashMap::new()),
         };
         project.apply_quota();
@@ -604,9 +610,27 @@ impl Project {
             .map(PathBuf::from))
     }
 
-    /// The tip's configuration (reads and parses the tip manifest).
+    /// The tip's configuration.
     pub fn tip_config(&self) -> Result<ProjectConfig> {
-        Ok(self.tip_state()?.2)
+        Ok(self.tip_with_config()?.1)
+    }
+
+    /// The tip and its configuration. It is remembered apart from the tree it was read from: whoever
+    /// asks for it every few seconds does not keep a whole tree in memory.
+    pub(crate) fn tip_with_config(&self) -> Result<(TxId, ProjectConfig)> {
+        let tip = self.store.tip();
+        if tip.0 == 0 {
+            return Ok((tip, ProjectConfig::default()));
+        }
+        let hash = self.store.record_head(tip)?.manifest;
+        if let Some((of, cfg)) = &*lock(&self.tip_cfg)
+            && *of == hash
+        {
+            return Ok((tip, cfg.clone()));
+        }
+        let cfg = ProjectConfig::from_manifest(&self.store, &*self.store.manifest_shared(&hash)?)?;
+        *lock(&self.tip_cfg) = Some((hash, cfg.clone()));
+        Ok((tip, cfg))
     }
 
     /// What is in force of `[scan]` at the tip, as `project_info` says it; `{"error"}` when the
@@ -666,6 +690,9 @@ impl Project {
     pub fn recover_reservations(&self) -> Result<(usize, usize)> {
         let (mut removed, mut released) = (0, 0);
         for mut card in self.list_cards()? {
+            if self.other_home(Path::new(&card.path)).is_some() {
+                continue;
+            }
             match card.state {
                 FolderState::Creating => {
                     let _ = std::fs::remove_dir_all(&card.path);
@@ -711,12 +738,23 @@ impl Project {
         let in_folders: usize = self
             .list_cards()?
             .iter()
+            .filter(|card| self.other_home(Path::new(&card.path)).is_none())
             .map(|card| reap_leftovers(Path::new(&card.path)))
             .sum();
         Ok(in_folders
             + reap_leftovers(&self.batch_dir())
             + reap_leftovers(&self.verify_dir())
             + self.reap_resolver_packages())
+    }
+
+    /// The home the marker of the folder at `path` names, when it is another one that is still
+    /// there: a `jigd` with a copy of this home's cards must not take its folders over. A home that
+    /// was moved leaves nothing behind, and its folders follow it.
+    fn other_home(&self, path: &Path) -> Option<std::path::PathBuf> {
+        let marker = std::fs::read(path.join(".jig").join("folder.json")).ok()?;
+        let marker: serde_json::Value = serde_json::from_slice(&marker).ok()?;
+        let theirs = std::fs::canonicalize(marker["home"].as_str()?).ok()?;
+        (std::fs::canonicalize(&self.home).ok()? != theirs).then_some(theirs)
     }
 
     /// Writes out and lets go of what is remembered of the folders nobody is using; the next command
@@ -815,6 +853,17 @@ impl Project {
         // enters the gate itself only for the steps that make references (review RB11).
         let _gate = (id != crate::verify::VERIFY_ID).then(|| self.ext.gate.enter());
         let card = FolderCard::load(&self.cards_dir(), id)?;
+        if let Some(home) = self.other_home(Path::new(&card.path)) {
+            return Err(JigError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "{} es de otro hogar de jig ({}): no se toca",
+                    card.path,
+                    home.display()
+                ),
+            )
+            .server_path(Path::new(&card.path)));
+        }
         let mut ctx = FolderCtx {
             p: self,
             card,
@@ -924,6 +973,7 @@ impl FolderCtx<'_> {
     pub fn scan(&mut self) -> Result<Photo> {
         let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
         let folder = self.path();
+        self.release_changed_kit_files()?;
         // A rename that was cut is ended first: half done, its files would read as deleted.
         let record = self.rename_record();
         if record.exists() && self.folds() {
@@ -1132,6 +1182,7 @@ impl FolderCtx<'_> {
         let to = self.p.store.read_manifest(&pending.to)?;
         let mut new_base = self.p.store.read_manifest(&pending.base)?;
         let old_base = self.base()?;
+        self.make_way_for_trunk(&to)?;
         let mut out = self.apply(&from, &to)?;
         crate::util::crash_point("apply_written");
         for path in &out.skipped_dirty {

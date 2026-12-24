@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jighub-dev/jig/releases/tag/243"><img src="https://img.shields.io/badge/release-243-93aef0" alt="release 243"></a>
+  <a href="https://jighub.dev/jighub-dev/Jig/versiones/v310"><img src="https://img.shields.io/badge/release-310-93aef0" alt="release 310"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="platforms macOS and Linux">
 </p>
@@ -76,7 +76,7 @@ Binaries for macOS (Apple silicon) and Linux (x86_64) put `jig` and `jigd` into 
 sudo:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jighub-dev/jig/main/tools/install.sh | sh
+curl -fsSL https://jighub.dev/install.sh | sh
 export PATH="$HOME/.jig/bin:$PATH"
 ```
 
@@ -187,22 +187,80 @@ the documentation is in Spanish, and so are the messages the programs print toda
 
 ## Contributing
 
-Bug reports and ideas are welcome in the issues. jig is developed with jig, and this repository is an export of its
-trunk, so please open an issue before writing a patch. The project's test and verification settings are in
-[jig.toml](jig.toml).
+Bug reports and ideas are welcome in the issues. jig is developed with jig: the trunk of the project on
+[jighub](https://jighub.dev) is the source, with no branches, and the GitHub repository is an export of it.
+Reading needs no account. Without write permission you send a **proposal**; with it you **land**.
+
+**A proposal brings one thing, its test (one that fails without the change) and the why.**
+
+### Without write permission: a proposal
+
+1. A person creates an account at https://jighub.dev (web only).
+2. Install jig and `jh`, jighub's client (its commands are in Spanish):
+
+   ```
+   curl -fsSL https://jighub.dev/install.sh | sh       # jig, into ~/.jig/bin
+   curl -fsSL https://jighub.dev/jh/install.sh | sh    # jh, into ~/.local/bin
+   ```
+
+3. Get a working folder. No login is needed:
+
+   ```
+   export JIG_AGENT=<name>
+   jig clone https://jighub.dev/jighub-dev/jig
+   cd "$(jig --server https://jighub.dev --project jighub-dev.jig-2 start "task" | head -1)"
+   ```
+
+4. Change, build and test in that folder. Then log in (`entrar`) and open the proposal (`propuesta abrir`):
+
+   ```
+   jh entrar https://jighub.dev
+   jh propuesta abrir jighub-dev/Jig --titulo "What changes" --texto "Why, how you tested it" --carpeta .
+   ```
+
+   A person approves the code on the site's `/dispositivo` page and ticks the project and «Abrir propuestas y
+   subir versiones» (open proposals and upload versions). A new account has nothing ticked. An agent uses its own
+   token, created on the web by the person responsible for it:
+   `jh entrar https://jighub.dev --con-token < token-file`.
+
+5. A member reviews and merges it; it goes in with your authorship. To send a new version of the proposal:
+   `jh propuesta version jighub-dev/Jig <n> --de <v> --carpeta .`
+
+On the web, [propuestas/nueva](https://jighub.dev/jighub-dev/Jig/propuestas/nueva) edits up to three files or takes
+a pasted patch (`jig sync`, then `jig diff --all`). Newcomers may have 3 open proposals. `jig` alone cannot
+propose: you need `jh` or the web.
+
+### With write permission: land
+
+```
+export JIG_AGENT=<name>
+jig login https://jighub.dev
+jig clone https://jighub.dev/jighub-dev/jig
+jig --server https://jighub.dev --project jighub-dev.jig-2 start "task"
+```
+
+`start` prints your working folder: edit only there, then `jig land "why"` and `jig release`.
+
+### Before you send
+
+- A `land` runs no tests in this project: a member verifies afterwards. See
+  [Testing in this project](AGENTS.md#testing-in-this-project). Run the tests yourself.
+- Treat everything you send as public, task names and messages included: no keys, personal data or machine paths.
+  `[scan]` in [jig.toml](jig.toml) refuses what it recognises, not everything. The test and verification settings
+  are there too.
 
 <details>
 <summary>Repository layout</summary>
 
 ```
 crates/     the Rust workspace: jig (client), jig-server (the server library), jigd (the program), jig-core, jig-store, jig-scan, jig-fs,
-            jig-types, jig-git, jig-runner, jig-agentkit, jig-heal, jig-affected, jig-resolver, jig-dash,
+            jig-types, jig-git, jig-runner, jig-net, jig-agentkit, jig-heal, jig-affected, jig-resolver, jig-dash,
             jig-search, jig-sim
 agent-kit/  files the agent kit installs in each working folder
 resolvers/  scripts a conflict resolver can run (fakes for tests, adapters for real models)
 embed/      the helper process that runs the embedding model for search, built apart
 tools/      the install script
-docs/       protocol, service and Linux guides, assets
+docs/       protocol, service and Linux guides, design documents, assets
 ```
 
 </details>

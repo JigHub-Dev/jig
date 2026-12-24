@@ -15,8 +15,8 @@ mod settings;
 pub(crate) mod state;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -53,7 +53,6 @@ pub(crate) struct RevertIndex {
 
 #[derive(Debug, Default)]
 struct Wake {
-    notified: bool,
     forced: bool,
 }
 
@@ -102,22 +101,22 @@ pub(crate) struct Runtime {
     /// Serializes the delivery of notices (read cursor, send, move cursor).
     pub cursor_lock: Mutex<()>,
     wake: Mutex<Wake>,
-    cv: Condvar,
+    /// The task that looks at the tip, once the trunk is served.
+    pub task: OnceLock<crate::background::Handle>,
 }
 
 impl Runtime {
-    /// Wakes the loop: the tip may have moved.
+    /// Wakes the verifier: the tip may have moved.
     pub fn notify(&self) {
-        lock(&self.wake).notified = true;
-        self.cv.notify_all();
+        if let Some(task) = self.task.get() {
+            task.wake();
+        }
     }
 
-    /// Wakes the loop and makes it run even if the tip was already verified or the pause has not passed.
+    /// Wakes the verifier and makes it run even if the tip was already verified or the pause has not passed.
     pub fn force(&self) {
-        let mut w = lock(&self.wake);
-        w.notified = true;
-        w.forced = true;
-        self.cv.notify_all();
+        lock(&self.wake).forced = true;
+        self.notify();
     }
 
     /// Asks for a forced round that runs the full battery whatever the tip's fast level says.
@@ -126,7 +125,7 @@ impl Runtime {
         self.force();
     }
 
-    /// Keeps a forced round pending without waking the loop.
+    /// Keeps a forced round pending without waking the verifier.
     pub fn keep_forced(&self) {
         lock(&self.wake).forced = true;
     }
@@ -134,19 +133,6 @@ impl Runtime {
     /// Takes the "forced" flag.
     pub fn take_forced(&self) -> bool {
         std::mem::take(&mut lock(&self.wake).forced)
-    }
-
-    /// Sleeps up to `timeout`, or until woken.
-    pub fn wait(&self, timeout: Duration) {
-        let mut w = lock(&self.wake);
-        if !w.notified {
-            w = self
-                .cv
-                .wait_timeout(w, timeout)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        w.notified = false;
     }
 }
 

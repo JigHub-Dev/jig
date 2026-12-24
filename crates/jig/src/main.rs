@@ -299,11 +299,14 @@ fn run(args: &[String]) -> u8 {
         Command::RunnerRevoke { .. }
             | Command::RunnerAllow { .. }
             | Command::Derive(derive_cmd::DeriveCmd::Group { .. })
+            | Command::Derive(derive_cmd::DeriveCmd::Public { .. })
+            | Command::Derive(derive_cmd::DeriveCmd::ServerExec { .. })
             | Command::GitUpload { .. }
             | Command::GitExport { .. }
             | Command::Ops(ops_cmd::OpsCmd::Health { .. })
     );
     let (mut home, mut socket, mut remote) = (home, socket, None);
+    let mut upstream = None;
     if let Some(url) = server {
         let opened = server_url(&url).and_then(|url| {
             // In a folder of a clone, `home` is already the directory with that server's session.
@@ -313,6 +316,9 @@ fn run(args: &[String]) -> u8 {
                 session_dir(&home, &url)
             };
             if !server_decides && clone_cmd::cloned(&dir, cli.project.as_deref()) {
+                if cli.server.is_some() {
+                    upstream = Some((dir.clone(), url));
+                }
                 Ok((Some(dir), None))
             } else {
                 Remote::open(&dir, &url).map(|remote| (None, Some(remote)))
@@ -336,6 +342,7 @@ fn run(args: &[String]) -> u8 {
             home,
             autostart: !cli.no_autostart,
             remote,
+            upstream,
         },
         cli,
         folder,

@@ -12,8 +12,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_core::{
-    BatchInput, BatchOps, FileConflict, PlannedMember, RegenRequest, Rejection, diff, plan_batch,
-    settle,
+    BatchInput, BatchOps, FileConflict, PlannedMember, RegenRequest, Rejection, diff, merge_files,
+    plan_batch, settle,
 };
 use jig_types::{
     Author, Change, Dossier, Entry, ErrorCode, FolderId, Hash, JigError, Manifest, RelPath, TxId,
@@ -826,6 +826,18 @@ impl Project {
         let mut contained = Vec::new();
         for (pos, rejection) in plan.rejected {
             if matches!(rejection, Rejection::Empty) {
+                // A change of generated files alone adds nothing until they are made again: with
+                // nobody to do that, it is refused, never told it is already in the trunk.
+                let job = &jobs[undecided[pos]];
+                if let Some(off) = self.exec_off() {
+                    let (base, mine) = (&job.base, &job.photo);
+                    let lost = merge_files(base, mine, &tip_manifest, &kit.merger()).regenerate;
+                    if !lost.is_empty() {
+                        let refusal = crate::rulemerge::no_regeneration(off, &lost);
+                        batch.answer(undecided[pos], Err(refusal));
+                        continue;
+                    }
+                }
                 contained.push(undecided[pos]);
                 continue;
             }

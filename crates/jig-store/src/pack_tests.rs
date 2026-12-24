@@ -76,6 +76,31 @@ fn loose_count(store: &BlobStore) -> usize {
 }
 
 #[test]
+fn a_copy_just_handed_out_is_never_deleted_and_the_old_ones_go_past_the_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let vs = versions(4, 64 * 1024);
+    let hashes: Vec<Hash> = vs.iter().map(|v| store.put_bytes(v).unwrap()).collect();
+    store.sync().unwrap();
+    let hints = chain_hints(&hashes);
+    store.repack(&opts(&hints, &|_| true, 50)).unwrap();
+    store.set_copies_limit(1, Duration::from_secs(3600));
+    let first = store.readable_path(&hashes[0]).unwrap();
+    let second = store.readable_path(&hashes[1]).unwrap();
+    assert!(
+        first.exists() && second.exists(),
+        "a fresh copy was deleted"
+    );
+    store.set_copies_limit(1, Duration::ZERO);
+    let third = store.readable_path(&hashes[2]).unwrap();
+    assert!(
+        !first.exists() && !second.exists(),
+        "the ceiling was not held"
+    );
+    assert_eq!(std::fs::read(third).unwrap(), vs[2]);
+}
+
+#[test]
 fn repack_reads_back_identically_and_saves_space() {
     let dir = tempfile::tempdir().unwrap();
     let store = BlobStore::open(dir.path()).unwrap();

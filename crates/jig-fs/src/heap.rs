@@ -55,14 +55,23 @@ pub fn return_freed_memory() {
     }
 }
 
-/// Keeps glibc to two arenas, which bounds what threads leave behind, unless `MALLOC_ARENA_MAX`
-/// already says how many. Call it before starting threads.
+/// Keeps glibc to two arenas, which bounds what threads leave behind, and fixes the sizes from
+/// which it maps a block of its own (1 MiB) and gives the top of an arena back (4 MiB): left alone
+/// they grow with what is freed, and more stays in the process. A value the caller set in the
+/// environment (`MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`) stays.
+/// Nothing of this is inherited by what the server runs. Call it before starting threads.
 pub fn limit_heap_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        // SAFETY: `mallopt` only changes a number of the allocator.
-        unsafe {
-            libc::mallopt(libc::M_ARENA_MAX, 2);
+    for (name, option, value) in [
+        ("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 2),
+        ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 1 << 20),
+        ("MALLOC_TRIM_THRESHOLD_", libc::M_TRIM_THRESHOLD, 4 << 20),
+    ] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: `mallopt` only changes a number of the allocator.
+            unsafe {
+                libc::mallopt(option, value);
+            }
         }
     }
 }

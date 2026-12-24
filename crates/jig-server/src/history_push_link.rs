@@ -101,7 +101,7 @@ impl Server {
         let linked = linked(&dir_of(&project))?;
         let tip = project.store.tip();
         let manifest = (tip.0 > 0)
-            .then(|| project.store.record(tip))
+            .then(|| project.store.record_head(tip))
             .transpose()?
             .map(|r| r.manifest.to_hex());
         Ok(json!({

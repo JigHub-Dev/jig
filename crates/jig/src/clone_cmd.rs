@@ -157,6 +157,7 @@ fn start(args: &[String]) -> Result<()> {
         home: dir.clone(),
         autostart: true,
         remote: None,
+        upstream: None,
     };
     let reply = client
         .call(

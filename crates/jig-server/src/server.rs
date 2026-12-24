@@ -360,8 +360,13 @@ fn scoped_request_id(id: &str, caller: Option<&Value>, op: &str, args: &Value) -
 const RETRY_AFTER_S: u64 = 2;
 /// Left before a drained server ends: responses still being written, the notice of each open stream.
 const FLUSH: Duration = Duration::from_secs(1);
-/// Without requests for this long, the caches are let go.
+/// What nobody asked for in this long is let go when the server has had no requests either.
 const IDLE_RELEASE: Duration = Duration::from_secs(45);
+/// And after this many times that, however busy the server is with other things: one with many
+/// clients never has a quiet spell.
+const BUSY_RELEASE: u32 = 3;
+/// How often the allocator's free pages go back to the system while requests keep coming.
+const TRIM_EVERY: Duration = Duration::from_secs(30);
 
 /// Operations that only wait: a stop does not wait for them.
 const WAITING_OPS: [&str; 2] = ["events", "runner_claim"];
@@ -720,11 +725,15 @@ impl Server {
             .values()
         {
             let project = Arc::clone(project);
-            let _ = std::thread::Builder::new()
-                .name("jig-approvals".into())
-                .spawn(move || {
+            crate::background::spawn(
+                crate::background::Lane::Approvals,
+                0,
+                Some(Duration::ZERO),
+                move || {
                     project.redrive_approved();
-                });
+                    crate::background::Next::Done
+                },
+            );
         }
         Ok(server)
     }
@@ -1669,7 +1678,7 @@ impl Server {
                 "projects": self.project_names(),
                 "limits": self.limits(),
             })),
-            "projects" => Ok(self.projects_view()),
+            "projects" => Ok(self.projects_view(args.flag("diaries"))),
             "project_copy" => self.project_copy(args),
             "derivatives" => self.derivatives_op(args),
             "project_info" => self.project_info(args),
@@ -2702,7 +2711,7 @@ impl Server {
             .get("manifest")
             .and_then(Value::as_str)
             .and_then(|h| Hash::from_hex(h).ok());
-        let first = project.store.record(TxId(1)).ok().map(|r| r.manifest);
+        let first = project.store.record_head(TxId(1)).ok().map(|r| r.manifest);
         Ok((recorded.is_some() && recorded == first).then_some(entry.response))
     }
 
@@ -2721,13 +2730,21 @@ impl Server {
             .collect()
     }
 
+    /// How many whole trunk records have been parsed, over all projects (tests).
+    pub fn record_reads(&self) -> u64 {
+        let all = self.all_instances();
+        all.iter().map(|p| p.store.record_reads()).sum()
+    }
+
     /// Sets how long without requests before the caches are let go.
     pub fn with_idle_release(mut self, after: Duration) -> Server {
         self.idle_release = after;
         self
     }
 
-    /// Lets go, once per quiet spell, of what can be read again from disk.
+    /// Lets go of what can be read again from disk and has not been used for a while, each thing by
+    /// itself: a project nobody reads keeps nothing in memory while others are in use. The scans of the
+    /// folders wait for a quiet spell.
     fn start_idle_release(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let after = self.idle_release;
@@ -2735,7 +2752,8 @@ impl Server {
         let _ = std::thread::Builder::new()
             .name("jig-idle".into())
             .spawn(move || {
-                let mut released = None;
+                let mut rested = None;
+                let (mut trimmed, mut seen) = (Instant::now(), 0);
                 loop {
                     std::thread::sleep(step);
                     let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
@@ -2746,25 +2764,36 @@ impl Server {
                         .born
                         .elapsed()
                         .saturating_sub(Duration::from_millis(last));
-                    if released != Some(last)
-                        && quiet >= after
-                        && server.working.load(Ordering::SeqCst) == 0
-                    {
-                        server.release_memory();
-                        released = Some(last);
+                    let resting = quiet >= after && server.working.load(Ordering::SeqCst) == 0;
+                    let freed =
+                        server.release_unused(if resting { after } else { after * BUSY_RELEASE });
+                    let first = resting && rested != Some(last);
+                    if first {
+                        rested = Some(last);
+                        for project in server.all_instances() {
+                            project.release_folder_caches();
+                        }
+                    }
+                    // Under load nothing else gives the allocator's free pages back.
+                    let busy = trimmed.elapsed() >= TRIM_EVERY && last != seen;
+                    if freed || first || busy {
+                        jig_fs::trim_heap();
+                        (trimmed, seen) = (Instant::now(), last);
                     }
                 }
             });
     }
 
-    fn release_memory(&self) {
+    /// Whether anything left.
+    fn release_unused(&self, after: Duration) -> bool {
+        let mut freed = jig_store::release_unused(after);
+        freed |= crate::search::release_unused(after);
+        freed |= crate::dossier::release_unused_paths(after);
         for project in self.all_instances() {
-            project.dossier.forget_history();
-            project.release_folder_caches();
+            freed |= project.dossier.release_unused(after);
+            freed |= project.release_events(after);
         }
-        jig_store::release_caches();
-        crate::search::release_indexes();
-        jig_fs::trim_heap();
+        freed
     }
 
     /// How many folders have their last scan in memory.

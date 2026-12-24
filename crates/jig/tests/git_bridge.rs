@@ -212,6 +212,38 @@ fn a_git_upload_says_which_env_files_go_in() {
     }
 }
 
+#[test]
+fn a_git_upload_over_a_project_says_its_start_and_end_in_the_diary() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("subida");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo, "a.txt", b"uno\n");
+    commit(&env, &repo, "A", "2020-01-01T10:00:00+0000");
+    let upload = [
+        "--project",
+        "nuevo",
+        "git",
+        "upload",
+        repo.to_str().unwrap(),
+    ];
+    assert_eq!(env.jig(&upload).code, 0);
+    write(&repo, "a.txt", b"dos\n");
+    commit(&env, &repo, "B", "2020-01-02T10:00:00+0000");
+    assert_eq!(env.jig(&upload).code, 0);
+
+    let page = env.json(&["--project", "nuevo", "events", "--after", "0"]);
+    let said: Vec<&Value> = (page["events"].as_array().unwrap().iter())
+        .filter(|e| e["type"].as_str().unwrap().starts_with("upload_"))
+        .collect();
+    let types: Vec<&str> = said.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["upload_started", "upload_ended"], "{said:?}");
+    assert_eq!(said[1]["upload"], said[0]["upload"]);
+    assert_eq!(said[1]["outcome"], "applied");
+}
+
 /// A repository with a binary, an executable, a symlink, a rename, a merge and a deletion.
 /// First-parent history of `main`: A, B, D, M, E.
 fn history_repo(env: &Env) -> PathBuf {

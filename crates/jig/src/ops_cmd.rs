@@ -561,6 +561,7 @@ impl App {
             home: self.client.home.clone(),
             autostart: false,
             remote: None,
+            upstream: None,
         };
         // With `--server` it is that server that answers for itself.
         let asked = self.client.remote.as_ref().map(|r| r.url().to_string());

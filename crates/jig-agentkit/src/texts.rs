@@ -1,11 +1,14 @@
 //! The generated text: the instruction block, the marks around it and the idea of "renew only between marks".
 
+use crate::scope::short_hash;
 use crate::settings::Lang;
 
 /// Start mark of the block jig maintains.
 pub const BEGIN: &str = "<!-- jig:begin -->";
 /// End mark of the block jig maintains.
 pub const END: &str = "<!-- jig:end -->";
+/// The fingerprint of what jig wrote: on the first mark of a block, on its own line in the skill.
+const SUM: &str = "<!-- jig:sum ";
 
 /// What the project lets agents run.
 #[derive(Debug, Clone, Copy)]
@@ -89,7 +92,54 @@ pub fn block(lang: Lang, block_tests: &[String], agents: Agents<'_>) -> String {
     }
     s.push_str(END);
     s.push('\n');
-    s
+    match s.split_once('\n') {
+        Some((first, rest)) => format!("{first} {SUM}{} -->\n{rest}", short_hash(rest)),
+        None => s,
+    }
+}
+
+/// Whether `text` is a block jig wrote and nothing else: its fingerprint matches and nothing is
+/// outside the marks. One from before the fingerprint counts when it is only the block.
+pub fn block_is_kits(text: &str) -> bool {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return false;
+    };
+    let Some(mark) = first.trim_end().strip_prefix(BEGIN) else {
+        return false;
+    };
+    let only_block = rest.trim_end().ends_with(END)
+        && rest.matches(END).count() == 1
+        && !rest.contains(BEGIN);
+    only_block && (mark.is_empty() || mark == format!(" {SUM}{} -->", short_hash(rest)))
+}
+
+/// The skill file as the kit writes it: [`skill`] and its fingerprint.
+pub fn skill_file(agents: Agents<'_>) -> String {
+    let text = skill(agents);
+    let sum = short_hash(&text);
+    format!("{text}{SUM}{sum} -->\n")
+}
+
+/// Whether `text` is a skill file of the kit's. One from before the fingerprint is, whatever it
+/// says: older versions of `jig` wrote other texts, and it gets its fingerprint when renewed.
+pub fn skill_is_kits(text: &str) -> bool {
+    text.rfind(SUM)
+        .is_none_or(|at| text[at..] == format!("{SUM}{} -->\n", short_hash(&text[..at])))
+}
+
+/// `text` without the marks and fingerprints of the kit, for a file that stopped being its own;
+/// `None` when it has none.
+pub fn unmarked(text: &str) -> Option<String> {
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|l| {
+            !(l.starts_with(BEGIN)
+                || l.trim_end() == END
+                || l.starts_with(SUM)
+                || l.starts_with("<!-- jig:generated "))
+        })
+        .collect();
+    (kept != text).then_some(kept)
 }
 
 /// `existing` with the block replaced (or appended when it has no marks). Text outside the marks is untouched.

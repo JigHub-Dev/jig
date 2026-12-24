@@ -272,6 +272,9 @@ impl Server {
     /// that exists.
     pub(crate) fn history_pack(&self, args: &Args<'_>) -> Result<Value> {
         let outcome = self.pack_one(args);
+        if outcome.is_ok() {
+            self.note_upload(args, "history_pack");
+        }
         self.drop_if_over_quota(args, &outcome);
         outcome
     }

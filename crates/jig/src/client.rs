@@ -35,6 +35,8 @@ pub struct Client {
     pub autostart: bool,
     /// Another machine's server, over HTTPS, instead of the socket (`--server`, `JIG_REMOTE`).
     pub remote: Option<Remote>,
+    /// With `--server` written and served by the copy here: that server's session and address.
+    pub upstream: Option<(PathBuf, String)>,
 }
 
 /// Why a request got no response from the server.
@@ -122,6 +124,32 @@ pub fn new_request_id() -> String {
 impl Client {
     /// Sends one request (retrying with the same `id`) and returns the response object.
     pub fn call(&self, id: &str, op: &str, args: Value) -> Result<Value, Unavailable> {
+        let Some((dir, url)) = &self.upstream else {
+            return self.call_here(id, op, args);
+        };
+        // What the copy of this machine cannot do, for having only a copy or none of that project,
+        // is asked of the server that `--server` names.
+        let here = args["project"]
+            .as_str()
+            .is_none_or(|p| crate::clone_cmd::cloned(dir, Some(p)));
+        if here {
+            let reply = self.call_here(id, op, args.clone())?;
+            if reply["error"]["details"]["reason"] != "server_only" {
+                return Ok(reply);
+            }
+        }
+        let remote = Remote::open(dir, url).map_err(|e| Unavailable(e.message))?;
+        let server = Client {
+            socket: self.socket.clone(),
+            home: self.home.clone(),
+            autostart: false,
+            remote: Some(remote),
+            upstream: None,
+        };
+        server.call_here(id, op, args)
+    }
+
+    fn call_here(&self, id: &str, op: &str, args: Value) -> Result<Value, Unavailable> {
         if let Some(remote) = &self.remote {
             // Working folders are on this machine: a server never makes one for a remote client.
             if matches!(op, "start" | "child") {

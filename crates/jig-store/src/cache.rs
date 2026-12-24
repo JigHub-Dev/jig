@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct ByteLru<K, V: ?Sized> {
@@ -12,13 +13,21 @@ pub struct ByteLru<K, V: ?Sized> {
 
 #[derive(Debug)]
 struct State<K, V: ?Sized> {
-    /// value, bytes, last use
-    map: HashMap<K, (Arc<V>, u64, u64)>,
+    map: HashMap<K, Slot<V>>,
     held: u64,
     cap: u64,
     /// The most recently used that stay even when they are bigger than the ceiling.
     least: usize,
     clock: u64,
+}
+
+#[derive(Debug)]
+struct Slot<V: ?Sized> {
+    value: Arc<V>,
+    bytes: u64,
+    /// The clock at its last use, which orders them, and when that was.
+    turn: u64,
+    used: Instant,
 }
 
 impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
@@ -69,8 +78,9 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
         state.clock += 1;
         let clock = state.clock;
         state.map.get_mut(key).map(|slot| {
-            slot.2 = clock;
-            Arc::clone(&slot.0)
+            slot.turn = clock;
+            slot.used = Instant::now();
+            Arc::clone(&slot.value)
         })
     }
 
@@ -78,8 +88,8 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
     /// whole ceiling is not kept (its caller still has it), unless this one keeps some regardless.
     pub fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
         let mut state = self.state();
-        if let Some((_, old, _)) = state.map.remove(&key) {
-            state.held -= old;
+        if let Some(old) = state.map.remove(&key) {
+            state.held -= old.bytes;
         }
         if bytes > state.cap && state.least == 0 {
             return;
@@ -87,22 +97,37 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
         let others = state.least.saturating_sub(1);
         state.trim(bytes, others);
         state.clock += 1;
-        let clock = state.clock;
+        let slot = Slot {
+            value,
+            bytes,
+            turn: state.clock,
+            used: Instant::now(),
+        };
         state.held += bytes;
-        state.map.insert(key, (value, bytes, clock));
+        state.map.insert(key, slot);
     }
 
     /// Drops every entry whose key `keep` does not accept.
     pub fn retain(&self, keep: impl Fn(&K) -> bool) {
         let mut state = self.state();
         state.map.retain(|k, _| keep(k));
-        state.held = state.map.values().map(|slot| slot.1).sum();
+        state.held = state.map.values().map(|slot| slot.bytes).sum();
+    }
+
+    /// Drops what nobody asked for in the last `after`, also what [`ByteLru::keeping`] keeps over the
+    /// ceiling. Whether anything left.
+    pub fn release_unused(&self, after: Duration) -> bool {
+        let mut state = self.state();
+        let before = state.map.len();
+        state.map.retain(|_, slot| slot.used.elapsed() < after);
+        state.held = state.map.values().map(|slot| slot.bytes).sum();
+        state.map.len() < before
     }
 
     pub fn remove(&self, key: &K) {
         let mut state = self.state();
-        if let Some((_, bytes, _)) = state.map.remove(key) {
-            state.held -= bytes;
+        if let Some(slot) = state.map.remove(key) {
+            state.held -= slot.bytes;
         }
     }
 }
@@ -111,13 +136,13 @@ impl<K: Hash + Eq + Clone, V: ?Sized> State<K, V> {
     fn trim(&mut self, incoming: u64, least: usize) {
         while self.map.len() > least && self.held.saturating_add(incoming) > self.cap {
             let Some(oldest) = (self.map.iter())
-                .min_by_key(|(_, slot)| slot.2)
+                .min_by_key(|(_, slot)| slot.turn)
                 .map(|(k, _)| k.clone())
             else {
                 return;
             };
-            if let Some((_, bytes, _)) = self.map.remove(&oldest) {
-                self.held -= bytes;
+            if let Some(slot) = self.map.remove(&oldest) {
+                self.held -= slot.bytes;
             }
         }
     }

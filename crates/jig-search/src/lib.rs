@@ -16,7 +16,7 @@ mod process;
 pub use chunk::{Chunk, chunk_text, is_indexable_path};
 pub use embed::{Embedder, HashEmbedder, Role};
 pub use index::{
-    Card, Hit, Index, Item, ItemKind, Loaded, Progress, SourceFile, UpdateStats, load, remove,
+    Ask, Card, Hit, Index, Item, ItemKind, Loaded, Progress, SourceFile, UpdateStats, load, remove,
     update,
 };
 pub use process::ProcessEmbedder;

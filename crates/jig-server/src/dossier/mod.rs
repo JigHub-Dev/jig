@@ -7,6 +7,7 @@ pub mod post;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use jig_types::{
     AgentTest, ChangeOp, Dossier, ErrorCode, Evidence, Hash, JigError, Link, LinkKind, Manifest,
@@ -75,14 +76,17 @@ pub(crate) struct LandExtras {
     pub clobber_guard: bool,
 }
 
+/// The change, the path and whether renames are followed.
+type BlameKey = (u64, String, bool);
+
 /// The in-memory side of the cards of one project.
 #[derive(Debug, Default)]
 pub(crate) struct DossierState {
     post: OnceLock<PostNotes>,
     id: crate::util::InstanceId,
     extras: Mutex<HashMap<String, LandExtras>>,
-    /// Whole-file attributions by `(tx, path)`: immutable, so remembered.
-    blame_cache: Mutex<HashMap<(u64, String, bool), Value>>,
+    /// Whole-file attributions by `(tx, path)`: immutable, so remembered, with their last use.
+    blame_cache: Mutex<HashMap<BlameKey, (Value, Instant)>>,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +115,21 @@ impl DossierState {
     pub(crate) fn forget_history(&self) {
         PATHS.remove(&self.id.0);
         lock(&self.blame_cache).clear();
+    }
+
+    fn kept_blame(&self, key: &BlameKey) -> Option<Value> {
+        let mut cache = lock(&self.blame_cache);
+        let (answer, used) = cache.get_mut(key)?;
+        *used = Instant::now();
+        Some(answer.clone())
+    }
+
+    /// Lets go of the attributions nobody asked for in the last `after`. Whether any left.
+    pub(crate) fn release_unused(&self, after: Duration) -> bool {
+        let mut cache = lock(&self.blame_cache);
+        let before = cache.len();
+        cache.retain(|_, (_, used)| used.elapsed() < after);
+        cache.len() < before
     }
 
     pub(crate) fn clear_extras(&self, folder: &str) {
@@ -154,6 +173,11 @@ static PATHS: std::sync::LazyLock<jig_store::ByteLru<u64, Mutex<Index>>> =
 
 /// The most the path indexes take, however big the search indexes are allowed to be.
 const PATHS_MOST: u64 = 16 << 20;
+
+/// Lets go of the path indexes nobody asked for in the last `after`. Whether any left.
+pub(crate) fn release_unused_paths(after: Duration) -> bool {
+    PATHS.release_unused(after)
+}
 
 pub(crate) fn set_path_cache_bytes(bytes: u64) {
     PATHS.set_cap(bytes.min(PATHS_MOST));

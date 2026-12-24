@@ -750,6 +750,18 @@ fn caller_of(who: &Principal) -> Caller {
 /// The diary of a project may name another one (a copy made from it): whoever may not read that one
 /// learns that a copy was made, with its `seq` (so nothing looks lost), and not which or by whom.
 pub(crate) fn redact_event(scopes: &[String], event: &mut Value) {
+    // Who is uploading is for who may change the project, not for whoever reads it.
+    if matches!(
+        event["type"].as_str(),
+        Some("upload_started" | "upload_ended")
+    ) && !event["project"]
+        .as_str()
+        .is_some_and(|p| scope::writes_on(scopes, p))
+        && let Some(fields) = event.as_object_mut()
+    {
+        fields.remove("sub");
+        fields.remove("human");
+    }
     // Who copied a project is the copy's business, not that of whoever reads the source.
     if event["type"] == "access"
         && event["op"] == "project_copy"
@@ -833,6 +845,9 @@ pub(crate) fn finish(prepared: &Prepared, who: &Principal, response: &mut Value)
                 });
             }
             if let Some(map) = result.get_mut("origins").and_then(Value::as_object_mut) {
+                map.retain(|name, _| scope::can_read(&who.scopes, name));
+            }
+            if let Some(map) = result.get_mut("diaries").and_then(Value::as_object_mut) {
                 map.retain(|name, _| scope::can_read(&who.scopes, name));
             }
             // The id of a public project is part of what anybody is told about it.

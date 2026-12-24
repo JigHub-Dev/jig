@@ -8,21 +8,25 @@
 //! older generation is dropped. A cursor older than what is kept answers `Gone` with the head to
 //! resynchronise from. The last `seq` is recovered from the files at open, so a restart or a
 //! `kill -9` keeps the cursors valid; a line cut short by a crash is trimmed.
+//!
+//! An append tells whoever waits for news which diary it is for (see [`news`]). A diary nobody has read for a
+//! while lets its events go from memory and reads them again from its files when asked.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_types::{ErrorCode, JigError};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use crate::util::{Result, lock, now_ms};
 
@@ -47,6 +51,8 @@ const PHOTO_COALESCE: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct EventLog {
     project: String,
+    /// The key of the trunk's instance: what its news say.
+    instance: Arc<str>,
     path: PathBuf,
     /// The trunk the diary belongs to (P1); every event says it.
     trunk: String,
@@ -75,6 +81,14 @@ struct Inner {
     /// The bytes of the lines of `ring`.
     ring_bytes: usize,
     photos: HashMap<String, Instant>,
+    /// The events are only in the files: `ring` was let go.
+    cold: bool,
+    /// Some event did not reach the files, so `ring` is its only copy and stays.
+    unsaved: bool,
+    /// The stamp of the newest event.
+    newest: u64,
+    /// When `ring` was last read.
+    used: Instant,
 }
 
 /// An event as kept in memory: its line. A parsed one takes several times as much, so it is parsed
@@ -134,11 +148,15 @@ pub struct Since {
     pub events: Vec<(u64, Value)>,
     /// More wait before `below`.
     pub more: bool,
+    /// The stamp of the newest event the diary has, past `below` or not.
+    pub newest: u64,
     pub head: u64,
     pub born: u64,
     pub lost: u64,
     /// When older events have been dropped, the stamp of the oldest kept.
     pub dropped_before: Option<u64>,
+    /// The files could not be read back: ask again, nothing past `after` may be taken as seen.
+    pub unread: bool,
 }
 
 /// The newest stamp given out or read from a diary.
@@ -158,6 +176,35 @@ pub fn stamp() -> u64 {
     }
 }
 
+/// The news a reader may be behind on before some are lost to it.
+pub const NEWS_BUFFER: usize = 1024;
+
+/// The instance each append is for, and an empty name for a deletion.
+static NEWS: LazyLock<broadcast::Sender<Arc<str>>> =
+    LazyLock::new(|| broadcast::channel(NEWS_BUFFER).0);
+
+/// What is appended from now on, by instance. Telling never waits for a reader: one that falls more
+/// than [`NEWS_BUFFER`] behind is told that it lagged, and has to look at every diary.
+pub fn news() -> broadcast::Receiver<Arc<str>> {
+    NEWS.subscribe()
+}
+
+fn tell(instance: Arc<str>) {
+    // Nobody listening is not a failure.
+    let _ = NEWS.send(instance);
+}
+
+/// Held while a deletion is stamped and written.
+static DELETING: Mutex<()> = Mutex::new(());
+/// The deletions written so far.
+static DELETIONS: AtomicU64 = AtomicU64::new(0);
+
+/// How many deletions have been written. Every one stamped before this call is among them.
+pub fn deletions() -> u64 {
+    let _written = lock(&DELETING);
+    DELETIONS.load(Ordering::SeqCst)
+}
+
 /// The stamp of an event; one written before there were stamps goes by its time.
 fn stamp_of(event: &Value) -> u64 {
     event["stamp"]
@@ -172,8 +219,7 @@ const DELETED_LOG: &str = "deleted-diaries.log";
 impl crate::server::Server {
     /// Remembers that these diaries are gone, so that a reader from before is told.
     pub(crate) fn record_deleted<'a>(&self, instances: impl Iterator<Item = &'a str>) {
-        static WRITING: Mutex<()> = Mutex::new(());
-        let _writing = lock(&WRITING);
+        let writing = lock(&DELETING);
         let mut all = self.deleted_diaries();
         all.extend(instances.map(|name| (stamp(), name.to_string())));
         let text: String = all
@@ -183,6 +229,9 @@ impl crate::server::Server {
             .collect();
         let path = self.home.join(DELETED_LOG);
         let _ = jig_fs::write_atomic(&path, text.as_bytes(), jig_fs::WriteOptions::default());
+        DELETIONS.fetch_add(1, Ordering::SeqCst);
+        drop(writing);
+        tell("".into());
     }
 
     /// The diaries of deleted projects, oldest first, with the stamp of each deletion.
@@ -257,6 +306,7 @@ impl EventLog {
     /// The same diary, marked as the one of `trunk`.
     pub(crate) fn on_trunk(mut self, trunk: &str) -> EventLog {
         self.trunk = trunk.to_string();
+        self.instance = crate::trunks::instance_key(&self.project, trunk).into();
         self
     }
 
@@ -300,12 +350,17 @@ impl EventLog {
             bytes_in_file,
             next_seq,
             ring_bytes: ring.iter().map(|e| e.line.len()).sum(),
+            newest: ring.back().map_or(0, |e| e.stamp),
             ring,
             photos: HashMap::new(),
+            cold: false,
+            unsaved: false,
+            used: Instant::now(),
         };
         inner.trim(retain.max(1));
         EventLog {
             project: project.to_string(),
+            instance: project.into(),
             trunk: jig_types::trunk::PRINCIPAL.to_string(),
             path,
             retain: retain.max(1),
@@ -335,24 +390,39 @@ impl EventLog {
                 event[k] = v;
             }
         }
+        // Told before the stamp is taken: whoever takes a stamp and then reads the news has been
+        // told of every event before it.
+        tell(Arc::clone(&self.instance));
         // Inside the lock: whoever takes a stamp and then this lock sees every event before it.
-        event["stamp"] = json!(stamp());
+        let at = stamp();
+        event["stamp"] = json!(at);
         let kept = Kept::new(event);
         let mut line = kept.line.as_bytes().to_vec();
         line.push(b'\n');
         if inner.lines_in_file >= self.retain || inner.bytes_in_file + line.len() > MAX_FILE_BYTES {
             self.rotate(&mut inner);
         }
-        if let Some(file) = inner.file.as_mut() {
-            // One write per line: a crash leaves at most one partial last line, trimmed at open.
-            if file.write_all(&line).is_ok() {
-                inner.lines_in_file += 1;
-                inner.bytes_in_file += line.len();
+        // One write per line: a crash leaves at most one partial last line, trimmed at open.
+        let written = inner
+            .file
+            .as_mut()
+            .is_some_and(|file| file.write_all(&line).is_ok());
+        if written {
+            inner.lines_in_file += 1;
+            inner.bytes_in_file += line.len();
+        } else {
+            inner.unsaved = true;
+            // Its only copy is in memory, after the ones before it.
+            if !inner.warm(&self.path, self.retain, seq - 1) {
+                inner.cold = false;
             }
         }
-        inner.ring_bytes += kept.line.len();
-        inner.ring.push_back(kept);
-        inner.trim(self.retain);
+        inner.newest = at;
+        if !inner.cold {
+            inner.ring_bytes += kept.line.len();
+            inner.ring.push_back(kept);
+            inner.trim(self.retain);
+        }
         drop(inner);
         self.news.notify_all();
         seq
@@ -399,10 +469,45 @@ impl EventLog {
         &self.epoch
     }
 
+    /// Lets the events go from memory when nobody has read them for `after`; they are read again
+    /// from the files when asked. Says whether anything left.
+    pub(crate) fn release(&self, after: Duration) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.unsaved || inner.ring.is_empty() || inner.used.elapsed() < after {
+            return false;
+        }
+        inner.ring = VecDeque::new();
+        inner.ring_bytes = 0;
+        inner.cold = true;
+        true
+    }
+
+    /// How many events are in memory.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        lock(&self.inner).ring.len()
+    }
+
     /// The events with a stamp after `after` and before `below`, at most `limit`.
     pub fn since(&self, after: u64, below: u64, limit: usize) -> Since {
-        let inner = lock(&self.inner);
+        let mut inner = lock(&self.inner);
         let head = inner.next_seq - 1;
+        // Nothing newer: the files stay unread.
+        let quiet = inner.newest <= after;
+        let unread = !quiet && !inner.warm(&self.path, self.retain, head);
+        if quiet || unread {
+            return Since {
+                events: Vec::new(),
+                more: false,
+                newest: inner.newest,
+                head,
+                born: self.born,
+                lost: self.lost,
+                dropped_before: None,
+                unread,
+            };
+        }
+        inner.used = Instant::now();
         let start = inner.ring.partition_point(|e| e.stamp <= after);
         let mut waiting = inner
             .ring
@@ -423,9 +528,8 @@ impl EventLog {
         }
         let more = waiting.peek().is_some();
         let oldest = inner.ring.front();
-        let dropped_before = oldest
-            .filter(|e| e.seq > 1)
-            .map(|e| e.stamp);
+        let dropped_before = oldest.filter(|e| e.seq > 1).map(|e| e.stamp);
+        let newest = inner.newest;
         drop(inner);
         if let Some((_, seq, _)) = lines.last() {
             self.hand_out(*seq);
@@ -434,10 +538,12 @@ impl EventLog {
         Since {
             events,
             more,
+            newest,
             head,
             born: self.born,
             lost: self.lost,
             dropped_before,
+            unread: false,
         }
     }
 
@@ -473,10 +579,14 @@ impl EventLog {
         let mut inner = lock(&self.inner);
         loop {
             let head = inner.next_seq - 1;
-            let oldest = inner
-                .ring
-                .front()
-                .map_or(head + 1, |e| e.seq);
+            if !inner.warm(&self.path, self.retain, head) {
+                return Err(JigError::new(
+                    ErrorCode::Unavailable,
+                    "el diario no se puede leer ahora: repite la misma petición",
+                ));
+            }
+            inner.used = Instant::now();
+            let oldest = inner.ring.front().map_or(head + 1, |e| e.seq);
             if after > head || after + 1 < oldest {
                 return Err(JigError::new(
                     ErrorCode::Gone,
@@ -535,6 +645,26 @@ impl EventLog {
 }
 
 impl Inner {
+    /// Reads `ring` again from the files if it was let go. `false`, and still cold, when they do
+    /// not reach `head`.
+    fn warm(&mut self, path: &Path, retain: usize, head: u64) -> bool {
+        if !self.cold {
+            return true;
+        }
+        let mut ring = VecDeque::new();
+        load_into(&rotated(path), &mut ring);
+        load_into(path, &mut ring);
+        // A later line is the one an append could not finish: the caller has it.
+        if ring.back().map_or(0, |e| e.seq) != head {
+            return false;
+        }
+        self.ring_bytes = ring.iter().map(|e| e.line.len()).sum();
+        self.ring = ring;
+        self.cold = false;
+        self.trim(retain);
+        true
+    }
+
     /// Keeps at most two generations in memory, by number and by bytes.
     fn trim(&mut self, retain: usize) {
         while self.ring.len() > retain * 2 || self.ring_bytes > 2 * MAX_FILE_BYTES {
@@ -574,28 +704,28 @@ fn bound(event: &mut Value) {
     }
     shorten(event);
     event["truncated"] = json!(true);
-    if event.to_string().len() > MAX_EVENT_BYTES {
-        if let Value::Object(map) = event {
-            const HEAD: [&str; 7] = [
-                "seq",
-                "time_unix_ms",
-                "project",
-                "trunk",
-                "type",
-                "stamp",
-                "truncated",
-            ];
-            // Only what is long goes: who, where and which change stay.
-            for (_, value) in map.iter_mut() {
-                if let Value::String(s) = value {
-                    *s = cut(std::mem::take(s), 256);
-                }
+    if event.to_string().len() > MAX_EVENT_BYTES
+        && let Value::Object(map) = event
+    {
+        const HEAD: [&str; 7] = [
+            "seq",
+            "time_unix_ms",
+            "project",
+            "trunk",
+            "type",
+            "stamp",
+            "truncated",
+        ];
+        // Only what is long goes: who, where and which change stay.
+        for (_, value) in map.iter_mut() {
+            if let Value::String(s) = value {
+                *s = cut(std::mem::take(s), 256);
             }
-            map.retain(|k, v| HEAD.contains(&k.as_str()) || v.to_string().len() <= 512);
-            // So many short fields that they are long together.
-            if Value::Object(map.clone()).to_string().len() > MAX_EVENT_BYTES {
-                map.retain(|k, _| HEAD.contains(&k.as_str()));
-            }
+        }
+        map.retain(|k, v| HEAD.contains(&k.as_str()) || v.to_string().len() <= 512);
+        // So many short fields that they are long together.
+        if Value::Object(map.clone()).to_string().len() > MAX_EVENT_BYTES {
+            map.retain(|k, _| HEAD.contains(&k.as_str()));
         }
     }
 }
@@ -606,6 +736,16 @@ impl crate::project::Project {
         self.ext.events.get_or_init(|| {
             EventLog::open(self.store.dir(), self.base_name()).on_trunk(self.trunk())
         })
+    }
+
+    /// The diary of this project if it is open, without opening it.
+    pub fn events_if_open(&self) -> Option<&EventLog> {
+        self.ext.events.get()
+    }
+
+    /// Lets the events of an open diary go from memory, as [`EventLog::release`] does.
+    pub(crate) fn release_events(&self, after: Duration) -> bool {
+        self.ext.events.get().is_some_and(|log| log.release(after))
     }
 
     /// Records an event; never fails the operation that caused it.
@@ -653,6 +793,9 @@ impl crate::project::Project {
 /// The epoch kept in `dir` with the stamps of its birth and of its last loss. A diary without one, or
 /// found with events lost, gets a new epoch.
 fn epoch_of(dir: &Path, loss: bool) -> (String, u64, u64) {
+    // Opening a diary and looking at one that is not open may both be the first to name it.
+    static NAMING: Mutex<()> = Mutex::new(());
+    let _naming = lock(&NAMING);
     let path = dir.join("epoch");
     let text = std::fs::read_to_string(&path).ok();
     let kept = text.as_deref().and_then(|text| {
@@ -675,6 +818,118 @@ fn epoch_of(dir: &Path, loss: bool) -> (String, u64, u64) {
     let lost = if loss || text.is_some() { now } else { 0 };
     let _ = std::fs::write(&path, format!("{new} {born} {lost}"));
     (new, born, lost)
+}
+
+/// Whether a reader that has seen everything up to the stamp `mark` has to open the diary kept in
+/// `store_dir`, which nothing has open: it has something newer, something to say about what was
+/// there, or an end to repair. When it does not, only the end of its files has been read, and it is
+/// noted as followed (see [`EventLog::head_for_reader`]).
+pub fn news_past(store_dir: &Path, mark: u64) -> bool {
+    // Gone meanwhile: nothing is made where it was.
+    if !store_dir.is_dir() {
+        return false;
+    }
+    let dir = store_dir.join("events");
+    let _ = std::fs::create_dir(&dir);
+    let path = dir.join("events.log");
+    let last = match last_event(&path) {
+        Ok(None) => last_event(&rotated(&path)),
+        found => found,
+    };
+    let Ok(last) = last else {
+        return true;
+    };
+    let seq = last.as_ref().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
+    let newest = last.as_ref().map_or(0, stamp_of);
+    LAST_STAMP.fetch_max(newest, Ordering::SeqCst);
+    let handed = match std::fs::read_to_string(dir.join("handed")) {
+        Ok(text) => text.trim().parse().unwrap_or(u64::MAX),
+        Err(_) => 0,
+    };
+    // It ends before what somebody was given: opening it says so.
+    if handed > seq {
+        return true;
+    }
+    let (_, born, lost) = epoch_of(&dir, false);
+    let news = newest > mark || (mark > 0 && ((born > mark && seq > 0) || lost > mark));
+    if !news && seq > handed {
+        write_handed(&dir, seq);
+    }
+    news
+}
+
+/// The last event of one file of a diary, read from its end; `Err` when the end is damaged or
+/// cannot be read.
+fn last_event(path: &Path) -> std::result::Result<Option<Value>, ()> {
+    const TAIL: u64 = 64 << 10;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let len = file.metadata().map_err(drop)?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))
+        .map_err(drop)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(drop)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let body = bytes.strip_suffix(b"\n").ok_or(())?;
+    let line = body.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+    let event: Value = serde_json::from_slice(line).map_err(drop)?;
+    if event["seq"].is_u64() {
+        Ok(Some(event))
+    } else {
+        Err(())
+    }
+}
+
+/// How far the diary kept in `store_dir` reaches, without loading it: its epoch and the `seq` of
+/// its last event that says something changed (an access or a folder photo does not); 0 when there
+/// is none.
+pub(crate) fn mark_of(store_dir: &Path) -> Value {
+    let dir = store_dir.join("events");
+    let path = dir.join("events.log");
+    let epoch = std::fs::read_to_string(dir.join("epoch")).unwrap_or_default();
+    let seq = last_change(&path)
+        .or_else(|| last_change(&rotated(&path)))
+        .unwrap_or(0);
+    json!({"epoch": epoch.split_whitespace().next().unwrap_or(""), "seq": seq})
+}
+
+/// The `seq` of the last change in one file of a diary, read from its end.
+fn last_change(path: &Path) -> Option<u64> {
+    const CHUNK: u64 = 64 << 10;
+    let mut file = File::open(path).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    // The start of the earliest line seen, whose rest is in the chunk before.
+    let mut cut = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let mut bytes = vec![0; (end - start) as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        bytes.append(&mut cut);
+        let mut lines = bytes.split(|b| *b == b'\n');
+        if start > 0 {
+            cut = lines.next().unwrap_or_default().to_vec();
+        }
+        let found = lines.rev().find_map(|line| {
+            let line = std::str::from_utf8(line).ok()?;
+            // Cheaper than reading it: most of a diary is these.
+            let noise = [r#""type":"access""#, r#""type":"folder_photo""#];
+            if noise.iter().any(|kind| line.contains(kind)) {
+                return None;
+            }
+            serde_json::from_str::<Value>(line).ok()?["seq"].as_u64()
+        });
+        if found.is_some() {
+            return found;
+        }
+        end = start;
+    }
+    None
 }
 
 fn rotated(path: &Path) -> PathBuf {
@@ -741,6 +996,31 @@ mod tests {
             .iter()
             .map(|e| e["seq"].as_u64().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_diary_let_go_from_memory_loses_no_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path(), "p");
+        for _ in 0..3 {
+            log.emit("note", json!({}));
+        }
+        assert!(log.release(Duration::ZERO));
+        log.emit("note", json!({}));
+        log.emit("note", json!({}));
+        assert_eq!(log.held(), 0, "an append alone does not load it");
+        assert_eq!(seqs(&log.read(0, 10, 0).unwrap()), [1, 2, 3, 4, 5]);
+        assert!(log.release(Duration::ZERO));
+        assert_eq!(log.since(0, u64::MAX, 10).events.len(), 5);
+    }
+
+    #[test]
+    fn a_diary_nobody_opened_says_whether_it_has_news_past_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = stamp();
+        EventLog::open(dir.path(), "p").emit("note", json!({}));
+        assert!(news_past(dir.path(), before));
+        assert!(!news_past(dir.path(), stamp()));
     }
 
     #[test]

@@ -377,10 +377,13 @@ impl PackSet {
     }
 }
 
+/// Each content, by pack and hash, and when it was last asked for.
+type Held = HashMap<(u64, Hash), (Arc<Vec<u8>>, Instant)>;
+
 /// Reconstructed contents kept in memory, oldest out first.
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
-    map: HashMap<(u64, Hash), Arc<Vec<u8>>>,
+    map: Held,
     order: VecDeque<(u64, Hash)>,
     bytes: usize,
     cap: usize,
@@ -394,13 +397,24 @@ impl Cache {
         }
     }
 
-    /// Lets go of everything it holds.
-    pub(crate) fn clear(&mut self) {
-        *self = Cache::new(self.cap);
+    /// Lets go of what nobody asked for in the last `after`. Whether anything left.
+    pub(crate) fn release_unused(&mut self, after: Duration) -> bool {
+        let before = self.map.len();
+        self.map.retain(|_, (_, used)| used.elapsed() < after);
+        if self.map.len() == before {
+            return false;
+        }
+        self.order.retain(|key| self.map.contains_key(key));
+        self.bytes = self.map.values().map(|(data, _)| data.len()).sum();
+        self.map.shrink_to_fit();
+        self.order.shrink_to_fit();
+        true
     }
 
-    fn get(&self, key: (u64, Hash)) -> Option<Arc<Vec<u8>>> {
-        self.map.get(&key).cloned()
+    fn get(&mut self, key: (u64, Hash)) -> Option<Arc<Vec<u8>>> {
+        let (data, used) = self.map.get_mut(&key)?;
+        *used = Instant::now();
+        Some(Arc::clone(data))
     }
 
     fn insert(&mut self, key: (u64, Hash), data: Arc<Vec<u8>>) {
@@ -411,13 +425,13 @@ impl Cache {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
-            if let Some(d) = self.map.remove(&old) {
+            if let Some((d, _)) = self.map.remove(&old) {
                 self.bytes -= d.len();
             }
         }
         self.bytes += data.len();
         self.order.push_back(key);
-        self.map.insert(key, data);
+        self.map.insert(key, (data, Instant::now()));
     }
 }
 
@@ -1005,6 +1019,52 @@ fn ns(t: SystemTime) -> i64 {
     }
 }
 
+/// What is known of `blobs/.cat/`.
+#[derive(Debug)]
+pub(crate) struct Copies {
+    ceiling: u64,
+    kept: Duration,
+    /// Bytes written since the last sweep.
+    written: u64,
+    swept: bool,
+}
+
+impl Default for Copies {
+    fn default() -> Copies {
+        Copies {
+            ceiling: 128 << 20,
+            kept: Duration::from_secs(600),
+            written: 0,
+            swept: false,
+        }
+    }
+}
+
+/// Removes the oldest copies of `dir` until they take `ceiling` bytes, except `handed` and those
+/// younger than `kept`.
+fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut held: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    held.sort();
+    let mut total: u64 = held.iter().map(|(_, len, _)| len).sum();
+    for (at, len, path) in held {
+        if total <= ceiling || at.elapsed().is_ok_and(|age| age < kept) {
+            break;
+        }
+        if path != handed && fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
 impl BlobStore {
     pub(crate) fn packs_dir(&self) -> PathBuf {
         self.root.join("packs")
@@ -1218,7 +1278,8 @@ impl BlobStore {
     }
 
     /// A path from which the blob can be read as a file: its own when loose, else a copy rebuilt in
-    /// `blobs/.cat/` (removed when the store is next opened).
+    /// `blobs/.cat/`. The copies are a cache: past a ceiling the oldest go, never one handed out in
+    /// the last minutes.
     pub fn readable_path(&self, hash: &Hash) -> Result<PathBuf> {
         let loose = self.get_path(hash);
         if self.sound_loose(hash)? {
@@ -1230,9 +1291,16 @@ impl BlobStore {
         let dir = self.root.join(".cat");
         fs::create_dir_all(&dir)?;
         let path = dir.join(hash.to_hex());
-        if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        // Compared, not trusted: the copy is not flushed to disk when written.
+        if fs::read(&path).is_ok_and(|held| held == bytes) {
+            // Handed out again: as good as new for the sweep.
+            if let Ok(f) = fs::File::open(&path) {
+                let _ = f.set_modified(SystemTime::now());
+            }
             return Ok(path);
         }
+        let _ = fs::remove_file(&path);
         let tmp = dir.join(format!(
             ".{}.{}",
             hash.to_hex(),
@@ -1244,10 +1312,23 @@ impl BlobStore {
             .mode(0o444)
             .open(&tmp)?;
         f.write_all(&bytes)?;
-        jig_fs::fsync_submit(&f)?;
         drop(f);
         fs::rename(&tmp, &path)?;
+        copies.written += bytes.len() as u64;
+        // The first one of a process looks at what earlier ones left.
+        if copies.written >= copies.ceiling / 4 || !copies.swept {
+            sweep_copies(&dir, &path, copies.ceiling, copies.kept);
+            copies.written = 0;
+            copies.swept = true;
+        }
         Ok(path)
+    }
+
+    /// The ceiling of the copies of [`BlobStore::readable_path`] and how long one handed out stays.
+    #[doc(hidden)]
+    pub fn set_copies_limit(&self, ceiling: u64, kept: Duration) {
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        (copies.ceiling, copies.kept) = (ceiling, kept);
     }
 
     pub(crate) fn list_loose(&self, grace: Duration) -> Vec<(Hash, PathBuf, u64, i64)> {

@@ -2161,6 +2161,26 @@ fn assert_no_server_path(fx: &Fixture, said: &Value) {
 }
 
 #[test]
+fn an_access_does_not_move_the_mark_of_a_diary() {
+    let fx = Fixture::start("", "");
+    let me = Client::new("all:read all:land");
+    let mark = || {
+        let view = fx.local("projects", json!({"diaries": true}));
+        view["diaries"]["demo"]["principal"]["seq"].clone()
+    };
+    let head = || fx.local("events", json!({"project": "demo"}))["head"].clone();
+    let (marked, reached) = (mark(), head());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = runtime.block_on(fx.call(&me, false, "log", json!({"project": "demo"})));
+    assert_eq!(reply.status, 200);
+    assert_ne!(head(), reached, "the access is in the diary");
+    assert_eq!(mark(), marked);
+}
+
+#[test]
 fn what_leaves_by_the_network_says_no_path_of_the_server() {
     let fx = Fixture::start("", "");
     let me = Client::new("all:read all:admin");

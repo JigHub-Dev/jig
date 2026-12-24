@@ -95,9 +95,12 @@ fn with_host_only_no_project_command_ever_runs() {
     assert!(said.contains("no la corras por tu cuenta"), "{said}");
     assert!(refused["details"]["commands"].is_null(), "{refused}");
     let synced = d.ok("sync", json!({"folder": f2}));
-    assert_eq!(
-        synced["regenerate_by_hand"][0]["path"], "lock.txt",
-        "{synced}"
+    // Her own version is still there, as a conflict she closes.
+    assert_eq!(synced["conflicts"][0]["path"], "lock.txt", "{synced}");
+    assert_eq!(std::fs::read(p2.join("lock.txt")).unwrap(), b"de b\n");
+    d.ok(
+        "resolve",
+        json!({"folder": f2, "path": "lock.txt", "take": "theirs"}),
     );
     land(&d, &f2);
 
@@ -117,6 +120,24 @@ fn with_host_only_no_project_command_ever_runs() {
 
     let ran = std::fs::read_to_string(&witness).unwrap_or_default();
     assert!(ran.is_empty(), "se ejecutó: {ran}");
+}
+
+#[test]
+fn a_change_of_a_generated_file_alone_is_not_told_it_is_already_there() {
+    let out = tempfile::tempdir().unwrap();
+    let config = out.path().join("jigd.toml");
+    std::fs::write(&config, "[server]\nhost_only = true\n").unwrap();
+    let d = Daemon::launch_with(&["--net-config", config.to_str().unwrap()]);
+    let src = project(&out.path().join("testigo"));
+    d.import("demo", src.path(), true);
+    let (f1, p1) = d.start("demo", "primero", "a");
+    let (f2, p2) = d.start("demo", "segundo", "b");
+    std::fs::write(p1.join("lock.txt"), "de a\n").unwrap();
+    land(&d, &f1);
+    std::fs::write(p2.join("lock.txt"), "de b\n").unwrap();
+    let refused = d.err("land", json!({"folder": f2, "motive": "lock"}));
+    assert_eq!(refused["details"]["reason"], "host_only", "{refused}");
+    assert_eq!(std::fs::read(p2.join("lock.txt")).unwrap(), b"de b\n");
 }
 
 #[test]

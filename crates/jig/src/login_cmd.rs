@@ -38,6 +38,7 @@ pub fn projects(home: &std::path::Path) -> Vec<Value> {
                         home: dir.clone(),
                         autostart: false,
                         remote: Some(remote),
+                        upstream: None,
                     };
                     client
                         .call(&new_request_id(), "projects", json!({}))

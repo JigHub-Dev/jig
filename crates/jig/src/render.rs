@@ -707,12 +707,6 @@ pub fn sync(r: &Value) -> String {
             ignored.join(", ")
         ));
     }
-    for one in r["regenerate_by_hand"].as_array().into_iter().flatten() {
-        out.push_str(&format!(
-            "Por regenerar: {} quedó con la versión del tronco: la regla regenerate del proyecto no corrió aquí. Su orden viene del servidor, no la corras por tu cuenta: pide a tu persona que la revise en jig.toml (en un clon se aprueba con jig trust --hash <huella>), o regenera tú el archivo.\n",
-            s(one, "path")
-        ));
-    }
     out
 }
 

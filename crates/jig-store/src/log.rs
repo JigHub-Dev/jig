@@ -3,7 +3,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::{Bound, RangeBounds};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use jig_types::{ErrorCode, Hash, JigError, TxId, TxRecord};
@@ -116,6 +116,17 @@ fn remove_intent(log: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The few fields of a record that most requests want, read without building the rest of it.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub struct TxHead {
+    /// Hash of the manifest blob after this transaction.
+    pub manifest: Hash,
+    /// Commit time, milliseconds since the Unix epoch.
+    pub time_unix_ms: u64,
+    /// Kind of transaction.
+    pub kind: jig_types::TxKind,
+}
+
 /// The append-only trunk log: `u32 len | u32 crc32 | JSON payload` per record after a 12-byte header.
 #[derive(Debug)]
 pub(crate) struct TrunkLog {
@@ -128,6 +139,10 @@ pub(crate) struct TrunkLog {
     /// A failed group write left its intent: nothing is appended until it is gone.
     stale_intent: AtomicBool,
     recovery: Recovery,
+    /// The last head read: a record does not change, and the tip's is asked for over and over.
+    head: Mutex<Option<(TxId, TxHead)>>,
+    /// How many times a whole record has been parsed.
+    reads: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -398,6 +413,8 @@ impl TrunkLog {
             recovery: Recovery {
                 truncated_bytes: cut + truncated,
             },
+            head: Mutex::new(None),
+            reads: AtomicU64::new(0),
         })
     }
 
@@ -480,6 +497,7 @@ impl TrunkLog {
         std::fs::rename(&new, &self.path)?;
         *self.file.write().unwrap_or_else(|e| e.into_inner()) = file;
         ix.offsets = offsets;
+        *self.head.lock().unwrap_or_else(|e| e.into_inner()) = None;
         ix.end = bytes.len() as u64;
         drop(ix);
         if let Some(dir) = self.path.parent() {
@@ -583,6 +601,28 @@ impl TrunkLog {
     }
 
     pub(crate) fn record(&self, id: TxId) -> Result<TxRecord> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.parsed(id)
+    }
+
+    pub(crate) fn record_reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn head(&self, id: TxId) -> Result<TxHead> {
+        let mut kept = self.head.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((of, head)) = *kept
+            && of == id
+        {
+            return Ok(head);
+        }
+        let head = self.parsed(id)?;
+        *kept = Some((id, head));
+        Ok(head)
+    }
+
+    /// Record `id`, as much of it as `T` asks for.
+    fn parsed<T: serde::de::DeserializeOwned>(&self, id: TxId) -> Result<T> {
         // The offset and the file it is of are taken together.
         let (offset, file) = {
             let ix = self.index.read().unwrap_or_else(|e| e.into_inner());

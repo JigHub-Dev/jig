@@ -233,7 +233,8 @@ impl App {
     /// Before the first extra trunk of a project: says what the one-time copy is, and keeps saying
     /// how far it is until what it returns is dropped. Nothing when there is no copy to take.
     fn announce_first_trunk_copy(&self, project: &str) -> Option<Sender<()>> {
-        if self.client.remote.is_some() {
+        // With `--server` written the trunk is the server's, and nothing of the copy here is touched.
+        if self.client.remote.is_some() || self.client.upstream.is_some() {
             return None;
         }
         let args = json!({"project": project, "plan": true});
@@ -257,6 +258,7 @@ impl App {
                 home,
                 autostart: false,
                 remote: None,
+                upstream: None,
             };
             while stopped.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout) {
                 let Ok(reply) = client.call_once(&new_request_id(), "trunks", args.clone()) else {

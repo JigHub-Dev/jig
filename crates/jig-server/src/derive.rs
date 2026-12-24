@@ -346,7 +346,8 @@ impl Server {
     }
 
     /// `projects`, with what P6 and P11 add: which are public, and where the copies come from.
-    pub(crate) fn projects_view(&self) -> Value {
+    /// With `diaries`, also how far the diary of each trunk of each project reaches.
+    pub(crate) fn projects_view(&self, diaries: bool) -> Value {
         let origins: serde_json::Map<String, Value> = self
             .all_projects()
             .iter()
@@ -360,11 +361,23 @@ impl Server {
             .iter()
             .filter_map(|name| Some((name.clone(), json!(self.project_id_of(name)?))))
             .collect();
-        json!({
+        let mut view = json!({
             "ids": ids,
             "projects": names,
             "public": self.public_projects(),
             "origins": origins,
-        })
+        });
+        if diaries {
+            let marks = self.all_projects().into_iter().map(|p| {
+                let trunks = p.family.names().into_iter().filter_map(|trunk| {
+                    let open = p.family.get(&trunk)?;
+                    Some((trunk, crate::events::mark_of(open.store.dir())))
+                });
+                let trunks: serde_json::Map<String, Value> = trunks.collect();
+                (p.name.clone(), Value::Object(trunks))
+            });
+            view["diaries"] = Value::Object(marks.collect());
+        }
+        view
     }
 }

@@ -279,7 +279,7 @@ impl Project {
             .unwrap_or(0);
         let last_land_ms = self
             .store
-            .record(self.store.tip())
+            .record_head(self.store.tip())
             .ok()
             .map(|r| r.time_unix_ms);
         // When the server will close it for being idle: never while a folder works on it.
@@ -335,7 +335,7 @@ impl Project {
     /// The last thing that entered this trunk (its birth counts).
     fn last_activity_ms(&self, meta: &TrunkMeta) -> u64 {
         self.store
-            .record(self.store.tip())
+            .record_head(self.store.tip())
             .map_or(meta.created_unix_ms, |r| {
                 r.time_unix_ms.max(meta.created_unix_ms)
             })
@@ -1037,6 +1037,7 @@ impl Server {
                 return Err(JigError::invalid("falta el argumento 'project'"));
             }
         };
+        self.copy_server_trunk(&project, &trunk)?;
         let instance = self.trunk_project(&project, &trunk)?;
         out.insert("project".into(), json!(instance.name));
         Ok(Routed {
@@ -1146,10 +1147,11 @@ impl HeavyTurn {
     /// when the guard goes. Nothing when the thread holds no turn.
     pub(crate) fn pause() -> Paused {
         let rank = HELD.take();
-        if rank.is_some() {
+        let room = rank.map(|_| {
             release();
-        }
-        Paused(rank)
+            crate::background::widen(crate::background::Lane::Verify)
+        });
+        Paused(rank, room)
     }
 }
 
@@ -1158,10 +1160,12 @@ thread_local! {
     static HELD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) struct Paused(Option<usize>);
+/// The turn given away, and the room for another verifier to use it.
+pub(crate) struct Paused(Option<usize>, Option<crate::background::Wider>);
 
 impl Drop for Paused {
     fn drop(&mut self) {
+        self.1.take();
         if let Some(rank) = self.0 {
             // The turn lives on in the guard the thread already has: this one must not release it.
             std::mem::forget(HeavyTurn::wait(rank));

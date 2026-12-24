@@ -28,6 +28,41 @@ const SKILL_DIR: &str = ".claude/skills/jig-agent-kit/";
 const SKILL_FILE: &str = ".claude/skills/jig-agent-kit/SKILL.md";
 const AGENTS_OWN: &str = "AGENTS.md";
 const AGENTS_SIDE: &str = "AGENTS.jig.md";
+/// The generated files that stop being the kit's when somebody changes them. The settings and the
+/// hooks of the folder are not here: they never enter by themselves.
+const OWNED: [&str; 5] = [
+    RULES_FILE,
+    AGENTS_OWN,
+    AGENTS_SIDE,
+    SKILL_FILE,
+    cursor::RULE_FILE,
+];
+
+/// Whether the kit's file at `rel` is still as jig wrote it; one that is not there is.
+fn still_kits(root: &Path, rel: &str) -> bool {
+    let Ok(bytes) = std::fs::read(root.join(rel)) else {
+        return true;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    match rel {
+        SKILL_FILE => texts::skill_is_kits(&text),
+        cursor::RULE_FILE => cursor::is_untouched(&text),
+        _ => texts::block_is_kits(&text),
+    }
+}
+
+/// The paths of the folder's list of generated files.
+fn listed(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join(".jig").join(GENERATED_LIST))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 /// The `jig` binary the hooks run: the one next to this server, or `jig` from the `PATH`.
 fn jig_bin() -> String {
@@ -66,6 +101,85 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
 }
 
 impl FolderCtx<'_> {
+    /// Takes off the list, before the folder is read, the generated files somebody changed: they are
+    /// theirs from here on, without the kit's marks.
+    pub(crate) fn release_changed_kit_files(&self) -> Result<()> {
+        let root: PathBuf = self.path();
+        let list = listed(&root);
+        if list.is_empty() {
+            return Ok(());
+        }
+        let mut kept = String::new();
+        let mut released = false;
+        for line in &list {
+            let rel = if line == SKILL_DIR {
+                SKILL_FILE
+            } else {
+                line.as_str()
+            };
+            if OWNED.contains(&rel)
+                && !through_link(&root, rel)
+                && !still_kits(&root, rel)
+            {
+                if let Ok(text) = std::fs::read_to_string(root.join(rel))
+                    && let Some(clean) = texts::unmarked(&text)
+                {
+                    write_if_changed(&root.join(rel), &clean)?;
+                }
+                released = true;
+            } else {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if released {
+            write_if_changed(&root.join(".jig").join(GENERATED_LIST), &kept)?;
+        }
+        Ok(())
+    }
+
+    /// Before the trunk is written into the folder: a generated file the trunk now has is taken away,
+    /// so that the trunk's gets there.
+    pub(crate) fn make_way_for_trunk(&self, to: &Manifest) -> Result<()> {
+        let root: PathBuf = self.path();
+        let bin = jig_bin();
+        let mut kept = String::new();
+        let mut gone = false;
+        for line in listed(&root) {
+            if !tracked(to, &line) || through_link(&root, &line) {
+                kept.push_str(&line);
+                kept.push('\n');
+                continue;
+            }
+            gone = true;
+            let rel = if line == SKILL_DIR {
+                SKILL_FILE
+            } else {
+                line.as_str()
+            };
+            let path = root.join(rel);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // Those that hold somebody's too stay where they are.
+            let only_jigs = match rel {
+                SETTINGS_FILE => matches!(merge_settings(Some(&text), &bin, false), Ok(None)),
+                cursor::HOOKS_FILE => {
+                    matches!(cursor::merge_hooks(Some(&text), &bin, false), Ok(None))
+                }
+                // A changed one was taken off the list when the folder was read.
+                _ => true,
+            };
+            if only_jigs {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        if gone {
+            write_if_changed(&root.join(".jig").join(GENERATED_LIST), &kept)?;
+        }
+        Ok(())
+    }
+
     /// Installs (or renews, or removes) the kit; never fails the caller.
     pub(crate) fn install_kit(&self, cfg: &ProjectConfig, tip: &Manifest) {
         self.install_kit_asked(cfg, tip, false);
@@ -91,15 +205,10 @@ impl FolderCtx<'_> {
         tip: &Manifest,
         cursor_asked: bool,
     ) -> Result<Vec<String>> {
+        self.release_changed_kit_files()?;
         let root: PathBuf = self.path();
         let list_path = root.join(".jig").join(GENERATED_LIST);
-        let previous: BTreeSet<String> = std::fs::read_to_string(&list_path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
+        let previous: BTreeSet<String> = listed(&root).into_iter().collect();
         let kit = &cfg.agent_kit;
         let agents = texts::Agents {
             may_test: cfg.verify.agents_test(),
@@ -118,11 +227,15 @@ impl FolderCtx<'_> {
             files.push((if own_exists { AGENTS_SIDE } else { AGENTS_OWN }, block));
         }
         if kit.has("skill") && !tracked(tip, SKILL_DIR) {
-            files.push((SKILL_FILE, texts::skill(agents)));
+            files.push((SKILL_FILE, texts::skill_file(agents)));
+        }
+        // Skip what the trunk tracks (that path belongs to the project) and what is somebody's.
+        files.retain(|(rel, _)| {
+            !tracked(tip, rel) && !through_link(&root, rel) && still_kits(&root, rel)
+        });
+        if files.iter().any(|(rel, _)| *rel == SKILL_FILE) {
             wanted.insert(SKILL_DIR.to_string());
         }
-        // Skip what the trunk tracks: that path belongs to the project.
-        files.retain(|(rel, _)| !tracked(tip, rel) && !through_link(&root, rel));
         wanted.extend(
             files
                 .iter()
@@ -149,14 +262,21 @@ impl FolderCtx<'_> {
         } else {
             None
         };
-        let had_settings = previous.contains(SETTINGS_FILE);
+        let had_settings = previous.contains(SETTINGS_FILE)
+            && existing
+                .as_deref()
+                .is_some_and(|t| t.contains(" hook session-start"));
 
         let cursor = cursor_plan(&root, tip, kit, agents, &bin, &previous, cursor_asked);
         wanted.extend(cursor.listed.iter().map(|r| (*r).to_string()));
 
         // The list first, so a scan never sees a generated file that is not listed.
-        if hooks_text.is_some() {
-            wanted.insert(SETTINGS_FILE.to_string());
+        // The settings and the hooks of this folder never enter by themselves, whoever wrote them:
+        // they hold paths of this machine. Only a trunk that already has them takes their changes.
+        for rel in [SETTINGS_FILE, cursor::HOOKS_FILE] {
+            if !tracked(tip, rel) {
+                wanted.insert(rel.to_string());
+            }
         }
         let list: String = wanted.iter().map(|l| format!("{l}\n")).collect();
         if !list.is_empty() || list_path.exists() {
@@ -264,7 +384,8 @@ impl FolderCtx<'_> {
             };
             // `Some(None)`: the whole file goes; `Some(Some(rest))`: only jig's part.
             let change: Option<Option<String>> = match rel {
-                SKILL_FILE => (text == texts::skill(agents)).then_some(None),
+                SKILL_FILE => (text == texts::skill(agents) || text == texts::skill_file(agents))
+                    .then_some(None),
                 cursor::RULE_FILE => cursor::is_untouched(&text).then_some(None),
                 SETTINGS_FILE => merge_settings(Some(&text), &bin, false)
                     .ok()
@@ -272,8 +393,7 @@ impl FolderCtx<'_> {
                 cursor::HOOKS_FILE => cursor::merge_hooks(Some(&text), &bin, false)
                     .ok()
                     .filter(|_| cursor::has_hook(&text)),
-                _ => (text.contains(texts::BEGIN) && texts::without_block(&text).is_none())
-                    .then_some(None),
+                _ => texts::block_is_kits(&text).then_some(None),
             };
             match change {
                 Some(None) => {
@@ -362,7 +482,8 @@ fn cursor_plan(
 
     if ours(cursor::HOOKS_FILE) {
         let existing = std::fs::read_to_string(root.join(cursor::HOOKS_FILE)).ok();
-        let listed = previous.contains(cursor::HOOKS_FILE);
+        let listed = previous.contains(cursor::HOOKS_FILE)
+            && existing.as_deref().is_some_and(cursor::has_hook);
         let install = wanted && kit.has("hooks");
         if install && !listed && root.join(cursor::HOOKS_FILE).exists() {
             if !existing.as_deref().is_some_and(cursor::has_hook) {

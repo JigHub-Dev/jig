@@ -13,6 +13,7 @@ mod approval;
 mod auth;
 mod authorship;
 mod autogc;
+mod background;
 mod batch;
 mod batchdir;
 mod board;
@@ -89,6 +90,7 @@ mod tasks;
 mod token_revoke;
 mod trunks;
 mod trust;
+mod upload_events;
 mod uploads;
 mod usage;
 mod util;
@@ -104,7 +106,9 @@ pub use caller::{Caller, Person};
 pub use card::{FolderCard, FolderState, PhotoRecord};
 pub use config::{CONFIG_FILE, ProjectConfig};
 pub use copy_slots::CopyCaps;
-pub use events::{DELETED_KEPT, EventLog, Gone, Leave, Page, Since, cut, stamp};
+pub use events::{
+    DELETED_KEPT, EventLog, Gone, Leave, NEWS_BUFFER, Page, Since, cut, deletions, news, news_past, stamp,
+};
 pub use feed::CopyReadTurn;
 pub use lifecycle::DeleteBackups;
 pub use markers_ops::{REF_KEYS, is_ref_key};

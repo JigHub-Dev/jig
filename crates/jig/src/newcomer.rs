@@ -229,6 +229,7 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         home: home.to_path_buf(),
         autostart: false,
         remote: None,
+        upstream: None,
     };
     // The installer asks this way for the `jigd`s of an older release to stop.
     if std::env::var_os("JIG_STOP_STALE").is_some() {
@@ -244,6 +245,7 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
                 home: dir,
                 autostart: false,
                 remote: None,
+                upstream: None,
             });
         }
     }

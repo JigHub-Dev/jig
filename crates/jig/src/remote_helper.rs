@@ -225,6 +225,7 @@ pub fn run(args: &[String]) -> u8 {
             home,
             autostart: !std::env::var_os("JIG_NO_AUTOSTART").is_some_and(|v| !v.is_empty()),
             remote: None,
+            upstream: None,
         },
         project,
         mirror: None,

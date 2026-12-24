@@ -441,7 +441,7 @@ impl Server {
         if !args.flag("new") {
             let project = self.project(args.str("project")?)?;
             check_size(args, project.land_max.load(Ordering::Relaxed))?;
-            return self.blob_put(args);
+            return self.blob_part(args, "git_bundle_put");
         }
         let name = args.str("project")?;
         let part = Part::of(args)?;

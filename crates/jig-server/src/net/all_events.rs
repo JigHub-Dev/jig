@@ -6,6 +6,10 @@
 //! number of projects: everything up to it has been sent. What cannot be replayed from it is said
 //! with a `reset` event.
 //!
+//! The stream reads when an append tells of news (`events::news`), not on a clock, and only the
+//! diary the news name. It looks at every diary when it starts and when it has lagged behind the
+//! news, and then opens only those that have something past its cursor.
+//!
 //! Nothing of a project the token may not read is looked at, named or counted; access is looked at
 //! again for every frame, and a revoked or expired token ends the stream.
 
@@ -21,18 +25,22 @@ use hyper::body::Frame;
 use hyper::header;
 use jig_net::serve::Conn;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use super::auth::Principal;
 use super::http::{Audit, Body, Shared, refuse};
 use super::policy::{self, Refusal};
 use super::scope::{self, Class, Where};
-use crate::events::{DELETED_KEPT, Leave, stamp};
+use crate::events::{DELETED_KEPT, Leave, deletions, news, news_past, stamp};
 use crate::project::Project;
 use crate::server::Server;
 use crate::util::lock;
 
-/// How often the diaries are looked at while there is nothing new.
-const POLL: Duration = Duration::from_millis(500);
+/// How often a quiet stream looks whether it has to end. No diary is read for that.
+const RECHECK: Duration = Duration::from_millis(500);
+/// What is waited after news, so that a burst of appends is read in one round.
+const GATHER: Duration = Duration::from_millis(20);
 /// The most events of one diary in one round, so a busy project does not starve the others.
 const PER_DIARY: usize = 100;
 /// How often an identity that opens the stream is written down again in the diaries it follows.
@@ -48,6 +56,64 @@ struct Item {
     source: Option<Arc<Project>>,
     /// The event name and data; `None` only moves the cursor (left out by `types`).
     frame: Option<(String, Value)>,
+}
+
+/// What a stream has left to read.
+struct Backlog {
+    news: broadcast::Receiver<Arc<str>>,
+    /// The instances with something to read.
+    pending: HashSet<Arc<str>>,
+    /// Every diary has to be looked at: the stream is new, or it lagged behind the news.
+    all: bool,
+    /// A deletion was told of.
+    deleted: bool,
+    /// The count of deletions when they were last read.
+    deletions: u64,
+}
+
+impl Backlog {
+    fn new(news: broadcast::Receiver<Arc<str>>) -> Backlog {
+        Backlog {
+            news,
+            pending: HashSet::new(),
+            all: true,
+            deleted: false,
+            deletions: 0,
+        }
+    }
+
+    fn note(&mut self, who: &Principal, instance: Arc<str>) {
+        if instance.is_empty() {
+            self.deleted = true;
+        } else if may_see(who, &instance) {
+            self.pending.insert(instance);
+        }
+    }
+
+    /// Takes in the news already told.
+    fn drain(&mut self, who: &Principal) {
+        // Those queued now: appends that keep coming do not hold the round back.
+        for _ in 0..self.news.len() {
+            match self.news.try_recv() {
+                Ok(instance) => self.note(who, instance),
+                Err(TryRecvError::Lagged(_)) => self.all = true,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.all || self.deleted || !self.pending.is_empty()
+    }
+}
+
+/// What one round finds.
+struct Round {
+    items: Vec<Item>,
+    /// The stamp up to which `items` is all there is.
+    complete: u64,
+    /// A diary could not be read: it is asked again later, news or not.
+    stuck: bool,
 }
 
 /// Reads a cursor; `None` when it is not one of these. `v3` alone is the oldest there is.
@@ -85,7 +151,16 @@ fn readable(server: &Server, who: &Principal) -> Vec<Arc<Project>> {
 /// The cursor that means "from now".
 fn now_mark(server: &Server, who: &Principal) -> u64 {
     for project in readable(server, who) {
-        project.events().head_for_reader();
+        match project.ext.events.get() {
+            Some(log) => {
+                log.head_for_reader();
+            }
+            // Not open: it is noted without opening it, unless its end needs a look.
+            None if news_past(project.store.dir(), u64::MAX) => {
+                project.events().head_for_reader();
+            }
+            None => {}
+        }
     }
     stamp()
 }
@@ -171,17 +246,27 @@ fn pause_after_listing(server: &Server) {
     }
 }
 
-/// What waits past `mark`, in order, and the stamp up to which that is all there is.
+/// What waits past `mark`, in order.
 fn collect(
     server: &Server,
     who: &Principal,
     mark: u64,
     types: Option<&HashSet<String>>,
-) -> (Vec<Item>, u64) {
-    // Taken before the projects are listed: whatever a project made after the listing says has a
-    // later stamp, and waits for the next round instead of being passed over.
+    backlog: &mut Backlog,
+) -> Round {
+    // Taken before the news are read and the projects listed: whatever is stamped before it has been
+    // told of, and whatever is said later waits for the next round instead of being passed over.
     let mut below = stamp();
-    let projects = readable(server, who);
+    backlog.drain(who);
+    let all = std::mem::take(&mut backlog.all);
+    let named = std::mem::take(&mut backlog.pending);
+    let projects = if all {
+        readable(server, who)
+    } else {
+        let open = server.projects.read().unwrap_or_else(|e| e.into_inner());
+        let found = named.iter().filter_map(|name| open.get(&**name));
+        found.filter(|p| !p.is_retired()).cloned().collect()
+    };
     #[cfg(test)]
     pause_after_listing(server);
     let mut items = Vec::new();
@@ -190,8 +275,22 @@ fn collect(
         source,
         frame: Some(("reset".to_string(), data)),
     };
+    let mut stuck = false;
+    let mut newest = Vec::new();
     for project in &projects {
-        let page = project.events().since(mark, below, PER_DIARY);
+        // One that is not open has had no append in this process, so none is named: only a look at
+        // every diary finds it, by what its files hold.
+        let log = match project.ext.events.get() {
+            Some(log) => log,
+            None if news_past(project.store.dir(), mark) => project.events(),
+            None => continue,
+        };
+        let page = log.since(mark, below, PER_DIARY);
+        if page.unread {
+            below = below.min(mark + 1);
+            stuck = true;
+        }
+        newest.push((project, page.newest));
         if page.more
             && let Some((last, _)) = page.events.last()
         {
@@ -228,7 +327,16 @@ fn collect(
             });
         }
     }
-    if mark > 0 {
+    // What is left past `below`, held back by a busy diary or appended meanwhile, is read next.
+    for (project, newest) in newest {
+        if newest >= below {
+            backlog.pending.insert(project.name.as_str().into());
+        }
+    }
+    let told = deletions();
+    let deleted = std::mem::take(&mut backlog.deleted) || told != backlog.deletions;
+    backlog.deletions = told;
+    if mark > 0 && (all || deleted) {
         let gone = server.deleted_diaries();
         // More deletions than are remembered since the cursor: which ones cannot be said.
         if gone.len() >= DELETED_KEPT && gone.first().is_some_and(|(at, _)| *at > mark) {
@@ -245,7 +353,11 @@ fn collect(
     items.retain(|item| item.at < below);
     // Stable: a reset stays before the event of its own stamp.
     items.sort_by_key(|item| item.at);
-    (items, below - 1)
+    Round {
+        items,
+        complete: below - 1,
+        stuck,
+    }
 }
 
 /// Why the token is no longer good, if it is not.
@@ -351,6 +463,8 @@ pub(super) async fn serve(
             };
         }
         send!(Bytes::from_static(b"retry: 3000\n\n"));
+        // Before the first round, so that no append falls between a round and the wait for the next.
+        let mut backlog = Backlog::new(news());
         let who = Arc::new(who);
         let (shared, asking) = (Arc::clone(&sh), Arc::clone(&who));
         // Written down before the start is taken, so that the stream does not tell itself.
@@ -376,6 +490,7 @@ pub(super) async fn serve(
         send!(Bytes::from(format!("id: {}\n\n", write_cursor(mark))));
         let types = Arc::new(types);
         let mut sent_at = Instant::now();
+        let mut stuck = false;
         while !leave.left() {
             if sh.server.draining() {
                 send!(Bytes::from_static(super::http::SHUTTING_DOWN_FRAME));
@@ -385,22 +500,52 @@ pub(super) async fn serve(
                 send!(reauth(why));
                 return;
             }
+            // What could not be read waits a moment.
+            if stuck || !backlog.due() {
+                if sent_at.elapsed() >= keepalive {
+                    send!(Bytes::from_static(b": keepalive\n\n"));
+                    sent_at = Instant::now();
+                }
+                let token_left = who.exp.saturating_mul(1000).saturating_sub(sh.now_ms());
+                let wait = RECHECK
+                    .min(keepalive.saturating_sub(sent_at.elapsed()))
+                    .min(Duration::from_millis(token_left))
+                    .max(Duration::from_millis(10));
+                tokio::select! {
+                    told = backlog.news.recv() => {
+                        match told {
+                            Ok(instance) => backlog.note(&who, instance),
+                            Err(RecvError::Lagged(_)) => backlog.all = true,
+                            Err(RecvError::Closed) => return,
+                        }
+                        tokio::time::sleep(GATHER).await;
+                        backlog.drain(&who);
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                }
+                stuck = false;
+                continue;
+            }
             let server = Arc::clone(&sh.server);
             let (wanted, asking) = (Arc::clone(&types), Arc::clone(&who));
-            let Ok((items, complete)) = tokio::task::spawn_blocking(move || {
-                collect(&server, &asking, mark, wanted.as_ref().as_ref())
+            let Ok((round, back)) = tokio::task::spawn_blocking(move || {
+                let types = wanted.as_ref().as_ref();
+                let round = collect(&server, &asking, mark, types, &mut backlog);
+                (round, backlog)
             })
             .await
             else {
                 return;
             };
+            backlog = back;
+            let Round {
+                items,
+                complete,
+                stuck: unread,
+            } = round;
+            stuck = unread;
             if items.is_empty() {
                 mark = mark.max(complete);
-                if sent_at.elapsed() >= keepalive {
-                    send!(Bytes::from_static(b": keepalive\n\n"));
-                    sent_at = Instant::now();
-                }
-                tokio::time::sleep(POLL).await;
                 continue;
             }
             let mut unsent = false;

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::e2e::{Client, Fixture, PUBLIC, Reply};
 use super::{now_s, proof, unique};
-use crate::events::{DELETED_KEPT, RETAIN};
+use crate::events::{DELETED_KEPT, NEWS_BUFFER, RETAIN};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -138,6 +138,24 @@ impl Stream {
         }
     }
 
+    /// Reads until `text` has come and the block it is in is whole.
+    async fn block_with(&mut self, text: &str) {
+        self.until(text).await;
+        while !self.ended && !self.seen.ends_with("\n\n") {
+            let frame = tokio::time::timeout(Duration::from_secs(20), self.body.frame())
+                .await
+                .unwrap_or_else(|_| panic!("a block was cut: {}", self.seen));
+            match frame {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        self.seen.push_str(&String::from_utf8_lossy(data));
+                    }
+                }
+                _ => self.ended = true,
+            }
+        }
+    }
+
     fn last_id(&self) -> String {
         self.seen
             .lines()
@@ -161,6 +179,195 @@ impl Stream {
 
 fn reader_of_demo() -> Client {
     Client::new("project:demo:read")
+}
+
+/// The `seq` of every `note` of `project` the streams have brought, in the order they came.
+fn notes_of(streams: &[&Stream], project: &str) -> Vec<u64> {
+    streams
+        .iter()
+        .flat_map(|stream| stream.events("note"))
+        .filter(|e| e["project"] == project)
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn no_event_of_concurrent_appends_is_lost_across_a_reconnection() {
+    const EACH: usize = 150;
+    const NAMES: [&str; 3] = ["alpha", "demo", "gamma"];
+    let fx = two("", "");
+    project(&fx, "gamma");
+    let heads = NAMES.map(|name| fx.server.project(name).unwrap().events().head());
+    runtime().block_on(async {
+        let who = Client::new("all:read");
+        let mut first = Stream::open(&fx, &who, None).await;
+        let writers = NAMES.map(|name| {
+            let project = fx.server.project(name).unwrap();
+            std::thread::spawn(move || {
+                for n in 0..EACH {
+                    let mark = if n + 1 == EACH { "last" } else { "more" };
+                    project.emit("note", json!({"mark": format!("{mark}-{}", project.name)}));
+                }
+            })
+        });
+        first.block_with("event: note").await;
+        let kept = first.last_id();
+        let mut second = Stream::open(&fx, &who, Some(&kept)).await;
+        for name in NAMES {
+            second.block_with(&format!("last-{name}")).await;
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        for (name, head) in NAMES.iter().zip(heads) {
+            let all: Vec<u64> = (head + 1..=head + EACH as u64).collect();
+            assert_eq!(notes_of(&[&first, &second], name), all, "{name}");
+        }
+        assert!(second.events("reset").is_empty(), "{}", second.seen);
+    });
+}
+
+#[test]
+fn a_subscriber_that_does_not_read_holds_no_append_and_loses_nothing() {
+    let fx = two("", "");
+    let demo = fx.server.project("demo").unwrap();
+    let head = demo.events().head();
+    runtime().block_on(async {
+        let mut stream = Stream::open(&fx, &reader_of_demo(), None).await;
+        let (done, appended) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&demo);
+        std::thread::spawn(move || {
+            for n in 0..500 {
+                writer.emit("note", json!({"mark": format!("n{n}.")}));
+            }
+            done.send(()).unwrap();
+        });
+        // Nothing is read meanwhile.
+        appended
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the appends waited for the subscriber");
+        stream.block_with("n499.").await;
+        let all: Vec<u64> = (head + 1..=head + 500).collect();
+        assert_eq!(notes_of(&[&stream], "demo"), all);
+    });
+}
+
+#[test]
+fn a_quiet_diary_is_not_loaded_for_a_subscriber_and_is_replayed_from_disk() {
+    let fx = two("", "");
+    runtime().block_on(async {
+        let who = Client::new("all:read");
+        // "From now", without a stream left behind that could read `alpha`.
+        let kept = format!("v3.{:x}", crate::events::stamp());
+        emit(&fx, "alpha", "while-away");
+        let alpha = fx.server.project("alpha").unwrap();
+        assert!(alpha.events().release(Duration::ZERO));
+        let mut live = Stream::open(&fx, &who, None).await;
+        emit(&fx, "demo", "news");
+        live.until("news").await;
+        assert_eq!(alpha.events().held(), 0);
+        let mut back = Stream::open(&fx, &who, Some(&kept)).await;
+        back.until("while-away").await;
+        back.until("news").await;
+    });
+}
+
+#[test]
+fn a_subscriber_that_lagged_behind_the_news_still_gets_every_event() {
+    let fx = two("", "");
+    let head = |name: &str| fx.server.project(name).unwrap().events().head();
+    let (alpha, demo) = (head("alpha"), head("demo"));
+    runtime().block_on(async {
+        let mut stream = Stream::open(&fx, &Client::new("all:read"), None).await;
+        // Past the first look at every diary: what comes next is read by what the news name.
+        emit(&fx, "demo", "settled");
+        stream.block_with("settled").await;
+        let (reached, listed) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let here = Arc::as_ptr(&fx.server) as usize;
+        crate::net::all_events::AFTER_LISTING.lock().unwrap().push((
+            here,
+            Box::new(move || {
+                reached.send(()).unwrap();
+                let _ = wait.recv();
+            }),
+        ));
+        emit(&fx, "demo", "wakes-a-round");
+        listed.recv_timeout(Duration::from_secs(20)).unwrap();
+        // The only news of `alpha` is pushed out of the buffer while the stream is held.
+        emit(&fx, "alpha", "pushed-out");
+        for n in 0..NEWS_BUFFER * 2 {
+            emit(&fx, "demo", &format!("n{n}."));
+        }
+        go.send(()).unwrap();
+        stream.block_with("pushed-out").await;
+        stream
+            .block_with(&format!("n{}.", NEWS_BUFFER * 2 - 1))
+            .await;
+        assert_eq!(notes_of(&[&stream], "alpha"), [alpha + 1]);
+        // `settled`, `wakes-a-round` and the rest.
+        let all: Vec<u64> = (demo + 1..=demo + 2 + NEWS_BUFFER as u64 * 2).collect();
+        assert_eq!(notes_of(&[&stream], "demo"), all);
+    });
+}
+
+/// The CPU time this process has taken, as `ps` says it.
+fn cpu_time() -> String {
+    let pid = std::process::id().to_string();
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &pid])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout).trim().to_string()
+}
+
+/// Not a check, a measure: many projects, subscribers that keep reading and a steady writer. Run it
+/// alone, in release, with `--ignored --nocapture`; `BENCH_PROJECTS`, `BENCH_SUBSCRIBERS`,
+/// `BENCH_RATE` (appends a second) and `BENCH_SECONDS` size it. It prints the CPU time of the
+/// process before and after the writing.
+#[test]
+#[ignore = "a measure, run by hand: minutes to make the projects"]
+fn bench_the_stream_of_many_projects() {
+    let size = |name: &str, or: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let projects = size("BENCH_PROJECTS", 1000);
+    let subscribers = size("BENCH_SUBSCRIBERS", 20);
+    let rate = size("BENCH_RATE", 100);
+    let seconds = size("BENCH_SECONDS", 60);
+    let fx = two(
+        "[net.limits]\nper_identity_streams = 20\nper_ip_streams = 20\n",
+        "",
+    );
+    let names: Vec<String> = (0..projects).map(|n| format!("bench-{n:04}")).collect();
+    for name in &names {
+        project(&fx, name);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let who = Client::new("all:read");
+        for _ in 0..subscribers {
+            let mut stream = Stream::open(&fx, &who, None).await;
+            tokio::spawn(async move { while stream.body.frame().await.is_some() {} });
+        }
+        let before = cpu_time();
+        let mut pace = tokio::time::interval(Duration::from_secs(1) / rate as u32);
+        for n in 0..rate * seconds {
+            pace.tick().await;
+            emit(&fx, &names[n % names.len()], "bench");
+        }
+        println!(
+            "projects {projects} subscribers {subscribers} appends/s {rate} for {seconds} s: cpu {before} -> {}",
+            cpu_time()
+        );
+    });
 }
 
 #[test]

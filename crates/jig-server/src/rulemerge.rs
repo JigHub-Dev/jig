@@ -1,9 +1,10 @@
 //! Content merge in the server: the rule merger over the project's store, regeneration of
 //! generated files and the conflict reports (contract F2 §A.5 to §A.7).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jig_core::{
+    ContentMerge, ContentMerger, SequenceOutcome,
     Blobs, ConflictHunk, FileConflict, MergeNote, RegenRequest, Renumbered, Rule, RuleMerger,
     RuleSet, diff, merge_files,
 };
@@ -29,7 +30,7 @@ pub(crate) fn no_regeneration(off: &str, requests: &[RegenRequest]) -> JigError 
     JigError::new(
         ErrorCode::Unsupported,
         format!(
-            "hay que regenerar {} y {why}: la regla regenerate del proyecto no corrió. Su orden viene del servidor, no la corras por tu cuenta: haz jig sync y pide a tu persona que la revise en jig.toml (en un clon se aprueba con `jig trust --hash <huella>`), o regenera tú esos archivos; después jig land",
+            "hay que regenerar {} y {why}: la regla regenerate del proyecto no corrió. Su orden viene del servidor, no la corras por tu cuenta: haz jig sync (quedan como choque: jig resolve) y pide a tu persona que la revise en jig.toml (en un clon se aprueba con `jig trust --hash <huella>`), o regenera tú esos archivos; después jig land",
             paths.join(", ")
         ),
     )
@@ -115,6 +116,39 @@ impl Blobs for StoreBlobs<'_> {
 pub(crate) struct MergeKit<'a> {
     rules: RuleSet,
     blobs: StoreBlobs<'a>,
+    by_hand: bool,
+}
+
+/// The rules, for a folder where no command may run: a generated file changed on both sides is then
+/// an ordinary conflict, never one side dropped for a regeneration that will not happen.
+pub(crate) struct KitMerger<'a> {
+    rules: RuleMerger<'a>,
+    by_hand: bool,
+}
+
+impl ContentMerger for KitMerger<'_> {
+    fn merge(
+        &self,
+        path: &RelPath,
+        base: Option<&Entry>,
+        mine: Option<&Entry>,
+        theirs: Option<&Entry>,
+    ) -> ContentMerge {
+        match self.rules.merge(path, base, mine, theirs) {
+            ContentMerge::Regenerate { .. } if self.by_hand => ContentMerge::NoMerge,
+            other => other,
+        }
+    }
+
+    fn after_merge(
+        &self,
+        base: &Manifest,
+        mine: &Manifest,
+        theirs: &Manifest,
+        merged: &mut BTreeMap<RelPath, Entry>,
+    ) -> SequenceOutcome {
+        self.rules.after_merge(base, mine, theirs, merged)
+    }
 }
 
 impl<'a> MergeKit<'a> {
@@ -123,12 +157,22 @@ impl<'a> MergeKit<'a> {
         Ok(MergeKit {
             rules: cfg.rule_set()?,
             blobs: StoreBlobs(store),
+            by_hand: false,
         })
     }
 
+    /// With `true`, `regenerate` rules decline instead of asking for a command.
+    pub fn by_hand(mut self, by_hand: bool) -> Self {
+        self.by_hand = by_hand;
+        self
+    }
+
     /// The merger to pass to `merge_files`, `land_plan` and `sync_plan`.
-    pub fn merger(&self) -> RuleMerger<'_> {
-        RuleMerger::new(&self.rules, &self.blobs)
+    pub fn merger(&self) -> KitMerger<'_> {
+        KitMerger {
+            rules: RuleMerger::new(&self.rules, &self.blobs),
+            by_hand: self.by_hand,
+        }
     }
 }
 

@@ -108,6 +108,7 @@ fn drop_room(room: &Path, why: &'static str) {
     staging::forget(room);
     if std::fs::remove_dir_all(room).is_ok() {
         lock(&GONE).insert(room.to_path_buf(), why);
+        crate::upload_events::ended(room, why, 0);
     }
     lock(&SIZES).remove(room);
     lock(&HOLDERS).remove(room);
@@ -568,6 +569,7 @@ impl Applying {
             staging::forget(room);
             std::fs::remove_dir_all(room)?;
             lock(&SIZES).remove(room);
+            crate::upload_events::ended(room, "refused", 0);
             return Err(refused(
                 ErrorCode::Conflict,
                 "history_apply_crashed",
@@ -858,8 +860,32 @@ impl Server {
     /// history. With `new` the project does not exist yet.
     pub(crate) fn history_put(&self, args: &Args<'_>) -> Result<Value> {
         let outcome = self.put_one(args);
+        if outcome.is_ok() {
+            self.note_upload(args, "history_put");
+        }
         self.drop_if_over_quota(args, &outcome);
         outcome
+    }
+
+    /// Says in the diary that the history upload of this request is under way.
+    fn note_upload(&self, args: &Args<'_>, op: &'static str) {
+        let Ok(name) = args.str("project") else {
+            return;
+        };
+        if args.flag("new") {
+            return;
+        }
+        let Ok(project) = self.project(name) else {
+            return;
+        };
+        let room = room_of(&self.home, &uploader(args), name);
+        if !room.is_dir() {
+            return;
+        }
+        let bytes = size_of(&room).0;
+        if bytes > 0 {
+            crate::upload_events::holds(&room, &project, op, args, bytes);
+        }
     }
 
     /// An upload refused for its size or for a quota leaves no room. Call it with no lock of the
@@ -1055,6 +1081,10 @@ impl Server {
             discard(&room, &named, why);
         }
         let response = outcome?;
+        // Said here: until the apply's marker is gone the room is still there.
+        if !room.exists() {
+            crate::upload_events::ended(&room, "applied", 0);
+        }
         if let Some(check) = self.applied_check(name, &response, &asked) {
             let entry = LedgerEntry {
                 op: "history_applied".into(),

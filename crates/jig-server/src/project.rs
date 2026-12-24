@@ -16,7 +16,7 @@ use jig_types::{ErrorCode, Hash, JigError, Manifest, PhotoId, RelPath, TxId};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{BATCH_ID, Batcher};
-use crate::card::{FolderCard, FolderState, PendingApply};
+use crate::card::{FolderCard, FolderState, MarkedFile, PendingApply};
 use crate::config::ProjectConfig;
 use crate::run::{CommandOutcome, ExecPermit, PID_DIR, RunSpec, reap_leftovers};
 use crate::util::{Result, lock, now_ms, valid_folder_id};
@@ -29,6 +29,10 @@ struct ProjectSettings {
     /// Anyone may read the project over the network without a token (P11). Private when absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     public: bool,
+    /// The hosting server says the project is public (its readers come through its own door):
+    /// it opens no reading, it only counts for the `public_secret` warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    public_project: bool,
     /// The most bytes the project may take; no limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_bytes: Option<u64>,
@@ -281,6 +285,8 @@ pub struct Project {
     pub(crate) tick: Mutex<()>,
     /// The grafts read from this trunk's log so far (records never change).
     pub(crate) grafts: Mutex<crate::graft::GraftIndex>,
+    /// Held while a push writes and while `push_unlink` marks the link.
+    pub(crate) push_turn: Mutex<()>,
     /// Who works on this trunk now (P16 R3).
     pub(crate) presence: Mutex<crate::presence::Registry>,
     /// Held while the notices of this trunk are read and written (P16 R4).
@@ -401,6 +407,7 @@ impl Project {
             retired: AtomicBool::new(false),
             tick: Mutex::new(()),
             grafts: Mutex::default(),
+            push_turn: Mutex::default(),
             presence: Mutex::default(),
             inbox: Mutex::default(),
             drafts: Mutex::default(),
@@ -436,6 +443,16 @@ impl Project {
     /// Makes the project readable without a token, or private again; durable before it returns.
     pub fn set_public(&self, public: bool) -> Result<()> {
         update_settings(self.store.root_dir(), |settings| settings.public = public)
+    }
+
+    /// Whether the project is public: anyone may read it, or the server said so.
+    pub(crate) fn is_public_project(&self) -> Result<bool> {
+        Ok(self.is_public() || read_settings(self.store.root_dir())?.public_project)
+    }
+
+    /// Says whether the project is public without opening anonymous reading; durable.
+    pub(crate) fn set_public_project(&self, public: bool) -> Result<()> {
+        update_settings(self.store.root_dir(), |settings| settings.public_project = public)
     }
 
     /// Sets `server_exec` in its own file, under the store's settings lock; durable before it
@@ -481,7 +498,7 @@ impl Project {
     }
 
     /// Moves aside every folder card that no longer parses (a power cut can leave one full of
-    /// zeros), and the files of its folder, which nothing can place without the card. Nothing is
+    /// zeros) or cannot be read (see [`jig_fs::unreadable`]), and the files of its folder, which nothing can place without the card. Nothing is
     /// deleted; the folder's slot is free again. Returns `(folder, time)` of what was set aside.
     pub(crate) fn set_aside_bad_cards(&self) -> Result<Vec<(String, u64)>> {
         let mut lost = Vec::new();
@@ -493,7 +510,9 @@ impl Project {
             };
             // Any other error stays where it is: the project says it and is not served.
             if !valid_folder_id(id)
-                || !matches!(FolderCard::load(&cards, id), Err(e) if e.code == ErrorCode::Corrupt)
+                || !(std::fs::read(cards.join(format!("{id}.json")))
+                    .is_err_and(|e| jig_fs::unreadable(&e))
+                    || matches!(FolderCard::load(&cards, id), Err(e) if e.code == ErrorCode::Corrupt))
             {
                 continue;
             }
@@ -588,6 +607,29 @@ impl Project {
         Ok(self.tip_state()?.2)
     }
 
+    /// What is in force of `[scan]` at the tip, as `project_info` says it; `{"error"}` when the
+    /// tip's `jig.toml` cannot be read.
+    pub(crate) fn effective_scan(&self) -> serde_json::Value {
+        let default = jig_store::read_scan_default(self.store.root_dir());
+        match self.tip_config() {
+            Ok(cfg) => {
+                serde_json::json!(jig_core::review::effective_scan(cfg.scan.as_ref(), default))
+            }
+            Err(e) => serde_json::json!({"error": e.message}),
+        }
+    }
+
+    /// Whether `.env` and key files are stopped by name before anything looks at the change: the
+    /// brakes of a project that existed before `[scan]` and writes none. A `jig.toml` that cannot be
+    /// read stops them too.
+    pub(crate) fn stops_secret_names(&self) -> bool {
+        let default = jig_store::read_scan_default(self.store.root_dir());
+        self.tip_config().map_or(true, |cfg| {
+            jig_core::review::effective_scan(cfg.scan.as_ref(), default).source
+                == jig_core::review::Source::Today
+        })
+    }
+
     /// The tip, its manifest and the configuration it holds.
     pub fn tip_state(&self) -> Result<TipState> {
         let (tip, manifest) = self.store.tip_manifest_shared()?;
@@ -626,7 +668,17 @@ impl Project {
                         Err(e) => eprintln!("jig: no se pudo soltar {}: {}", card.id, e.message),
                     }
                 }
-                FolderState::Free | FolderState::Busy => {}
+                FolderState::Busy => {
+                    let finished = self.with_folder(&card.id, |ctx| ctx.finish_interrupted_land());
+                    // The folder keeps its files; its next command says what is wrong with it.
+                    if let Err(e) = finished {
+                        eprintln!(
+                            "jig: no se pudo poner al día {} tras el reinicio: {}",
+                            card.id, e.message
+                        );
+                    }
+                }
+                FolderState::Free => {}
             }
         }
         Ok((removed, released))
@@ -832,6 +884,7 @@ impl FolderCtx<'_> {
             .cache
             .get_or_insert_with(|| StatCache::load(&cache_path).unwrap_or_default());
         cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
+        cache.set_lets_secrets(!self.p.stops_secret_names());
         let out = scan(&folder, &self.p.store, cache)?;
         // Nothing changed since a scan whose manifest is already stored: no need to store it again.
         let hash = match out.manifest_hash {
@@ -980,6 +1033,20 @@ impl FolderCtx<'_> {
         new_base: &Manifest,
         base_tx: TxId,
     ) -> Result<ApplyOutcome> {
+        self.rebase_apply_noting(from, to, new_base, base_tx, None, None)
+    }
+
+    /// Like [`FolderCtx::rebase_apply`], for a write that leaves conflict marks or a graft: the card
+    /// learns of them when the write is complete, in this process or in the next.
+    pub(crate) fn rebase_apply_noting(
+        &mut self,
+        from: &Manifest,
+        to: &Manifest,
+        new_base: &Manifest,
+        base_tx: TxId,
+        marked: Option<Vec<MarkedFile>>,
+        graft: Option<jig_types::Graft>,
+    ) -> Result<ApplyOutcome> {
         // Refused before the intent is saved: a saved one is retried until it succeeds.
         jig_scan::check_writable(&self.path(), to)?;
         self.check_respelling(&self.base()?, to)?;
@@ -988,9 +1055,12 @@ impl FolderCtx<'_> {
             to: self.p.store.put_manifest(to)?,
             base: self.p.store.put_manifest(new_base)?,
             base_tx: base_tx.0,
+            marked,
+            graft,
         };
         self.card.pending = Some(pending.clone());
         self.save()?;
+        crate::util::crash_point("apply_intent");
         let out = self.finish_pending(&pending)?;
         // The latest photo must describe the folder as it is now: `folders` computes the draft
         // from it against the new base, and a photo older than this write would count what the
@@ -1006,6 +1076,7 @@ impl FolderCtx<'_> {
         let mut new_base = self.p.store.read_manifest(&pending.base)?;
         let old_base = self.base()?;
         let mut out = self.apply(&from, &to)?;
+        crate::util::crash_point("apply_written");
         for path in &out.skipped_dirty {
             match old_base.get(path) {
                 Some(entry) => new_base.entries.insert(path.clone(), *entry),
@@ -1022,6 +1093,14 @@ impl FolderCtx<'_> {
             new_base.entries.remove(path);
         }
         self.set_base(&new_base, TxId(pending.base_tx))?;
+        if let Some(mut marked) = pending.marked.clone() {
+            // A file the agent changed meanwhile got no marks: it is not to be read as resolved.
+            marked.retain(|m| !out.skipped_dirty.iter().any(|p| p.as_str() == m.path));
+            self.card.marked = marked;
+        }
+        if pending.graft.is_some() {
+            self.card.graft = pending.graft.clone();
+        }
         self.card.pending = None;
         self.save()?;
         Ok(out)

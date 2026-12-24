@@ -1,11 +1,11 @@
 //! `jig push <url> <destino>`: this project's history published on another server, each change under
 //! its `@N`; `--dry-run` and `--check-tip` say what would go and what would stay, computed over every
 //! `@N` of the principal trunk, and send nothing. The rules are in `<home>/export-scan/<project>.*`; without them everything goes, through the fixed
-//! filters. What is printed counts by class and names paths, never a value.
+//! filters. The `[scan]` in force here says whether `.env` files, key files and keys written inside
+//! files leave; the first two only to a destination that says it takes them. What is printed counts
+//! by class and names paths, never a value.
 
-use crate::push_limits;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -17,15 +17,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jig_core::Glob;
 use jig_runner::remote::{Remote, server_url, session_dir};
-use jig_store::{FULL_EVERY, manifest_record};
-use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, RelPath, TxRecord};
+use jig_types::{Hash, Manifest, RelPath, TxRecord};
 use serde_json::{Value, json};
 
 use crate::client::Client;
 use crate::push_content::{ContentRules, Outcome, Stats};
-use crate::push_fichas::{Report, TextFilter, ficha};
-use crate::push_manifests::{Filter, Filtered, Version};
-use crate::push_paths::{Decision, PathRules};
+use crate::push_fichas::Report;
+use crate::push_paths::PathRules;
+use crate::push_walk::{self, Ask, Cache, Fate, Origin, Record, Rules, State, Walked};
 use crate::term::{self, err, out};
 use crate::upload_pack::{Base, Item, Progress};
 use crate::{App, EXIT_OTHER};
@@ -62,24 +61,268 @@ const LOT_OBJECTS: usize = 8_000;
 /// A larger content goes by `history_put`.
 const OBJECT_MAX: usize = 8 * 1024 * 1024;
 
-/// What happened to the last version of one path of the origin.
-#[derive(Clone)]
-enum Fate {
-    AsIs,
-    Replaced,
-    Omitted(String),
-    Unclassified,
-    Excluded,
+/// The project being pushed, as this machine's `jigd` holds it.
+struct Here<'a> {
+    app: &'a App,
+    project: &'a str,
 }
 
-struct Rules {
-    paths: Option<PathRules>,
-    content: ContentRules,
-    /// The words file, `.paths`, `.private`, `.allow` and `.replace`, hashed.
-    fingerprint: String,
+impl Origin for Here<'_> {
+    fn content(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
+        let args = json!({"project": self.project, "tx": n, "path": path});
+        let file = self.app.asked("cat", args)?;
+        let blob = file["blob"].as_str().ok_or("cat no dio el contenido")?;
+        std::fs::read(blob).map_err(|e| format!("no se pudo leer {path} de @{n}: {e}"))
+    }
+
+    fn private(&self, n: u64) -> Result<Vec<Glob>, String> {
+        let args = json!({"project": self.project, "tx": n, "path": "jig.toml"});
+        match self.app.request("cat", args) {
+            Ok(reply) => {
+                let blob = reply["result"]["blob"].as_str().unwrap_or("");
+                let text = std::fs::read_to_string(blob).map_err(|e| format!("jig.toml: {e}"))?;
+                private_of(&text)
+            }
+            Err(crate::Fail::Server { error, .. }) if error["code"] == "NotFound" => Ok(Vec::new()),
+            Err(fail) => {
+                self.app.report(fail);
+                Err("no se pudo leer jig.toml".into())
+            }
+        }
+    }
+
+    fn show(&self, n: u64) -> Result<Value, String> {
+        self.app
+            .asked("show", json!({"project": self.project, "tx": n}))
+    }
 }
 
-fn rules_of(home: &Path, project: &str) -> Result<Rules, String> {
+/// What the `[scan]` in force says of secrets, from a `project_info`. What cannot be read stops
+/// them, as in a project without `[scan]`.
+pub(crate) struct Scan {
+    /// `jig.toml`, `today` or `none`.
+    source: String,
+    /// Keys written inside files leave: `off` or `warn`.
+    pass: bool,
+    /// Some rule is `warn`: the paths are said wherever they go.
+    warn: bool,
+    /// `.env` files, and key files, leave by their name.
+    env: bool,
+    key_files: bool,
+    /// `[[scan.allow]]` of `keys`: path pattern and, optionally, the value.
+    allow: Vec<(String, Option<String>)>,
+    /// `[[scan.allow]]` of `env` or `keys` without a value: its names leave (`true` for `env`).
+    names: Vec<(bool, String)>,
+    public_warning: bool,
+    public_warning_off: Vec<String>,
+}
+
+/// Whether the name of `path` is of the class `env`; else it is of `keys`.
+pub(crate) fn env_named(path: &str) -> bool {
+    let name = jig_types::zone_key(path.rsplit('/').next().unwrap_or(path));
+    name == ".env" || name.starts_with(".env.")
+}
+
+fn matches(pattern: &str, path: &str) -> bool {
+    Glob::new(pattern).is_ok_and(|g| g.matches_exact(path))
+}
+
+impl Scan {
+    pub(crate) fn of(scan: &Value) -> Scan {
+        let source = scan["source"].as_str().unwrap_or("today");
+        let keys = scan["keys_content"].as_str().unwrap_or("block");
+        let written = matches!(source, "none" | "jig.toml");
+        let lets = |k: &str| written && matches!(scan[k].as_str(), Some("off" | "warn"));
+        let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        let allow = list(&scan["allow"]);
+        Scan {
+            source: source.to_string(),
+            pass: written && matches!(keys, "off" | "warn"),
+            warn: source == "jig.toml"
+                && (keys == "warn" || scan["env"] == "warn" || scan["keys"] == "warn"),
+            env: lets("env"),
+            key_files: lets("keys"),
+            names: (allow.iter())
+                .filter(|a| a["value"].is_null() && (a["class"] == "env" || a["class"] == "keys"))
+                .filter_map(|a| Some((a["class"] == "env", a["path"].as_str()?.to_string())))
+                .collect(),
+            allow: (allow.iter())
+                .filter(|a| a["class"] == "keys")
+                .filter_map(|a| {
+                    let value = a["value"].as_str().map(str::to_string);
+                    Some((a["path"].as_str()?.to_string(), value))
+                })
+                .collect(),
+            public_warning: scan["public_warning"].as_bool().unwrap_or(true),
+            public_warning_off: (list(&scan["public_warning_off"]).iter())
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect(),
+        }
+    }
+
+    /// What is said of the `paths` that went out with secrets, as `land` says it: `public_secret`
+    /// on a public project, `secret_sent` when the destination does not say whether it is one, else
+    /// `scan_warn` where a rule is `warn`. Never a value.
+    pub(crate) fn warnings<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        public: Option<bool>,
+    ) -> Vec<Value> {
+        (paths.into_iter())
+            .filter_map(|path| {
+                let env = env_named(path);
+                let allowed = (self.names.iter())
+                    .any(|(of_env, at)| *of_env == env && matches(at, path));
+                if allowed {
+                    return None;
+                }
+                let quiet = (self.public_warning_off.iter()).any(|p| matches(p, path));
+                let kind = if env { "env" } else { "key" };
+                if public.is_none() && self.public_warning && !quiet {
+                    return Some(json!({"code": "secret_sent", "path": path, "type": kind,
+                        "line": null,
+                        "message": format!("{path}: lleva claves; si el proyecto es público, las verá cualquiera"),
+                        "next": "si es público, cambia las claves; para no avisar: [scan] public_warning_off"}));
+                }
+                if public == Some(true) && self.public_warning && !quiet {
+                    return Some(json!({"code": "public_secret", "path": path, "type": kind,
+                        "line": null,
+                        "message": format!("{path}: {kind} en un proyecto público; cualquiera puede verlo"),
+                        "next": "cambia las claves; para no avisar: [scan] public_warning_off"}));
+                }
+                self.warn.then(|| {
+                    let class = if env { "env" } else { "keys" };
+                    json!({"code": "scan_warn", "path": path, "field": null, "type": class,
+                        "line": null, "message": format!("{path}: {class}"),
+                        "next": "quítalo o declara [[scan.allow]]"})
+                })
+            })
+            .collect()
+    }
+
+    /// The files that stay by a rule of `[scan]`, each with the rule and how to let it go: the
+    /// `.env` and key files kept by name, and those left out for a key written inside.
+    fn held<'a>(
+        &self,
+        named: impl IntoIterator<Item = &'a str>,
+        keyed: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<Value> {
+        let named = (named.into_iter()).map(|path| {
+            let env = env_named(path);
+            (path, env, if env { self.env } else { self.key_files })
+        });
+        let keyed = (keyed.into_iter()).map(|path| (path, false, self.pass));
+        (named.chain(keyed))
+            .map(|(path, env, let_here)| {
+                let class = if env { "env" } else { "keys" };
+                let allow = format!(
+                    "[[scan.allow]] class = \"{class}\", path = \"{path}\", reason = \"…\""
+                );
+                let (rule, next) = if let_here {
+                    (
+                        "el destino no lo admite".to_string(),
+                        "permítelo en el [scan] de su jig.toml o actualiza su servidor".to_string(),
+                    )
+                } else if self.source == "jig.toml" {
+                    (
+                        format!("[scan] {class} = \"block\""),
+                        format!("en jig.toml, {allow}"),
+                    )
+                } else {
+                    (
+                        format!("[scan] {class} = \"block\" (proyecto anterior a [scan])"),
+                        format!(
+                            "en jig.toml, [scan] env = \"block\", keys = \"block\" y {allow} (lo que [scan] no diga queda apagado)"
+                        ),
+                    )
+                };
+                json!({"path": path, "class": class, "rule": rule, "next": next})
+            })
+            .collect()
+    }
+}
+
+/// The most files one push names on screen, of each kind.
+const SAID: usize = 20;
+
+fn said_lines(lines: impl ExactSizeIterator<Item = String>) -> String {
+    let all = lines.len();
+    let mut text = String::new();
+    for line in lines.take(SAID) {
+        let _ = writeln!(text, "{}", term::line(&line));
+    }
+    if all > SAID {
+        let _ = writeln!(text, "… y {} más", all - SAID);
+    }
+    text
+}
+
+pub(crate) fn warnings_said(warnings: &[Value]) -> String {
+    said_lines((warnings.iter()).map(|w| format!("aviso: {}", w["message"].as_str().unwrap_or(""))))
+}
+
+fn held_said(held: &[Value]) -> String {
+    said_lines(held.iter().map(|h| {
+        let text = |key: &str| h[key].as_str().unwrap_or("").to_string();
+        format!(
+            "retenido: {}: {}; para que vaya: {}",
+            text("path"),
+            text("rule"),
+            text("next")
+        )
+    }))
+}
+
+/// The paths of the tip that would not go out, each with the rule; never a value.
+fn omitted_said(tip_fates: &[(&String, String)]) -> String {
+    let lines: Vec<String> = (tip_fates.iter())
+        .filter(|(_, what)| what.starts_with("omisión"))
+        .map(|(path, what)| format!("  {what}: {path}"))
+        .collect();
+    said_lines(lines.into_iter())
+}
+
+/// The refusal of a push that would leave the tip incomplete.
+fn tip_refusal(tip_fates: &[(&String, String)], held: &[Value]) -> String {
+    format!(
+        "la punta tiene omisiones (tip_blocked):\n{}{}mira --check-tip",
+        omitted_said(tip_fates),
+        held_said(held)
+    )
+}
+
+/// The paths left out for a key written inside them.
+fn keyed_out(state: &State) -> impl Iterator<Item = &str> {
+    use jig_core::review::{ASSIGNED, PRIVATE_KEY, TOKEN};
+    let paths: BTreeSet<&str> = (state.omitted.iter())
+        .filter(|(class, _)| [PRIVATE_KEY, TOKEN, ASSIGNED].contains(&class.as_str()))
+        .map(|(_, path)| path.as_str())
+        .collect();
+    paths.into_iter()
+}
+
+/// Which names of a secret `name` takes there, `.env` and a key file, as its preview of an upload
+/// says; neither when it does not say.
+pub(crate) fn taken_by(app: &App, name: &str, new: bool) -> (bool, bool) {
+    let file = |path: &str| json!({"path": path, "size": 0, "link": false, "commit": "", "deleted": false, "head": ""});
+    let asked = json!({"project": name, "new": new, "hashes": [], "takes_secrets": true,
+        "files": [file(".env"), file("id_rsa")]});
+    let Ok(reply) = app.request("history_missing", asked) else {
+        return (false, false);
+    };
+    let result = &reply["result"];
+    let Some(left) = result["excluded"].as_array() else {
+        return (false, false);
+    };
+    let kept = result["kept_by_filter"].as_array().into_iter().flatten();
+    let held: HashSet<&str> = (left.iter().chain(kept))
+        .filter(|f| f["exposed_in_git"] == true)
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    (!held.contains(".env"), !held.contains("id_rsa"))
+}
+
+fn rules_of(home: &Path, project: &str, scan: &Scan) -> Result<Rules, String> {
     let dir = home.join("export-scan");
     let read = |kind: &str| -> Result<Option<String>, String> {
         let file = dir.join(format!("{project}.{kind}"));
@@ -108,6 +351,24 @@ fn rules_of(home: &Path, project: &str) -> Result<Rules, String> {
     )
     .map_err(|e| format!("{project}.{}, línea {}: {}", e.file, e.line, e.msg))?;
     content.strict |= paths.is_some();
+    content.keys_pass = scan.pass;
+    // An exception that does not compile here does not apply.
+    content.admitted = (scan.allow.iter())
+        .filter_map(|(path, value)| {
+            let value = value.as_deref().map(regex::Regex::new).transpose().ok()?;
+            Some((Glob::new(path).ok()?, value))
+        })
+        .collect();
+    content.lets_env = scan.env;
+    content.lets_keys = scan.key_files;
+    content.admitted_names = (scan.names.iter())
+        .filter_map(|(env, path)| Some((*env, Glob::new(path).ok()?)))
+        .collect();
+    // As before `[scan]` when it changes nothing, so that nothing is asked to be read again.
+    if scan.pass || scan.env || scan.key_files || !scan.names.is_empty() || !scan.allow.is_empty() {
+        let said = (scan.pass, scan.env, scan.key_files, &scan.allow);
+        all.extend_from_slice(format!("scan:{said:?}\n").as_bytes());
+    }
     Ok(Rules {
         paths,
         content,
@@ -128,117 +389,6 @@ fn private_of(toml: &str) -> Result<Vec<Glob>, String> {
         .collect()
 }
 
-/// The filter of one walk over the history, and what it saw.
-struct Walk<'a, F: Fn(u64, &str) -> Result<Vec<u8>, String>> {
-    rules: &'a Rules,
-    /// The content of a path as `@N` holds it.
-    fetch: F,
-    n: u64,
-    private: Vec<Glob>,
-    /// What each content became at each destination.
-    seen: HashMap<(Hash, String), Result<(Hash, u64), String>>,
-    stats: Stats,
-    fates: BTreeMap<String, Fate>,
-    published: HashSet<Hash>,
-    bytes: u64,
-    ever: BTreeSet<String>,
-    unclassified: BTreeSet<String>,
-    excluded: BTreeSet<String>,
-    omitted: BTreeSet<(String, String)>,
-    /// What the destination has up to.
-    after: u64,
-    /// The last version published at each path: its content, and where to read it here.
-    latest: BTreeMap<String, (Hash, u64, String)>,
-    /// The versions published after `after`, by path and `@N`: what may have to be sent.
-    wanted: BTreeMap<(String, u64), (Hash, String)>,
-}
-
-impl<F: Fn(u64, &str) -> Result<Vec<u8>, String>> Filter for Walk<'_, F> {
-    fn version(&mut self, from: &RelPath, source: &Entry) -> Result<Version, JigError> {
-        let path = from.as_str();
-        let decision = match &self.rules.paths {
-            Some(rules) => rules.decide(path),
-            None => Decision::Publish(path.to_string()),
-        };
-        // What jig holds back by name or by `[export] private` stays, whatever the list says.
-        let held =
-            crate::git_history::is_secret(path) || self.private.iter().any(|g| g.matches(path));
-        let to = match decision {
-            Decision::Publish(to) if !held => to,
-            Decision::Unclassified => {
-                self.unclassified.insert(path.to_string());
-                self.fates.insert(path.to_string(), Fate::Unclassified);
-                return Ok(Version::Unlisted);
-            }
-            _ => {
-                self.excluded.insert(path.to_string());
-                self.fates.insert(path.to_string(), Fate::Excluded);
-                return Ok(Version::Unlisted);
-            }
-        };
-        let to_path = RelPath::new(&to)?;
-        if source.kind == EntryKind::Dir {
-            let entry = *source;
-            return Ok(Version::Published { to: to_path, entry });
-        }
-        let key = (source.hash, to.clone());
-        let became = match self.seen.get(&key) {
-            Some(became) => became.clone(),
-            None => {
-                let became = if source.kind == EntryKind::Symlink {
-                    Err("enlace simbólico".to_string())
-                } else {
-                    let bytes = (self.fetch)(self.n, path).map_err(JigError::internal)?;
-                    match self.rules.content.apply(&to, &bytes, &mut self.stats) {
-                        Outcome::Publish(new) => {
-                            let hash = match &new {
-                                Cow::Borrowed(_) => source.hash,
-                                Cow::Owned(new) => Hash::of(new),
-                            };
-                            if self.published.insert(hash) {
-                                self.bytes += new.len() as u64;
-                            }
-                            Ok((hash, new.len() as u64))
-                        }
-                        Outcome::Omit(class) => Err(class),
-                    }
-                };
-                self.seen.insert(key, became.clone());
-                became
-            }
-        };
-        match became {
-            Ok((hash, size)) => {
-                let fate = if hash == source.hash {
-                    Fate::AsIs
-                } else {
-                    Fate::Replaced
-                };
-                self.fates.insert(path.to_string(), fate);
-                self.latest
-                    .insert(to.clone(), (hash, self.n, path.to_string()));
-                if self.n > self.after {
-                    self.wanted
-                        .insert((to.clone(), self.n), (hash, path.to_string()));
-                }
-                self.ever.insert(to);
-                let entry = Entry {
-                    hash,
-                    size,
-                    ..*source
-                };
-                Ok(Version::Published { to: to_path, entry })
-            }
-            Err(class) => {
-                self.fates
-                    .insert(path.to_string(), Fate::Omitted(class.clone()));
-                self.omitted.insert((class, path.to_string()));
-                Ok(Version::Omitted { to: to_path })
-            }
-        }
-    }
-}
-
 fn counted(map: &BTreeMap<String, u64>) -> String {
     if map.is_empty() {
         return "  ninguno\n".into();
@@ -254,6 +404,23 @@ fn listed<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -> String {
         let _ = writeln!(text, "{}", term::line(line));
     }
     text
+}
+
+/// One line for each field that stays behind of the `@N` after `after`.
+fn left_out_lines(fields: &Report, after: u64) -> Vec<String> {
+    (fields.left_out.iter())
+        .filter(|l| l.tx > after)
+        .map(|l| format!("@{} {}: {}", l.tx, l.field, l.why))
+        .collect()
+}
+
+/// Why the destination did not take `op`, in its own words.
+fn refusal(op: &str, fail: &crate::Fail) -> String {
+    let said = match fail {
+        crate::Fail::Server { error, .. } => error["message"].as_str().unwrap_or("sin motivo"),
+        crate::Fail::Down(message) => message,
+    };
+    format!("el destino no admite la subida ({op}): {}", term::line(said))
 }
 
 /// What a push is asked to do.
@@ -275,6 +442,22 @@ struct Destination<'a> {
     manifest: Option<String>,
     rules: Option<String>,
     lot_max: usize,
+    links: bool,
+    /// It exists and keeps the brakes of a project without `[scan]`, or does not say.
+    keeps_today: bool,
+    /// Whether it takes `.env` files, and key files, by their name.
+    takes: (bool, bool),
+    public: Option<bool>,
+}
+
+/// Whether a `project_info` is of a public project: listed as one, or read without a token. `None`
+/// when it does not say: a server that does not offer the question, or no answer.
+pub(crate) fn said_public(info: &Value) -> Option<bool> {
+    let said = |key: &str| info[key].as_bool();
+    match (said("public_project"), said("public")) {
+        (None, None) => None,
+        (listed, open) => Some(listed == Some(true) || open == Some(true)),
+    }
 }
 
 impl App {
@@ -283,7 +466,7 @@ impl App {
             err("jig push: falta a dónde: jig push <url> <destino> (o --dry-run, --check-tip)\n");
             return EXIT_OTHER;
         }
-        let project = match self.project() {
+        let project = match self.push_source() {
             Ok(p) => p,
             Err(code) => return code,
         };
@@ -294,6 +477,38 @@ impl App {
                 EXIT_OTHER
             }
         }
+    }
+
+    /// The project to push: the one named, the one of this folder or of the directory it was made
+    /// from. Never another one, even when it is the only one here: what goes out cannot be taken back.
+    fn push_source(&self) -> Result<String, u8> {
+        if self.cli.project.is_some() || self.folder.is_some() {
+            return self.project();
+        }
+        let reply = match self.request("projects", json!({})) {
+            Ok(r) => r,
+            Err(fail) => return Err(self.report(fail)),
+        };
+        let names: Vec<&str> = (reply["result"]["projects"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        if names.is_empty() {
+            // Says how to make one.
+            return self.project();
+        }
+        if self.client.remote.is_none()
+            && let Some(project) = std::env::current_dir()
+                .ok()
+                .and_then(|d| crate::newcomer::source_project(&self.client.home, &d, &names))
+        {
+            return Ok(project);
+        }
+        let names: Vec<String> = names.iter().map(|n| term::line(n)).collect();
+        err(&format!(
+            "jig push: esta carpeta no es de ningún proyecto y no elijo uno por ti. Entra en la carpeta del proyecto (la de jig, o aquella donde hiciste jig init), o dilo con --project <nombre>. Proyectos aquí: {}. Si lo que quieres subir es esta carpeta: jig init primero.\n",
+            names.join(", ")
+        ));
+        Err(crate::EXIT_USAGE)
     }
 
     /// The `result` of an operation of the local server.
@@ -330,9 +545,9 @@ impl App {
 
     fn push_project(&self, project: &str, push: &Push<'_>) -> Result<u8, String> {
         let home = &self.client.home;
-        let rules = rules_of(home, project)?;
-        let private_class = |text: &str| rules.content.private_class(text);
-        let texts = TextFilter::new(&private_class);
+        let info = self.asked("project_info", json!({"project": project}))?;
+        let scan = Scan::of(&info["scan"]);
+        let mut rules = rules_of(home, project, &scan)?;
         let records = self.origin_records(project)?;
         let tip = records.len() as u64;
         let id = Hash::of(
@@ -358,6 +573,21 @@ impl App {
             }
             _ => None,
         };
+        // What the destination takes by name, and whether it keeps the brakes of a project without
+        // `[scan]`: a rehearsal that names it asks it too, so that it says what the push will.
+        let takes_there = match (&destination, push.target) {
+            (Some(to), _) => Some((to.takes, to.keeps_today, to.public)),
+            (None, Some((url, name))) if !sending => match self.destination(url, name, push.new) {
+                Ok(to) => Some((to.takes, to.keeps_today, to.public)),
+                Err(e) => {
+                    err(&format!(
+                        "jig push: sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite\n"
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
         let after = destination.as_ref().map_or(0, |d| d.pushed_up_to);
         if after > tip {
             return Err(format!(
@@ -365,140 +595,82 @@ impl App {
             ));
         }
         if destination.is_some() && after == tip && tip > 0 {
-            out(&format!("El destino ya está al día (@{tip}).\n"));
+            if self.cli.json {
+                let result = json!({"project": project, "tip": tip, "up_to_date": true});
+                out(&format!("{}\n", json!({"ok": true, "result": result})));
+            } else {
+                out(&format!("El destino ya está al día (@{tip}).\n"));
+            }
             return Ok(0);
         }
-        let project_id = self.asked("project_info", json!({"project": project}))?["project_id"]
+        // Where no rule is written here, a destination that exists keeps its own.
+        if scan.pass && scan.source == "none" && takes_there.is_some_and(|(_, today, _)| today) {
+            rules.content.keys_pass = false;
+        }
+        // A destination that does not take a name refuses the whole push: it stays here.
+        if let Some((takes, ..)) = takes_there {
+            let content = &mut rules.content;
+            let asked = content.lets_env || content.lets_keys || !content.admitted_names.is_empty();
+            if asked && (!takes.0 || !takes.1) {
+                content.lets_env &= takes.0;
+                content.lets_keys &= takes.1;
+                content
+                    .admitted_names
+                    .retain(|(env, _)| if *env { takes.0 } else { takes.1 });
+            }
+        }
+        let project_id = info["project_id"]
             .as_str()
             .ok_or("el proyecto no tiene identificador")?
             .to_string();
-        let fetch = |n: u64, path: &str| -> Result<Vec<u8>, String> {
-            let args = json!({"project": project, "tx": n, "path": path});
-            let file = self.asked("cat", args)?;
-            let blob = file["blob"].as_str().ok_or("cat no dio el contenido")?;
-            std::fs::read(blob).map_err(|e| format!("no se pudo leer {path} de @{n}: {e}"))
-        };
-        // `[export] private` of the tip holds for the whole history, and that of each `@N` too.
-        let jig_toml = |record_n: u64| -> Result<Vec<Glob>, String> {
-            let args = json!({"project": project, "tx": record_n, "path": "jig.toml"});
-            match self.request("cat", args) {
-                Ok(reply) => {
-                    let blob = reply["result"]["blob"].as_str().unwrap_or("");
-                    let text =
-                        std::fs::read_to_string(blob).map_err(|e| format!("jig.toml: {e}"))?;
-                    private_of(&text)
-                }
-                Err(crate::Fail::Server { error, .. }) if error["code"] == "NotFound" => {
-                    Ok(Vec::new())
-                }
-                Err(fail) => {
-                    self.report(fail);
-                    Err("no se pudo leer jig.toml".into())
-                }
-            }
-        };
-        let tip_private = if tip == 0 { Vec::new() } else { jig_toml(tip)? };
-        let mut walk = Walk {
+        // One cache for each destination, so that two of them do not undo each other's.
+        let at = Hash::of(format!("{:?}", push.target).as_bytes()).to_hex();
+        let cache = Cache::open(&home.join("push").join(project).join(&at[..16]))?;
+        let here = Here { app: self, project };
+        let ask = Ask {
             rules: &rules,
-            fetch,
-            n: 0,
-            private: tip_private.clone(),
-            seen: HashMap::new(),
-            stats: Stats::default(),
-            fates: BTreeMap::new(),
-            published: HashSet::new(),
-            bytes: 0,
-            ever: BTreeSet::new(),
-            unclassified: BTreeSet::new(),
-            excluded: BTreeSet::new(),
-            omitted: BTreeSet::new(),
+            project,
+            project_id: &project_id,
+            sending: destination.is_some(),
             after,
-            latest: BTreeMap::new(),
-            wanted: BTreeMap::new(),
-        };
-        let mut filtered = Filtered::new();
-        let mut fields = Report::default();
-        let mut omitted_at = 0u64;
-        let mut lines = Vec::new();
-        // What the receiver would refuse, found before anything is sent.
-        let mut refused: Vec<String> = Vec::new();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        // The destination holds another tree than these rules make of its last `@N`.
-        let mut differs = false;
-        for record in &records {
-            let n = record.id.0;
-            walk.n = n;
-            if record.changes.iter().any(|c| c.path.as_str() == "jig.toml") {
-                walk.private = tip_private.clone();
-                walk.private.extend(jig_toml(n)?);
-            }
-            let step = filtered
-                .step(&record.changes, &mut walk)
-                .map_err(|e| format!("@{n}: {}", e.message))?;
-            let files_omitted = !step.omitted.is_empty();
-            omitted_at += u64::from(files_omitted);
+            there: destination.as_ref().and_then(|d| d.manifest.as_deref()),
+            rules_there: destination.as_ref().and_then(|d| d.rules.as_deref()),
             // `--check-tip` looks at files only.
-            if n > after && (!push.check_tip || self.cli.dry_run) {
-                let show = self.asked("show", json!({"project": project, "tx": n}))?;
-                let ficha = ficha(&show, &project_id, &texts)?;
-                fields.add(&ficha, files_omitted);
-                let said = serde_json::from_str::<Value>(&ficha.line("", None, files_omitted))
-                    .map_err(|e| e.to_string())?;
-                if let Some(why) = push_limits::problem(&said, now) {
-                    refused.push(format!("@{n}: {why}"));
-                }
-                if destination.is_some() {
-                    let mut record = step.record;
-                    if differs && record.is_none() {
-                        let whole =
-                            manifest_record(filtered.tree(), None).map_err(|e| e.message)?;
-                        record = Some(whole.bytes);
-                    }
-                    differs = false;
-                    lines.push(ficha.line(
-                        &step.manifest.to_hex(),
-                        record.as_deref(),
-                        files_omitted,
-                    ));
-                }
-                if n % 500 == 0 {
-                    err(&format!("Revisando: @{n} de @{tip}\n"));
-                }
+            fichas: !push.check_tip || self.cli.dry_run,
+            links: destination.as_ref().is_none_or(|d| d.links),
+        };
+        let stamped: Vec<Record<'_>> = (records.iter())
+            .map(|record| {
+                let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+                Ok(Record {
+                    stamp: Hash::of(&bytes),
+                    changes: &record.changes,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        let progress = |n: u64| {
+            if n.is_multiple_of(500) {
+                err(&format!("Revisando: @{n} de @{tip}\n"));
             }
-            let there = destination.as_ref().and_then(|d| d.manifest.as_deref());
-            if n == after && there.is_some_and(|m| m != step.manifest.to_hex()) {
-                // What differs enters with the next change, its list written whole.
-                differs = true;
-                let tree = filtered.tree().clone();
-                filtered.rebase(tree, step.manifest, FULL_EVERY - 1);
-                for (to, (hash, n, from)) in &walk.latest {
-                    walk.wanted.insert((to.clone(), *n), (*hash, from.clone()));
-                }
-            }
-        }
+        };
+        let Walked { mut state, lines } =
+            push_walk::walk(&here, &stamped, &ask, &cache, &progress)?;
 
-        if !refused.is_empty() {
-            refused.truncate(20);
-            return Err(format!(
-                "el destino rechazaría estos cambios, no se sube nada: {}",
-                refused.join("; ")
-            )
-            .into());
-        }
-
+        let held = scan.held(state.held.iter().map(String::as_str), keyed_out(&state));
         // The tip: what of its paths would not go out as it is.
         let origin_tip = match records.last() {
             Some(last) => self.tip_paths(project, last.id.0)?,
             None => BTreeSet::new(),
         };
-        let tip_fates: Vec<(&String, String)> = (walk.fates.iter())
+        let tip_fates: Vec<(&String, String)> = (state.fates.iter())
             .filter(|(path, _)| origin_tip.contains(*path))
             .filter_map(|(path, fate)| {
                 let what = match fate {
                     Fate::AsIs | Fate::Excluded => return None,
                     Fate::Replaced => "reemplazo".to_string(),
+                    Fate::Omitted(class) if push_walk::is_link(class) => {
+                        format!("enlace que no sale ({class})")
+                    }
                     Fate::Omitted(class) => format!("omisión ({class})"),
                     Fate::Unclassified => "sin clasificar".to_string(),
                 };
@@ -508,21 +680,27 @@ impl App {
         let blocked = tip_fates
             .iter()
             .any(|(_, what)| what.starts_with("omisión"));
-        let published_tip = &filtered.tree().entries;
-        let only_history: Vec<&str> = (walk.ever.iter())
+        if let Some(to) = &destination {
+            if blocked && !push.allow_tip_omissions {
+                return Err(tip_refusal(&tip_fates, &held));
+            }
+            let said = (&scan, held);
+            self.send_push(to, &here, &rules, &cache, &state, &lines, &project_id, said)?;
+            // What was sent stays sent; without this the next push only walks more.
+            if let Err(e) = cache.sent(&mut state) {
+                err(&format!("jig push: {e}\n"));
+            }
+            return Ok(0);
+        }
+        let published_tip = &state.filtered.tree().entries;
+        let only_history: Vec<&str> = (state.ever.iter())
             .filter(|p| RelPath::new(p).is_ok_and(|p| !published_tip.contains_key(&p)))
             .map(String::as_str)
             .collect();
 
         let mut omitted_classes: BTreeMap<String, u64> = BTreeMap::new();
-        for (class, _) in &walk.omitted {
+        for (class, _) in &state.omitted {
             *omitted_classes.entry(class.clone()).or_default() += 1;
-        }
-        if let Some(to) = destination {
-            if blocked && !push.allow_tip_omissions {
-                return Err("la punta tiene omisiones (tip_blocked): mira --check-tip".into());
-            }
-            return self.send_push(&to, &walk, &lines, &project_id);
         }
 
         let report = match push.report {
@@ -533,12 +711,15 @@ impl App {
                 dir.join(format!("{project}-informe.txt"))
             }
         };
-        let omitted_lines: Vec<String> = (walk.omitted.iter())
+        let omitted_lines: Vec<String> = (state.omitted.iter())
             .map(|(class, path)| format!("{class}\t{path}"))
             .collect();
         let tip_lines: Vec<String> = (tip_fates.iter())
             .map(|(path, what)| format!("{what}\t{path}"))
             .collect();
+        let public = takes_there.and_then(|(.., public)| public);
+        let paths = state.stats.secret_paths.iter().map(String::as_str);
+        let warnings = scan.warnings(paths, public);
         let detail = [
             format!("Ensayo {id} de {project}, @1..@{tip}. Solo para esta máquina.\n"),
             listed("Punta", tip_lines.iter().map(String::as_str)),
@@ -547,18 +728,30 @@ impl App {
                 omitted_lines.iter().map(String::as_str),
             ),
             listed(
+                "Campos de texto que no salen",
+                left_out_lines(&state.fields, 0).iter().map(String::as_str),
+            ),
+            listed(
                 "Palabras largas al azar en archivos (salen: revisar)",
-                walk.stats.entropy_paths.iter().map(String::as_str),
+                state.stats.entropy_paths.iter().map(String::as_str),
             ),
             listed(
                 "Publicadas que solo existen en la historia",
                 only_history.iter().copied(),
             ),
             listed(
-                "Sin clasificar",
-                walk.unclassified.iter().map(String::as_str),
+                "Publicadas con claves",
+                state.stats.secret_paths.iter().map(String::as_str),
             ),
-            listed("Excluidas", walk.excluded.iter().map(String::as_str)),
+            listed(
+                "Retenidas por [scan]",
+                held.iter().filter_map(|h| h["path"].as_str()),
+            ),
+            listed(
+                "Sin clasificar",
+                state.unclassified.iter().map(String::as_str),
+            ),
+            listed("Excluidas", state.excluded.iter().map(String::as_str)),
         ]
         .concat();
         let _ = std::fs::remove_file(&report);
@@ -572,14 +765,19 @@ impl App {
 
         let result = json!({
             "project": project, "dry_run": true, "report_id": id, "tip": tip,
-            "published_paths": published_tip.len(), "bytes": walk.bytes,
-            "excluded_paths": walk.excluded.len(), "unclassified_paths": walk.unclassified.len(),
-            "omitted_versions": omitted_classes, "changes_with_omitted_files": omitted_at,
-            "replacements": walk.stats.replaced, "exceptions_used": walk.stats.excepted,
-            "omitted_fields": fields.fields, "omitted_field_classes": fields.classes,
-            "entropy_paths": walk.stats.entropy_paths.len(), "history_only_paths": only_history.len(),
+            "published_paths": published_tip.len(), "bytes": state.bytes,
+            "excluded_paths": state.excluded.len(), "unclassified_paths": state.unclassified.len(),
+            "omitted_versions": omitted_classes, "changes_with_omitted_files": state.omitted_at,
+            "replacements": state.stats.replaced, "exceptions_used": state.stats.excepted,
+            "omitted_fields": state.fields.fields, "omitted_field_classes": state.fields.classes,
+            "left_out": state.fields.left_out,
+            "entropy_paths": state.stats.entropy_paths.len(), "history_only_paths": only_history.len(),
             "tip_findings": tip_fates.len(), "tip_blocked": blocked,
+            "secret_paths": state.stats.secret_paths.len(),
+            "warnings": warnings, "held": held,
             "report": report,
+            "skipped_links": skipped_links(&state, 0).0,
+            "skipped_links_total": skipped_links(&state, 0).1,
         });
         let ok = !blocked || push.allow_tip_omissions;
         if self.cli.json {
@@ -588,26 +786,32 @@ impl App {
             let mut text = format!(
                 "Ensayo de {project} hasta @{tip}: no se ha enviado nada.\nSaldrían {} rutas en la punta ({:.1} MB de contenidos distintos en toda la historia).\nExcluidas: {} · sin clasificar: {} · solo en la historia: {} · con palabras al azar: {}\n",
                 published_tip.len(),
-                walk.bytes as f64 / 1e6,
-                walk.excluded.len(),
-                walk.unclassified.len(),
+                state.bytes as f64 / 1e6,
+                state.excluded.len(),
+                state.unclassified.len(),
                 only_history.len(),
-                walk.stats.entropy_paths.len(),
+                state.stats.entropy_paths.len(),
             );
             let _ = write!(
                 text,
                 "Versiones omitidas, por clase:\n{}Reemplazos:\n{}Excepciones usadas:\n{}",
                 counted(&omitted_classes),
-                counted(&walk.stats.replaced),
-                counted(&walk.stats.excepted),
+                counted(&state.stats.replaced),
+                counted(&state.stats.excepted),
             );
             if self.cli.dry_run {
                 let _ = write!(
                     text,
                     "Textos no publicados, por campo:\n{}y por clase:\n{}",
-                    counted(&fields.fields),
-                    counted(&fields.classes),
+                    counted(&state.fields.fields),
+                    counted(&state.fields.classes),
                 );
+            }
+            text.push_str(&warnings_said(&warnings));
+            text.push_str(&held_said(&held));
+            text.push_str(&skipped_links_text(&state, 0));
+            for line in left_out_lines(&state.fields, 0) {
+                let _ = writeln!(text, "  no sale {}", term::line(&line));
             }
             let _ = writeln!(text, "Punta: {} rutas que revisar.", tip_fates.len());
             if push.check_tip {
@@ -616,6 +820,10 @@ impl App {
                 }
             }
             if blocked && !push.allow_tip_omissions {
+                // `--check-tip` has named them above.
+                if !push.check_tip {
+                    text.push_str(&omitted_said(&tip_fates));
+                }
                 text.push_str("La punta tiene omisiones: así no se puede subir (tip_blocked). Arregla con una excepción, un reemplazo o un land, o usa --allow-tip-omissions.\n");
             }
             let _ = writeln!(text, "Informe: {}\nId del ensayo: {id}", report.display());
@@ -672,9 +880,10 @@ impl App {
             folder: None,
         };
         let ping = app.asked("ping", json!({}))?;
-        let able = (ping["capabilities"].as_array())
-            .is_some_and(|c| c.iter().any(|c| c == "history_push"));
-        if !able {
+        let able = |wanted: &str| {
+            (ping["capabilities"].as_array()).is_some_and(|c| c.iter().any(|c| c == wanted))
+        };
+        if !able("history_push") {
             return Err(format!("{url} no admite subidas de este tipo: actualízalo"));
         }
         let lot_max = ping["history_pack_max_bytes"].as_u64().unwrap_or(0) as usize;
@@ -682,7 +891,18 @@ impl App {
             true => Value::Null,
             false => app.asked("push_state", json!({"project": name, "new": false}))?,
         };
+        // Whoever may not read it, or a server that does not say, counts as keeping them.
+        let info = match new {
+            true => None,
+            false => Some(
+                (app.request("project_info", json!({"project": name})))
+                    .map_or(Value::Null, |mut reply| reply["result"].take()),
+            ),
+        };
+        let takes = taken_by(&app, name, new);
         Ok(Destination {
+            takes,
+            public: info.as_ref().and_then(said_public),
             app,
             name,
             new,
@@ -690,16 +910,24 @@ impl App {
             manifest: state["manifest"].as_str().map(str::to_string),
             rules: state["rules"].as_str().map(str::to_string),
             lot_max: lot_max.min(3 * 1024 * 1024),
+            links: able("push_links"),
+            keeps_today: info
+                .is_some_and(|i| i["scan"]["source"].as_str().is_none_or(|s| s == "today")),
         })
     }
 
     /// Uploads what the destination lacks of the contents and applies the fichas.
-    fn send_push<F: Fn(u64, &str) -> Result<Vec<u8>, String>>(
+    #[allow(clippy::too_many_arguments)]
+    fn send_push(
         &self,
         to: &Destination<'_>,
-        walk: &Walk<'_, F>,
+        here: &Here<'_>,
+        rules: &Rules,
+        cache: &Cache,
+        state: &State,
         lines: &[String],
         project_id: &str,
+        (scan, held): (&Scan, Vec<Value>),
     ) -> Result<u8, String> {
         let there = &to.app;
         let name = to.name;
@@ -708,12 +936,14 @@ impl App {
         } else {
             to.lot_max
         };
-        let hashes: BTreeSet<String> = walk.wanted.values().map(|(h, _)| h.to_hex()).collect();
+        let hashes: BTreeSet<String> = state.wanted.values().map(|(h, _)| h.to_hex()).collect();
         let hashes: Vec<String> = hashes.into_iter().collect();
         let mut missing = HashSet::new();
         for asked in hashes.chunks(ASKED) {
             let args = json!({"project": name, "new": to.new, "hashes": asked});
-            let reply = there.asked("history_missing", args)?;
+            let reply = (there.request("history_missing", args))
+                .map_err(|fail| refusal("history_missing", &fail))?["result"]
+                .take();
             missing.extend(
                 (reply["missing"].as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
@@ -736,15 +966,21 @@ impl App {
         let mut size = 0;
         let mut previous: Option<(&str, usize)> = None;
         let mut sent = HashSet::new();
-        for ((path, n), (hash, from)) in &walk.wanted {
+        for ((path, n), (hash, from)) in &state.wanted {
             if !missing.contains(hash) || !sent.insert(*hash) {
                 continue;
             }
-            let source = (walk.fetch)(*n, from)?;
-            let mut stats = Stats::default();
-            let bytes = match walk.rules.content.apply(path, &source, &mut stats) {
-                Outcome::Publish(bytes) => bytes.into_owned(),
-                Outcome::Omit(_) => return Err("un contenido cambió mientras se subía".into()),
+            // As the walk left it; read and filtered again only if it is not there.
+            let bytes = match cache.blob(state, hash) {
+                Some(bytes) => bytes,
+                None => {
+                    let source = here.content(*n, from)?;
+                    let mut stats = Stats::default();
+                    match rules.content.apply(path, &source, &mut stats) {
+                        Outcome::Publish(bytes) if Hash::of(&bytes) == *hash => bytes.into_owned(),
+                        _ => return Err("un contenido cambió mientras se subía".into()),
+                    }
+                }
             };
             if !lots || bytes.len() > OBJECT_MAX {
                 there
@@ -779,15 +1015,22 @@ impl App {
         let mut last = Value::Null;
         // Said by the batch that links the project, not by the ones after it.
         let mut disabled = false;
-        for batch in batches(&lines, after) {
+        for batch in batches(lines, after) {
             let file = batch.iter().map(|l| format!("{l}\n")).collect::<String>();
             let hash = Hash::of(file.as_bytes()).to_hex();
-            there
-                .put_parts(name, new, &hash, file.as_bytes(), max)
-                .map_err(failed)?;
+            // Compressed where the server takes it: a lot of one, to a project that exists.
+            let framed = !new
+                && to.lot_max > 0
+                && file.len() <= OBJECT_MAX
+                && there.put_framed(name, file.as_bytes(), max);
+            if !framed {
+                there
+                    .put_parts(name, new, &hash, file.as_bytes(), max)
+                    .map_err(failed)?;
+            }
             let args = json!({"project": name, "new": new, "hash": hash,
                 "linked_origin": project_id, "expect_pushed_up_to": after,
-                "replace_initial": !new && after == 0, "rules": walk.rules.fingerprint,
+                "replace_initial": !new && after == 0, "rules": rules.fingerprint,
                 "agent": self.agent_id(), "model": self.declared_model(),
                 "human": self.declared_human(), "responsible": self.declared_responsible(),
                 "responsible_kind": self.declared_responsible_kind()});
@@ -796,16 +1039,37 @@ impl App {
             after += batch.len() as u64;
             new = false;
         }
+        let public = there
+            .request("project_info", json!({"project": name}))
+            .ok()
+            .and_then(|reply| said_public(&reply["result"]));
+        let paths = state.stats.secret_paths.iter().map(String::as_str);
+        let warnings = scan.warnings(paths, public);
+        err(&warnings_said(&warnings));
+        err(&held_said(&held));
         if self.cli.json {
+            last["warnings"] = json!(warnings);
+            last["held"] = json!(held);
+            let (links, total) = skipped_links(state, to.pushed_up_to);
+            last["skipped_links"] = json!(links);
+            last["skipped_links_total"] = json!(total);
             if disabled {
                 last["server_exec_disabled"] = json!(true);
             }
+            let left_out: Vec<_> = (state.fields.left_out.iter())
+                .filter(|l| l.tx > to.pushed_up_to)
+                .collect();
+            last["left_out"] = json!(left_out);
             out(&format!("{}\n", json!({"ok": true, "result": last})));
         } else {
             out(&format!(
                 "Subido a {}: llega a @{after}.\n",
                 term::line(name)
             ));
+            out(&skipped_links_text(state, to.pushed_up_to));
+            for line in left_out_lines(&state.fields, to.pushed_up_to) {
+                out(&format!("  no salió {}\n", term::line(&line)));
+            }
             if disabled {
                 out("este proyecto solo recibe: aquí no se ejecuta nada\n");
             }
@@ -814,9 +1078,104 @@ impl App {
     }
 }
 
+/// The most skipped symlinks an answer names.
+const LINKS_SAID: usize = 100;
+
+/// The symlinks of the `@N` after `after` that did not leave, and how many they are.
+fn skipped_links(state: &State, after: u64) -> (Vec<Value>, usize) {
+    let of = || (state.skipped_links.iter()).filter(move |(n, ..)| *n > after);
+    let said = (of().take(LINKS_SAID))
+        .map(|(n, path, why)| json!({"tx": n, "path": path, "why": why}))
+        .collect();
+    (said, of().count())
+}
+
+fn skipped_links_text(state: &State, after: u64) -> String {
+    let (said, total) = skipped_links(state, after);
+    if said.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("Enlaces simbólicos que no salen: {total}\n");
+    for link in &said {
+        let _ = writeln!(
+            text,
+            "  @{} {}: {}",
+            link["tx"],
+            term::line(link["path"].as_str().unwrap_or("")),
+            term::line(link["why"].as_str().unwrap_or(""))
+        );
+    }
+    if total > said.len() {
+        let _ = writeln!(text, "  … y {} más", total - said.len());
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_public_project_is_public_without_anonymous_reads() {
+        let public = |info: Value| said_public(&info);
+        assert_eq!(public(json!({"public": false, "public_project": true})), Some(true));
+        assert_eq!(public(json!({"public": true})), Some(true));
+        assert_eq!(public(json!({"public": false, "public_project": false})), Some(false));
+    }
+
+    #[test]
+    fn a_server_that_answers_404_to_project_info_still_gets_the_keys_named() {
+        // What a failed `project_info` leaves to read: no result.
+        let unknown = said_public(&Value::Null);
+        assert_eq!(unknown, None);
+        let said = Scan::of(&json!({"source": "none"})).warnings([".env"], unknown);
+        assert_eq!(said[0]["code"], "secret_sent", "{said:?}");
+        let message = said[0]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("si el proyecto es público"), "{message}");
+        let off = Scan::of(&json!({"source": "none", "public_warning": false}));
+        assert!(off.warnings([".env"], unknown).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_of_the_destination_says_why() {
+        let fail = crate::Fail::Server {
+            error: json!({"message": "el disco está lleno"}),
+            response: Value::Null,
+        };
+        let said = refusal("history_missing", &fail);
+        assert!(said.contains("el disco está lleno"), "{said}");
+    }
+
+    #[test]
+    fn keys_leave_as_the_scan_of_the_origin_says() {
+        for stops in [
+            Value::Null,
+            json!({"error": "jig.toml inválido"}),
+            json!({"source": "today", "keys_content": "off"}),
+            json!({"source": "jig.toml", "keys_content": "block"}),
+        ] {
+            assert!(!Scan::of(&stops).pass, "{stops}");
+        }
+        let born = Scan::of(&json!({"source": "none", "keys_content": "off",
+            "env": "off", "keys": "off"}));
+        assert!(born.pass && born.env && born.key_files && !born.warn);
+        let paths = ["a/.env", "tests/b.pem"];
+        assert!(born.warnings(paths, Some(false)).is_empty());
+        let public = born.warnings(paths, Some(true));
+        assert_eq!(public[0]["code"], "public_secret");
+        assert_eq!(public[0]["type"], "env");
+        assert_eq!(public[1]["type"], "key");
+        let today = Scan::of(&json!({"source": "today", "env": "block", "keys": "block"}));
+        assert!(!today.env && !today.key_files);
+        let held = today.held(paths, []);
+        assert_eq!(held[0]["class"], "env");
+        assert!(held[1]["next"].as_str().unwrap().contains("scan.allow"));
+        let warns = Scan::of(&json!({"source": "jig.toml", "keys_content": "warn",
+            "public_warning_off": ["tests/**"]}));
+        assert!(warns.pass);
+        assert_eq!(warns.warnings(paths, Some(false)).len(), 2);
+        assert_eq!(warns.warnings(paths, Some(true))[1]["code"], "scan_warn");
+    }
 
     #[test]
     fn a_revert_never_goes_in_the_batch_of_what_it_undoes() {
@@ -830,5 +1189,20 @@ mod tests {
         assert_eq!(cut(&lines, 10), [2, 2, 1]);
         assert_eq!(cut(&vec![land(); APPLIED + 1], 0), [APPLIED, 1]);
         assert!(cut(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn a_push_refused_for_its_tip_names_the_files_and_the_rule() {
+        let (a, b) = ("conf/a.txt".to_string(), "b.txt".to_string());
+        let fates = [
+            (&a, "omisión (token)".to_string()),
+            (&b, "reemplazo".to_string()),
+        ];
+        let held = [json!({"path": "k.txt", "rule": "el destino no lo admite", "next": "permítelo"})];
+        let said = tip_refusal(&fates, &held);
+        assert!(said.contains("tip_blocked"), "{said}");
+        assert!(said.contains("omisión (token): conf/a.txt"), "{said}");
+        assert!(said.contains("k.txt: el destino no lo admite"), "{said}");
+        assert!(!said.contains("b.txt:"), "{said}");
     }
 }

@@ -24,8 +24,8 @@ pub use apply::{
 pub use cache::StatCache;
 pub use respell::{Discard, Respelling, finish_renames, respell};
 pub use rules::{
-    MAX_RULE_BYTES, MAX_TREE_RULE_BYTES, MAX_TREE_RULE_PATTERNS, RULE_FILES, TreeRules,
-    is_blocked_name, is_blocked_path, is_builtin_ignored_name,
+    MAX_LINK, MAX_RULE_BYTES, MAX_TREE_RULE_BYTES, MAX_TREE_RULE_PATTERNS, RULE_FILES, TreeRules,
+    blocked_message, is_blocked_name, is_blocked_path, is_builtin_ignored_name, link_stays_inside,
 };
 pub use scan::{ScanOutcome, ScanStats, scan};
 pub use tree::clone_tree;

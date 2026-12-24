@@ -532,6 +532,7 @@ impl Hooks {
             verify: Arc::new(LocalRepairs),
             upstream: Arc::new(LocalUpstream),
             land: Some(Arc::new(LocalLand)),
+            serving: Default::default(),
         }
     }
 
@@ -545,6 +546,7 @@ impl Hooks {
             verify: Arc::new(LocalRepairs),
             upstream: Arc::new(LocalUpstream),
             land: Some(Arc::new(LocalLand)),
+            serving: Default::default(),
         }
     }
 }

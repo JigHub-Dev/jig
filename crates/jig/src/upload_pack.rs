@@ -245,6 +245,23 @@ impl App {
         Ok(())
     }
 
+    /// Whether the server took `bytes` as a compressed lot of one.
+    pub(crate) fn put_framed(&self, project: &str, bytes: &[u8], max: usize) -> bool {
+        let item = Item {
+            hash: Hash::of(bytes),
+            bytes: bytes.to_vec(),
+            base: None,
+        };
+        let Ok(data) = frame(&[item]) else {
+            return false;
+        };
+        if data.len() + 512 > max {
+            return false;
+        }
+        let args = json!({"project": project, "new": false, "frame": true, "data": data});
+        self.request("history_pack", args).is_ok()
+    }
+
     /// Sends one lot as a frame, in halves while it does not fit the announced size or a proxy
     /// answers 413. What does not fit alone goes by `history_put`.
     fn send_frame(

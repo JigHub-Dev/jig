@@ -404,9 +404,9 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
                 sets: &[set],
                 cache,
             };
-            let (_, bytes) = source.rebuild(&cur, &crate::MANIFESTS)?.ok_or_else(|| {
-                JigError::corrupt(format!("manifest {cur} is not stored"))
-            })?;
+            let (_, bytes) = source
+                .rebuild(&cur, &crate::MANIFESTS)?
+                .ok_or_else(|| JigError::corrupt(format!("manifest {cur} is not stored")))?;
             data = Arc::new(bytes);
             break;
         }
@@ -885,9 +885,11 @@ pub struct RepackReport {
     pub ms: u64,
 }
 
-/// What a check of the packs found.
+/// What a check of the stored contents found.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PackCheck {
+    /// Loose files read (contents and records).
+    pub loose: u64,
     pub packs: u64,
     pub objects: u64,
     pub bytes: u64,
@@ -1064,6 +1066,35 @@ impl BlobStore {
                 let _ = fs::remove_file(e.path());
             }
         }
+    }
+
+    /// [`BlobStore::verify_packs`] and every loose file too: a power cut can leave one of the right
+    /// length full of zeros, which only its hash tells. A damaged loose copy of a packed blob is a
+    /// cache and is removed.
+    pub fn verify_all(&self) -> PackCheck {
+        let mut r = self.verify_packs();
+        for (hash, _, size, _) in self.list_loose(Duration::ZERO) {
+            r.loose += 1;
+            r.bytes += size;
+            if let Err(e) = self.sound_loose(&hash) {
+                r.problems.push(format!("{hash}: {}", e.message));
+            }
+        }
+        let set = self.packs_snapshot();
+        let cache = Mutex::new(Cache::new(CACHE_BYTES));
+        let source = Source {
+            root: &self.root,
+            sets: &[&set],
+            cache: &cache,
+        };
+        for (hash, _, size, _) in self.list_records(Duration::ZERO) {
+            r.loose += 1;
+            r.bytes += size;
+            if let Err(e) = source.check_into(&hash, &Parsed::new(64 << 20)) {
+                r.problems.push(format!("{hash}: {}", e.message));
+            }
+        }
+        r
     }
 
     /// Checks every pack: the hash of the file, and every blob in it rebuilt and compared with its hash.
@@ -1750,9 +1781,10 @@ impl BlobStore {
             packed.push(path.clone());
         }
         // Oldest first, so that each is checked right after its base.
-        let mut by_age: Vec<(i64, Hash)> = records.iter().filter_map(|h| {
-            loose.get(h).map(|(_, _, mtime)| (*mtime, *h))
-        }).collect();
+        let mut by_age: Vec<(i64, Hash)> = records
+            .iter()
+            .filter_map(|h| loose.get(h).map(|(_, _, mtime)| (*mtime, *h)))
+            .collect();
         by_age.sort();
         for (mtime, h) in by_age {
             let (path, size, _) = &loose[&h];

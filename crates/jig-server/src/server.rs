@@ -84,15 +84,19 @@ const REMEMBERED_OPS: [&str; 10] = [
 /// `freeze_except`: `freeze_set` takes `except`, the trunk patterns a project-wide window leaves out.
 /// `approval_diff`: `approval` takes `diff: true` and answers the held change as a diff.
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
+/// `push_links`: `push_apply` takes symlinks that stay inside the project.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 17] = [
+pub const CAPABILITIES: [&str; 20] = [
     "history_push",
+    "push_links",
     "land_files_base",
     "blob_put",
     "revert",
     "project_group",
     "tree_pages",
     "diff_stat_limit",
+    "show_hashes",
+    "runner_revoked",
     "expect_project_id",
     "delete_expect_head",
     "land_trunk_scope",
@@ -220,6 +224,7 @@ pub const OPERATIONS: &[&str] = &[
     "history_put",
     "history_pack",
     "push_apply",
+    "push_unlink",
     "history_apply",
     "remote_clone",
     "trunk_tree",
@@ -312,6 +317,7 @@ pub const OPERATIONS: &[&str] = &[
     "runner_result",
     "runner_list",
     "runner_revoke",
+    "runner_revoked",
     "token_revoke",
     "runner_allow",
     "project_group",
@@ -396,6 +402,13 @@ pub struct Server {
     /// What keeps a checked `expect_project_id` true while its request is served.
     pub(crate) names: crate::expect::NameLocks,
     connections: AtomicUsize,
+    /// What the tests of [`Server::while_asked`] watch; nothing outside them.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) stop_probe: crate::gone::Probe,
+    /// The bundle pieces being sent, and the least an answer has to move in each window.
+    pub(crate) pieces: crate::answer::Pieces,
+    pub(crate) send_window_ms: AtomicU64,
+    pub(crate) send_min: AtomicU64,
     /// When the last connection ended (ms), for `--idle-exit`.
     quiet_since: AtomicU64,
     max_connections: usize,
@@ -562,6 +575,10 @@ impl Server {
             inflight: Mutex::new(HashMap::new()),
             names: Default::default(),
             connections: AtomicUsize::new(0),
+            pieces: Default::default(),
+            stop_probe: Default::default(),
+            send_window_ms: AtomicU64::new(crate::answer::WINDOW.as_millis() as u64),
+            send_min: AtomicU64::new(crate::answer::MIN_BYTES),
             quiet_since: AtomicU64::new(now_ms()),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             cuts: crate::cuts::CutsLog::open(home),
@@ -967,6 +984,7 @@ impl Server {
             return;
         }
         let _ = self.me.set(Arc::downgrade(self));
+        self.hooks.serving.store(true, Ordering::SeqCst);
         crate::verify::start_all(self);
         self.start_markers_tick();
         self.start_auto_gc(self.auto_gc.clone());
@@ -1123,6 +1141,10 @@ impl Server {
     /// Notes an error answered to a client. It is filed under the project it names only if the
     /// caller may write there; the request log keeps the rest.
     fn record_cut(&self, request: &Value, e: &JigError) {
+        // Nobody was there to be answered.
+        if e.details["reason"] == "caller_gone" {
+            return;
+        }
         let args = request.get("args");
         let text = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
         let folder = text("folder");
@@ -1167,9 +1189,23 @@ impl Server {
                     server.cuts.flush();
                     for project in server.all_instances() {
                         project.markers_tick();
+                        project.follow_tick();
                     }
                 }
             });
+    }
+
+    /// How much a big answer has to move in each `window` for its connection to be kept.
+    pub fn set_send_pace(&self, window: Duration, min: u64) {
+        let ms = window.as_millis() as u64;
+        self.send_window_ms.store(ms, Ordering::SeqCst);
+        self.send_min.store(min, Ordering::SeqCst);
+    }
+
+    /// The window and the least bytes an answer has to move in it.
+    pub fn send_pace(&self) -> (Duration, u64) {
+        let window = Duration::from_millis(self.send_window_ms.load(Ordering::SeqCst));
+        (window, self.send_min.load(Ordering::SeqCst))
     }
 
     pub(crate) fn stopping(&self) -> bool {
@@ -1191,7 +1227,6 @@ impl Server {
         let caller = jig_fs::peer_user(&stream).map(|user| Caller::local(&user, &self.delegates));
         // One descriptor per connection: `&UnixStream` reads and writes, so no `try_clone` doubles them.
         let mut reader = BufReader::new(&stream);
-        let mut writer = &stream;
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -1203,17 +1238,24 @@ impl Server {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
-            let response = if line.len() as u64 > MAX_LINE {
-                error_response(
-                    Value::Null,
-                    &JigError::invalid("la petición supera el tamaño máximo"),
-                )
-            } else {
-                self.handle_line_from(&line, caller.as_ref())
-            };
+            let (response, piece) = crate::answer::collect(|| {
+                if line.len() as u64 > MAX_LINE {
+                    error_response(
+                        Value::Null,
+                        &JigError::invalid("la petición supera el tamaño máximo"),
+                    )
+                } else {
+                    crate::events::Leave::from_socket(&stream)
+                        .during(|| self.handle_line_from(&line, caller.as_ref()))
+                }
+            });
             let mut bytes = response.to_string().into_bytes();
+            drop(response);
             bytes.push(b'\n');
-            if writer.write_all(&bytes).is_err() || line.len() as u64 > MAX_LINE {
+            let (window, min) = self.send_pace();
+            let sent = jig_fs::write_paced(&stream, &bytes, window, min as usize);
+            drop((bytes, piece));
+            if sent.is_err() || line.len() as u64 > MAX_LINE {
                 return;
             }
         }
@@ -1480,9 +1522,7 @@ impl Server {
         ) || (op == "project_server_exec" && args.flag("allow"));
         if writes
             && let Some(project) = &project
-            && crate::history::link_dir(project)
-                .join(crate::history::LINK_FILE)
-                .exists()
+            && crate::history::only_receives(project)
         {
             return Err(crate::history::receive_only());
         }
@@ -1496,9 +1536,14 @@ impl Server {
             Some((rewritten, names)) => (Args(rewritten), Some(names)),
             None => (Args(args.0), None),
         };
-        let answered = crate::verify::around(self, op, &args, |args| {
-            self.dispatch_core(request_id, op, args)
-        });
+        // Before anything: what a copy must not do by itself includes what the verifier answers.
+        let answered = match self.replica_gate(op, &args) {
+            Ok(Some(answer)) => Ok(answer),
+            Ok(None) => crate::verify::around(self, op, &args, |args| {
+                self.dispatch_core(request_id, op, args)
+            }),
+            Err(e) => Err(e),
+        };
         // A `land` that stops at a conflict has already left the server's tree in the folder.
         let mut result = match answered {
             Ok(result) => result,
@@ -1563,13 +1608,23 @@ impl Server {
                 project.note_client_config(&mut result)?;
             }
         }
+        // Only what a person or an agent asked for: a `status` of a hook changes nothing.
+        if let Some(project) = &project
+            && matches!(
+                op,
+                "start" | "status" | "sync" | "land" | "release" | "child"
+            )
+            && (op != "status" || args.flag("follow"))
+            && project.replica().is_some()
+        {
+            let project = Arc::clone(project);
+            // Apart: the order does not wait for the server to hear it.
+            std::thread::spawn(move || project.announce());
+        }
         Ok(result)
     }
 
     fn dispatch_core(&self, request_id: &str, op: &str, args: &Args<'_>) -> Result<Value> {
-        if let Some(answer) = self.replica_gate(op, args)? {
-            return Ok(answer);
-        }
         self.check_server_room(op, args)?;
         match op {
             "ping" => Ok(json!({
@@ -1603,6 +1658,7 @@ impl Server {
             "runner_result" => self.runner_op("runner_result", args),
             "runner_list" => self.runner_list(args),
             "runner_revoke" => self.runner_revoke(args),
+            "runner_revoked" => self.runner_revoked(args),
             "token_revoke" => self.token_revoke(args),
             "runner_allow" => self.runner_allow(args),
             "project_group" => self.project_group(args),
@@ -1638,27 +1694,30 @@ impl Server {
             "history_apply" => self.history_apply(request_id, args),
             "push_apply" => self.push_apply(request_id, args),
             "push_state" => self.push_state(args),
+            "push_unlink" => self.push_unlink(args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),
             "trunk_blobs" => self.trunk_blobs(args),
-            "git_mirror" => self.git_capped(|| {
-                let project = self.project(args.str("project")?)?;
-                // Every record of the project is loaded, by whoever may only read it: one at a
-                // time, as the bundles are built. What only says where the mirror is does not wait.
-                let loads = args.0["known_of"].is_array() || args.flag("sync");
-                let _turn = loads
-                    .then(|| crate::gitbundle::turn(crate::gitbundle::TURN_WAIT))
-                    .transpose()?;
-                #[cfg(feature = "test-rig")]
-                let _load = loads.then(|| crate::rig::mirror_load(&self.home));
-                match args.0["known_of"].as_array() {
-                    Some(shas) => project
-                        .git_common(&shas.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
-                    None => project.git_mirror(args.flag("sync")),
-                }
+            "git_mirror" => self.while_asked(|| {
+                self.git_capped(|| {
+                    let project = self.project(args.str("project")?)?;
+                    // Every record of the project is loaded, by whoever may only read it: one at a
+                    // time, as the bundles are built. What only says where the mirror is does not wait.
+                    let loads = args.0["known_of"].is_array() || args.flag("sync");
+                    let _turn = loads
+                        .then(|| crate::gitbundle::turn(crate::gitbundle::TURN_WAIT))
+                        .transpose()?;
+                    #[cfg(feature = "test-rig")]
+                    let _load = loads.then(|| crate::rig::mirror_load(&self.home));
+                    match args.0["known_of"].as_array() {
+                        Some(shas) => project
+                            .git_common(&shas.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
+                        None => project.git_mirror(args.flag("sync")),
+                    }
+                })
             }),
-            "git_index" => {
+            "git_index" => self.while_asked(|| {
                 let project = self.project(args.str("project")?)?;
                 // Looking an origin up loads every record too.
                 let loads = args.0.get("origin").is_some_and(|v| !v.is_null());
@@ -1668,14 +1727,17 @@ impl Server {
                 #[cfg(feature = "test-rig")]
                 let _load = loads.then(|| crate::rig::mirror_load(&self.home));
                 project.git_index_op(args)
-            }
-            "git_bundle" => self.git_capped(|| {
-                self.project(args.str("project")?)?.git_bundle(
-                    args.opt_u64("base")?,
-                    args.opt_u64("tip")?,
-                    args.opt_u64("offset")?.unwrap_or(0),
-                    args.opt_u64("length")?,
-                )
+            }),
+            "git_bundle" => self.while_asked(|| {
+                self.git_capped(|| {
+                    self.project(args.str("project")?)?.git_bundle(
+                        args.opt_u64("base")?,
+                        args.opt_u64("tip")?,
+                        args.opt_u64("offset")?.unwrap_or(0),
+                        args.opt_u64("length")?,
+                        &self.pieces,
+                    )
+                })
             }),
             "git_push" if args.flag("pull") => self.git_capped(|| {
                 // `jig git pull`: the client fetched into a repository on this machine.
@@ -1712,6 +1774,7 @@ impl Server {
                     responsible.as_ref(),
                 )?;
                 project.note_responsible(&mut started)?;
+                project.follow_on_start(&mut started, args.opt_str("agent")?);
                 if let Some(warning) = offline {
                     if !started["warnings"].is_array() {
                         started["warnings"] = json!([]);
@@ -1918,11 +1981,17 @@ impl Server {
                 args.opt_str("agent")?,
                 args.flag("discard"),
             ),
-            "status" => self.folder_project(args.str("folder")?)?.status(
-                args.str("folder")?,
-                args.opt_str("agent")?,
-                args.flag("no_photo"),
-            ),
+            "status" => {
+                let folder = args.str("folder")?;
+                let project = self.folder_project(folder)?;
+                let agent = args.opt_str("agent")?;
+                // Only who asks for it moves a folder: hooks and dashboards only look.
+                if args.flag("follow") && !args.flag("no_photo") && project.replica().is_some() {
+                    project.status_following(folder, agent)
+                } else {
+                    project.status(folder, agent, args.flag("no_photo"))
+                }
+            }
             "photos" => self
                 .folder_project(args.str("folder")?)?
                 .photos(args.str("folder")?),
@@ -2296,7 +2365,7 @@ impl Server {
             )
             .map(|done| (done, slot))
         });
-        let ((files, manifest, excluded), _slot) = match imported {
+        let ((files, manifest, excluded, secrets), _slot) = match imported {
             Ok(done) => done,
             Err(e) => {
                 drop(staged);
@@ -2312,6 +2381,7 @@ impl Server {
             "manifest": manifest,
             "excluded_count": excluded.0,
             "excluded": excluded.1,
+            "secrets_entered": secrets,
         });
         self.publish_import(request_id, name, staged, response)
     }
@@ -2509,6 +2579,8 @@ impl Server {
         // administrator allows it (D79).
         let allow = !self.hosting && !args.flag("over_network");
         jig_store::write_server_exec(staged.dir(), allow, false)?;
+        // New projects are born without brakes; those without the file keep them.
+        jig_store::write_scan_default(staged.dir(), jig_types::ScanDefault::None)?;
         Ok(slot)
     }
 
@@ -2666,8 +2738,10 @@ pub(crate) fn import_tree(
     author: Author,
     widens_filter: bool,
     caps: crate::usage::TreeCaps,
-) -> Result<(usize, Hash, (usize, Vec<Value>))> {
+) -> Result<(usize, Hash, (usize, Vec<Value>), Vec<String>)> {
     let mut cache = StatCache::new();
+    // Which names stay out is `[scan]`'s to say, below.
+    cache.set_lets_secrets(true);
     cache.set_entry_limit(Some(caps.per_commit));
     let mut manifest = scan(dir, store, &mut cache)?.manifest;
     caps.check_commit(manifest.len() as u64)?;
@@ -2675,8 +2749,12 @@ pub(crate) fn import_tree(
     cfg.validate()?;
     // Only source enters: the rest stays where it is, and the answer says which.
     let mut screen = crate::landfilter::ImportScreen::new(&cfg.land, widens_filter);
+    screen.arriving = Some(crate::landfilter::arriving_scan(Some(&cfg)));
     let paths: Vec<_> = manifest.entries.keys().cloned().collect();
     screen.sweep(store, &mut manifest, &paths)?;
+    // A new project is born without brakes; its own `[scan]` may set them.
+    let scan = jig_core::review::effective_scan(cfg.scan.as_ref(), jig_types::ScanDefault::None);
+    let secrets = screen.sweep_names(&scan, &mut manifest);
     let manifest_hash = store.put_manifest_charged(&manifest)?;
     store.sync_blobs()?;
     let record = TxRecord {
@@ -2697,7 +2775,7 @@ pub(crate) fn import_tree(
     if template {
         write_template(store.dir(), dir)?;
     }
-    Ok((manifest.len(), manifest_hash, screen.report()))
+    Ok((manifest.len(), manifest_hash, screen.report(), secrets))
 }
 
 /// Answers a connection the server has no room for: `Busy`, then close.
@@ -2791,6 +2869,17 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
     }
     let delegated = crate::caller::delegated_author(args)?;
     Ok(crate::dossier::LandExtras {
+        // Sent by a copy, which alone knows them (`replica.rs`).
+        reapplies: args.opt_u64("reapplies")?,
+        resolves_conflict_with: args
+            .0
+            .get("resolves_conflict_with")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .take(crate::dossier::LINKS_MAX)
+            .collect(),
         graft: None,
         author: delegated.as_ref().map(|(a, _)| a.clone()),
         merged_by: delegated.map(|(_, by)| by),

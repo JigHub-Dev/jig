@@ -36,6 +36,17 @@ pub(crate) fn no_regeneration(off: &str, requests: &[RegenRequest]) -> JigError 
     .with_details(json!({"reason": off, "paths": paths}))
 }
 
+/// What is said when undoing `@of` needs files regenerated and this server runs no command: whoever
+/// wants it undone does it in a copy, where the regeneration can run.
+pub(crate) fn revert_by_hand(of: u64, requests: &[RegenRequest]) -> String {
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+    format!(
+        "deshacer @{of} pide regenerar {paths} y este servidor no ejecuta comandos del proyecto. Hazlo en tu copia: jig start, deja los archivos de @{of} como estaban antes (jig show @{of} los lista; jig cat @{before} <ruta>), regenera {paths} y jig land",
+        paths = paths.join(", "),
+        before = of.saturating_sub(1),
+    )
+}
+
 /// How many of the latest trunk records are searched for the change that touched a conflicted path.
 const RECENT_RECORDS: u64 = 2000;
 /// Report limits (contract F2 §A.7).

@@ -587,3 +587,73 @@ fn clone_fetch_and_push_go_through_the_normal_land() {
         "desde jig"
     );
 }
+
+#[test]
+fn an_upload_to_a_project_with_nothing_takes_the_scan_rules_that_arrive() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("origen");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    // Split so that this file carries no token shape.
+    let key = concat!("ghp", "_0123456789abcdefghijABCDEFGHIJ012345");
+    write(
+        &repo,
+        "jig.toml",
+        b"[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+    );
+    write(&repo, ".env", b"A=1\n");
+    write(&repo, "id.pem", b"x\n");
+    write(&repo, "a.txt", format!("one\n{key}\n").as_bytes());
+    write(&repo, "b.txt", b"b\n");
+    commit(&env, &repo, "A: todo", "2020-01-01T10:00:00+0000");
+    let source = repo.to_str().unwrap();
+    let held = [".env", "id.pem", "a.txt"];
+    let check = |project: &str, said: Option<Out>| {
+        if let Some(o) = said {
+            let said = format!("{}{}", o.stdout, o.stderr);
+            assert_eq!(o.code, 0, "{project}: {said}");
+            for path in held {
+                assert!(said.contains(path), "{project} {path}: {said}");
+            }
+            assert!(said.contains("scan.allow"), "{project}: {said}");
+            assert!(!said.contains(key), "{project}: {said}");
+        }
+        for path in held {
+            let o = env.jig(&["--project", project, "cat", path]);
+            assert_ne!(o.code, 0, "{project}: {path} entered");
+        }
+        let o = env.jig(&["--project", project, "cat", "b.txt"]);
+        assert_eq!(o.code, 0, "{project}: {}{}", o.stdout, o.stderr);
+    };
+    let empty = env.sub("vacio");
+    let o = env.jig(&["--project", "vacio", "init", empty.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    for project in ["vacio", "nuevo"] {
+        let o = env.jig(&["--project", project, "git", "upload", source]);
+        check(project, Some(o));
+    }
+    let o = env.jig(&["git", "import", source, "--project", "importado"]);
+    check("importado", Some(o));
+
+    // A folder that becomes a project is held to the same.
+    let folder = env.sub("carpeta");
+    for name in ["jig.toml", "a.txt", "b.txt"] {
+        std::fs::copy(repo.join(name), folder.join(name)).unwrap();
+    }
+    let o = env.jig(&["--project", "carpeta", "init", folder.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    check("carpeta", None);
+
+    // With `warn` everything enters and what is written inside files is said.
+    write(&repo, "jig.toml", b"[scan]\nkeys = \"warn\"\n");
+    commit(&env, &repo, "B: avisa", "2020-01-02T10:00:00+0000");
+    let o = env.jig(&["--project", "avisado", "git", "upload", source]);
+    let said = format!("{}{}", o.stdout, o.stderr);
+    assert_eq!(o.code, 0, "{said}");
+    assert!(said.contains("aviso: a.txt:2"), "{said}");
+    assert!(!said.contains(key), "{said}");
+    let o = env.jig(&["--project", "avisado", "cat", "a.txt"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+}

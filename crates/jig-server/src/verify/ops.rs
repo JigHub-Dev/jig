@@ -114,7 +114,7 @@ pub(crate) fn around(
                 options.wait = Duration::from_secs(w.min(3600));
             }
             options.repack = args.flag("repack");
-            options.verify_packs = args.flag("verify_packs");
+            options.verify = args.flag("verify");
             if let Some(d) = args.opt_u64("max_depth")? {
                 options.max_depth = d.clamp(1, 200) as u8;
             }
@@ -204,8 +204,21 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
             if !project.ext.hooks.upstream.written_elsewhere(&project) {
                 result["will_verify"] = json!(project.will_verify());
             }
-            if let Some(trunk) = project.trunk_view(agent) {
-                result["trunk"] = trunk;
+            match project.replica() {
+                // A copy verifies nothing: what is green is asked of its server. A `land` already
+                // brings it, and who only looks (a hook) is not made to wait for the network.
+                Some(replica) => {
+                    if matches!(op, "start" | "sync") || (op == "status" && args.flag("follow")) {
+                        if let Some(trunk) = project.server_trunk_view(&replica) {
+                            result["trunk"] = trunk;
+                        }
+                    }
+                }
+                None => {
+                    if let Some(trunk) = project.trunk_view(agent) {
+                        result["trunk"] = trunk;
+                    }
+                }
             }
             if matches!(op, "start" | "status")
                 && let Some(agent) = agent
@@ -430,8 +443,24 @@ impl Project {
 
     /// `reapply(tx)`: a folder whose draft is the reverted change `tx` laid over the tip (contract §3.2).
     pub fn reapply(&self, tx: TxId, agent: Option<&str>, model: Option<&str>) -> Result<Value> {
-        let record = self.store.record(tx)?;
-        let list = self.revert_list()?;
+        // A copy keeps no history: its server has it.
+        let remote = match self.replica() {
+            Some(replica) => Some(self.fetch_change(&replica, tx.0)?),
+            None => None,
+        };
+        let (record, list) = match &remote {
+            Some((records, ..)) => {
+                let record = records.first().cloned().ok_or_else(|| {
+                    JigError::not_found(format!("{tx}: ese cambio no existe en el tronco"))
+                })?;
+                let reverts = records.iter().filter_map(|r| match r.kind {
+                    TxKind::Revert { of } => Some((r.id.0, of.0)),
+                    _ => None,
+                });
+                (record, reverts.collect::<Vec<_>>())
+            }
+            None => (self.store.record(tx)?, self.revert_list()?),
+        };
         let (of, reverted_by) = match record.kind {
             // A revert that was reverted is reapplied like any other change.
             TxKind::Revert { of } => match list.iter().rev().find(|(_, x)| *x == tx.0) {
@@ -454,9 +483,24 @@ impl Project {
                 ));
             }
         };
-        let original = self.store.record(TxId(of))?;
-        let before = self.store.manifest(TxId(of - 1))?;
-        let after = self.store.manifest(TxId(of))?;
+        let (original, before, after) = match (&self.replica(), remote) {
+            (Some(_), Some((records, before, after))) if of == tx.0 => {
+                let original = records.first().cloned();
+                let original = original.ok_or_else(|| JigError::internal("sin registro"))?;
+                (original, before, after)
+            }
+            (Some(replica), _) => {
+                let (records, before, after) = self.fetch_change(replica, of)?;
+                let original = records.first().cloned();
+                let original = original.ok_or_else(|| JigError::internal("sin registro"))?;
+                (original, before, after)
+            }
+            (None, _) => (
+                self.store.record(TxId(of))?,
+                self.store.manifest(TxId(of - 1))?,
+                self.store.manifest(TxId(of))?,
+            ),
+        };
         let task = format!("reaplicar @{of}: {}", clip(&original.motive, 120));
         let started = self.start(&task, agent, model)?;
         let folder = started["folder"]

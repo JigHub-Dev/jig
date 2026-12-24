@@ -1,5 +1,6 @@
 //! Small helpers shared by the server modules.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use jig_core::ConflictKind;
@@ -135,6 +136,19 @@ pub fn valid_folder_id(s: &str) -> bool {
         // `~` and `+` belong to the folders of a trunk other than the first (`p~v1-01`, P1).
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+'))
+}
+
+/// Fault injection for the crash tests: the process dies at the named point when `JIG_FAULT` says
+/// so; `point#n` dies the n-th time it is reached.
+pub(crate) fn crash_point(name: &str) {
+    static REACHED: AtomicU32 = AtomicU32::new(0);
+    let Ok(wanted) = std::env::var("JIG_FAULT") else {
+        return;
+    };
+    let (point, nth) = wanted.split_once('#').unwrap_or((&wanted, "1"));
+    if point == name && REACHED.fetch_add(1, Ordering::SeqCst) + 1 == nth.parse().unwrap_or(1) {
+        std::process::abort();
+    }
 }
 
 /// A `Busy`-style retryable error with a Spanish message.

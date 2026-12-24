@@ -214,6 +214,8 @@ pub struct ProjectConfig {
     pub export: crate::settings::ExportSettings,
     /// `[land]`: the mass-delete brake.
     pub land: crate::settings::LandSettings,
+    /// `[scan]`: what a change may not carry (jig 309).
+    pub scan: Option<jig_core::review::ScanSection>,
     /// `[project]` (petition P13).
     pub project: crate::settings::ProjectSettings,
     /// `[trunks]` (petition P1).
@@ -505,6 +507,9 @@ impl ProjectConfig {
         self.repair.validate_with(&self.resolver)?;
         self.board.validate()?;
         self.land.validate()?;
+        if let Some(scan) = &self.scan {
+            scan.validate().map_err(bad)?;
+        }
         for pattern in &self.export.private {
             Glob::new(pattern).map_err(|e| bad(format!("[export] private: {e}")))?;
         }

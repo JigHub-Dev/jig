@@ -6,6 +6,7 @@ mod confine;
 mod message;
 mod mirror;
 mod repo;
+mod stop;
 
 pub use confine::{Confinement, confined, limits_config};
 pub use message::{Parsed, parse_message};
@@ -17,3 +18,4 @@ pub use repo::{
     CatFile, CatSizes, Header, IDENT_EMAIL_MAX, IDENT_NAME_MAX, LOG_FORMAT, MAX_TOKEN_BYTES, Raw,
     parse_header, parse_raw, read_raws, stream_commits,
 };
+pub use stop::{check_stop, stoppable};

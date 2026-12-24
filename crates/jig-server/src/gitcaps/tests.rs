@@ -339,13 +339,14 @@ fn an_apply_waits_its_turn_while_lands_go_on() {
     std::thread::scope(|s| {
         let fx = &fx;
         let waiting: Vec<_> = [("ana", "p"), ("ana", "q"), ("eva", "r")]
-            .map(|(who, project)| {
-                s.spawn(move || apply_new(fx, who, project, b"no soy un bundle"))
-            })
+            .map(|(who, project)| s.spawn(move || apply_new(fx, who, project, b"no soy un bundle")))
             .into_iter()
             .collect();
         std::thread::sleep(Duration::from_secs(2));
-        assert!(waiting.iter().all(|w| !w.is_finished()), "they did not wait");
+        assert!(
+            waiting.iter().all(|w| !w.is_finished()),
+            "they did not wait"
+        );
         // A `land` on a project of its own does not wait for them.
         let started = std::time::Instant::now();
         fx.ok(
@@ -354,7 +355,10 @@ fn an_apply_waits_its_turn_while_lands_go_on() {
                    "files": [{"path": "a.txt", "content": "sigue\n"}]}),
         );
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(waiting.iter().all(|w| !w.is_finished()), "they did not wait");
+        assert!(
+            waiting.iter().all(|w| !w.is_finished()),
+            "they did not wait"
+        );
         drop(held);
         // Each one is opened in its turn (and found to be no bundle).
         for reply in waiting {

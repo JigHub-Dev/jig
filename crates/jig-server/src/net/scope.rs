@@ -125,7 +125,9 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "project_delete"
         | "remote_clone"
         | "project_server_exec"
+        | "push_unlink"
         | "trust"
+        | "runner_revoked"
         // The whole server's state, identities included. Over the network only: the local socket has no
         // classes, and `GET /v1/health` says nothing but that it is up.
         | "health" => Class::Admin,
@@ -250,7 +252,7 @@ pub(crate) fn writes_on(scopes: &[String], project: &str) -> bool {
 pub(crate) fn local_only(op: &str) -> bool {
     matches!(
         op,
-        "dash" | "remote_clone" | "export" | "git_export" | "trust"
+        "dash" | "remote_clone" | "export" | "git_export" | "trust" | "runner_revoked"
     )
 }
 

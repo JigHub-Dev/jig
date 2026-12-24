@@ -1471,8 +1471,10 @@ impl Project {
             ctx.authorship_forget(None);
             // An unanswered `land` of a replica goes with the task: the next one must not send it.
             ctx.forget_pending();
+            crate::util::crash_point("release_before_save");
             ctx.card.free();
             ctx.save()?;
+            crate::util::crash_point("release_after_save");
             ctx.drop_memory();
             self.emit(
                 "folder_released",

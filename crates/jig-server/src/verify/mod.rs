@@ -203,9 +203,8 @@ impl Ext {
     }
 }
 
-/// Process-wide: whether the server is accepting connections (verifiers only run then).
-pub(crate) static SERVING: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn serving() -> bool {
-    SERVING.load(Ordering::SeqCst)
+/// Whether the server of `project` is accepting connections. Per server: the threads started then
+/// hold the project, and with it the lock of its trunk, for as long as they run.
+pub(crate) fn serving(project: &crate::project::Project) -> bool {
+    project.ext.hooks.serving.load(Ordering::SeqCst)
 }

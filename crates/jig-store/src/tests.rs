@@ -921,7 +921,10 @@ fn a_whole_history_replaces_the_one_record_of_an_empty_project() {
     store.append(&first).unwrap();
 
     let records: Vec<TxRecord> = (1..=3).map(|id| record_for(&store, id)).collect();
-    assert!(store.replace_initial(&records[1..]).is_err(), "ids start at 1");
+    assert!(
+        store.replace_initial(&records[1..]).is_err(),
+        "ids start at 1"
+    );
     assert_eq!(store.record(TxId(1)).unwrap(), first);
     store.replace_initial(&records).unwrap();
     assert_eq!(store.tip(), TxId(3));

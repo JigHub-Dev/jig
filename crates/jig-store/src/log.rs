@@ -423,7 +423,7 @@ impl TrunkLog {
     /// Flushes everything appended so far (the closing step of a run of unsynced appends).
     pub(crate) fn sync(&self) -> Result<()> {
         let _guard = self.append_lock.lock().unwrap_or_else(|e| e.into_inner());
-        jig_fs::full_fsync(&*self.file())?;
+        jig_fs::full_fsync(&self.file())?;
         Ok(())
     }
 
@@ -441,7 +441,10 @@ impl TrunkLog {
             if record.id != id || record.parent != TxId(at as u64) {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!("{id} was expected, not {} of parent {}", record.id, record.parent),
+                    format!(
+                        "{id} was expected, not {} of parent {}",
+                        record.id, record.parent
+                    ),
                 ));
             }
             let payload = serde_json::to_vec(record)?;
@@ -466,7 +469,10 @@ impl TrunkLog {
             .truncate(true)
             .open(&new)?;
         if !jig_fs::lock_exclusive_within(&file, LOCK_WAIT)? {
-            return Err(JigError::new(ErrorCode::Busy, "the new trunk log is in use"));
+            return Err(JigError::new(
+                ErrorCode::Busy,
+                "the new trunk log is in use",
+            ));
         }
         file.write_all_at(&bytes, 0)?;
         jig_fs::full_fsync(&file)?;
@@ -541,13 +547,13 @@ impl TrunkLog {
             }
             if faulted("group_between") {
                 let _ = file.write_all_at(&framed[..lengths[0] as usize], end);
-                let _ = jig_fs::full_fsync(&*file);
+                let _ = jig_fs::full_fsync(&file);
                 std::process::abort();
             }
         }
         let written = file.write_all_at(&framed, end).and_then(|()| {
             if durable {
-                jig_fs::full_fsync(&*file)
+                jig_fs::full_fsync(&file)
             } else {
                 Ok(())
             }

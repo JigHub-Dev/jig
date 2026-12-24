@@ -1031,12 +1031,12 @@ fn the_cycle_can_be_followed_reading_only_the_output() {
             .stdout
             .contains("Nota de revisión abierta")
     );
-    // Terminal control sequences in agent text do not reach the screen as such.
+    // Terminal control sequences in agent text are refused at the door.
     let evil = env.jig(&folder, &["note", "@2", "hola\u{1b}[2Jmundo"]);
-    assert_eq!(evil.code, 0);
+    assert_ne!(evil.code, 0);
     let shown = env.jig(&folder, &["show", "@2"]);
     assert!(
-        !shown.stdout.contains('\u{1b}') && shown.stdout.contains("\\u{1b}"),
+        !shown.stdout.contains('\u{1b}') && !shown.stdout.contains("mundo"),
         "{:?}",
         shown.stdout
     );
@@ -1071,7 +1071,7 @@ fn help_topics_and_the_kit_commands_answer() {
     let (_p, folder) = env.folder(&[], "algo");
     let h = env.jig(&folder, &["help"]);
     assert_eq!(h.code, 0);
-    assert!(h.stdout.contains("No compiles ni pruebes nada") && h.stdout.contains("jig land"));
+    assert!(!h.stdout.contains("No compiles") && h.stdout.contains("jig land"));
     for topic in [
         "ciclo",
         "choques",

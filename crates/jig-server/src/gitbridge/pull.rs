@@ -217,7 +217,12 @@ impl Project {
         let mirrored: HashMap<String, u64> = (run_git(log, "rev-list")?.lines().enumerate())
             .map(|(i, sha)| (sha.to_string(), tip.saturating_sub(i as u64)))
             .collect();
-        let records = self.store.records(1..=tip)?;
+        let records = (1..=tip)
+            .map(|n| {
+                jig_git::check_stop()?;
+                self.store.record(TxId(n))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let origins: HashMap<&str, u64> = (records.iter())
             .filter_map(|r| {
                 let origin = r.dossier.git.as_ref().map(|g| g.commit.as_str());

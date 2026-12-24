@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 jig-types.workspace = true
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 jig-fs.workspace = true

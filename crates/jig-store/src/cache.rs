@@ -79,6 +79,13 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
         state.map.insert(key, (value, bytes, clock));
     }
 
+    /// Drops every entry whose key `keep` does not accept.
+    pub fn retain(&self, keep: impl Fn(&K) -> bool) {
+        let mut state = self.state();
+        state.map.retain(|k, _| keep(k));
+        state.held = state.map.values().map(|slot| slot.1).sum();
+    }
+
     pub fn remove(&self, key: &K) {
         let mut state = self.state();
         if let Some((_, bytes, _)) = state.map.remove(key) {

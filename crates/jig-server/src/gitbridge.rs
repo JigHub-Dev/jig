@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::gitcaps::{check_trees, store_blob};
-use crate::landfilter::{ImportScreen, check_deadline};
+use crate::landfilter::{ImportScreen, arriving_scan, check_deadline};
 use crate::project::Project;
 use crate::usage::TreeCaps;
 use crate::util::{Args, Result};
@@ -69,7 +69,7 @@ fn ident_name(ident: &str) -> String {
 }
 
 /// Seconds since the epoch in a Git identity.
-fn ident_seconds(ident: &str) -> u64 {
+pub(crate) fn ident_seconds(ident: &str) -> u64 {
     let mut parts = ident.rsplit(' ');
     let _tz = parts.next();
     parts.next().and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -551,24 +551,17 @@ pub(crate) fn import_history(
     let spill = repo.to_path_buf();
     let mut fetch = |sha: &str| store_blob(store, &mut cat, sha, &spill);
     // The exceptions are the ones of the branch's tip.
-    let mut size = git(Some(repo));
-    size.args(["cat-file", "-s", &format!("{tip_sha}:{CONFIG_FILE}")]);
-    let small = run_git(size, "cat-file")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .is_some_and(|n| n <= MAX_CONFIG_BYTES);
-    let mut show = git(Some(repo));
-    show.args(["cat-file", "blob", &format!("{tip_sha}:{CONFIG_FILE}")]);
-    let settings = small
-        .then(|| show.output().ok())
-        .flatten()
-        .filter(|o| o.status.success())
-        .and_then(|o| toml::from_str::<ProjectConfig>(&String::from_utf8_lossy(&o.stdout)).ok())
-        .map(|c| c.land)
-        .unwrap_or_default();
+    let config = config_at(&|| git(Some(repo)), &tip_sha);
+    // A new project has no brakes of its own: only what its `jig.toml` blocks stays out. An
+    // upload as a bundle (`secrets_out`) leaves every secret name out, as before.
+    let scan = arriving_scan(config.as_ref());
+    let blocks = [scan.env, scan.keys].contains(&jig_core::review::Action::Block);
+    let settings = config.unwrap_or_default().land;
     let mut screen = ImportScreen::new(&settings, widens_filter);
     screen.deadline = Some(deadline);
-    screen.secrets = secrets_out;
+    screen.secrets = secrets_out || blocks;
+    screen.arriving = Some(scan.clone());
+    screen.scan = (!secrets_out).then_some(scan);
     let mut build = Build::new(store, screen, caps);
     let mut each = |header: Header, raws: Vec<Raw>| -> Result<()> {
         check_deadline(Some(deadline))?;
@@ -613,6 +606,26 @@ pub(crate) fn import_history(
         .server_path(repo));
     }
     build.finish(&branch, history, started)
+}
+
+/// The `jig.toml` of the commit `sha`: the default without one, `None` when it cannot be read.
+pub(crate) fn config_at(
+    repo: &dyn Fn() -> std::process::Command,
+    sha: &str,
+) -> Option<ProjectConfig> {
+    let blob = format!("{sha}:{CONFIG_FILE}");
+    let mut size = repo();
+    size.args(["cat-file", "-s", &blob]);
+    let Ok(size) = run_git(size, "cat-file") else {
+        return Some(ProjectConfig::default());
+    };
+    if !(size.trim().parse::<u64>()).is_ok_and(|n| n <= MAX_CONFIG_BYTES) {
+        return None;
+    }
+    let mut show = repo();
+    show.args(["cat-file", "blob", &blob]);
+    let out = show.output().ok().filter(|o| o.status.success())?;
+    toml::from_str(&String::from_utf8_lossy(&out.stdout)).ok()
 }
 
 /// How one commit becomes a change.
@@ -859,7 +872,7 @@ impl<'a> Build<'a> {
             let _ = std::fs::remove_file(store.blobs().get_path(hash));
         }
         store.blobs().forget_usage();
-        Ok(json!({
+        let mut response = json!({
             "tx": report.commits,
             "commits": report.commits,
             "files": manifest.len(),
@@ -875,7 +888,9 @@ impl<'a> Build<'a> {
             "excluded": screen.report().1,
             "kept_by_filter": screen.kept(),
             "ms": started.elapsed().as_millis() as u64,
-        }))
+        });
+        screen.warned.tell(&mut response);
+        Ok(response)
     }
 }
 

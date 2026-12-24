@@ -416,6 +416,16 @@ pub fn agent_root(agent: &str) -> &str {
     agent.split('/').next().unwrap_or(agent)
 }
 
+/// Whether what was signed as `signed`, for `person`, is `agent`'s. A person's own session signs what
+/// their agents enter as `<person>/<agent>` (`net::policy::signer`): that is the session's, asked by
+/// the person, and in a copy, where every folder is that session's, also the agent's by its own name.
+pub(crate) fn signed_by(signed: &str, person: Option<&str>, agent: &str, in_copy: bool) -> bool {
+    signed == agent
+        || person
+            .and_then(|p| Some((p, signed.strip_prefix(p)?.strip_prefix('/')?)))
+            .is_some_and(|(p, name)| agent == p || in_copy && agent == name)
+}
+
 /// The name of an error code as the protocol writes it.
 pub fn code_name(code: ErrorCode) -> String {
     serde_json::to_value(code)
@@ -956,6 +966,18 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_persons_session_signed_is_the_persons_and_in_a_copy_the_agents() {
+        assert!(signed_by("eva", None, "eva", false));
+        assert!(signed_by("ana/x", Some("ana"), "ana", false));
+        assert!(signed_by("ana/x", Some("ana"), "x", true));
+        // On the server another identity may be called `x`.
+        assert!(!signed_by("ana/x", Some("ana"), "x", false));
+        assert!(!signed_by("ana/x", Some("eva"), "ana", true));
+        assert!(!signed_by("anab/x", Some("ana"), "ana", true));
+        assert!(!signed_by("sesion/hija", None, "sesion", true));
+    }
 
     fn event(op: &str, code: &str, message: &str, build: &str) -> CutEvent {
         CutEvent {

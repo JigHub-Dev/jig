@@ -7,8 +7,8 @@ when_to_use: Choques al entrar (Conflict), jig sync o jig resolve, un cambio rev
 # jig: los casos que no son el ciclo normal
 
 El ciclo normal está en el bloque de instrucciones: `jig start "tarea"` → editar → `jig land "por qué"`.
-No compiles ni pruebes nada (ni `cargo`, ni clippy, ni fmt, ni `jig test`): solo el servidor compila y prueba, una vez,
-al verificar después de entrar. Esta skill cubre lo demás. Todo comando acepta `--json`. La salida de cada comando termina con el siguiente paso
+Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró.
+Esta skill cubre lo demás. Todo comando acepta `--json`. La salida de cada comando termina con el siguiente paso
 posible: léela antes de probar otra cosa. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta).
 
 ## Códigos de salida

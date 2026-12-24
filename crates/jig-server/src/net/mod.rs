@@ -150,6 +150,7 @@ impl Server {
         auth.follow(Arc::clone(&self.token_cutoffs));
         self.copies.configure(cfg.limits.copies);
         self.reads.configure(cfg.limits.copy_reads_per_identity);
+        self.set_send_pace(cfg.send_window, cfg.send_min);
         // A second listener of the same server would leave the first one's: both see one clock.
         let _ = self.dpop_clock.set(auth.clock_notice());
         auth.check_keys(http::wall_clock_ms())

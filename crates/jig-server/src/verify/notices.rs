@@ -129,7 +129,9 @@ impl Project {
         let mut out = Vec::new();
         for (revert_tx, of) in list.into_iter().filter(|(r, _)| *r > seen) {
             let original = self.store.record(TxId(of))?;
-            if original.author.agent == agent {
+            let by = &original.author;
+            let in_copy = self.replica().is_some();
+            if crate::cuts::signed_by(&by.agent, by.human.as_deref(), agent, in_copy) {
                 out.push(self.revert_summary(revert_tx, of)?);
             }
         }

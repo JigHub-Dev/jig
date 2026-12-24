@@ -224,8 +224,8 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "revert",
-        "jig revert @N [--reason \"motivo\"] [--dry-run]",
-        "deshace un cambio que ya entró.",
+        "jig revert @N --reason \"motivo\" [--dry-run]",
+        "deshace un cambio que ya entró; --reason es obligatorio (no hace falta con --dry-run).",
         "revertidos",
     ),
     (
@@ -236,8 +236,8 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "gc",
-        "jig gc [--dry-run] [--repack]",
-        "recupera disco del almacén.",
+        "jig gc [--dry-run] [--repack] [--verify-blobs]",
+        "recupera disco del almacén; --verify-blobs relee todo y dice qué contenido está dañado.",
         "operacion",
     ),
     (
@@ -291,7 +291,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "project",
-        "jig project show|public|server-exec|group [<proyecto>]",
+        "jig project show|public|server-exec|group|unlink [<proyecto>]",
         "ajustes de un proyecto en el servidor.",
         "operacion",
     ),
@@ -322,7 +322,7 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
     (
         "stats",
         "jig stats [--since 30d] [--by agent,model|human|task]",
-        "tasa de reversión por agente y modelo.",
+        "tasa de reversión por agente y modelo, y lo que ocupa el proyecto frente a su tope.",
         "operacion",
     ),
     (
@@ -442,8 +442,7 @@ const OVERVIEW: &str = "jig es el control de versiones de este proyecto (no hay 
 Proyecto nuevo: jig init (desde su carpeta). jig open dice dónde está tu carpeta. De otra máquina: jig login y jig clone.
 Subir el proyecto a otro servidor jig: jig push <url> <destino> (jig help push). No hace falta Git.
 jig <comando> --help explica cada comando; jig --version, la versión. ¿Vienes de Git o quieres seguir usándolo? jig help git.
-No compiles ni pruebes nada (ni cargo, ni clippy, ni fmt, ni jig test): solo el servidor compila y prueba, al verificar después de entrar según el modo del proyecto (jig verify lo dice), y solo si el proyecto tiene verificación ([verify] en jig.toml).
-Manda lo que diga tu proyecto: con [verify] agents_test = false sí puedes compilar y correr su comprobación o lint, pero no pruebas.
+El servidor verifica lo que entra, después de entrar, según el modo del proyecto (jig verify lo dice), y solo si el proyecto tiene verificación ([verify] en jig.toml); con [verify] agents_test = false no corras pruebas: las corre el servidor.
 En una copia de un servidor, jig avisa al terminar una orden si hay cambios nuevos; jig watch los muestra según entran, mientras corra.
 jig diff muestra tu borrador contra su base; jig diff @N (o jig show @N --diff) el diff por archivo de un cambio; jig diff @A..@B (o @A..) la diferencia neta entre dos estados del tronco. --stat: solo la lista con +/-; --all: todo el texto (sin el tope de 120 KB).
 Cuando algo falla, la salida dice el siguiente paso. Temas: jig help <tema>, con tema = ";
@@ -457,7 +456,7 @@ jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo
 jig projects lista los proyectos que puedes ver.
 Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
 jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Lo ya
-entrado se deshace con jig revert @N. Nunca edites fuera de tu carpeta.
+entrado se deshace con jig revert @N --reason \"motivo\". Nunca edites fuera de tu carpeta.
 Para un cambio que merezca explicación: jig land \"motivo corto\" --notes - --follows @N <<'EOF' … EOF (la nota por la entrada estándar; jig help ficha).
 Siguiente paso: jig start \"tarea\".\n"
             .to_string(),
@@ -514,8 +513,8 @@ Una review-concern abierta aparece en jig status del autor y en jig board. No re
 Consultar: jig show @N (jig show @N --diff o jig diff @N [ruta]: el diff por archivo; jig diff @A..@B [ruta]: el neto de un rango; --stat resumen, --all todo el texto), jig log --path <ruta> --agent <a> --since 2h, jig why <ruta>[:línea] (en tu carpeta, o con --folder <carpeta>, habla de tu borrador: las líneas tuyas salen «sin entrar todavía»). Todo acepta --json; jig show @N --diff --json trae la ficha y el diff por tramos en una respuesta.\n"
             .to_string(),
         Some("pruebas") => "Quién prueba: el servidor, después de entrar («unir primero, probar después»), según el modo del proyecto (en manual, solo con jig verify --now). Solo si el proyecto tiene verificación; sin ella nada se prueba solo.
-  Los agentes no compilan ni prueban nada (ni cargo, ni clippy, ni fmt, ni jig test). Con [verify] agents_test = false
-  sí pueden compilar y correr la comprobación o el lint del proyecto, pero no pruebas.
+  Con [verify] agents_test = false los agentes pueden compilar y correr la comprobación o el lint del proyecto,
+  pero no pruebas.
   jig trust           aprueba las órdenes de jig.toml de un proyecto clonado antes de que corran aquí (--always, --revoke)
   jig test            comando manual de personas: pone al día y corre el check o [commands] agent_test si el proyecto los declara
   jig test --full     corre la batería completa (solo si una persona lo pide)
@@ -566,6 +565,7 @@ permiso trunk (Forbidden, salida 10); superar el máximo es TrunkLimit (salida 1
   jig derivatives [<proyecto>] · jig project show [<proyecto>]   quién se copió de quién y con quién comparte contenidos
   jig project public [<proyecto>] [--off]   deja leer el proyecto sin token (solo lectura, con límites de uso); privado por defecto
   jig project server-exec <proyecto> on|off  permite (o no) que el servidor ejecute los comandos del proyecto; uno creado por red nace en off (con on, quien pueda hacer land ejecuta código en el servidor)
+  jig project unlink <proyecto>             un proyecto que recibe subidas (jig push) deja de recibirlas y admite land; no se puede deshacer
   jig project group <proyecto> [<grupo>]   de qué grupo son los runners que trabajan en él (administración); sin él, ninguno salvo `jig runner allow`
   jig runner revoke <iss-url> <sub>   deja de atender a ese runner de ese emisor
   jig backup [<destino>] [--project P] [--keep N] [--quick]   respaldo consistente sin parar jigd: fija el registro en un punto, copia (clona
@@ -678,13 +678,14 @@ mod tests {
         assert!(text(Some("nada")).contains("Temas:"));
         assert_eq!(text(Some("conflictos")), text(Some("choques")));
         assert!(text(Some("conflictos")).contains("jig resolve <ruta>   cierra"));
-        assert!(
-            text(None).contains("solo el servidor compila y prueba")
-                && text(None).contains("jig diff")
-        );
+        assert!(text(None).contains("jig diff"));
         assert!(text(Some("ficha")).contains("--notes - <<'EOF'"));
-        let o = text(None);
-        assert!(o.contains("No compiles ni pruebes nada") && o.contains("jig land"));
+        for said in [text(None), text(Some("pruebas"))] {
+            let forbids = ["No compiles", "no compilan"]
+                .iter()
+                .any(|w| said.contains(w));
+            assert!(!forbids, "{said}");
+        }
     }
 
     #[test]

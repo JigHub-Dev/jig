@@ -100,10 +100,12 @@ pub(crate) fn forget(file: &Path) {
 fn unanswered(fail: &Fail) -> bool {
     match fail {
         Fail::Down(_) => true,
-        Fail::Server { error, .. } => matches!(
-            error["code"].as_str(),
-            Some("Busy" | "TooBusy" | "Io" | "Internal" | "Unavailable")
-        ),
+        Fail::Server { error, .. } => {
+            matches!(
+                error["code"].as_str(),
+                Some("Busy" | "TooBusy" | "Io" | "Internal" | "Unavailable")
+            ) || error["details"]["reason"] == "op_not_offered"
+        }
     }
 }
 

@@ -18,6 +18,7 @@ base64.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 jig-types.workspace = true
+jig-fs.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 ring.workspace = true

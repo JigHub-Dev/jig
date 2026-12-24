@@ -79,7 +79,10 @@ fn a_chain_is_whole_every_200_links_and_reads_back_under_the_same_hash() {
         let hash = store.record(TxId(n)).unwrap().manifest;
         assert_eq!(header(&store, &hash).depth, depth, "@{n}");
         assert_eq!(store.manifest(TxId(n)).unwrap(), tree(n));
-        assert_eq!(store.blobs().read(&hash).unwrap(), tree(n).canonical_bytes());
+        assert_eq!(
+            store.blobs().read(&hash).unwrap(),
+            tree(n).canonical_bytes()
+        );
         assert!(
             store
                 .blobs()
@@ -112,9 +115,7 @@ fn candidates_are_children_of_the_tip_and_a_removal_reads_back() {
     }
     assert_eq!(store.read_manifest(&a).unwrap(), gone);
     assert_eq!(
-        store
-            .manifest_entry(&a, &path("dir/file007.txt"))
-            .unwrap(),
+        store.manifest_entry(&a, &path("dir/file007.txt")).unwrap(),
         None
     );
     let (contents, base) = store.blobs().manifest_refs(&b).unwrap().unwrap();
@@ -134,6 +135,32 @@ fn a_whole_json_manifest_of_an_older_jig_reads_and_is_built_upon() {
     let head = header(&store, &next);
     assert_eq!((head.depth, head.base), (1, Some(old)));
     assert_eq!(store.read_manifest(&next).unwrap(), tree(2));
+}
+
+#[test]
+fn a_sender_that_comes_back_to_a_tree_goes_on_from_its_own_depth() {
+    let (_home, store) = fixture();
+    let (first, second) = (tree(1), tree(2));
+    let mut third = first.clone();
+    third.entries.insert(path("after"), file(1));
+    let mut sent: Vec<(Hash, Manifest, u8)> = Vec::new();
+    // What a push sends for a history that changes a tree, undoes it and goes on.
+    for next in [&first, &second, &first, &third] {
+        let base = sent.last().map(|(hash, tree, depth)| crate::ManifestBase {
+            hash: *hash,
+            tree,
+            depth: *depth,
+        });
+        let record = crate::manifest_record(next, base).unwrap();
+        let kept = store
+            .put_manifest_record(&record.hash, &record.bytes)
+            .unwrap();
+        assert_eq!(*kept, *next);
+        assert!(usize::from(header(&store, &record.hash).depth) <= sent.len());
+        sent.push((record.hash, next.clone(), record.depth));
+    }
+    assert_eq!(sent[3].2, 3);
+    assert_eq!(header(&store, &sent[3].0).depth, 1);
 }
 
 #[test]

@@ -1255,7 +1255,11 @@ impl Project {
                             &LedgerEntry {
                                 op: "land".into(),
                                 response: response.clone(),
-                                check: Some(json!({"photo": job.photo_hash})),
+                                // `own`: the photo is what the folder held when it asked.
+                                check: Some(json!({
+                                    "photo": job.photo_hash,
+                                    "own": job.approved_by.is_none() && !job.judge_exact,
+                                })),
                             },
                             true,
                         )
@@ -1285,6 +1289,7 @@ impl Project {
                 }
                 return Err(busy("el proyecto se está borrando: no entra nada"));
             }
+            crate::util::crash_point("land_before_append");
             if self.store.tip() != c.tip {
                 // The entries written for this attempt describe a `@N` that will not exist.
                 for member in &c.members {
@@ -1320,6 +1325,7 @@ impl Project {
                 }
             }
         }
+        crate::util::crash_point("land_after_append");
         if appended > 0 {
             self.ext.event(json!({
                 "event": "batch",

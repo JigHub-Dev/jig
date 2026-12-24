@@ -28,6 +28,8 @@ pub enum DeriveCmd {
         project: String,
         set: Option<String>,
     },
+    /// `jig project unlink <proyecto>`: a project that received pushes takes its own changes.
+    Unlink { project: String },
     /// `jig project server-exec <proyecto> on|off`: whether the server may run its commands.
     ServerExec { project: String, allow: bool },
 }
@@ -84,9 +86,12 @@ impl Flags {
 pub fn is_ours(name: &str, rest: &[String]) -> bool {
     match name {
         "copy" | "derivatives" => true,
-        "project" => rest
-            .first()
-            .is_some_and(|s| matches!(s.as_str(), "show" | "public" | "server-exec" | "group")),
+        "project" => rest.first().is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "show" | "public" | "server-exec" | "group" | "unlink"
+            )
+        }),
         _ => false,
     }
 }
@@ -131,6 +136,7 @@ pub fn parse(
                 allow: v == "on",
             })
         }
+        ("project", [sub, p]) if sub == "unlink" => Ok(DeriveCmd::Unlink { project: p.clone() }),
         ("project", [sub, p]) if sub == "group" => Ok(DeriveCmd::Group {
             project: p.clone(),
             set: None,
@@ -141,7 +147,7 @@ pub fn parse(
         }),
         ("copy", _) => Err("uso: jig copy <origen> --as <nuevo> [--until @N] [--no-notes] [--share-store=clone|link|none]".into()),
         ("derivatives", _) => Err("uso: jig derivatives [<proyecto>]".into()),
-        _ => Err("uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project group <proyecto> [<grupo>]".into()),
+        _ => Err("uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project group <proyecto> [<grupo>] | jig project unlink <proyecto>".into()),
     }
 }
 
@@ -294,6 +300,21 @@ impl App {
                             s(r, "project")
                         )
                     }
+                })
+            }
+            DeriveCmd::Unlink { project } => {
+                let r = self.request(
+                    "push_unlink",
+                    json!({"project": project, "confirm": project}),
+                );
+                self.finish(r, |r| {
+                    format!(
+                        "{}: desenlazado en @{} (último @ del origen: {}). Ya admite cambios propios y \
+                         no más subidas; server_exec sigue apagado.\n",
+                        s(r, "project"),
+                        r["tip"],
+                        r["last_origin_tx"]
+                    )
                 })
             }
             DeriveCmd::Group { project, set } => {

@@ -328,11 +328,13 @@ impl Project {
             .iter()
             .take(SHOW_CAP)
             .map(|c| {
-                let size = match &c.op {
-                    ChangeOp::Add(e) | ChangeOp::Delete(e) => e.size,
-                    ChangeOp::Modify { to, .. } => to.size,
+                // A deleted entry is not in the tree of this change, so it has no hash to read.
+                let (size, hash) = match &c.op {
+                    ChangeOp::Add(e) => (e.size, Some(e.hash)),
+                    ChangeOp::Modify { to, .. } => (to.size, Some(to.hash)),
+                    ChangeOp::Delete(e) => (e.size, None),
                 };
-                json!({"path": c.path.as_str(), "op": op_name(&c.op), "size": size})
+                json!({"path": c.path.as_str(), "op": op_name(&c.op), "size": size, "hash": hash})
             })
             .collect();
         let mut out = summary(&record);
@@ -490,6 +492,7 @@ impl Project {
         let mut read = HashSet::new();
         let mut prev = self.store.manifest(TxId(0))?;
         for n in 1..=upto.0 {
+            jig_git::check_stop()?;
             let record = self.store.record(TxId(n))?;
             let head = jig_git::commit_head(&record);
             let in_head = [&head.message, &head.author, &head.committer]

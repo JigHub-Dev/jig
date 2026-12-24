@@ -27,7 +27,7 @@ use super::scope::{self, Class, Where};
 use crate::events::Leave;
 use crate::server::Server;
 pub(super) use jig_net::auth::person_of;
-use jig_net::serve::{ClientGone, Conn, Mount, Observed, Permit};
+use jig_net::serve::{ClientGone, Conn, Mount, Observed, Permit, Sending};
 
 /// The largest request body, the same as a line of the socket.
 pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -238,7 +238,11 @@ impl Shared {
             .cfg
             .limits
             .lists_client(&who.issuer, who.client_id.as_deref());
-        match self.auth.spend(&unspent, from, listed, || self.now_ms()) {
+        let most = self.cfg.dpop_most(&who);
+        match self
+            .auth
+            .spend_up_to(&unspent, from, listed, most, || self.now_ms())
+        {
             Ok(()) => {
                 self.seen(&who);
                 Ok(who)
@@ -924,16 +928,24 @@ async fn api(
         .cloned()
         .unwrap_or_default();
     let leave = Leave::from_flag(gone.0);
+    let sending = parts
+        .extensions
+        .get::<Sending>()
+        .cloned()
+        .unwrap_or_default();
     let (shared, token) = (Arc::clone(&sh), who.clone());
-    let mut response = tokio::task::spawn_blocking(move || {
+    let (mut response, piece) = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         crate::net::hold::wait(&server);
         let check = move || super::all_events::lapsed(&shared, &token);
-        crate::writer::with_token(check, || leave.during(|| server.handle_value(request)))
+        crate::answer::collect(|| {
+            crate::writer::with_token(check, || leave.during(|| server.handle_value(request)))
+        })
     })
     .await
     .unwrap_or_else(|_| {
-        Refusal::new(500, "Internal", "error interno al atender la petición").to_response(id)
+        let refused = Refusal::new(500, "Internal", "error interno al atender la petición");
+        (refused.to_response(id), None)
     });
     // With public reads off, a public project is not named to who has no permission on it.
     if !sh.cfg.public_reads
@@ -992,7 +1004,14 @@ async fn api(
         stream: false,
         anonymous: false,
     });
-    let mut reply = json_reply(status, &response);
+    let empty = Value::Null;
+    let mut reply = json_reply(status, if piece.is_some() { &empty } else { &response });
+    if let Some(piece) = piece {
+        // The place is held until the bytes have left, and the connection is closed if they stall.
+        let body = response.to_string().into_bytes();
+        let (window, min) = sh.server.send_pace();
+        *reply.body_mut() = sending.body(body, window, min, piece);
+    }
     if status == 503
         && let Some(wait_s) = response["error"]["details"]["retry_after_s"].as_u64()
     {

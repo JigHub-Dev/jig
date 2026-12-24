@@ -21,6 +21,7 @@ use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, RelPath, Spellin
 use serde_json::{Value, json};
 
 use crate::batch::{Group, Outcome};
+use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::dossier::LandExtras;
 use crate::gc::Pinned;
 use crate::gitbridge::{
@@ -30,7 +31,7 @@ use crate::gitcaps::{
     SCRATCH, attempt_file, check_refused, check_unpacked, note_attempt, settle_attempt, store_blob,
 };
 use crate::inline_land::{InlineFile, applied, check_sent_keeping};
-use crate::landfilter::{ImportScreen, check_deadline};
+use crate::landfilter::{ImportScreen, Warned, arriving_scan, check_deadline, look_inside};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
 use crate::server::Server;
@@ -356,6 +357,10 @@ impl Source for Tracked<'_> {
     fn leaves_out_secrets(&self) -> bool {
         self.inner.leaves_out_secrets()
     }
+
+    fn config_of(&mut self, head: &Header) -> Result<Option<ProjectConfig>> {
+        self.inner.config_of(head)
+    }
 }
 
 /// The contents the steps of an upload bring into the trunk.
@@ -379,6 +384,8 @@ pub(crate) trait Source {
     fn changes(&mut self, commit: &Header, max: usize) -> Result<Vec<Raw>>;
     /// Stores the content of the Git object `oid`: its hash and its size.
     fn content(&mut self, oid: &str) -> Result<(Hash, u64)>;
+    /// The `jig.toml` of the tree of `head`: the default without one, `None` when it cannot be read.
+    fn config_of(&mut self, head: &Header) -> Result<Option<ProjectConfig>>;
     /// Whether a file the security rules block is left out, unread, instead of refusing the upload.
     fn leaves_out_secrets(&self) -> bool {
         false
@@ -413,12 +420,18 @@ impl Source for Bundled<'_> {
     fn content(&mut self, oid: &str) -> Result<(Hash, u64)> {
         store_blob(self.store, &mut self.cat, oid, self.repo)
     }
+
+    fn config_of(&mut self, head: &Header) -> Result<Option<ProjectConfig>> {
+        let repo = self.repo;
+        Ok(crate::gitbridge::config_at(&|| sealed(Some(repo)), &head.sha))
+    }
 }
 
 impl Server {
     /// `git_bundle_put(project, hash, offset, data, last, new?)`: one part of a bundle. For a
     /// project that exists it is a `blob_put`.
     pub(crate) fn git_bundle_put(&self, args: &Args<'_>) -> Result<Value> {
+        self.refuse_disk_full()?;
         if !args.flag("new") {
             let project = self.project(args.str("project")?)?;
             check_size(args, project.land_max.load(Ordering::Relaxed))?;
@@ -724,7 +737,14 @@ impl Server {
             deadline,
         )?;
         // The secrets of every commit, also the ones only a merged branch had, to name them.
-        let secrets = secrets_of(repo, &range)?;
+        let mut secrets = secrets_of(repo, &range)?;
+        // Those `[scan]` takes from this client are not left out.
+        if args.flag("takes_secrets") {
+            let default = jig_store::read_scan_default(project.store.root_dir());
+            let cfg = project.tip_state()?.2;
+            let scan = jig_core::review::effective_scan(cfg.scan.as_ref(), default);
+            secrets.retain(|(path, _)| crate::landfilter::keeps_name(&scan, path));
+        }
         let commits = headers_in(sealed(Some(repo)), &range, false)?;
         let mut given = args.0.clone();
         if pristine {
@@ -755,7 +775,7 @@ impl Server {
         let mut used = HashSet::new();
         let outcome = (|| -> Result<Value> {
             // `_pinned` keeps `gc` off the contents until the lands name them.
-            let (steps, _pinned, excluded) = self.check_steps(
+            let (steps, _pinned, excluded, warned) = self.check_steps(
                 args,
                 project,
                 names,
@@ -780,6 +800,7 @@ impl Server {
                 response["excluded_count"] = json!(excluded.len());
                 response["excluded"] = json!(&excluded[..excluded.len().min(EXCLUDED_LISTED)]);
             }
+            warned.tell(&mut response);
             name_secrets(&mut response, secrets);
             Ok(response)
         })();
@@ -800,7 +821,7 @@ impl Server {
         leave_out: bool,
         deadline: Instant,
         source: &mut dyn Source,
-    ) -> Result<(Vec<Step>, Vec<Pinned>, Vec<Value>)> {
+    ) -> Result<(Vec<Step>, Vec<Pinned>, Vec<Value>, Warned)> {
         let _gate = project.ext.gate.enter();
         let (_, mut tree, cfg) = project.tip_state()?;
         let store = &project.store;
@@ -816,7 +837,20 @@ impl Server {
         });
         let mut excluded = Vec::new();
         let mut listed = std::collections::HashSet::new();
+        // Secret names enter only from a client that says it sends what `[scan]` does not block.
+        let secret_scan = args.flag("takes_secrets").then(|| {
+            let default = jig_store::read_scan_default(store.root_dir());
+            jig_core::review::effective_scan(cfg.scan.as_ref(), default)
+        });
         let mut watched = Watched::of(&tree);
+        // A destination without a `jig.toml` also takes the brakes of the one that arrives.
+        let own_rules = tree.get(&jig_types::RelPath::new(CONFIG_FILE)?).is_some();
+        let arriving = match commits.last() {
+            Some(head) if !own_rules => Some(arriving_scan(source.config_of(head)?.as_ref())),
+            _ => None,
+        };
+        let public = arriving.is_some() && project.is_public_project()?;
+        let mut warned = Warned::default();
         for commit in commits {
             check_deadline(Some(deadline))?;
             let wrap = |e: JigError| not_entered(&commit.sha, 0, e);
@@ -850,7 +884,13 @@ impl Server {
                         raw.path, raw.new_mode
                     ))));
                 }
-                if jig_scan::is_blocked_path(&path) {
+                if jig_scan::is_blocked_path(&path)
+                    && ((secret_scan.as_ref())
+                        .is_none_or(|scan| crate::landfilter::keeps_name(scan, path.as_str()))
+                        || (arriving.as_ref()).is_some_and(|scan| {
+                            crate::landfilter::keeps_name(scan, path.as_str())
+                        }))
+                {
                     // A version jig already has stays as it is.
                     let kept = tree.get(&path).is_some();
                     if !kept {
@@ -876,6 +916,26 @@ impl Server {
                         (hash, size)
                     }
                 };
+                let link = raw.new_mode == "120000";
+                let looked = match &arriving {
+                    Some(scan) => {
+                        look_inside(store, scan, public, &path, link, &hash).map_err(wrap)?
+                    }
+                    None => Default::default(),
+                };
+                if let Some(why) = looked.why {
+                    // The version jig has stays.
+                    let kept = tree.get(&path).is_some();
+                    if !kept {
+                        names.remove(&raw.path);
+                    }
+                    if listed.insert(path.clone()) {
+                        excluded.push(json!({"path": path.as_str(), "commit": commit.sha,
+                            "why": why, "exposed_in_git": true, "kept_by_filter": kept}));
+                    }
+                    continue;
+                }
+                warned.add(looked.warnings);
                 files.push(InlineFile::stored(path, hash, size, &raw.new_mode));
             }
             let mut next = None;
@@ -914,7 +974,14 @@ impl Server {
             }
             if let Some(next) = next {
                 self.check_commit_of(
-                    args, project, &cfg, &mut watched, &tree, &next, &files, &commit,
+                    args,
+                    project,
+                    &cfg,
+                    &mut watched,
+                    &tree,
+                    &next,
+                    &files,
+                    &commit,
                 )
                 .map_err(wrap)?;
                 // About what the manifest of this tree takes on disk.
@@ -936,7 +1003,7 @@ impl Server {
             });
         }
         store.sync_blobs()?;
-        Ok((steps, pinned, excluded))
+        Ok((steps, pinned, excluded, warned))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1652,6 +1719,71 @@ mod tests {
         fx.server.intake.land_max_mb = 1;
         let big = put_new(&fx, "local", "q", &vec![0; (1 << 20) + 1], true);
         assert_eq!(big["error"]["details"]["reason"], "land_too_large", "{big}");
+    }
+
+    #[test]
+    fn an_empty_project_takes_the_scan_rules_of_the_bundle_that_arrives() {
+        let fx = fixture();
+        // Split so that this file carries no token shape.
+        let key = concat!("ghp", "_0123456789abcdefghijABCDEFGHIJ012345");
+        write(&fx, "jig.toml", "[scan]\nenv = \"block\"\nkeys = \"block\"\n");
+        write(&fx, ".env", ENV);
+        write(&fx, "id.pem", PEM);
+        write(&fx, "k.txt", &format!("{key}\n"));
+        save(&fx, "reglas");
+        fx.ok("project_create", json!({"project": "vacio"}));
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("b");
+        fx.git(&["bundle", "create", "-q", file.to_str().unwrap(), "main"]);
+        let bytes = std::fs::read(file).unwrap();
+        let hash = Hash::of(&bytes).to_hex();
+        fx.ok(
+            "git_bundle_put",
+            json!({"project": "vacio", "hash": hash, "offset": 0, "new": false,
+                   "data": STANDARD.encode(&bytes), "last": true}),
+        );
+        let reply = fx.ok(
+            "git_bundle_apply",
+            json!({"project": "vacio", "hash": hash, "new": false, "takes_secrets": true}),
+        );
+        assert!(!reply.to_string().contains(key), "{reply}");
+        let (_, tree, _) = fx.server.project("vacio").unwrap().tip_state().unwrap();
+        for path in [".env", "id.pem", "k.txt"] {
+            let held = jig_types::RelPath::new(path).unwrap();
+            assert!(tree.get(&held).is_none(), "{path} entered: {reply}");
+            assert!(reply.to_string().contains(path), "{path}: {reply}");
+        }
+        let rules = jig_types::RelPath::new("jig.toml").unwrap();
+        assert!(tree.get(&rules).is_some(), "{reply}");
+    }
+
+    #[test]
+    fn a_preview_looks_inside_what_is_sent_whole_as_the_upload_does() {
+        let fx = fixture();
+        // Split so that this file carries no token shape.
+        let key = concat!("ghp", "_0123456789abcdefghijABCDEFGHIJ012345");
+        let file = |path: &str, text: &str| {
+            json!({"path": path, "size": text.len(), "link": false, "commit": "c",
+                   "deleted": false, "head": STANDARD.encode(text)})
+        };
+        let ask = |project: &str, new: bool| {
+            let files = [
+                file("jig.toml", "[scan]\nkeys = \"block\"\n"),
+                file("k.txt", &format!("{key}\n")),
+            ];
+            fx.ok(
+                "history_missing",
+                json!({"project": project, "new": new, "hashes": [], "takes_secrets": true,
+                       "files": files}),
+            )
+        };
+        fx.ok("project_create", json!({"project": "vacio"}));
+        for (project, new) in [("vacio", false), ("nuevo", true)] {
+            let said = ask(project, new);
+            assert_eq!(said["excluded"][0]["path"], "k.txt", "{said}");
+            assert_eq!(said["looks_inside"], true, "{said}");
+            assert!(!said.to_string().contains(key), "{said}");
+        }
     }
 
     #[test]

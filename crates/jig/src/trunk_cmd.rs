@@ -35,12 +35,13 @@ pub enum TrunkCmd {
         grafted_to: Option<String>,
         reason: Option<String>,
     },
-    /// `jig graft <source> "motive" [--squash] [--again]`.
+    /// `jig graft <source> "motive" [--squash] [--again] [--notes -]`.
     Graft {
         source: String,
         motive: String,
         squash: bool,
         again: bool,
+        notes_file: Option<String>,
     },
 }
 
@@ -53,6 +54,8 @@ pub struct Flags {
     keep: bool,
     squash: bool,
     again: bool,
+    /// `--notes -` or `--notes-file`, which the general parser takes.
+    pub(crate) notes_file: Option<String>,
 }
 
 impl Flags {
@@ -105,6 +108,7 @@ pub fn parse(
             motive: motive.join(" "),
             squash: flags.squash,
             again: flags.again,
+            notes_file: flags.notes_file,
         }),
         ("graft", _) => Err(GRAFT_USAGE.into()),
         ("trunk", [sub, n]) if sub == "create" => {
@@ -143,6 +147,7 @@ impl App {
             motive,
             squash,
             again,
+            notes_file,
         } = cmd
         {
             let Some(folder) = self.folder.as_ref().map(|f| f.folder.clone()) else {
@@ -151,9 +156,20 @@ impl App {
                 );
                 return crate::EXIT_USAGE;
             };
+            let read = |f: &str| {
+                crate::notes_source(f, self.folder.as_ref())
+                    .and_then(|f| crate::dossier_cmd::read_notes(&f))
+            };
+            let notes = match notes_file.as_deref().map(read).transpose() {
+                Ok(notes) => notes,
+                Err(message) => {
+                    err(&format!("{message}\n"));
+                    return crate::EXIT_USAGE;
+                }
+            };
             let r = self.request(
                 "graft",
-                json!({"folder": folder, "agent": agent, "source": source, "motive": motive, "squash": squash, "again": again, "author": self.cli.author, "dry_run": self.cli.dry_run, "review": self.cli.review, "review_reason": self.cli.review_reason}),
+                json!({"folder": folder, "agent": agent, "source": source, "motive": motive, "squash": squash, "again": again, "notes": notes, "author": self.cli.author, "dry_run": self.cli.dry_run, "review": self.cli.review, "review_reason": self.cli.review_reason}),
             );
             let conflicted = matches!(&r, Err(crate::Fail::Server { error, .. }) if error["details"]["reason"] == "graft_conflict");
             let pending = crate::approval_cmd::is_pending(&r);
@@ -427,7 +443,7 @@ fn grafted(r: &Value) -> String {
             .flatten()
             .filter_map(|c| c["path"].as_str())
             .collect();
-        return if r["clean"] == true {
+        let verdict = if r["clean"] == true {
             format!(
                 "Prueba: {} .. {} entraría en {} sin chocar. No se tocó nada.\n",
                 s(r, "from"),
@@ -441,10 +457,16 @@ fn grafted(r: &Value) -> String {
                 paths.join(", ")
             )
         };
+        return verdict + &crate::render_verify::warning_lines(r);
     }
     let n = r["grafted"].as_array().map_or(0, Vec::len);
+    // A range that entered one step at a time says its warnings on each step.
+    let mut warnings = crate::render_verify::warning_lines(r);
+    for step in r["grafted"].as_array().into_iter().flatten() {
+        warnings.push_str(&crate::render_verify::warning_lines(step));
+    }
     format!(
-        "Injertado {} .. {} en {}: {} cambio(s) entrados (último @{}){}.\n{}Siguiente paso: {}\n",
+        "Injertado {} .. {} en {}: {} cambio(s) entrados (último @{}){}.\n{}{warnings}Siguiente paso: {}\n",
         s(r, "from"),
         s(r, "to"),
         s(r, "trunk"),
@@ -533,13 +555,29 @@ mod tests {
                 source: "v1@3".into(),
                 motive: "arreglo de v1".into(),
                 squash: true,
-                again: false
+                again: false,
+                notes_file: None
             }
         );
         assert!(
             p("graft", &["v1@3"], Flags::default()).is_err(),
             "el motivo es obligatorio"
         );
+    }
+
+    #[test]
+    fn a_graft_says_its_warnings_as_a_land_does() {
+        let warning =
+            serde_json::json!({"code": "scan_warn", "message": "notas, línea 1: keys", "next": "x"});
+        let line = "Aviso (scan_warn): notas, línea 1: keys. x\n";
+        for r in [
+            serde_json::json!({"grafted": [{"tx": 8}], "warnings": [warning]}),
+            serde_json::json!({"grafted": [{"tx": 8, "warnings": [warning]}]}),
+            serde_json::json!({"dry_run": true, "clean": true, "warnings": [warning]}),
+        ] {
+            let text = grafted(&r);
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+        }
     }
 
     #[test]

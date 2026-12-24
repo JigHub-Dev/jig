@@ -8,7 +8,6 @@
 //! `JIG_CA_FILE` trusts a private certificate authority.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jig_types::{ErrorCode, JigError, Result};
@@ -77,27 +76,31 @@ pub struct Remote {
     client: Client,
     url: String,
     dir: PathBuf,
-    /// The token was already renewed because it lacked a scope.
-    renewed: AtomicBool,
 }
 
-/// Sends the request `id`; when the server refuses it because the token lacks a scope (a project made
-/// after the token was issued), renews the token and repeats it with the same `id`. `renewed` lets
-/// this happen once only, and a `renew` that answers `false` leaves the refusal as it is.
-fn renewing_once(
-    renewed: &AtomicBool,
-    id: &str,
-    send: &mut dyn FnMut(&str) -> Result<Value>,
-    renew: &mut dyn FnMut() -> bool,
-) -> Result<Value> {
-    let reply = send(id)?;
-    let lacks_scope = reply["ok"] != true
+/// A token is not renewed for a refused scope of the same project more often than this.
+const SCOPE_RENEW_EVERY: Duration = Duration::from_secs(30);
+
+/// The server refused because the token does not reach what was asked: a project made or an access
+/// given after the token was issued, or a real refusal.
+fn lacks_scope(reply: &Value) -> bool {
+    reply["ok"] != true
         && reply["error"]["code"] == "Forbidden"
-        && reply["error"]["details"]["reason"] == "scope";
-    if !lacks_scope || renewed.swap(true, Ordering::SeqCst) || !renew() {
-        return Ok(reply);
-    }
-    send(id)
+        && reply["error"]["details"]["reason"] == "scope"
+}
+
+/// Whether the token may be renewed for a refusal about `project`, and notes that it is. The note is
+/// a file of the session, so that it holds for every process of this machine.
+fn may_renew(dir: &Path, project: &str) -> bool {
+    let name: String = project
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let note = dir.join(format!("scope-renewed.{}", name.to_ascii_lowercase()));
+    let recent = std::fs::metadata(&note)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < SCOPE_RENEW_EVERY));
+    !recent && std::fs::write(&note, "").is_ok()
 }
 
 fn set(name: &str) -> Option<PathBuf> {
@@ -140,7 +143,6 @@ impl Remote {
             client,
             url,
             dir: dir.to_path_buf(),
-            renewed: AtomicBool::new(false),
         })
     }
 
@@ -165,7 +167,6 @@ impl Remote {
             client,
             url,
             dir: dir.to_path_buf(),
-            renewed: AtomicBool::new(false),
         })
     }
 
@@ -208,28 +209,19 @@ impl Remote {
         self.client.get(path)
     }
 
-    /// [`Remote::request`], renewing the token once in the life of this `Remote` if it lacks a scope.
-    pub fn request_renewing(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
-        let sent = self.client.token().ok();
-        renewing_once(
-            &self.renewed,
-            id,
-            &mut |id| self.request(id, op, args),
-            &mut || {
-                sent.as_deref()
-                    .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false))
-            },
-        )
-    }
-
     /// The whole answer to one request, repeated with the same `id` while there is none or the server is
     /// busy: whatever entered the first time is answered again, not done again. A server that says it
     /// is stopping is waited for much longer (see [`crate::retry`]). An anonymous `429` is
-    /// answered as it is: its budget comes back after the time it says, not by asking again.
+    /// answered as it is: its budget comes back after the time it says, not by asking again. So is
+    /// the first answer of an apply that waits its turn (`apply_busy`): the caller says so and asks
+    /// again. After a lost answer it is this very request that may be applying, and it stays here.
+    /// A refusal for a scope the token lacks renews it and repeats the request, once (see
+    /// [`SCOPE_RENEW_EVERY`]).
     pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
         let mut attempt = 0u32;
         let mut wait = retry::Wait::default();
         let mut renewals = 0;
+        let mut widened = false;
         loop {
             attempt += 1;
             let mut hint = None;
@@ -247,9 +239,21 @@ impl Remote {
                         renewals += 1;
                         continue;
                     }
+                    if lacks_scope(&reply)
+                        && !widened
+                        && !self.is_anonymous()
+                        && may_renew(&self.dir, args["project"].as_str().unwrap_or(""))
+                        && sent
+                            .as_deref()
+                            .is_some_and(|t| self.client.renew_rejected(t).unwrap_or(false))
+                    {
+                        widened = true;
+                        continue;
+                    }
                     hint = retry::shutting_down(&reply);
                     grace = retry::grace(&reply);
-                    if hint.is_none() && (status != 429 || self.is_anonymous()) {
+                    let turn = attempt == 1 && reply["error"]["details"]["reason"] == "apply_busy";
+                    if hint.is_none() && (status != 429 || self.is_anonymous() || turn) {
                         return Ok(reply);
                     }
                     Ok(reply)
@@ -321,65 +325,21 @@ mod tests {
         assert!(pause_after("git_bundle_apply", 1) >= Duration::from_secs(1));
     }
 
-    /// A token source whose tokens have the scope from the number `good` on; records the ids sent.
-    fn run(renewed: &AtomicBool, good: u32) -> (Value, Vec<String>, u32) {
-        let token = std::cell::Cell::new(1u32);
-        let mut ids = Vec::new();
-        let reply = renewing_once(
-            renewed,
-            "req-1",
-            &mut |id| {
-                ids.push(id.to_string());
-                Ok(if token.get() >= good {
-                    json!({"ok": true})
-                } else {
-                    json!({"ok": false, "error": {"code": "Forbidden", "details": {"reason": "scope"}}})
-                })
-            },
-            &mut || {
-                token.set(token.get() + 1);
-                true
-            },
-        )
-        .unwrap();
-        (reply, ids, token.get() - 1)
+    #[test]
+    fn a_token_is_not_renewed_again_at_once_for_the_same_project() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(may_renew(dir.path(), "Demo"));
+        assert!(!may_renew(dir.path(), "demo"));
+        assert!(may_renew(dir.path(), "otro"));
+        assert!(may_renew(dir.path(), ""));
     }
 
     #[test]
-    fn a_missing_scope_renews_once_and_repeats_the_same_id() {
-        let renewed = AtomicBool::new(false);
-        let (reply, ids, renewals) = run(&renewed, 2);
-        assert_eq!(reply["ok"], true);
-        assert_eq!(ids, ["req-1", "req-1"]);
-        assert_eq!(renewals, 1);
-        // The same command does not renew again.
-        let (reply, ids, renewals) = run(&renewed, 2);
-        assert_eq!(reply["error"]["details"]["reason"], "scope");
-        assert_eq!((ids.len(), renewals), (1, 0));
-    }
-
-    #[test]
-    fn a_second_refusal_is_answered_without_a_loop() {
-        let (reply, ids, renewals) = run(&AtomicBool::new(false), 9);
-        assert_eq!(reply["error"]["details"]["reason"], "scope");
-        assert_eq!((ids.len(), renewals), (2, 1));
-    }
-
-    #[test]
-    fn other_refusals_do_not_renew() {
+    fn only_a_refused_scope_renews() {
+        let refusal = |reason: &str| json!({"ok": false, "error": {"code": "Forbidden", "details": {"reason": reason}}});
+        assert!(lacks_scope(&refusal("scope")));
         for reason in ["trunk_scope", "frozen", "no_folders"] {
-            let mut sent = 0;
-            renewing_once(
-                &AtomicBool::new(false),
-                "req-1",
-                &mut |_| {
-                    sent += 1;
-                    Ok(json!({"ok": false, "error": {"code": "Forbidden", "details": {"reason": reason}}}))
-                },
-                &mut || panic!("{reason}"),
-            )
-            .unwrap();
-            assert_eq!(sent, 1, "{reason}");
+            assert!(!lacks_scope(&refusal(reason)), "{reason}");
         }
     }
 

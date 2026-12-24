@@ -189,6 +189,18 @@ pub fn flush_batch(root: &Path, files: &[PathBuf], dirs: &[PathBuf]) -> io::Resu
     full_fsync_path(root)
 }
 
+/// Whether reading failed because of the file itself (a bad sector, its permissions, not a file), so
+/// that trying again gets the same: running out of descriptors or memory is not.
+pub fn unreadable(e: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if e.raw_os_error() == Some(libc::EUCLEAN) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::PermissionDenied
+        || e.kind() == io::ErrorKind::IsADirectory
+        || matches!(e.raw_os_error(), Some(libc::EIO | libc::EBADMSG))
+}
+
 /// Makes the entries of directory `dir` (creations, renames, unlinks) durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     full_fsync_path(dir)

@@ -263,7 +263,10 @@ mod tests {
         std::fs::write(&log, bytes).unwrap();
         let staged = of(room.path());
         assert_eq!(staged.get(&one).unwrap(), Some((false, b"one".to_vec())));
-        assert_eq!(staged.get(&two).unwrap(), Some((true, b"record of two".to_vec())));
+        assert_eq!(
+            staged.get(&two).unwrap(),
+            Some((true, b"record of two".to_vec()))
+        );
         assert_eq!(staged.objects(), 2);
         assert_eq!(std::fs::metadata(&log).unwrap().len(), full);
         forget(room.path());

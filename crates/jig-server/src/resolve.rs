@@ -356,6 +356,19 @@ impl Project {
     }
 }
 
+/// How many times a `land` of a copy is regenerated and sent again while the trunk moves under it.
+const REGEN_RETRIES: u32 = 3;
+
+/// Whether the server refused a `land` only because it cannot regenerate these files.
+fn needs_regeneration(e: &JigError) -> bool {
+    e.code == ErrorCode::Unsupported
+        && matches!(
+            e.details["reason"].as_str(),
+            Some("server_exec_off" | "host_only")
+        )
+        && e.details["paths"].is_array()
+}
+
 impl FolderCtx<'_> {
     /// The note lives in the server's store, never in the agent's folder: what the agent can write it
     /// can forge, and the note becomes a line of the trunk's record (review RB20).
@@ -435,8 +448,25 @@ impl FolderCtx<'_> {
         let mut retry = retry_resolver;
         let mut log: Vec<AttemptReport> = Vec::new();
         let (mut batch_retries, mut vanished) = (0u32, 0u32);
+        let (mut regen_retries, mut regenerated) = (0u32, Vec::new());
         loop {
             let err = match self.land_once(request_id, motive, allow_mass_delete) {
+                // The server of a copy runs no command: the copy regenerates and sends it again.
+                Err(e) if self.p.replica().is_some() && needs_regeneration(&e) => {
+                    if !self.p.runs_commands() {
+                        return Err(self.p.regenerate_hint(e));
+                    }
+                    if regen_retries == REGEN_RETRIES {
+                        return Err(e);
+                    }
+                    regen_retries += 1;
+                    regenerated = self.regenerate_for_land(&e)?;
+                    continue;
+                }
+                Ok(mut done) if !regenerated.is_empty() => {
+                    done["regenerated"] = json!(regenerated);
+                    return Ok(done);
+                }
                 Err(e)
                     if e.code == ErrorCode::Conflict && e.details["reason"] == "file_conflict" =>
                 {
@@ -767,6 +797,7 @@ impl FolderCtx<'_> {
             previous,
         })?;
         write_package(&dir.path, &package).map_err(JigError::from)?;
+        cache.set_lets_secrets(!self.p.stops_secret_names());
         let prepared = scan(&dir.path, &self.p.store, &mut cache)?.manifest;
         let package_ms = started.elapsed().as_millis() as u64;
         let rules_before = rule_files(&dir.path);

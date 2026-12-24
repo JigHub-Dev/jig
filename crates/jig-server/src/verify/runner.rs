@@ -146,7 +146,6 @@ fn crash_point(name: &str) {
 
 /// Starts the verifier of every open project (the server is about to accept connections).
 pub(crate) fn start_all(server: &Server) {
-    super::SERVING.store(true, std::sync::atomic::Ordering::SeqCst);
     for project in server.all_instances() {
         start_if_serving(&project);
     }
@@ -155,7 +154,7 @@ pub(crate) fn start_all(server: &Server) {
 /// Starts the verifier thread of `project` once, when the server is serving.
 pub(crate) fn start_if_serving(project: &Arc<Project>) {
     // A replica's trunk is judged in its server.
-    if !super::serving()
+    if !super::serving(project)
         || project.ext.hooks.upstream.written_elsewhere(project)
         || project
             .ext
@@ -1332,6 +1331,13 @@ impl Project {
                 let since = self.back_since(h.tx);
                 v["still_red"] = json!(green.is_none_or(|g| since.is_some_and(|s| g < s)));
                 v["green"] = json!(green);
+                // Listed although reverted: a later change brought some of it back.
+                let undone = self.reverts_in_force().unwrap_or_default();
+                if let Some((revert, _)) = undone.iter().find(|(_, of)| *of == h.tx) {
+                    v["reverted_by"] = json!(revert);
+                    v["back_by"] = json!(since);
+                    v["back_paths"] = json!(self.back_paths(h.tx));
+                }
                 v
             })
             .collect()
@@ -1354,6 +1360,28 @@ impl Project {
             "held": held,
         }));
         self.write_panel();
+    }
+
+    /// The first paths `@tx` changed that are at the tip as it left them.
+    fn back_paths(&self, tx: u64) -> Vec<String> {
+        let paths = || -> Result<Vec<String>> {
+            let before = self.store.manifest(TxId(tx.saturating_sub(1)))?;
+            let after = self.store.manifest(TxId(tx))?;
+            let tip = self.store.manifest(self.store.tip())?;
+            let changed: BTreeSet<_> = after
+                .entries
+                .keys()
+                .chain(before.entries.keys())
+                .filter(|p| before.entries.get(*p) != after.entries.get(*p))
+                .collect();
+            Ok(changed
+                .into_iter()
+                .filter(|p| tip.entries.get(*p) == after.entries.get(*p))
+                .take(5)
+                .map(|p| p.as_str().to_string())
+                .collect())
+        };
+        paths().unwrap_or_default()
     }
 
     /// Since which change what `@tx` did is in the trunk: `@tx` (or the revert of its revert) while
@@ -2446,6 +2474,9 @@ impl Project {
                     "revert_not_clean",
                     &format!("{output}\n[no se pudo deshacer limpio: {why}]"),
                 )?,
+                Reverted::NeedsRegeneration(why) => {
+                    incident("revert_needs_regeneration", &format!("{output}\n[{why}]"))?
+                }
                 Reverted::TipMoving => incident("tip_moving", output)?,
             }
         }
@@ -2932,6 +2963,7 @@ impl Project {
             failed: HashSet::new(),
             error: None,
             tested: None,
+            by_hand: None,
             last_tree: None,
             tip_tests: &r.tip_tests,
             others: BTreeSet::new(),
@@ -2942,6 +2974,7 @@ impl Project {
             return Err(e);
         }
         let tested = world.tested.take();
+        let by_hand = world.by_hand.take();
         // A change somebody already reverted is not what breaks the tip: the search goes again
         // without it and its revert.
         let blamed = match &outcome.decision {
@@ -3092,6 +3125,16 @@ impl Project {
                         output: &format!("{second_out}\n[no se pudo deshacer limpio: {why}]"),
                         runs,
                     }),
+                    Reverted::NeedsRegeneration(why) => self.open_or_merge(IncidentSpec {
+                        reason: "revert_needs_regeneration",
+                        tip: tip.0,
+                        green: Some(green.tx),
+                        suspects: vec![abs(culprit)],
+                        responsible: responsible_of(culprit_rec),
+                        tests: all_tests,
+                        output: &format!("{second_out}\n[{why}]"),
+                        runs,
+                    }),
                     Reverted::TipMoving => self.open_or_merge(IncidentSpec {
                         reason: "tip_moving",
                         tip: tip.0,
@@ -3112,6 +3155,7 @@ impl Project {
                 let label = match reason {
                     Reason::MultipleCulprits => "multiple_culprits",
                     Reason::SearchExhausted => "search_exhausted",
+                    Reason::RevertNotClean if by_hand.is_some() => "revert_needs_regeneration",
                     Reason::RevertNotClean => "revert_not_clean",
                     Reason::UnstableFailure => "unstable_failure",
                     Reason::NoSignal => "no_signal",
@@ -3153,7 +3197,10 @@ impl Project {
                         .collect(),
                     responsible: responsible_of(&records[responsible - 1]),
                     tests: all_tests,
-                    output: second_out,
+                    output: &match &by_hand {
+                        Some(why) => format!("{second_out}\n[{why}]"),
+                        None => second_out.to_string(),
+                    },
                     runs,
                 })
             }
@@ -3349,6 +3396,12 @@ impl Project {
                         )));
                     }
                 };
+            // No runner can regenerate either: it goes back to a person, saying how.
+            if !regen.is_empty() && !self.runs_commands() {
+                return Ok(Reverted::NeedsRegeneration(
+                    crate::rulemerge::revert_by_hand(culprit, &regen),
+                ));
+            }
             // What was tested is exactly this tree when the tip did not move and nothing regenerates.
             let tested_same = regen.is_empty()
                 && r.tested.is_some_and(|(t, h)| {
@@ -3737,6 +3790,8 @@ struct Doubt {
 enum Reverted {
     Done,
     Unclean(String),
+    /// Undoing it needs files regenerated, and this server runs no command.
+    NeedsRegeneration(String),
     TipMoving,
     /// A freeze window keeps the trunk as it is.
     Frozen(String),
@@ -3799,6 +3854,8 @@ struct Probing<'a> {
     /// Trees that failed in this search.
     failed: HashSet<Hash>,
     error: Option<JigError>,
+    /// Why the tree without the culprit could not be built here: it needs regenerating.
+    by_hand: Option<String>,
     /// The tree that passed without the culprit: `(tip, hash)`.
     tested: Option<(u64, Hash)>,
     /// The hash of the tree the last `run_tree` decided on.
@@ -4030,7 +4087,16 @@ impl World for Probing<'_> {
             match undo_change(before, after, &self.virt[n - 1].1, &self.kit.merger()) {
                 Undo::Tree {
                     tree, regenerate, ..
-                } => self.run_tree(&tree, &regenerate, Reuse::ThisSearch),
+                } => {
+                    if !regenerate.is_empty() && !self.p.runs_commands() {
+                        self.by_hand = Some(crate::rulemerge::revert_by_hand(
+                            self.records[c - 1].id.0,
+                            &regenerate,
+                        ));
+                        return Without::Unclean;
+                    }
+                    self.run_tree(&tree, &regenerate, Reuse::ThisSearch)
+                }
                 Undo::Nothing | Undo::Conflicts(_) => return Without::Unclean,
             }
         };

@@ -10,9 +10,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use jig_types::limits;
+use jig_types::limits::{self, has_control};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
+
+use crate::dossier_cmd::NOTES_MAX;
+use crate::push_limits::{COMMAND_MAX, ZONES_MAX};
 
 const KEY: &str = "clave privada";
 const TOKEN: &str = "token";
@@ -22,6 +25,8 @@ const IP: &str = "IP pública";
 const HOME: &str = "ruta de una cuenta";
 const PERSON: &str = "nombre de persona";
 const REDACTED: &str = "nota no disponible en el origen";
+const CONTROL: &str = "caracteres de control";
+const TOO_LONG: &str = "demasiado largo";
 
 /// The shortest run of letters and digits taken for a key.
 const LONG: usize = 24;
@@ -201,15 +206,30 @@ pub(crate) struct Ficha {
 }
 
 /// What stayed behind, counted; never a value.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Report {
     pub(crate) fields: BTreeMap<String, u64>,
     pub(crate) classes: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) left_out: Vec<LeftOut>,
+}
+
+/// A text field of `@tx` that stayed behind, and why.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LeftOut {
+    pub(crate) tx: u64,
+    pub(crate) field: String,
+    pub(crate) why: String,
 }
 
 impl Report {
     pub(crate) fn add(&mut self, ficha: &Ficha, files_omitted: bool) {
         for (field, class) in &ficha.omitted {
+            self.left_out.push(LeftOut {
+                tx: ficha.fields["n"].as_u64().unwrap_or(0),
+                field: (*field).to_string(),
+                why: class.clone(),
+            });
             *self.fields.entry((*field).to_string()).or_default() += 1;
             *self.classes.entry(class.clone()).or_default() += 1;
         }
@@ -278,7 +298,19 @@ pub(crate) fn ficha(show: &Value, project_id: &str, filter: &TextFilter) -> Resu
         let Some(text) = value.as_str() else {
             return Value::Null;
         };
-        let class = filter.check(text).or_else(|| {
+        // What the receiver refuses stays behind here, so that an old change does not stop a push.
+        let unfit = if has_control(text, !matches!(field, "agent" | "model")) {
+            Some(CONTROL.to_string())
+        } else {
+            let max = match field {
+                "notes" => NOTES_MAX,
+                "check" | "zones" => COMMAND_MAX,
+                _ => usize::MAX,
+            };
+            let name = field == "agent" && limits::check_agent(field, text).is_err();
+            (name || text.len() > max).then(|| TOO_LONG.to_string())
+        };
+        let class = unfit.or_else(|| filter.check(text)).or_else(|| {
             let folded = fold(text);
             people
                 .iter()
@@ -318,10 +350,25 @@ pub(crate) fn ficha(show: &Value, project_id: &str, filter: &TextFilter) -> Resu
     let check = ran("check", &saw["check"]);
     let all = saw["zones"].as_array().map_or(&[][..], Vec::as_slice);
     let zones: Vec<Value> = all.iter().filter_map(|z| ran("zones", z)).collect();
-    let zones = if zones.len() == all.len() {
+    let bytes: usize = (zones.iter().chain(&check))
+        .map(|c| c["command"].as_str().map_or(0, str::len))
+        .sum();
+    let fits = all.len() <= ZONES_MAX && bytes <= COMMAND_MAX;
+    if !fits && zones.len() == all.len() {
+        omitted.push(("zones", TOO_LONG.to_string()));
+    }
+    let zones = if zones.len() == all.len() && fits {
         zones
     } else {
         Vec::new()
+    };
+    // The head put before the notes may take them over the cap.
+    let notes = match notes.as_str() {
+        Some(all) if all.len() > NOTES_MAX => {
+            omitted.push(("notes", TOO_LONG.to_string()));
+            Value::Null
+        }
+        _ => notes,
     };
     if !said["notes_redacted"].is_null() {
         omitted.push(("notes", REDACTED.to_string()));
@@ -434,8 +481,50 @@ mod tests {
             );
             report.add(&ficha, false);
         }
+        let first = &report.left_out[0];
+        assert_eq!(
+            (first.tx, first.field.as_str(), first.why.as_str()),
+            (7, "agent", KEY)
+        );
+        assert_eq!(report.left_out.len(), sentinels.len() * 7);
         assert_eq!(report.fields["notes"], sentinels.len() as u64);
         assert_eq!(report.classes[TOKEN], 4 * 7);
+    }
+
+    #[test]
+    fn a_field_with_control_characters_or_a_note_over_its_cap_is_omitted_whole() {
+        let filter = TextFilter::new(&nothing);
+        let bad = "antes\u{1b}[2J después";
+        let mut show = shown(bad, bad);
+        for field in ["agent", "model", "motive"] {
+            show[field] = json!(bad);
+        }
+        show["server_saw"]["check"]["command"] = json!(bad);
+        show["server_saw"]["zones"] = json!([{"command": bad, "duration_ms": 1}]);
+        let kept = ficha(&show, "id-1", &filter).unwrap();
+        let fields: Vec<&str> = kept.omitted.iter().map(|(f, _)| *f).collect();
+        assert_eq!(
+            fields,
+            [
+                "agent", "model", "task", "reason", "notes", "check", "zones"
+            ]
+        );
+        let line = kept.line("ab", None, false);
+        assert!(!line.contains("antes"), "{line}");
+        let got: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(crate::push_limits::problem(&got, u64::MAX / 2), None);
+
+        // Line breaks and tabs of a long text stay; a name has none.
+        let mut show = shown("uno\r\n\tdos", "t");
+        show["agent"] = json!("a\nb");
+        let kept = ficha(&show, "id-1", &filter).unwrap();
+        let fields: Vec<&str> = kept.omitted.iter().map(|(f, _)| *f).collect();
+        assert_eq!(fields, ["agent"]);
+
+        let huge = "nota ".repeat(crate::dossier_cmd::NOTES_MAX / 5 + 1);
+        let kept = ficha(&shown(&huge, "t"), "id-1", &filter).unwrap();
+        let fields: Vec<&str> = kept.omitted.iter().map(|(f, _)| *f).collect();
+        assert_eq!(fields, ["notes"]);
     }
 
     #[test]
@@ -445,7 +534,9 @@ mod tests {
         let task = "hacer ".repeat(40);
         let mut show = shown("lo que ya decían", &task);
         show["motive"] = json!(reason);
-        let line = ficha(&show, "id-1", &filter).unwrap().line("ab", None, false);
+        let line = ficha(&show, "id-1", &filter)
+            .unwrap()
+            .line("ab", None, false);
         let got: Value = serde_json::from_str(&line).unwrap();
         for (field, all, max) in [("reason", &reason, 500), ("task", &task, 200)] {
             let cut = got[field].as_str().unwrap();

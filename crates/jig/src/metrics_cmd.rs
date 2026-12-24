@@ -1,7 +1,9 @@
 //! `jig stats` (reversion rate by agent and by model) and `jig cuts` (the stumbles agents had with jig).
 
+use jig_runner::remote::Remote;
 use serde_json::{Value, json};
 
+use crate::client::new_request_id;
 use crate::{App, EXIT_USAGE, err};
 
 /// What the user asked for.
@@ -246,6 +248,62 @@ fn trend_word(t: &Value) -> &'static str {
     }
 }
 
+pub(crate) fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let (mut value, mut unit) = (bytes as f64 / 1024.0, 0);
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit]).replace('.', ",")
+}
+
+/// The disk a project takes against its quota, from what `usage` answered.
+fn space_text(u: &Value) -> String {
+    // A server from before `used_bytes` gives only its parts.
+    let used = u["used_bytes"].as_u64().unwrap_or_else(|| {
+        (n(u, "bytes").saturating_sub(n(u, "unreferenced_bytes")))
+            + n(u, "upload_bytes")
+            + n(u, "mirror_bytes")
+            + n(u, "entry_bytes")
+    });
+    let place = match s(u, "server") {
+        "" => "este equipo".to_string(),
+        url => format!("el servidor {url}"),
+    };
+    let quota = u["quota_bytes"].as_u64();
+    let mut out = match quota {
+        Some(q) => format!(
+            "Espacio en {place}: {} de {} ({} %).\n",
+            size_text(used),
+            size_text(q),
+            used.saturating_mul(100) / q.max(1)
+        ),
+        None => format!("Espacio en {place}: {} (sin tope).\n", size_text(used)),
+    };
+    if n(u, "upload_bytes") > 0 {
+        out.push_str(&format!(
+            "  Incluye {} de subidas a medias, que caducan al cabo de una hora.\n",
+            size_text(n(u, "upload_bytes"))
+        ));
+    }
+    if n(u, "unreferenced_bytes") > 0 {
+        out.push_str(&format!(
+            "  Hay además {} sin referencias pendientes de recoger (ya no cuentan).\n",
+            size_text(n(u, "unreferenced_bytes"))
+        ));
+    }
+    if quota.is_some_and(|q| used >= q - q / 10) {
+        out.push_str(
+            "  Lo que dejó una subida que falló cuenta hasta que el servidor lo recoge (unos minutos).\n",
+        );
+    }
+    out
+}
+
 /// The text of `jig stats`.
 pub fn stats_text(r: &Value) -> String {
     let t = &r["totals"];
@@ -353,6 +411,9 @@ pub fn stats_text(r: &Value) -> String {
         if hidden > 0 {
             out.push_str(&format!("  … y {hidden} más (sube -n)\n"));
         }
+    }
+    if r["space"].is_object() {
+        out.push_str(&format!("\n{}", space_text(&r["space"])));
     }
     out
 }
@@ -467,6 +528,28 @@ pub fn cuts_text(r: &Value) -> String {
 }
 
 impl App {
+    /// What `usage` says of `project` where its quota is: the server, also from a clone of it.
+    /// `None` when it cannot be asked (no permission, no connection): `stats` goes without it.
+    fn space(&self, project: &str) -> Option<Value> {
+        let args = json!({"project": project});
+        let cloned = crate::saved_server(&self.client.home);
+        let (mut space, server) = match (&self.client.remote, cloned) {
+            (None, Some(url)) => {
+                let remote = Remote::open_reader(&self.client.home, &url).ok()?;
+                let mut reply = remote.request(&new_request_id(), "usage", &args).ok()?;
+                (reply["result"].take(), Some(url))
+            }
+            (remote, _) => {
+                let mut reply = self.request("usage", args).ok()?;
+                let url = remote.as_ref().map(|r| r.url().to_string());
+                (reply["result"].take(), url)
+            }
+        };
+        space["bytes"].as_u64()?;
+        space["server"] = json!(server);
+        Some(space)
+    }
+
     /// Runs one of our commands.
     pub fn metrics(&self, cmd: &MetricsCmd) -> u8 {
         match cmd {
@@ -497,6 +580,12 @@ impl App {
                         "recent": recent, "previous": previous, "every": every, "limit": limit,
                     }),
                 );
+                let r = r.map(|mut r| {
+                    if let Some(space) = self.space(&project) {
+                        r["result"]["space"] = space;
+                    }
+                    r
+                });
                 self.finish(r, stats_text)
             }
             MetricsCmd::Cuts {

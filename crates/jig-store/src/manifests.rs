@@ -43,7 +43,11 @@ pub(crate) fn loose_header(blobs: &Path, hash: &Hash) -> Option<mlist::Header> {
 /// Every loose record below `blobs`: hash, path, length on disk and time written.
 pub(crate) fn list_records_in(blobs: &Path) -> Vec<(Hash, PathBuf, u64, SystemTime)> {
     let mut out = Vec::new();
-    for shard in fs::read_dir(blobs.join(DIR)).into_iter().flatten().flatten() {
+    for shard in fs::read_dir(blobs.join(DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -104,9 +108,8 @@ impl Source<'_> {
                 bytes = read_in(set, self.cache, hash)?;
             }
         }
-        let bytes = bytes.ok_or_else(|| {
-            JigError::corrupt(format!("the base manifest {hash} is not stored"))
-        })?;
+        let bytes = bytes
+            .ok_or_else(|| JigError::corrupt(format!("the base manifest {hash} is not stored")))?;
         if Hash::of(&bytes) != *hash {
             return Err(JigError::corrupt(format!(
                 "blob {hash} does not match its hash"
@@ -208,7 +211,8 @@ impl ManifestChain {
         for change in changes {
             match &change.op {
                 ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => {
-                    self.pieces.insert(change.path.clone(), piece(&change.path, e)?);
+                    self.pieces
+                        .insert(change.path.clone(), piece(&change.path, e)?);
                 }
                 ChangeOp::Delete(_) => {
                     self.pieces.remove(&change.path);
@@ -285,14 +289,17 @@ impl BlobStore {
             return false;
         }
         match fs::read(record_path(&self.root, hash)) {
-            Ok(record) => mlist::check(&record)
-                .is_ok_and(|h| h.base.is_none_or(|base| self.contains(&base))),
+            Ok(record) => {
+                mlist::check(&record).is_ok_and(|h| h.base.is_none_or(|base| self.contains(&base)))
+            }
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     }
 
-    /// Verifies a record built elsewhere (its base must be stored already) and stores it as it
-    /// came, under `hash`; returns the tree it keeps.
+    /// Verifies a record built elsewhere (its base must be stored already) and stores it under
+    /// `hash`; returns the tree it keeps. It is stored as it came unless its depth is not one over
+    /// the record this store keeps of its base: a sender cannot know with which one a tree it
+    /// sent before was kept, so that one is written again from here.
     pub(crate) fn put_record(
         &self,
         hash: &Hash,
@@ -300,21 +307,22 @@ impl BlobStore {
         charged: bool,
     ) -> Result<Arc<Manifest>> {
         let (base, depth) = mlist::manifest_record_base(record)?;
-        let (tree, under) = match base {
+        let (under_tree, under) = match base {
             Some(base) => self
                 .base_of(&base)
                 .ok_or_else(|| JigError::not_found(format!("manifest {base} is not stored")))?,
             None => Default::default(),
         };
-        if base.is_some() && usize::from(depth) != usize::from(under) + 1 {
-            return Err(JigError::invalid(format!(
-                "manifest record {hash}: depth {depth} over a base of depth {under}"
-            )));
-        }
-        let tree = Arc::new(mlist::manifest_from_record(record, &tree, hash)?);
+        let tree = Arc::new(mlist::manifest_from_record(record, &under_tree, hash)?);
         let size = mlist::header(record)?.size;
         if !self.keeps_manifest(hash, size) {
-            self.write_record(hash, record, charged)?;
+            match base {
+                Some(base) if usize::from(depth) != usize::from(under) + 1 => {
+                    let own = mlist::encode(&tree, size, Some((base, &under_tree, under)))?;
+                    self.write_record(hash, &own, charged)?;
+                }
+                _ => self.write_record(hash, record, charged)?,
+            }
         }
         Ok(tree)
     }

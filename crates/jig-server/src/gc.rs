@@ -40,8 +40,8 @@ pub struct GcOptions {
     pub repack: bool,
     /// Longest chain of deltas a repack may make.
     pub max_depth: u8,
-    /// Read every blob of every pack back and check it against its hash.
-    pub verify_packs: bool,
+    /// Read every stored content back (loose and packed) and check it against its hash.
+    pub verify: bool,
     /// The most bytes of loose blobs one repack packs; the rest wait for the next one.
     pub batch_bytes: Option<u64>,
     /// Merge the old packs into the new one. Without it only the new blobs are written, so the
@@ -247,7 +247,7 @@ impl Default for GcOptions {
             wait: Duration::from_secs(30),
             repack: false,
             max_depth: jig_store::DEFAULT_MAX_DEPTH,
-            verify_packs: false,
+            verify: false,
             batch_bytes: None,
             merge: true,
             cache_bytes: usize::MAX,
@@ -922,7 +922,13 @@ impl Project {
             .write(self.store.root_dir())?;
             self.apply_quota();
         }
-        let pack_check = o.verify_packs.then(|| blobs_api.verify_packs());
+        let pack_check = match o.verify.then(|| blobs_api.verify_all()) {
+            Some(mut check) => {
+                self.name_damaged(&mut check.problems)?;
+                Some(check)
+            }
+            None => None,
+        };
         Ok(json!({
             "packs": blobs_api.pack_stats(),
             "packed_unreferenced": unreferenced.len(),
@@ -944,6 +950,24 @@ impl Project {
             "blocked_ms": blocked.as_millis() as u64,
             "ms": started.elapsed().as_millis() as u64,
         }))
+    }
+
+    /// Adds to each problem the path the tip has that content at.
+    fn name_damaged(&self, problems: &mut [String]) -> Result<()> {
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let (_, tip) = self.store.tip_manifest_shared()?;
+        for problem in problems {
+            let found = tip
+                .entries
+                .iter()
+                .find(|(_, e)| problem.contains(&e.hash.to_hex()));
+            if let Some((path, _)) = found {
+                problem.push_str(&format!(" ({})", path.as_str()));
+            }
+        }
+        Ok(())
     }
 
     /// The `.batch` and `.verify` folders nobody has used for `age`, with their cards.

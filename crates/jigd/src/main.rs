@@ -11,6 +11,7 @@
 //! Network (petition P5): off unless `<home>/jigd.toml` (or the file of `--net-config <file>`) has a `[net]`
 //! table; see `docs/PROTOCOLO.md`, section "Red".
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -133,6 +134,13 @@ fn parse_args() -> Result<Settings, String> {
 fn main() -> ExitCode {
     // Before any thread: what glibc keeps of freed memory grows with its arenas.
     jig_fs::limit_heap_arenas();
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        let built = option_env!("JIG_BUILD_TX")
+            .map(|tx| format!(" (tronco @{})", tx.trim_start_matches('@')))
+            .unwrap_or_default();
+        println!("jigd {}{built}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let settings = match parse_args() {
         Ok(v) => v,
         Err(e) => {
@@ -303,6 +311,7 @@ fn main() -> ExitCode {
         eprintln!("jigd: no habrá parada ordenada: {e}");
     }
     eprintln!("jigd: escuchando en {}", socket.display());
+    watch_socket(&server, shutdown_grace);
     if let Some(port) = settings.dash {
         // The token is never printed: `jig dash` asks for it through the socket.
         match server.start_dash(port) {
@@ -354,4 +363,31 @@ fn main() -> ExitCode {
     }
     server.serve(listener);
     ExitCode::SUCCESS
+}
+
+/// A server whose socket file is gone or replaced (its directory cleaned) is alive and unreachable,
+/// and holds the lock that stops another from starting: it ends what it is serving and exits with a
+/// failure, so that the service or the next client starts one that listens.
+fn watch_socket(server: &Arc<Server>, grace: Duration) {
+    let identity = |server: &Server| {
+        std::fs::symlink_metadata(server.socket_path())
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let bound = identity(server);
+    let watched = Arc::clone(server);
+    std::thread::spawn(move || {
+        while bound.is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+            // A server that is stopping removes its socket itself.
+            if identity(&watched) != bound && !watched.draining() {
+                eprintln!(
+                    "jigd: se perdió el socket {}: termina para que arranque otro que escuche",
+                    watched.socket_path().display()
+                );
+                watched.drain(grace);
+                std::process::exit(1);
+            }
+        }
+    });
 }

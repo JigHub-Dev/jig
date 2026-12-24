@@ -113,9 +113,21 @@ impl Default for SearchState {
     }
 }
 
+impl Project {
+    /// Drops the index, built from records that are no longer the trunk's.
+    pub(crate) fn forget_search(&self) -> Result<()> {
+        let _update = lock(&self.search.update);
+        INDEXES.retain(|(id, _)| *id != self.search.id.0);
+        match std::fs::remove_dir_all(self.home.join("search").join(&self.name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Starts the background indexer of `project` once, when the server is serving.
 pub(crate) fn start_if_serving(project: &Arc<Project>) {
-    if !crate::verify::serving()
+    if !crate::verify::serving(project)
         || project.ext.hooks.upstream.written_elsewhere(project)
         || project.search.started.swap(true, Ordering::SeqCst)
     {

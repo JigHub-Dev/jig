@@ -8,12 +8,15 @@
 //! * `land` sends the folder's change with what it started from, and the server joins it;
 //! * the request is saved in the folder before it is sent, so a lost answer is asked again with the same
 //!   id and nothing enters twice;
+//! * the copy follows the server by itself: `start`, `status`, `land` and a tick every minute bring the
+//!   trunk, and an open folder is brought up to it when that clashes with nothing in it;
+//! * the server is told that this copy is at work and on which files (`presence`);
 //! * history is not copied: `clone` brings the tree of the tip, and `log`, `diff` and the rest are asked
 //!   to the server;
 //! * without a session (`jig login`) a copy of a public project reads and syncs as anybody does, and
 //!   `land` is refused; after logging in, the same copy lands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -24,12 +27,14 @@ use base64::engine::general_purpose::STANDARD;
 use jig_runner::remote::{Remote, forget_local_reasons, has_session, server_url};
 use jig_store::Store;
 use jig_types::{
-    Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, TxId,
-    TxKind, TxRecord,
+    Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, Hash, JigError, LinkKind,
+    Manifest, TxId, TxKind, TxRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::card::{FolderCard, FolderState};
+use crate::folder_ops::is_scratch_notes;
 use crate::project::{FolderCtx, Project};
 use crate::server::Server;
 use crate::trust::SERVER_FILE;
@@ -54,6 +59,11 @@ const REPLICA_FILE: &str = "remote.json";
 const PENDING_FILE: &str = ".jig/pending.json";
 /// How long a copy waits for a turn on a busy server.
 const BUSY_WAIT: Duration = Duration::from_secs(300);
+/// How long the question about the tip waits: `status` must not hang on a network that leads nowhere.
+const ASK_LIMIT: Duration = Duration::from_secs(3);
+/// How long the server keeps the row of `presence` without hearing again; the tick repeats it every
+/// minute.
+const PRESENCE_TTL_S: u64 = 300;
 /// Contents bigger than this, and whatever comes once a request carries `INLINE_TOTAL`, go ahead
 /// with `blob_put` and the `land` names them by hash.
 const INLINE_FILE: u64 = 64 * 1024;
@@ -129,6 +139,36 @@ fn not_public(replica: &Replica) -> JigError {
         ),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+}
+
+/// The server did not answer.
+fn offline(replica: &Replica, why: &str) -> JigError {
+    JigError::new(
+        ErrorCode::Io,
+        format!(
+            "sin respuesta de {}: {why}; tu trabajo sigue en este equipo, repite cuando haya conexión",
+            replica.url
+        ),
+    )
+    .with_details(json!({"reason": "offline", "server": replica.url}))
+}
+
+/// The server answers as jig and does not have the operation: nothing was done there.
+fn not_offered(e: &JigError) -> bool {
+    e.details["reason"] == "op_not_offered"
+}
+
+fn trunk_of(panel: Result<Value>) -> Option<Value> {
+    match panel {
+        Ok(panel) => Some(json!({
+            "tip": panel["tip"], "mode": panel["mode"], "unverified": panel["unverified"],
+            "green": panel["green"]["tx"], "green_scope": panel["green"]["scope"],
+            "green_kind": panel["green"]["kind"], "green_full": panel["green_full"]["tx"],
+            "verifying": !panel["running"].is_null(),
+        })),
+        Err(e) if not_offered(&e) => None,
+        Err(e) => Some(json!({"unknown": e.message})),
+    }
 }
 
 /// The server's error to a read without a session.
@@ -218,14 +258,7 @@ fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Resu
             if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden {
                 refused(replica, &e.message)
             } else {
-                JigError::new(
-                    ErrorCode::Io,
-                    format!(
-                        "sin respuesta de {}: {}; tu trabajo sigue en este equipo, repite cuando haya conexión",
-                        replica.url, e.message
-                    ),
-                )
-                .with_details(json!({"reason": "offline", "server": replica.url}))
+                offline(replica, &e.message)
             }
         })?;
     if reply["ok"] == true {
@@ -313,6 +346,42 @@ fn fetch_blobs(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    fetch_these(home, replica, store, tx, &missing)
+}
+
+/// Stores again the contents of the tip that no longer read as their hash says (a power cut can
+/// leave one of zeros with its length, which [`fetch_blobs`] takes for present). Hashing the whole
+/// tip is done once per store in the life of this process: a cut ends it.
+fn repair_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
+    static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    let checked = || CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let root = store.root_dir();
+    let tip = store.tip().0;
+    if tip == 0 || checked().get_or_insert_default().contains(root) {
+        return Ok(());
+    }
+    let damaged: Vec<String> = store
+        .manifest(TxId(tip))?
+        .entries
+        .values()
+        .filter(|e| e.kind != EntryKind::Dir && store.read(&e.hash).is_err())
+        .map(|e| e.hash.to_hex())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    fetch_these(home, replica, store, tip, &damaged)?;
+    store.sync_blobs()?;
+    checked().get_or_insert_default().insert(root.to_path_buf());
+    Ok(())
+}
+
+fn fetch_these(
+    home: &Path,
+    replica: &Replica,
+    store: &Store,
+    tx: u64,
+    missing: &[String],
+) -> Result<()> {
     let (mut at, mut offset, mut bytes) = (0usize, 0u64, Vec::new());
     while at < missing.len() {
         let wanted = &missing[at..missing.len().min(at + BLOB_BATCH)];
@@ -419,12 +488,10 @@ fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     }
 }
 
-/// Record by record; only the contents of the new tip. Nothing is written until all of them match,
-/// and a tree that differs from the one built here (a copy made before logging in, or under other
-/// rules) is fetched whole.
-fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
-    let have = store.tip().0;
-    let mut args = json!({"project": replica.project, "from": have + 1});
+/// The server's records from `@from` to its tip; `have` is the tip of the copy, which the server's
+/// may not be behind.
+fn records_from(home: &Path, replica: &Replica, have: u64, from: u64) -> Result<Vec<TxRecord>> {
+    let mut args = json!({"project": replica.project, "from": from});
     let mut bytes = Vec::new();
     loop {
         let page = bulk(home, replica, "trunk_records", &args)?;
@@ -448,6 +515,15 @@ fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         records.push(serde_json::from_slice::<TxRecord>(line)?);
     }
+    Ok(records)
+}
+
+/// Record by record; only the contents of the new tip. Nothing is written until all of them match,
+/// and a tree that differs from the one built here (a copy made before logging in, or under other
+/// rules) is fetched whole.
+fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
+    let have = store.tip().0;
+    let records = records_from(home, replica, have, have + 1)?;
     let Some(last) = records.last().map(|r| r.id.0) else {
         return Ok(());
     };
@@ -549,6 +625,16 @@ fn file_of(store: &Store, change: &Change, inline: &mut u64) -> Result<Option<Va
 }
 
 impl Project {
+    /// Adds to a regeneration refusal how this copy can do it by itself.
+    pub(crate) fn regenerate_hint(&self, mut e: JigError) -> JigError {
+        e.message = format!(
+            "{}. Para que jig land lo regenere solo en esta copia, tu persona: jig project server-exec {} on",
+            e.message,
+            self.base_name()
+        );
+        e
+    }
+
     /// Where the trunk of this project is, when it is a server's.
     pub(crate) fn replica(&self) -> Option<Replica> {
         let bytes = std::fs::read(self.store.root_dir().join(REPLICA_FILE)).ok()?;
@@ -561,7 +647,224 @@ impl Project {
             return Ok(());
         };
         let _one = one_pull();
-        catch_up(&self.home, &replica, &self.store)
+        catch_up(&self.home, &replica, &self.store)?;
+        repair_once(&self.home, &replica, &self.store)
+    }
+
+    /// [`Project::pull`] when the server says its tip is not the copy's: one small request, so it can
+    /// be asked often. Without an answer it fails at once (`details.reason = "offline"`).
+    pub(crate) fn pull_if_moved(&self) -> Result<()> {
+        let Some(replica) = self.replica() else {
+            return Ok(());
+        };
+        let path = format!(
+            "/v1/tip?project={}&trunk={}",
+            replica.project,
+            jig_types::trunk::PRINCIPAL
+        );
+        let etag = format!("\"tip-{}\"", self.store.tip().0);
+        let asked = Remote::open_reader(&self.home, &replica.url)
+            .and_then(|remote| remote.get_if(&path, Some(&etag), ASK_LIMIT));
+        match asked {
+            Ok((304, _)) => Ok(()),
+            // Anything else, a refusal included, is for `pull` to read and say.
+            Ok(_) => self.pull(),
+            Err(e) if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden => {
+                Err(refused(&replica, &e.message))
+            }
+            Err(e) => Err(offline(&replica, &e.message)),
+        }
+    }
+
+    /// What the tick does for a copy. One without a session is left alone: its reads are counted.
+    pub(crate) fn follow_tick(&self) {
+        if self.replica().is_none() || !has_session(&self.home) {
+            return;
+        }
+        let _ = self.pull_if_moved();
+        self.announce();
+    }
+
+    fn busy_cards(&self) -> Vec<FolderCard> {
+        let mut cards = self.list_cards().unwrap_or_default();
+        cards.retain(|c| c.state == FolderState::Busy);
+        cards
+    }
+
+    /// Tells the server what this copy holds open: one row for each agent, which the server signs
+    /// `<person>/<agent>` under the session of a person, and the end of those that hold nothing any
+    /// more. What is said is read at the moment of saying it, so two that cross leave the latest. A
+    /// failure is nobody's error: the row expires by itself.
+    pub(crate) fn announce(&self) {
+        // The agents each project of this process has a row for.
+        static SAID: Mutex<BTreeSet<(PathBuf, String, String)>> = Mutex::new(BTreeSet::new());
+        let Some(replica) = self.replica() else {
+            return;
+        };
+        if !has_session(&self.home) {
+            return;
+        }
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.busy_cards();
+        // The task and the names of a row are those of the folder used last.
+        held.sort_by_key(|c| c.photos.last().map_or(c.created_unix_ms, |p| p.time));
+        let user = system_user();
+        // The folder each sub-agent's folder hangs from, among those held.
+        let parents: BTreeMap<String, String> = held
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), c.lineage.parent.clone()?)))
+            .collect();
+        let depth = |id: &str| {
+            std::iter::successors(parents.get(id), |p| parents.get(*p))
+                .take(parents.len())
+                .count()
+        };
+        // The id the server gave the row of each folder: a child names its parent's.
+        let mut rows: BTreeMap<String, Value> = BTreeMap::new();
+        let mut agents: BTreeMap<String, Vec<FolderCard>> = BTreeMap::new();
+        for card in held {
+            let name = given_name(card.agent.as_deref(), user.as_deref()).unwrap_or("agent");
+            agents.entry(name.to_string()).or_default().push(card);
+        }
+        let ours = |name: &str| (self.home.clone(), replica.project.clone(), name.to_string());
+        let say = |args: &Value| ask(&self.home, &replica, &request_id(), "presence", args);
+        // The ends go first: a server that keeps one row for all of them then has it back below.
+        let gone: Vec<_> = said
+            .iter()
+            .filter(|(home, project, name)| {
+                *home == self.home && *project == replica.project && !agents.contains_key(name)
+            })
+            .cloned()
+            .collect();
+        for key in gone {
+            let end = json!({"project": replica.project, "agent": key.2,
+                "end": {"unlanded": 0}});
+            if say(&end).is_ok() {
+                said.remove(&key);
+            }
+        }
+        // Parents first, so that a child knows the row it hangs from.
+        let mut order: Vec<(&String, &Vec<FolderCard>)> = agents.iter().collect();
+        order.sort_by_key(|(_, cards)| cards.last().map_or(0, |c| depth(&c.id)));
+        for (name, cards) in order {
+            let Some(last) = cards.last() else {
+                continue;
+            };
+            let mut paths = BTreeSet::new();
+            for card in cards {
+                // Scanned: an edit with no order of jig is in no photo yet.
+                let changed = self.with_folder(&card.id, |ctx| {
+                    Ok(jig_core::draft(&ctx.base()?, &ctx.scan()?.manifest))
+                });
+                for change in changed.unwrap_or_default() {
+                    if !is_scratch_notes(change.path.as_str()) {
+                        paths.insert(change.path.as_str().to_string());
+                    }
+                }
+            }
+            let mut row = json!({
+                "project": replica.project,
+                "agent": name,
+                "task": last.task.clone().unwrap_or_default(),
+                "base": cards.iter().map(|c| c.base_tx).min(),
+                "paths": paths,
+                "model": last.model,
+                "human": last.human,
+                "ttl_s": PRESENCE_TTL_S,
+            });
+            if let Some(parent) = last.lineage.parent.as_ref().and_then(|p| rows.get(p)) {
+                row["parent"] = parent.clone();
+                row["session"] = json!(last.lineage.session);
+                row["subtask"] = json!(last.lineage.subtask);
+            }
+            if let Ok(answer) = say(&row) {
+                for card in cards {
+                    rows.insert(card.id.clone(), answer["id"].clone());
+                }
+                said.insert(ours(name));
+            }
+        }
+    }
+
+    /// `status` of a folder of a copy, brought up to the server first when that clashes with nothing in
+    /// it. A folder with a `land` still unanswered waits for that answer.
+    pub(crate) fn status_following(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
+        let mut warning = self.pull_if_moved().err().map(|e| e.message);
+        let mut status = self.status(folder, caller, false)?;
+        let unanswered = status["path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).join(PENDING_FILE).is_file());
+        let clean = status["conflicts"].as_array().is_none_or(Vec::is_empty);
+        let behind = status["base_tx"].as_u64() < status["tip"].as_u64();
+        if behind && clean && !unanswered && status["state"] == "busy" {
+            let before = status["base_tx"].clone();
+            match self.sync(folder, caller, false) {
+                Ok(synced) => {
+                    status = self.status(folder, caller, false)?;
+                    status["followed"] = json!({"from": before, "to": status["base_tx"],
+                        "files": synced["entered"]["total"]});
+                }
+                Err(e) => {
+                    warning = Some(format!(
+                        "no se pudo poner la carpeta al día sola ({}): jig sync",
+                        e.message
+                    ));
+                }
+            }
+        }
+        if let Some(warning) = warning {
+            status["follow_warning"] = json!(warning);
+        }
+        if unanswered {
+            status["unanswered_land"] = json!(true);
+        }
+        Ok(status)
+    }
+
+    /// A `start` that gives back an open folder of a copy brings it up as `status` does.
+    pub(crate) fn follow_on_start(&self, started: &mut Value, agent: Option<&str>) {
+        if self.replica().is_none() || started["status"] != "existing" {
+            return;
+        }
+        let Some(folder) = started["folder"].as_str().map(str::to_string) else {
+            return;
+        };
+        // The folder is handed back either way; `jig status` says what stopped it.
+        if let Ok(now) = self.status_following(&folder, agent)
+            && !now["followed"].is_null()
+        {
+            started["base_tx"] = now["base_tx"].clone();
+            started["tip"] = now["tip"].clone();
+            started["behind"] = now["behind_total"].clone();
+            started["followed"] = now["followed"].clone();
+        }
+    }
+
+    /// What `reapply(of)` needs of the history, which the copy does not keep: the records from
+    /// `@of` on, and the trees before and after it with their contents.
+    pub(crate) fn fetch_change(
+        &self,
+        replica: &Replica,
+        of: u64,
+    ) -> Result<(Vec<TxRecord>, Manifest, Manifest)> {
+        self.pull()?;
+        let records = records_from(&self.home, replica, self.store.tip().0, of)?;
+        let tree = |tx: u64| -> Result<Manifest> {
+            let tree = fetch_tree(&self.home, replica, Some(tx))?.1;
+            fetch_blobs(&self.home, replica, &self.store, tx, &tree)?;
+            Ok(tree)
+        };
+        let (before, after) = (tree(of.saturating_sub(1).max(1))?, tree(of)?);
+        self.store.sync_blobs()?;
+        Ok((records, before, after))
+    }
+
+    /// The health of the trunk as the server says it, in the shape of a `trunk` of this machine's
+    /// own answers; `unknown` says why it could not be asked. Nothing from a server that does not
+    /// offer the question.
+    pub(crate) fn server_trunk_view(&self, replica: &Replica) -> Option<Value> {
+        let asked = json!({"project": replica.project});
+        trunk_of(self.ask_server(replica, "verify_status", &asked))
     }
 
     /// A read of history, which only the server has.
@@ -582,6 +885,18 @@ pub(crate) struct Outgoing<'a> {
     pub review: Option<String>,
     pub expect: &'a [(jig_types::RelPath, u64)],
     pub dossier: &'a Dossier,
+}
+
+/// The name of a folder's agent, when somebody gave one: the `start` of a person in a terminal puts
+/// their system user, which names no agent.
+fn given_name<'a>(agent: Option<&'a str>, user: Option<&str>) -> Option<&'a str> {
+    agent.filter(|a| Some(*a) != user)
+}
+
+fn system_user() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
 }
 
 impl FolderCtx<'_> {
@@ -616,10 +931,18 @@ impl FolderCtx<'_> {
             Some(hash) => Some(String::from_utf8_lossy(&self.p.store.read(&hash)?).into_owned()),
             None => None,
         };
+        // Only the kinds an agent declares go as links; a server refuses the others, which are its to
+        // put. What this copy knows and the server cannot (a `reapply`, marks settled here) goes in
+        // arguments of its own, which an older server leaves unread.
+        let of_kind = |kind: LinkKind| {
+            let found = out.dossier.links.iter().filter(move |l| l.kind == kind);
+            found.map(|l| l.to.0)
+        };
         let links: Vec<Value> = out
             .dossier
             .links
             .iter()
+            .filter(|l| LinkKind::DECLARED.contains(&l.kind))
             .map(|l| json!({"kind": l.kind, "to": l.to}))
             .collect();
         let responsible = self.card.responsible.as_ref();
@@ -631,7 +954,7 @@ impl FolderCtx<'_> {
                 "files": files,
                 "motive": out.motive,
                 "task": out.task,
-                "agent": self.card.agent,
+                "agent": given_name(self.card.agent.as_deref(), system_user().as_deref()),
                 "model": self.card.model,
                 "human": self.card.human,
                 "responsible": responsible.map(|r| r.id.clone()),
@@ -642,6 +965,8 @@ impl FolderCtx<'_> {
                 "review_reason": out.review,
                 "notes": notes,
                 "links": links,
+                "reapplies": of_kind(LinkKind::Reapplies).next(),
+                "resolves_conflict_with": of_kind(LinkKind::ResolvesConflictWith).collect::<Vec<_>>(),
             }),
             sent,
         };
@@ -706,7 +1031,8 @@ impl FolderCtx<'_> {
                 if matches!(
                     e.code,
                     ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Io | ErrorCode::Internal
-                ) || matches!(
+                ) || not_offered(&e)
+                    || matches!(
                     // An upload that lost its place starts over the next time.
                     e.details["reason"].as_str(),
                     Some("offset" | "hash_mismatch" | "token_expired")
@@ -752,10 +1078,28 @@ impl FolderCtx<'_> {
             })
             .cloned()
             .collect();
+        // The server keeps no mode of its own for what it is sent: the file of the folder and its base
+        // take the one any other copy gets, or a umask of 002 would leave every file landed as a change.
+        let mut still = still;
+        #[cfg(unix)]
+        for change in &mut still {
+            use std::os::unix::fs::PermissionsExt;
+            if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &mut change.op
+                && let EntryKind::File { executable } = e.kind
+                && e.mode.take().is_some()
+            {
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(
+                    self.path().join(change.path.as_str()),
+                    std::fs::Permissions::from_mode(mode),
+                )?;
+            }
+        }
         let base = applied(current, &still);
         self.set_base(&base, TxId(self.card.base_tx))?;
         self.save()?;
         self.forget_pending();
+        self.p.clear_reapply_intent(&self.card.id);
         self.p.own_client_config(&pending.sent)?;
         match self.p.pull().and_then(|()| self.sync_inner("land")) {
             Ok(_) => {}
@@ -767,6 +1111,36 @@ impl FolderCtx<'_> {
             }
         }
         Ok(response)
+    }
+
+    /// Brings the folder to the server's tip, running here the regeneration the server could not:
+    /// the generated files enter as part of the folder's own change. Returns what was regenerated.
+    pub(crate) fn regenerate_for_land(&mut self, refused: &JigError) -> Result<Vec<String>> {
+        self.p.pull()?;
+        let synced = self.sync_inner("land").map_err(|mut e| {
+            // The folder is already on the trunk's version of them: a `land` now would send it as is.
+            if e.details["reason"] == "regenerate_failed" {
+                let paths: Vec<&str> = refused.details["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                e.message = format!(
+                    "{}; la carpeta quedó con la versión del tronco de {}: regenéralo antes de repetir jig land",
+                    e.message,
+                    paths.join(", ")
+                );
+            }
+            e
+        })?;
+        Ok(synced["regenerated"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect())
     }
 
     /// Leaves the clash the server found marked in the folder, like a `sync` of this machine would.
@@ -791,7 +1165,7 @@ impl FolderCtx<'_> {
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 31] = [
+const SERVER_ONLY: [&str; 28] = [
     // The queue its runners take work from is the server's.
     "job_submit",
     "job_status",
@@ -804,6 +1178,7 @@ const SERVER_ONLY: [&str; 31] = [
     "history_pack",
     "history_apply",
     "push_apply",
+    "push_unlink",
     // A copy keeps no history: what it would write of it would be made up.
     "git_bundle",
     "git_export",
@@ -811,20 +1186,28 @@ const SERVER_ONLY: [&str; 31] = [
     "graft",
     "trunk_create",
     "trunk_close",
-    "mark_create",
-    "mark_move",
-    "mark_delete",
     "approve",
     "reject",
     "verify_now",
     "repair",
-    "reapply",
     "freeze_set",
     "freeze_remove",
     "freezes",
     "git_push",
     "project_group",
     "runner_allow",
+];
+
+/// What writes the server's trunk or its cards from a copy: asked of the server with the copy's
+/// session.
+const FORWARDED: [&str; 7] = [
+    "verify_status",
+    "revert",
+    "note",
+    "markers",
+    "mark_create",
+    "mark_move",
+    "mark_delete",
 ];
 
 /// The reads of history, answered by the server when they name the project and no folder.
@@ -880,7 +1263,9 @@ impl Server {
         if op == "land" && !has_session(&project.home) {
             return Err(read_only_clone(&replica));
         }
-        if HISTORY.contains(&op) && folder.is_none() {
+        // Without a session the markers are the copy's own: none.
+        let forwarded = FORWARDED.contains(&op) && (op != "markers" || has_session(&project.home));
+        if forwarded || (HISTORY.contains(&op) && folder.is_none()) {
             // Where the caller's folder is was checked here; the server knows nothing of it.
             let mut sent = args.0.clone();
             if let Some(map) = sent.as_object_mut() {
@@ -889,10 +1274,21 @@ impl Server {
                 // Already checked against this copy, whose id is not the server's.
                 map.remove("expect_project_id");
             }
-            let mut answer = project.ask_server(&replica, op, &sent)?;
+            let asked = project.ask_server(&replica, op, &sent);
+            // Not knowing is not «there is no runner» nor «there is no green».
+            let mut answer = asked.map_err(|mut e| {
+                if op == "verify_status" {
+                    e.message = format!("no puedo preguntar al servidor: {}", e.message);
+                }
+                e
+            })?;
             // A path on the server means nothing here, and nothing here reads it.
             if let Some(map) = answer.as_object_mut() {
                 map.remove("blob");
+            }
+            if forwarded && !matches!(op, "markers" | "verify_status") {
+                // It is in the server either way; the next `sync` brings it otherwise.
+                let _ = project.pull();
             }
             return Ok(Some(answer));
         }
@@ -907,7 +1303,7 @@ impl Server {
     pub(crate) fn pull_for_start(&self, project: &Project) -> Result<Option<Value>> {
         match project.pull() {
             Ok(()) => Ok(None),
-            Err(e) if e.details["reason"] == "offline" => Ok(Some(
+            Err(e) if e.details["reason"] == "offline" || not_offered(&e) => Ok(Some(
                 json!({"code": "offline", "message": e.message, "next": "jig sync cuando haya red"}),
             )),
             Err(e) => Err(e),
@@ -936,7 +1332,9 @@ impl Server {
         let _one = one_pull();
         // The copy takes the server's casing of the name, and nothing else from it.
         let asked = json!({"project": replica.project});
-        if let Some(stored) = bulk(&self.home, &replica, "trunk_tree", &asked)?["project"]
+        let first = bulk(&self.home, &replica, "trunk_tree", &asked)?;
+        let receive_only = first["receive_only"] == true;
+        if let Some(stored) = first["project"]
             .as_str()
             .filter(|s| s.eq_ignore_ascii_case(&replica.project))
         {
@@ -951,16 +1349,32 @@ impl Server {
         first_copy(&self.home, &replica, &staged)?;
         // Its content comes from another server: born off.
         jig_store::write_server_exec(staged.dir(), false, false)?;
+        // The brakes are the server's: without its answer (an older one) the copy keeps them all.
+        if bulk(&self.home, &replica, "project_info", &asked)
+            .is_ok_and(|info| info["scan_default"] == "none")
+        {
+            jig_store::write_scan_default(staged.dir(), jig_types::ScanDefault::None)?;
+        }
         let tx = staged.tip().0;
         let store = staged.publish()?;
         self.serve_new_project(&replica.project, store);
-        Ok(json!({"project": replica.project, "tx": tx, "already_cloned": false}))
+        Ok(
+            json!({"project": replica.project, "tx": tx, "already_cloned": false,
+                  "receive_only": receive_only}),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_user_of_a_terminal_is_not_an_agent_name() {
+        assert_eq!(given_name(Some("robot"), Some("ana")), Some("robot"));
+        assert_eq!(given_name(Some("ana"), Some("ana")), None);
+        assert_eq!(given_name(None, Some("ana")), None);
+    }
 
     #[test]
     fn a_read_without_a_session_says_what_the_refusal_may_be() {
@@ -985,6 +1399,21 @@ mod tests {
             Duration::from_secs(7)
         );
         assert!(read_only_clone(&replica).message.contains("solo lectura"));
+    }
+
+    #[test]
+    fn a_server_without_verify_status_says_nothing_about_the_trunk() {
+        let replica = Replica {
+            url: "https://a.dev".into(),
+            project: "demo".into(),
+        };
+        let reply = json!({"code": "Unsupported", "message": "x",
+            "details": {"reason": "op_not_offered", "op": "verify_status"}});
+        let e = server_error(&replica, &reply);
+        assert!(not_offered(&e));
+        assert_eq!(trunk_of(Err(e)), None);
+        let down = trunk_of(Err(offline(&replica, "sin red")));
+        assert!(down.is_some_and(|t| t["unknown"].is_string()));
     }
 
     #[test]

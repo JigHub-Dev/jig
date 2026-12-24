@@ -80,6 +80,11 @@ impl Daemon {
         d
     }
 
+    /// Adds a variable to the environment of the next start.
+    pub fn set_env(&mut self, name: &str, value: &str) {
+        self.extra_env.push((name.to_string(), value.to_string()));
+    }
+
     /// Forgets the extra environment: the next start has no injected faults.
     pub fn clear_env(&mut self) {
         self.extra_env.clear();

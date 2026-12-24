@@ -356,10 +356,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
                 json!({"new": true, "hash": "{H}", "offset": 0, "data": "", "last": false}),
             ],
         ),
-        (
-            "history_pack",
-            vec![json!({"new": false, "data": ""})],
-        ),
+        ("history_pack", vec![json!({"new": false, "data": ""})]),
         (
             "history_apply",
             vec![json!({"hash": "{H}"}), json!({"new": true, "hash": "{H}"})],
@@ -511,6 +508,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
             vec![none.clone(), json!({"public": true})],
         ),
         ("project_server_exec", vec![json!({"server_exec": true})]),
+        ("push_unlink", vec![json!({"confirm": "{P}"})]),
         ("usage", vec![none.clone()]),
         ("project_quota", vec![json!({"quota_mb": 1})]),
         ("project_delete", vec![json!({"confirm": "{P}"})]),
@@ -563,6 +561,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ),
         ("runner_list", vec![none.clone()]),
         ("runner_revoke", vec![json!({"id": "runner:{RA}"})]),
+        ("runner_revoked", vec![json!({"id": "runner:{RA}"})]),
         (
             "runner_allow",
             vec![json!({"id": "runner:x", "issuer": super::ISS})],

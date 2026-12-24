@@ -25,6 +25,7 @@ jig-store.workspace = true
 zstd.workspace = true
 jig-scan.workspace = true
 jig-core.workspace = true
+regex.workspace = true
 jig-dash.workspace = true
 jig-heal.workspace = true
 jig-net.workspace = true

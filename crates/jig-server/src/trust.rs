@@ -4,8 +4,6 @@
 //! approves that exact set. The approval is kept beside the replica's store, never in a working folder,
 //! and lasts while the set of the trunk's tip stays the same. Projects of this machine are not asked.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use jig_types::{ErrorCode, Hash, JigError};
@@ -214,6 +212,7 @@ impl Project {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
+            jig_fs::sync_dir(self.store.root_dir())?;
         } else if let Some(wanted) = approve {
             self.record_approval(&cfg, wanted, always)?;
         }
@@ -247,16 +246,14 @@ impl Project {
             commands,
             always,
         })?;
-        let tmp = self.trust_file().with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, self.trust_file())?;
+        jig_fs::write_atomic(
+            &self.trust_file(),
+            &bytes,
+            jig_fs::WriteOptions {
+                mode: 0o600,
+                durable: true,
+            },
+        )?;
         Ok(())
     }
 }

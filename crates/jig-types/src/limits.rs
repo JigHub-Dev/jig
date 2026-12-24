@@ -8,6 +8,20 @@ use serde_json::json;
 
 use crate::JigError;
 
+/// The most bytes of the notes of a change.
+pub const NOTES_MAX_BYTES: usize = 256 * 1024;
+
+/// Whether `text` carries a control character. A long text (`lines`) keeps its line breaks and
+/// tabs.
+pub fn has_control(text: &str, lines: bool) -> bool {
+    let text = match lines {
+        true => text.replace("\r\n", "\n"),
+        false => text.to_string(),
+    };
+    text.chars()
+        .any(|c| c.is_control() && !(lines && matches!(c, '\n' | '\t')))
+}
+
 /// One name of an agent, between `/`.
 pub const AGENT_PART_MAX: usize = 64;
 /// A whole agent path, `session/subagent/…`.

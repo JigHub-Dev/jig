@@ -536,10 +536,23 @@ impl Authenticator {
         listed: bool,
         now_ms: impl FnOnce() -> u64,
     ) -> Check<()> {
+        self.spend_up_to(unspent, address, listed, None, now_ms)
+    }
+
+    /// [`Auth::spend`] for a token whose person may hold `most` proofs instead of the common cap.
+    pub fn spend_up_to(
+        &self,
+        unspent: &Unspent,
+        address: Option<&str>,
+        listed: bool,
+        most: Option<usize>,
+        now_ms: impl FnOnce() -> u64,
+    ) -> Check<()> {
         let holder = Holder {
             person: &unspent.person,
             address,
             listed,
+            most,
         };
         self.replay
             .register_for(&holder, &unspent.proof, unspent.window_s, || {

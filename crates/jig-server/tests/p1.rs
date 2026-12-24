@@ -93,7 +93,12 @@ fn a_trunk_is_born_from_a_change_shares_the_contents_and_grows_on_its_own() {
     let saved = Path::new(made["info_before"].as_str().unwrap());
     let before: Value =
         serde_json::from_slice(&std::fs::read(saved.join("project.json")).unwrap()).unwrap();
-    assert!(before["format_version"].as_u64().unwrap() < 3, "{before}");
+    // Saved before the trunk was added: its fichas had already raised the format past trunks'.
+    assert_eq!(
+        before["format_version"],
+        jig_store::FORMAT_VERSION_ZSTD,
+        "{before}"
+    );
     let plan = d.ok("trunks", json!({"project": "p", "plan": true}));
     assert_eq!(plan["first_trunk_copy"], Value::Null, "{plan}");
     // v1@1 has the tree of principal@2: no copy of contents.

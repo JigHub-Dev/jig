@@ -256,7 +256,8 @@ impl Server {
         );
         Ok(
             json!({"project": project.base_name(), "tx": tx, "tip": tip, "manifest": hash,
-                  "data": data, "next": next}),
+                  "data": data, "next": next,
+                  "receive_only": crate::history::only_receives(&project)}),
         )
     }
 

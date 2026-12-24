@@ -454,6 +454,7 @@ pub fn start(r: &Value) -> String {
     };
     out.push_str(&origin);
     out.push('\n');
+    out.push_str(&followed(r));
     for w in r["warnings"].as_array().into_iter().flatten() {
         out.push_str(&format!("Aviso: {}.\n", s(w, "message")));
         if !s(w, "next").is_empty() {
@@ -509,9 +510,7 @@ pub fn start(r: &Value) -> String {
         (true, true) => {
             " Puedes compilar y correr la comprobación o el lint del proyecto, pero no corras pruebas. Este proyecto no tiene pruebas automáticas."
         }
-        (false, false) => {
-            " No compiles ni pruebes nada: solo el servidor compila y prueba, al verificar después de entrar según el modo del proyecto."
-        }
+        (false, false) => " El servidor verifica después de entrar, según el modo del proyecto.",
         (false, true) => {
             " Este proyecto no tiene pruebas automáticas: nadie prueba el cambio por ti."
         }
@@ -569,6 +568,16 @@ pub fn status(r: &Value) -> String {
     if let Some(label) = responsible_label(&r["responsible"]) {
         out.push_str(&format!("Responsable del agente: {label}.\n"));
     }
+    out.push_str(&followed(r));
+    if let Some(warning) = r["follow_warning"].as_str() {
+        out.push_str(&format!(
+            "Aviso: {warning}.\nSe compara con lo último que llegó a este equipo (@{}).\n",
+            n(r, "tip")
+        ));
+    }
+    if r["unanswered_land"] == true {
+        out.push_str("Hay un land sin respuesta: repite jig land (no entra dos veces).\n");
+    }
     let draft = &r["draft"];
     if n(draft, "total") == 0 {
         out.push_str("Borrador vacío: no hay cambios sin entrar.\n");
@@ -603,6 +612,20 @@ pub fn status(r: &Value) -> String {
         out.push_str("Siguiente paso posible: jig land \"por qué\" entra tu cambio.\n");
     }
     out
+}
+
+/// What a copy did by itself before answering.
+fn followed(r: &Value) -> String {
+    let moved = &r["followed"];
+    if n(moved, "files") == 0 {
+        return String::new();
+    }
+    format!(
+        "La carpeta se puso al día sola: @{} → @{} ({} del tronco).\n",
+        n(moved, "from"),
+        n(moved, "to"),
+        files(n(moved, "files"))
+    )
 }
 
 /// `jig sync`: the result first, then what came from the trunk, what is yours and what clashes.
@@ -1075,6 +1098,21 @@ pub fn error(e: &Value) -> (String, u8) {
             }
             out.push_str("Tu carpeta contiene el tronco más tu cambio.\n");
             (out, 4)
+        }
+        // What `[scan]` refused is said by the server: field or path, line and class, never the value.
+        ("BlockedPath", "scan") => {
+            let texts = (details["findings"].as_array().into_iter().flatten())
+                .any(|f| f["field"].is_string());
+            let next = if texts {
+                "Siguiente paso: quítalo del motivo, la tarea o las notas y repite ([[scan.allow]] solo vale para archivos).\n"
+            } else {
+                ""
+            };
+            (format!("{message}\n{next}"), 1)
+        }
+        // A server that names the rule and how to allow it says it better than this can.
+        ("BlockedPath", _) if message.starts_with("Rutas bloqueadas") => {
+            (format!("{message}\n"), 1)
         }
         ("BlockedPath", _) => {
             let paths: Vec<&str> = details["paths"]
@@ -1589,6 +1627,31 @@ pub fn show(r: &Value) -> String {
 
 /// `jig projects`.
 pub fn projects(r: &Value) -> String {
+    let mut out = names(r, "");
+    let servers = r["servers"].as_array().map_or(&[][..], Vec::as_slice);
+    for server in servers {
+        out.push_str(&format!("En {}:\n", crate::term::line(s(server, "url"))));
+        if let Some(error) = server["error"].as_str() {
+            out.push_str(&format!(
+                "  no se pudo preguntar: {}\n",
+                crate::term::line(error)
+            ));
+            continue;
+        }
+        let there = names(server, "  ");
+        out.push_str(match there.is_empty() {
+            true => "  ningún proyecto que esta sesión pueda ver\n",
+            false => &there,
+        });
+    }
+    if out.is_empty() {
+        out.push_str("No hay proyectos: jig import <carpeta> --project <nombre>.\n");
+    }
+    out
+}
+
+/// The names of `r["projects"]`, one a line after `indent`.
+fn names(r: &Value, indent: &str) -> String {
     let public: Vec<&str> = r["public"]
         .as_array()
         .into_iter()
@@ -1607,10 +1670,7 @@ pub fn projects(r: &Value) -> String {
         } else {
             ""
         };
-        out.push_str(&format!("{name}{mark}\n"));
-    }
-    if out.is_empty() {
-        out.push_str("No hay proyectos: jig import <carpeta> --project <nombre>.\n");
+        out.push_str(&format!("{indent}{}{mark}\n", crate::term::line(name)));
     }
     out
 }
@@ -1709,6 +1769,43 @@ pub fn format_time(ms: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn scan_refusal(message: &str, finding: Value) -> String {
+        error(&json!({"code": "BlockedPath", "message": message,
+            "details": {"reason": "scan", "paths": [], "findings": [finding]}}))
+        .0
+    }
+
+    #[test]
+    fn a_land_refused_for_its_reason_names_the_field() {
+        let text = scan_refusal(
+            "Texto bloqueado por [scan]: motivo, línea 1: keys.",
+            json!({"path": null, "field": "motivo", "type": "keys", "line": 1}),
+        );
+        assert!(text.starts_with("Texto bloqueado por [scan]: motivo"), "{text}");
+        assert!(text.contains("quítalo del motivo"), "{text}");
+        assert!(!text.contains("no ignoradas"), "{text}");
+    }
+
+    #[test]
+    fn a_graft_refused_for_its_notes_names_the_field() {
+        let text = scan_refusal(
+            "Texto bloqueado por [scan]: notas, línea 3: keys.",
+            json!({"path": null, "field": "notas", "type": "keys", "line": 3}),
+        );
+        assert!(text.contains("notas, línea 3"), "{text}");
+        assert!(text.contains("Siguiente paso:"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_push_says_what_the_server_said() {
+        let said = "[scan] keys = \"block\": hay claves escritas en a.txt; para que vayan: [[scan.allow]]";
+        let text = scan_refusal(
+            said,
+            json!({"path": "a.txt", "field": null, "type": "key", "line": 1}),
+        );
+        assert_eq!(text, format!("{said}\n"));
+    }
 
     #[test]
     fn jig_test_names_the_exact_command_and_its_time() {

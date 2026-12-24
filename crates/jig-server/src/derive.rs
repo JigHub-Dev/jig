@@ -178,6 +178,8 @@ impl Server {
                     let review =
                         allow && jig_store::server_exec_needs_review(source.store.root_dir());
                     jig_store::write_server_exec(staged.dir(), allow, review)?;
+                    let brakes = jig_store::read_scan_default(source.store.root_dir());
+                    jig_store::write_scan_default(staged.dir(), brakes)?;
                     // Never the source's, nor the caller's: a copy of a public project must not run on
                     // anyone's runners until an administrator says whose it is.
                     if let Some(group) = self.named_for_new(args, name)? {
@@ -259,7 +261,10 @@ impl Server {
             "created_unix_ms": project.store.info().created_unix_ms,
             "format_version": project.store.info().format_version,
             "public": project.is_public(),
+            "public_project": project.is_public_project()?,
             "server_exec": project.runs_allowed(),
+            "scan_default": jig_store::read_scan_default(project.store.root_dir()).as_str(),
+            "scan": project.effective_scan(),
             "owner": crate::project::owner_of(project.store.root_dir())?.map(|o| o.sub),
             "origin": origin,
             "derived_from": origin.as_ref().map(|o| json!({"project": o.project, "trunk": o.trunk, "tx": o.cut_tx})),
@@ -289,7 +294,17 @@ impl Server {
                 project.emit("access_changed", json!({"public": public}));
             }
         }
-        Ok(json!({"project": name, "public": project.is_public()}))
+        if let Some(said) = args.0.get("public_project").filter(|v| !v.is_null()) {
+            let said = said
+                .as_bool()
+                .ok_or_else(|| JigError::invalid("'public_project' debe ser true o false"))?;
+            project.set_public_project(said)?;
+        }
+        Ok(json!({
+            "project": name,
+            "public": project.is_public(),
+            "public_project": project.is_public_project()?,
+        }))
     }
 
     /// `project_server_exec(project, allow)`: whether this server may run the project's commands

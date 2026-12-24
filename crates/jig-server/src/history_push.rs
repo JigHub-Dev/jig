@@ -7,10 +7,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use jig_core::review::{Action, Effective, Finder, effective_scan};
 use jig_store::Store;
 use jig_types::{
-    Author, Change, ChangeOp, Dossier, EntryKind, ErrorCode, Hash, JigError, Manifest, TxId,
-    TxRecord,
+    Author, Change, ChangeOp, Dossier, EntryKind, ErrorCode, Hash, JigError, Manifest, ScanDefault,
+    RelPath, TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -19,15 +20,19 @@ mod push_check;
 #[path = "history_push_link.rs"]
 mod push_link;
 use push_check::{Ficha, bad_ficha, fichas};
-pub(crate) use push_link::{LINK_FILE, dir_of as link_dir, receive_only};
-use push_link::{Linked, dir_of, link, linked, untouched};
+use push_link::{Linked, dir_of, is_unlinked, link, linked, unlinked, untouched};
+pub(crate) use push_link::{only_receives, receive_only};
 
 use super::{newest_git, pack, refused, uploaded};
+use crate::config::{CONFIG_FILE, ProjectConfig};
+use crate::landfilter::{arriving_scan, keeps_name};
 use crate::project::Project;
 use crate::server::Server;
+use crate::usage::{check_staged_records, size_of_records};
 use crate::util::{Args, Result};
 
 const NOT_PUBLISHED: &str = "no publicado";
+const LINK_LEAVES: &str = "lleva un enlace simbólico que sale del proyecto";
 
 fn invalid(reason: &str, message: impl Into<String>) -> JigError {
     refused(ErrorCode::InvalidArgument, reason, message)
@@ -75,6 +80,68 @@ struct Upload<'a> {
 }
 
 impl Upload<'_> {
+    /// Refuses a push that carries a key inside a file where `[scan]` blocks it: by the rules of the
+    /// target and, for one without a `jig.toml`, also by those of the one that arrives. Asked before
+    /// anything is packed, so that nothing of a refused push is kept.
+    fn refuse_keys(
+        &self,
+        scan: &Effective,
+        own_rules: bool,
+        last: &Manifest,
+        files: &[(Hash, RelPath)],
+    ) -> Result<()> {
+        let read = |hash: &Hash| pack::waiting_content(self.store, self.room, hash, u8::MAX);
+        let mut arriving = None;
+        if !own_rules && let Some(entry) = last.get(&RelPath::new(CONFIG_FILE)?) {
+            // One that is not there is asked for below.
+            if let Some((bytes, _)) = read(&entry.hash)? {
+                let config = toml::from_str::<ProjectConfig>(&String::from_utf8_lossy(&bytes)).ok();
+                arriving = Some(arriving_scan(config.as_ref()));
+            }
+        }
+        let finders: Vec<Finder<'_>> = [Some(scan), arriving.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| s.keys_content == Action::Block)
+            .map(Finder::new)
+            .collect();
+        if finders.is_empty() {
+            return Ok(());
+        }
+        let (mut paths, mut findings) = (Vec::new(), Vec::new());
+        for (hash, path) in files {
+            if jig_scan::is_blocked_path(path) || paths.contains(&path.as_str()) {
+                continue;
+            }
+            let Some((bytes, _)) = read(hash)? else {
+                continue;
+            };
+            let found = finders.iter().find_map(|finder| {
+                (finder.find(Action::Block, Some(path.as_str()), &bytes).into_iter())
+                    .find(|found| found.class == "keys")
+            });
+            if let Some(found) = found {
+                paths.push(path.as_str());
+                findings.push(json!({"path": path.as_str(), "field": null, "type": "key",
+                                     "line": found.line}));
+                if paths.len() == 20 {
+                    break;
+                }
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::BlockedPath,
+            format!(
+                "[scan] keys = \"block\": hay claves escritas en {}; para que vayan: [[scan.allow]] class = \"keys\" (path, reason) en el jig.toml del destino",
+                paths.join(", ")
+            ),
+        )
+        .with_details(json!({"reason": "scan", "paths": paths, "findings": findings})))
+    }
+
     /// The records of `fichas`, which follow the tree `tip`: their manifests rebuilt and checked,
     /// their changes derived here and their contents stored.
     fn records(
@@ -86,33 +153,60 @@ impl Upload<'_> {
         deadline: Instant,
     ) -> Result<Vec<TxRecord>> {
         let caps = server.intake.tree_caps();
+        // What `[scan]` here keeps out by name; a `jig.toml` that cannot be read keeps it all.
+        let scan = match crate::config::ProjectConfig::from_manifest(self.store, &tip) {
+            Ok(cfg) => effective_scan(
+                cfg.scan.as_ref(),
+                jig_store::read_scan_default(self.store.root_dir()),
+            ),
+            Err(_) => effective_scan(None, ScanDefault::Today),
+        };
+        let own_rules = tip.get(&RelPath::new(CONFIG_FILE)?).is_some();
+        let mut files = Vec::new();
         let mut previous = std::sync::Arc::new(tip);
         let mut previous_hash = tip_hash;
         let mut built = Vec::with_capacity(fichas.len());
-        let mut wanted: Vec<(Hash, u64)> = Vec::new();
+        // Each content with the size, change and path that first name it.
+        let mut wanted = Vec::new();
         let mut seen = HashSet::new();
+        let mut links = Vec::new();
         let mut changed = 0u64;
-        for (at, ficha) in fichas.into_iter().enumerate() {
+        for (at, mut ficha) in fichas.into_iter().enumerate() {
             crate::landfilter::check_deadline(Some(deadline))?;
             let line = at + 1;
             let (hash, tree, changes) =
                 push_check::tree(self.store, &ficha, &previous, previous_hash)?;
+            ficha.manifest_record = None;
+            // Only the last tree is read again: the rest would fill the cache with the history.
+            if let Some(before) = previous_hash.filter(|before| *before != hash) {
+                self.store.forget_manifest(&before);
+            }
             for change in &changes {
                 if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op {
-                    if change.path.reaches_git() || jig_types::secret_like(change.path.as_str()) {
+                    let path = change.path.as_str();
+                    if change.path.reaches_git()
+                        || (jig_types::secret_like(path) && keeps_name(&scan, path))
+                    {
                         return Err(bad_ficha(line, "lleva una ruta que no puede entrar"));
                     }
                     match e.kind {
                         EntryKind::File { .. } => {
+                            files.push((e.hash, change.path.clone()));
                             if seen.insert(e.hash) {
-                                wanted.push((e.hash, e.size));
+                                wanted.push((e.hash, e.size, ficha.n, change.path.clone()));
                             }
                         }
                         EntryKind::Dir => {
                             self.store.put_bytes(b"")?;
                         }
                         EntryKind::Symlink => {
-                            return Err(bad_ficha(line, "lleva un enlace simbólico"));
+                            if e.size > jig_scan::MAX_LINK as u64 {
+                                return Err(bad_ficha(line, LINK_LEAVES));
+                            }
+                            links.push((e.hash, change.path.clone(), line));
+                            if seen.insert(e.hash) {
+                                wanted.push((e.hash, e.size, ficha.n, change.path.clone()));
+                            }
                         }
                     }
                 }
@@ -124,7 +218,8 @@ impl Upload<'_> {
             previous = tree;
             previous_hash = Some(hash);
         }
-        let hashes: Vec<Hash> = wanted.iter().map(|(h, _)| *h).collect();
+        self.refuse_keys(&scan, own_rules, &previous, &files)?;
+        let hashes: Vec<Hash> = wanted.iter().map(|w| w.0).collect();
         pack_waiting(self.store, self.room, &hashes)?;
         let missing: Vec<String> = (hashes.iter())
             .filter(|h| !self.store.blobs().contains(h))
@@ -137,12 +232,20 @@ impl Upload<'_> {
                     .with_details(json!({"reason": "unknown_blob", "missing": missing})),
             );
         }
-        for (hash, size) in wanted {
-            if self.store.blobs().read_verified(&hash)?.len() as u64 != size {
-                return Err(invalid(
-                    "manifest_mismatch",
+        for (hash, size, n, path) in wanted {
+            // Stored under its hash after being checked: the length is enough, without reading it.
+            if !self.store.has_content(&hash, size) {
+                return Err(push_check::mismatch(
+                    n,
+                    Some(path.as_str()),
                     "un tamaño del manifiesto no es el del contenido",
                 ));
+            }
+        }
+        // The same rule as a `land`, on the target as it arrived.
+        for (hash, path, line) in links {
+            if !jig_scan::link_stays_inside(&path, &self.store.read(&hash)?) {
+                return Err(bad_ficha(line, LINK_LEAVES));
             }
         }
         built
@@ -219,6 +322,9 @@ impl Server {
             Some(p) => linked(&dir_of(p))?,
             None => None,
         };
+        if linked.as_ref().is_some_and(|l| l.unlinked.is_some()) {
+            return Err(unlinked());
+        }
         let mut replace = false;
         match (&linked, project) {
             (Some(l), _) if l.linked_origin != origin => {
@@ -268,6 +374,7 @@ impl Server {
                 })?,
         };
         let fichas = fichas(&text, after)?;
+        drop(text);
         for ficha in &fichas {
             if (ficha.declared_origin.as_ref()).is_some_and(|o| o.project_id != origin) {
                 return Err(conflict("origin_mismatch", "una ficha declara otro origen"));
@@ -285,6 +392,7 @@ impl Server {
             linked_origin: origin.to_string(),
             pushed_up_to: after + count,
             rules,
+            unlinked: None,
         };
         let mut response = json!({"project": name, "tx": after + count,
             "created": {"from": after + 1, "to": after + count},
@@ -330,6 +438,7 @@ impl Server {
                     };
                     let records = upload.records(self, fichas, Manifest::new(), None, deadline)?;
                     used(&records);
+                    check_staged_records(&staged, &records)?;
                     for record in &records {
                         staged.append_unsynced(record)?;
                     }
@@ -373,6 +482,13 @@ impl Server {
         used(&records);
         crate::writer::Writer::current()
             .admit_paths(records.iter().flat_map(|r| &r.changes).map(|c| &c.path))?;
+        // Held over the writes: an unlink waits for them, or came first and nothing is written.
+        let _turn = crate::util::lock(&project.push_turn);
+        if is_unlinked(&dir_of(project))? {
+            return Err(unlinked());
+        }
+        // Inside the turn, so that two pushes do not count the same room.
+        project.check_quota_with(size_of_records(&records)?)?;
         // Off before anything enters: a death between the steps leaves nothing that runs.
         if runs {
             project.set_server_exec(false)?;
@@ -381,8 +497,16 @@ impl Server {
             true => project.store.replace_initial(&records),
             false => project.store.append_history(&records),
         }
-        .map_err(JigError::from)
-        .and_then(|()| link(&dir_of(project), &pushed));
+        .and_then(|()| {
+            if replace {
+                // What was read by `@N` is of the history that left.
+                project.dossier.forget_history();
+                *crate::util::lock(&project.grafts) = Default::default();
+                *crate::util::lock(&project.tip_size) = None;
+                project.forget_search()?;
+            }
+            link(&dir_of(project), &pushed)
+        });
         if let Err(e) = entered {
             if runs {
                 project.set_server_exec(true)?;

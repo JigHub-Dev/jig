@@ -138,6 +138,8 @@ pub(crate) struct Hooks {
     pub verify: Arc<dyn VerifyHooks>,
     pub upstream: Arc<dyn Upstream>,
     pub land: Option<Arc<dyn LandRoute>>,
+    /// Whether this server is accepting connections: verifiers and indexers only run then.
+    pub serving: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -198,6 +200,7 @@ impl Hooks {
             verify: Arc::new(NoRepairer),
             upstream: Arc::new(OwnTrunk),
             land: None,
+            serving: Default::default(),
         }
     }
 }

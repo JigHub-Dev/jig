@@ -60,6 +60,18 @@ pub fn store(home: &Path, request_id: &str, entry: &LedgerEntry, durable: bool) 
     .map_err(JigError::from)
 }
 
+/// The first remembered response `wanted` accepts. Reads them all: for recovery only.
+pub fn find(home: &Path, wanted: impl Fn(&LedgerEntry) -> bool) -> Option<LedgerEntry> {
+    let shards = std::fs::read_dir(home.join("requests")).ok()?;
+    shards.flatten().find_map(|shard| {
+        let files = std::fs::read_dir(shard.path()).ok()?;
+        files.flatten().find_map(|file| {
+            let raw = std::fs::read(file.path()).ok()?;
+            serde_json::from_slice(&raw).ok().filter(|e| wanted(e))
+        })
+    })
+}
+
 /// Forgets the response of `request_id`.
 pub fn forget(home: &Path, request_id: &str) {
     let _ = std::fs::remove_file(entry_path(home, request_id));

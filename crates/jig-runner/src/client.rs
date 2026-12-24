@@ -194,6 +194,62 @@ async fn open(
     Ok((sender, response))
 }
 
+fn health_of_jig(status: u16, body: &[u8]) -> bool {
+    status == 200
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| v["result"]["status"] == "ok")
+}
+
+fn not_offered(op: &str) -> Value {
+    let list = match op {
+        "projects" => ": mira la lista en su web",
+        _ => "",
+    };
+    json!({"ok": false, "error": {"code": "Unsupported",
+        "message": format!("este servidor no ofrece esta orden ({op}){list}"),
+        "details": {"reason": "op_not_offered", "op": op}}})
+}
+
+#[cfg(test)]
+mod not_offered_tests {
+    use super::{health_of_jig, not_offered};
+
+    #[test]
+    fn only_a_health_of_jig_turns_a_404_into_an_operation_not_offered() {
+        assert!(health_of_jig(200, br#"{"ok":true,"result":{"status":"ok"}}"#));
+        assert!(!health_of_jig(200, b"<html>hola</html>"));
+        assert!(!health_of_jig(404, br#"{"ok":true,"result":{"status":"ok"}}"#));
+        let said = not_offered("projects");
+        let message = said["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no ofrece esta orden") && message.contains("web"), "{said}");
+        let other = not_offered("log").to_string();
+        assert!(!other.contains("web") && !other.contains("conexión"), "{other}");
+    }
+}
+
+/// What a refused handshake is told as.
+fn tls_refused(host: &str, why: &str) -> String {
+    if why.contains("UnknownIssuer") {
+        format!(
+            "el certificado de {host} lo firma una autoridad que este equipo no conoce: si el servidor usa su propia CA, indícala con --ca <archivo.pem> (en jig login) o con la variable JIG_CA_FILE (en jig login, jig clone y las demás órdenes)"
+        )
+    } else if why.contains("certificate") {
+        format!("el certificado de {host} no es de confianza: comprueba la dirección")
+    } else {
+        format!("no se pudo abrir una conexión segura con {host}")
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #[test]
+    fn an_unknown_issuer_names_both_ways_to_give_the_ca() {
+        let said = super::tls_refused("h.test", "invalid peer certificate: UnknownIssuer");
+        assert!(said.contains("--ca") && said.contains("JIG_CA_FILE"), "{said}");
+        let other = super::tls_refused("h.test", "invalid peer certificate: Expired");
+        assert!(!other.contains("JIG_CA_FILE"), "{other}");
+    }
+}
+
 /// Opens a connection to the server.
 async fn connect(
     tls: &TlsConnector,
@@ -206,11 +262,7 @@ async fn connect(
         .await
         .map_err(|e| fail(unreachable(host, address, &e)))?;
     let stream = tls.connect(name, tcp).await.map_err(|e| {
-        fail(if e.to_string().contains("certificate") {
-            format!("el certificado de {host} no es de confianza: comprueba la dirección")
-        } else {
-            format!("no se pudo abrir una conexión segura con {host}")
-        })
+        fail(tls_refused(host, &e.to_string()))
     })?;
     let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -715,6 +767,13 @@ impl Client {
         };
         let (status, tip, bytes) = self.send_kept(&build, limit)?;
         self.note_tip(tip.as_deref());
+        // A 404 of a server that answers as jig is an operation it does not offer, not an outage.
+        if status == 404
+            && serde_json::from_slice::<Value>(&bytes).is_err()
+            && (self.get("/v1/health")).is_ok_and(|(s, body)| health_of_jig(s, &body))
+        {
+            return Ok((status, not_offered(op)));
+        }
         // A limit in front of the server may answer 429 in its own words.
         let parsed = serde_json::from_slice(&bytes).or_else(|e| match status {
             413 => Ok(Value::Null),

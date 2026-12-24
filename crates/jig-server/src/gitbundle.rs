@@ -19,6 +19,7 @@ use jig_git::{git, run_git};
 use jig_types::{EntryKind, ErrorCode, Hash, JigError, TxId};
 use serde_json::{Value, json};
 
+use crate::answer::{self, Pieces};
 use crate::config::ProjectConfig;
 use crate::exportscan::ExportScan;
 use crate::project::Project;
@@ -54,6 +55,7 @@ pub(crate) fn turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
     };
     let mut queued = None;
     loop {
+        jig_git::check_stop()?;
         match BUILDING.try_lock() {
             Ok(held) => return Ok(held),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
@@ -104,6 +106,7 @@ impl Project {
         tip: Option<u64>,
         offset: u64,
         length: Option<u64>,
+        pieces: &Pieces,
     ) -> Result<Value> {
         let _turn = turn(TURN_WAIT)?;
         let synced = match tip {
@@ -182,6 +185,10 @@ impl Project {
         let size = std::fs::metadata(&file)?.len();
         let start = offset.min(size);
         let wanted = length.unwrap_or(CHUNK_MAX).min(CHUNK_MAX).min(size - start);
+        // Read under the turn and sent after it: so many pieces at once and no more.
+        if wanted > 0 {
+            answer::hold(pieces.take()?);
+        }
         let mut chunk = Vec::new();
         let mut reader = std::fs::File::open(&file)?;
         reader.seek(SeekFrom::Start(start))?;
@@ -236,6 +243,7 @@ impl Project {
         let mut globs = compile(&today)?;
         let mut found = BTreeSet::new();
         for n in 1..=upto.0 {
+            jig_git::check_stop()?;
             let record = self.store.record(TxId(n))?;
             let new_rules = record.changes.iter().any(|c| c.path.as_str() == "jig.toml");
             if new_rules {

@@ -41,6 +41,10 @@ const KNOWN: &[(&str, &str)] = &[
     ("gc.rs", "jig_scan"),
     ("gitbridge.rs", "jig_scan"),
     ("gitupload.rs", "jig_scan"),
+    ("history.rs", "jig_scan"),
+    ("history_land.rs", "jig_scan"),
+    // The rules for links and for what never enters are the scan's: an upload applies the same ones.
+    ("history_push.rs", "jig_scan"),
     ("inline_land.rs", "jig_scan"),
     ("land.rs", "jig_scan"),
     ("land.rs", "replica"),

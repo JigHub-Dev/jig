@@ -215,6 +215,8 @@ struct Acc {
     warm_ok: bool,
     /// New content this scan may still store.
     intake_left: u64,
+    /// `.env` and key files are taken like any other.
+    lets_secrets: bool,
     /// The files the disk spells other than their path, as `(path, raw)`.
     respelled: Vec<(String, String)>,
 }
@@ -233,6 +235,7 @@ impl Default for Acc {
             respelled: Vec::new(),
             warm_ok: true,
             intake_left: u64::MAX,
+            lets_secrets: false,
         }
     }
 }
@@ -262,6 +265,7 @@ impl Acc {
     fn new(cache: &StatCache) -> Acc {
         Acc {
             intake_left: cache.intake.0.unwrap_or(u64::MAX),
+            lets_secrets: cache.lets_secrets.0,
             ..Acc::default()
         }
     }
@@ -298,7 +302,7 @@ impl Acc {
             }
             FileKind::File | FileKind::Symlink => {}
         }
-        if is_blocked_path(&rel) {
+        if !self.lets_secrets && is_blocked_path(&rel) {
             self.blocked.push(rel);
             return Ok(());
         }
@@ -604,10 +608,7 @@ fn blocked_error(blocked: &[RelPath]) -> JigError {
     let names: Vec<&str> = blocked.iter().map(RelPath::as_str).collect();
     JigError::new(
         ErrorCode::BlockedPath,
-        format!(
-            "blocked by security rules and not ignored: {}; add them to .gitignore, .ignore or .jigignore",
-            names.join(", ")
-        ),
+        crate::rules::blocked_message(&names),
     )
     .with_details(serde_json::json!({ "paths": names }))
 }

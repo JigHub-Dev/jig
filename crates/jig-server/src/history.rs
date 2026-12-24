@@ -16,15 +16,18 @@ use jig_types::{Author, ErrorCode, Hash, JigError, RelPath, Spellings, TxId};
 use ring::digest;
 use serde_json::{Value, json};
 
+use crate::config::ProjectConfig;
 use crate::gc::Pinned;
 use crate::gitbridge::{Build, How, safe_path};
 use crate::gitupload::{Source, Tracked, hashes_of, uploader};
-use crate::landfilter::{ImportScreen, Offered, check_deadline};
+use crate::landfilter::{ImportScreen, Offered, arriving_scan, check_deadline};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
 use crate::server::Server;
 use crate::uploads::Part;
 use crate::util::{Args, Result};
+use jig_core::review::{Finder, effective_scan};
+use jig_types::ScanDefault;
 
 #[path = "history_pack.rs"]
 mod pack;
@@ -33,7 +36,7 @@ mod push;
 #[path = "history_staging.rs"]
 mod staging;
 pub(crate) use pack::PACK_MAX_BYTES;
-pub(crate) use push::{LINK_FILE, link_dir, receive_only};
+pub(crate) use push::{only_receives, receive_only};
 
 /// Commits `history_base` takes in one question.
 const ASKED_MAX: usize = 2000;
@@ -126,6 +129,13 @@ pub(crate) fn drop_uploads_to(home: &Path, name: &str) {
     }
 }
 
+/// Takes away what was under way for the project `name`: it was deleted.
+pub(crate) fn drop_uploads_of_deleted(home: &Path, name: &str) {
+    for room in rooms_of(home, name).collect::<Vec<_>>() {
+        drop_room(&room, "deleted");
+    }
+}
+
 /// The room is in use by who asks: its time starts again.
 fn in_use(room: &Path, args: &Args<'_>) {
     let Ok(dir) = std::fs::File::open(room) else {
@@ -179,6 +189,18 @@ fn size_of(room: &Path) -> (u64, usize) {
     }
     lock(&SIZES).insert(room.to_path_buf(), size);
     size
+}
+
+/// What waits in all the rooms of the identity of a request.
+pub(crate) fn owner_waiting_bytes(home: &Path, args: &Args<'_>) -> u64 {
+    let prefix = format!("{}.", uploader(args));
+    std::fs::read_dir(rooms(home))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| size_of(&e.path()).0)
+        .sum()
 }
 
 /// Drops the rooms not used for `ROOM_TTL_S`.
@@ -478,6 +500,13 @@ impl Converted<'_> {
 }
 
 impl Source for Converted<'_> {
+    fn config_of(&mut self, head: &Header) -> Result<Option<ProjectConfig>> {
+        match self.steps.get(&head.sha).map(|(_, tree)| tree.clone()) {
+            Some(tree) => self.config(&tree),
+            None => Ok(None),
+        }
+    }
+
     fn leaves_out_secrets(&self) -> bool {
         true
     }
@@ -502,6 +531,7 @@ impl Source for Converted<'_> {
             .blobs
             .get(oid)
             .ok_or_else(|| bad_object(format!("falta el contenido de {oid} en la subida")))?;
+        let had = self.store.blobs().contains(hash);
         let bytes = uploaded(self.store, &self.room, hash)?;
         if object_name("blob", &bytes, oid.len()) != oid {
             return Err(bad_object(format!(
@@ -509,9 +539,10 @@ impl Source for Converted<'_> {
             )));
         }
         let stored = self.store.put_bytes(&bytes)?;
-        // It is the store's now: a file of its own goes at once. What shares the room's one file,
-        // a record to be packed among it, goes with it once the history has entered.
-        if !staging::of(&self.room).holds(hash) {
+        // Stored here: a file of its own goes at once. What shares the room's one file, a record to
+        // be packed among it, goes with it once the history has entered, and so does a file that
+        // was packed ahead of the checks: the pack may be written again from it.
+        if !had && !staging::of(&self.room).holds(hash) {
             let _ = std::fs::remove_file(self.room.join(hash.to_hex()));
         }
         Ok((stored, bytes.len() as u64))
@@ -550,6 +581,28 @@ impl Applying {
 impl Drop for Applying {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        // What the apply used up is gone by now: the room goes with the marker, the last of it.
+        if let Some(room) = self.0.parent() {
+            let writer = crate::uploads::writer_of(room);
+            let _one = lock(&writer);
+            remove_if_empty(room);
+        }
+    }
+}
+
+/// Removes `room` if nothing is in it. Callers hold its writer lock.
+fn remove_if_empty(room: &Path) {
+    if std::fs::remove_dir(room).is_ok() {
+        lock(&SIZES).remove(room);
+    }
+}
+
+/// Removes the room on the way out if it was left with nothing: a part that was refused.
+struct Tidy<'a>(&'a Path);
+
+impl Drop for Tidy<'_> {
+    fn drop(&mut self) {
+        remove_if_empty(self.0);
     }
 }
 
@@ -643,24 +696,20 @@ impl Converted<'_> {
         Ok(true)
     }
 
-    /// The `[land]` settings of the file `jig.toml` of the tree `root`.
-    fn settings(&mut self, root: &str) -> Result<crate::settings::LandSettings> {
+    /// The `jig.toml` of the tree `root`; `None` when there is one that cannot be read.
+    fn config(&mut self, root: &str) -> Result<Option<ProjectConfig>> {
         let Some((mode, oid)) = self.tree(Some(root))?.remove(crate::config::CONFIG_FILE) else {
-            return Ok(Default::default());
+            return Ok(Some(ProjectConfig::default()));
         };
         if mode == DIR || !self.blobs.contains_key(&oid) {
-            return Ok(Default::default());
+            return Ok(Some(ProjectConfig::default()));
         }
         let (hash, size) = self.content(&oid)?;
         if size > MAX_CONFIG_BYTES {
-            return Ok(Default::default());
+            return Ok(None);
         }
         let bytes = self.store.blobs().read_verified(&hash)?;
-        Ok(
-            toml::from_str::<crate::config::ProjectConfig>(&String::from_utf8_lossy(&bytes))
-                .map(|c| c.land)
-                .unwrap_or_default(),
-        )
+        Ok(toml::from_str(&String::from_utf8_lossy(&bytes)).ok())
     }
 }
 
@@ -709,6 +758,7 @@ impl Server {
 
     /// `history_missing(project, hashes, new?)`: which of them a history could not name yet.
     pub(crate) fn history_missing(&self, args: &Args<'_>) -> Result<Value> {
+        self.refuse_disk_full()?;
         let project = self.room_project(args)?;
         sweep_rooms(&self.home);
         let room = room_of(&self.home, &uploader(args), args.str("project")?);
@@ -732,9 +782,14 @@ impl Server {
         }
         let mut answer = json!({"missing": missing});
         if let Some(files) = args.0["files"].as_array() {
-            let (excluded, kept) = self.preview(project.as_deref(), files)?;
+            let takes = args.flag("takes_secrets");
+            let (excluded, kept, refused, looks) =
+                self.preview(project.as_deref(), files, takes)?;
             answer["excluded"] = json!(excluded);
             answer["kept_by_filter"] = json!(kept);
+            answer["refused"] = json!(refused);
+            // Some rule looks inside files: a preview is exact once they are sent whole.
+            answer["looks_inside"] = json!(looks);
         }
         Ok(answer)
     }
@@ -745,7 +800,8 @@ impl Server {
         &self,
         project: Option<&Project>,
         files: &[Value],
-    ) -> Result<(Vec<Value>, Vec<Value>)> {
+        takes: bool,
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, bool)> {
         let mut offered = Vec::new();
         for f in files {
             let text = |key: &str| f[key].as_str().unwrap_or("");
@@ -760,32 +816,68 @@ impl Server {
                     .map_err(|_| JigError::invalid("'head' no es base64"))?,
             });
         }
-        let settings = match project {
-            Some(p) => p.tip_state()?.2.land.clone(),
-            None => (offered.iter().rev())
-                .find(|f| f.path.as_str() == crate::config::CONFIG_FILE)
-                .and_then(|f| {
-                    let text = String::from_utf8_lossy(&f.head);
-                    toml::from_str::<crate::config::ProjectConfig>(&text).ok()
-                })
-                .map(|c| c.land)
-                .unwrap_or_default(),
+        // `None`: a `jig.toml` that cannot be read, which keeps every secret out.
+        let sent = match (offered.iter().rev())
+            .find(|f| f.path.as_str() == crate::config::CONFIG_FILE)
+        {
+            Some(f) => toml::from_str::<ProjectConfig>(&String::from_utf8_lossy(&f.head)).ok(),
+            None => Some(ProjectConfig::default()),
         };
+        let own_rules = match project {
+            Some(p) => {
+                let file = RelPath::new(crate::config::CONFIG_FILE)?;
+                p.tip_state()?.1.get(&file).is_some()
+            }
+            None => false,
+        };
+        let arriving = (!own_rules).then(|| arriving_scan(sent.as_ref()));
+        let config = match project {
+            Some(p) => Some(p.tip_state()?.2),
+            None => sent,
+        };
+        let settings = config.as_ref().map(|c| c.land.clone()).unwrap_or_default();
+        let default = project.map_or(ScanDefault::None, |p| {
+            jig_store::read_scan_default(p.store.root_dir())
+        });
         let widens = project.map_or_else(|| self.widens_filter(), Project::widens_filter);
         let mut screen = ImportScreen::new(&settings, widens);
         screen.secrets = true;
+        screen.arriving = arriving;
+        screen.refusing = (config.as_ref().filter(|_| own_rules))
+            .map(|c| effective_scan(c.scan.as_ref(), default));
+        let looks = ([&screen.refusing, &screen.arriving].into_iter().flatten())
+            .any(|scan| Finder::new(scan).looks());
+        screen.scan = (config.filter(|_| takes)).map(|c| effective_scan(c.scan.as_ref(), default));
         screen.listed = usize::MAX;
         let has = match project {
             Some(p) => p.tip_state()?.1,
             None => Default::default(),
         };
         screen.preview(&offered, &has)?;
-        Ok((screen.report().1, screen.kept()))
+        Ok((screen.report().1, screen.kept(), screen.refused(), looks))
     }
 
     /// `history_put(project, hash, offset, data, last, new?)`: one part of one content of a
     /// history. With `new` the project does not exist yet.
     pub(crate) fn history_put(&self, args: &Args<'_>) -> Result<Value> {
+        let outcome = self.put_one(args);
+        self.drop_if_over_quota(args, &outcome);
+        outcome
+    }
+
+    /// An upload refused for its size or for a quota leaves no room. Call it with no lock of the
+    /// room held.
+    fn drop_if_over_quota(&self, args: &Args<'_>, outcome: &Result<Value>) {
+        if let Err(e) = outcome
+            && e.code == ErrorCode::QuotaExceeded
+            && let Ok(name) = args.str("project")
+            && jig_store::validate_name(name).is_ok()
+        {
+            drop_room(&room_of(&self.home, &uploader(args), name), "rejected");
+        }
+    }
+
+    fn put_one(&self, args: &Args<'_>) -> Result<Value> {
         let project = self.room_project(args)?;
         let name = args.str("project")?;
         jig_store::validate_name(name)?;
@@ -819,6 +911,8 @@ impl Server {
                 .into_iter()
                 .flatten()
                 .flatten()
+                // A room with nothing in it is no upload.
+                .filter(|e| std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some()))
                 .filter_map(|e| e.file_name().into_string().ok())
                 .filter_map(|f| f.strip_prefix(&prefix).map(str::to_string))
                 .filter(|other| self.project(other).is_err())
@@ -828,6 +922,8 @@ impl Server {
             }
         }
         std::fs::create_dir_all(&room)?;
+        // Dropped before the writer lock is.
+        let _tidy = Tidy(&room);
         in_use(&room, args);
         let (bytes, files) = size_of(&room);
         let file = part.hash.to_hex();
@@ -849,9 +945,11 @@ impl Server {
                 )
                 .with_details(json!({"reason": "upload_too_large", "max": total})));
             }
-            project
-                .as_ref()
-                .map_or(Ok(()), |p| p.check_staging_quota(more))
+            self.refuse_disk_full()?;
+            self.check_pending_uploads(args, more)?;
+            project.as_ref().map_or(Ok(()), |p| {
+                p.check_staging_quota(more, self.intake.staging_slack())
+            })
         };
         // A content that comes whole, as almost all do, needs no file of its own.
         if let Some(data) = part.whole()
@@ -1103,13 +1201,17 @@ impl Server {
                     "lo subido no es una historia de primer padre desde su principio",
                 ));
             }
-            let settings = match commits.last() {
-                Some(head) => source.settings(&head.tree)?,
-                None => Default::default(),
+            let config = match commits.last() {
+                Some(head) => source.config(&head.tree)?,
+                None => Some(ProjectConfig::default()),
             };
+            let settings = config.as_ref().map(|c| c.land.clone()).unwrap_or_default();
             let mut screen = ImportScreen::new(&settings, self.widens_filter());
             screen.deadline = Some(deadline);
             screen.secrets = true;
+            screen.arriving = Some(arriving_scan(config.as_ref()));
+            screen.scan = (config.filter(|_| args.flag("takes_secrets")))
+                .map(|c| effective_scan(c.scan.as_ref(), ScanDefault::None));
             screen.listed = usize::MAX;
             let author = Author {
                 agent: declared(args, "agent")?.unwrap_or_else(|| "agent".into()),
@@ -1223,14 +1325,25 @@ impl Server {
         let headers: Vec<Header> = commits.into_iter().map(|c| c.header).collect();
         // Before the checks read them: `content` then finds each one stored and writes nothing.
         let wanted = added_by(project, &mut source, &headers, deadline)?;
-        let packed = pack_contents(project, room, &wanted, deadline)?;
+        let mut packed = pack_contents(project, room, &wanted, deadline)?;
         let mut tracked = Tracked::new(&mut source);
         let mut used = HashSet::new();
         let outcome = (|| -> Result<Value> {
             // `_pinned` keeps `gc` off the contents until the lands name them.
-            let (mut steps, _pinned, excluded) =
+            let (mut steps, mut pinned, excluded, warned) =
                 self.check_steps(args, project, names, headers, true, deadline, &mut tracked)?;
             used.extend(hashes_of(&steps));
+            // What a filter left out is not kept. A pack cannot lose one content: it is taken
+            // back and written again with what enters.
+            if !packed.written.is_subset(&used) {
+                pinned.clear();
+                packed.undo()?;
+                pinned.push(project.pin(used.iter().copied()));
+                let kept: Vec<Hash> = (wanted.iter().copied())
+                    .filter(|hash| used.contains(hash))
+                    .collect();
+                packed = pack_contents(project, room, &kept, deadline)?;
+            }
             for (step, line) in steps.iter_mut().zip(lines) {
                 step.merged = texts(&line["merged"]).map(str::to_string).collect();
             }
@@ -1243,6 +1356,7 @@ impl Server {
                 .admit_paths(steps.iter().flat_map(|s| s.files.iter().map(|f| &f.path)))?;
             let mut response =
                 self.land_bundle(args, project, tip, &head, steps, deadline, true)?;
+            warned.tell(&mut response);
             let (kept, excluded): (Vec<Value>, Vec<Value>) =
                 (excluded.into_iter()).partition(|f| f["kept_by_filter"] == true);
             if !excluded.is_empty() {
@@ -1309,6 +1423,16 @@ impl Packed<'_> {
     pub(crate) fn entered(mut self) {
         self.written.clear();
     }
+
+    /// Removes what was written and nothing refers to. Call it with no other pin on it.
+    fn undo(&mut self) -> Result<()> {
+        self.pins = None;
+        self.project
+            .sweep_with(&self.written, self.pack.as_deref())?;
+        self.written.clear();
+        self.pack = None;
+        Ok(())
+    }
 }
 
 impl Drop for Packed<'_> {
@@ -1327,7 +1451,7 @@ impl Drop for Packed<'_> {
 /// client built, so that applying them leaves no loose blob behind and the quota is charged what
 /// they take packed. `hashes` is in history order, so a delta finds its base already written. Each
 /// content is checked against its hash; a missing one is left for the checks to report. What the
-/// filters leave out of a history that enters stays unreferenced until `gc`. Call it before the
+/// filters leave out of a history that enters is the caller's to take back. Call it before the
 /// checks, and [`Packed::entered`] once the history is in.
 pub(crate) fn pack_contents<'a>(
     project: &'a Project,
@@ -1473,6 +1597,25 @@ mod tests {
     }
 
     #[test]
+    fn a_history_of_several_commits_meets_the_scan_of_the_target() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "jig.toml", "[scan]\nkeys = \"block\"\n", "reglas");
+        let entered = apply(&fx, None, &[&one]);
+        assert_eq!(entered["ok"], true, "{entered}");
+        let two = commit(&fx, "a.txt", "uno\n", "limpio");
+        let marker = "-----BEGIN ".to_string() + "PRIVATE KEY-----\nAAAAprueba\n";
+        let three = commit(&fx, "notas.txt", &marker, "con clave");
+        let refused = apply(&fx, Some(&one), &[&two, &three]);
+        assert_eq!(refused["error"]["code"], "BlockedPath", "{refused}");
+        assert!(!refused.to_string().contains("AAAAprueba"), "{refused}");
+        let project = fx.server.project("p").unwrap();
+        assert_eq!(project.store.tip().0, 2, "nothing of it entered");
+        let hash = Hash::of(marker.as_bytes());
+        assert!(!project.store.blobs().contains(&hash), "it was not kept");
+    }
+
+    #[test]
     fn an_upload_that_was_being_applied_when_the_process_died_is_not_tried_again() {
         let fx = fixture();
         fx.ok("project_create", json!({"project": "p"}));
@@ -1490,6 +1633,89 @@ mod tests {
         let again = apply(&fx, None, &[&one]);
         assert_eq!(again["ok"], true, "{again}");
         assert!(!room.path().join("applying").exists());
+    }
+
+    #[test]
+    fn imports_leave_no_room_behind_and_an_empty_one_is_not_pending() {
+        let fx = fixture();
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let rooms = fx.server.home.join("uploads").join(super::ROOMS);
+        let left = || std::fs::read_dir(&rooms).map_or(0, |d| d.count());
+        for n in 1..=6 {
+            let name = format!("p{n}");
+            let text = format!("{}\n", line_in(&fx, &name, &one));
+            let hash = put_in(&fx, &name, text.as_bytes());
+            let made = fx.ok(
+                "history_apply",
+                json!({"project": name, "hash": hash, "new": true}),
+            );
+            assert_eq!(made["tx"], 1, "{made}");
+            assert_eq!(left(), 0, "import {n} left its room");
+        }
+        // One refused at its first part, and one refused when applied.
+        let refused = fx.call(
+            "history_put",
+            json!({"project": "q", "new": true, "hash": Hash::of(b"xx").to_hex(), "offset": 0,
+                   "last": true, "quota_bytes": 1, "data": STANDARD.encode(b"xx")}),
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(left(), 0, "a refused part left its room");
+        // Over the quota with something already waiting: that goes too.
+        put_in(&fx, "n", b"waits\n");
+        let refused = fx.call(
+            "history_put",
+            json!({"project": "n", "new": true, "hash": Hash::of(b"0123456789").to_hex(),
+                   "offset": 0, "last": true, "quota_bytes": 8,
+                   "data": STANDARD.encode(b"0123456789")}),
+        );
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert_eq!(left(), 0, "a part over the quota left its room");
+        // And an apply refused by the quota.
+        fx.ok("project_create", json!({"project": "full"}));
+        let text = format!("{}\n", line_in(&fx, "full", &one));
+        let hash = put_in(&fx, "full", text.as_bytes());
+        let project = fx.server.project("full").unwrap();
+        project.set_quota(Some(1)).unwrap();
+        let refused = fx.call("history_apply", json!({"project": "full", "hash": hash}));
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert_eq!(left(), 0, "an apply over the quota left its room");
+        let hash = put_in(&fx, "q", b"not a history\n");
+        let refused = fx.call(
+            "history_apply",
+            json!({"project": "q", "hash": hash, "new": true}),
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(left(), 0, "a refused import left its room");
+        // Rooms an older server left empty are nobody's upload.
+        put_in(&fx, "r", b"x");
+        let owner = std::fs::read_dir(&rooms)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .into_string()
+            .unwrap();
+        let owner = owner.strip_suffix(".r").unwrap();
+        for n in 0..crate::gitupload::NEW_PENDING_MAX {
+            std::fs::create_dir(rooms.join(format!("{owner}.gone{n}"))).unwrap();
+        }
+        put_in(&fx, "s", b"x");
+    }
+
+    #[test]
+    fn a_deleted_project_leaves_no_room_behind() {
+        let fx = fixture();
+        let rooms = fx.server.home.join("uploads").join(super::ROOMS);
+        let left = || std::fs::read_dir(&rooms).map_or(0, |d| d.count());
+        for n in 0..=crate::gitupload::NEW_PENDING_MAX {
+            let name = format!("p{n}");
+            fx.ok("project_create", json!({"project": name}));
+            put_in(&fx, &name, b"waits\n");
+            fx.ok("project_delete", json!({"project": name, "confirm": name}));
+            assert_eq!(left(), 0, "deleting {name} left its room");
+        }
+        put_in(&fx, "new", b"x");
     }
 
     #[test]

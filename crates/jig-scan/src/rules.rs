@@ -3,6 +3,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use jig_types::zone_key;
 use jig_types::{Entry, EntryKind, JigError, Manifest, RelPath, Result};
 
 /// Whether `name` is a temporary file of `apply` (`.<name>.jig-tmp.<pid>.<n>`).
@@ -24,6 +25,35 @@ pub(crate) fn is_apply_temp_name(name: &str) -> bool {
 ///
 /// `.gitignore` is read purely as a file of rules; nothing about version control is consulted.
 pub const RULE_FILES: [&str; 3] = [".gitignore", ".ignore", ".jigignore"];
+
+/// The longest target a symlink of a project may have.
+pub const MAX_LINK: usize = 4095;
+
+/// Whether the symlink at `path` with `target` stays inside the project and is not in the place of
+/// an ignore file. `..` may only lead the target, and never above the root; after a name no more of
+/// them, since that name may itself be a link.
+pub fn link_stays_inside(path: &RelPath, target: &[u8]) -> bool {
+    let name = zone_key(path.file_name());
+    if target.is_empty()
+        || target.len() > MAX_LINK
+        || target.contains(&0)
+        || target.starts_with(b"/")
+        || RULE_FILES.iter().any(|r| zone_key(r) == name)
+    {
+        return false;
+    }
+    let mut above = path.components().count() - 1;
+    let mut named = false;
+    for part in target.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." if !named && above > 0 => above -= 1,
+            b".." => return false,
+            _ => named = true,
+        }
+    }
+    true
+}
 
 /// The biggest rule file. A tree with a bigger one is refused: leaving rules aside could publish
 /// files they keep out, secrets among them.
@@ -181,6 +211,24 @@ pub fn is_blocked_name(name: &str) -> bool {
             ".pgpass",
         ]
         .contains(&n.as_str())
+}
+
+/// What a refusal by the protection of a project without `[scan]` says: the rule and how to let the
+/// files in, never their content.
+pub fn blocked_message(paths: &[&str]) -> String {
+    let first = paths.first().copied().unwrap_or_default();
+    let class = match first.rsplit('/').next() {
+        Some(name) if name.to_ascii_lowercase().starts_with(".env") => "env",
+        _ => "keys",
+    };
+    format!(
+        "Rutas bloqueadas por seguridad y no ignoradas: {}. La regla es scan_default = \"today\" (el \
+         jig.toml del proyecto no tiene [scan]). Ignóralas en .gitignore, .ignore o .jigignore, o, \
+         para que entren, pon en jig.toml (entra primero, con esos archivos apartados):\n[scan]\n\
+         env = \"block\"\nkeys = \"block\"\n[[scan.allow]]\nclass = \"{class}\"\npath = \"{first}\"\n\
+         reason = \"por qué pueden entrar\"",
+        paths.join(", ")
+    )
 }
 
 /// Whether a path is security-blocked: its file name is (see [`is_blocked_name`]) or it is

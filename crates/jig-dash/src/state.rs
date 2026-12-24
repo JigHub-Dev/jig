@@ -401,12 +401,19 @@ fn zone_of(path: &str) -> String {
 
 fn hot_zones(folders: &[Value]) -> Value {
     let mut by_zone: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    for f in folders.iter().filter(|f| text(f, "state") == "busy") {
+    // A row of `presence` (an agent on another machine) has an `id` and no `state`: it is at work.
+    let at_work = |f: &&Value| text(f, "state") == "busy" || f["expires_ms"].is_u64();
+    for f in folders.iter().filter(at_work) {
+        let id = if f["expires_ms"].is_u64() {
+            text(f, "id")
+        } else {
+            text(f, "folder")
+        };
         for p in array(f, "paths").iter().filter_map(Value::as_str) {
             *by_zone
                 .entry(zone_of(p))
                 .or_default()
-                .entry(text(f, "folder").to_string())
+                .entry(id.to_string())
                 .or_insert(0) += 1;
         }
     }

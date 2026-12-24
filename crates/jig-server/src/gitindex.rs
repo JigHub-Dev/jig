@@ -139,7 +139,9 @@ impl Project {
         let tip = self.store.tip().0;
         let mut known: BTreeMap<String, (u64, bool)> = BTreeMap::new();
         if tip > 0 {
-            for record in self.store.records(1..=tip)? {
+            for n in 1..=tip {
+                jig_git::check_stop()?;
+                let record = self.store.record(TxId(n))?;
                 let tx = record.id.0;
                 let own = match &record.dossier.git {
                     Some(g) => {

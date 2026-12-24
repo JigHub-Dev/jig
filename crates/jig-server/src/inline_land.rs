@@ -16,14 +16,14 @@ use jig_core::{diff, merge_files};
 use jig_scan::{TreeRules, is_blocked_path};
 use jig_store::Store;
 use jig_types::{
-    Author, Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, TxId,
-    TxRecord,
+    Author, Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Link, LinkKind,
+    Manifest, RelPath, TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
 use crate::approval::{NewApproval, change_rows_of};
 use crate::batch::{Group, Job, Outcome};
-use crate::dossier::LandExtras;
+use crate::dossier::{LINKS_MAX, LandExtras};
 use crate::landfilter::{MAX_LINK, check_link};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::Project;
@@ -445,7 +445,10 @@ pub(crate) fn check_sent_keeping(
     for f in files.iter().filter(|f| f.content.is_some()) {
         jig_types::check_path_bounds(f.path.as_str())?;
     }
-    if files.iter().any(|f| jig_scan::RULE_FILES.contains(&f.path.file_name())) {
+    if files
+        .iter()
+        .any(|f| jig_scan::RULE_FILES.contains(&f.path.file_name()))
+    {
         *kept = None;
     }
     let rules = match kept {
@@ -454,21 +457,19 @@ pub(crate) fn check_sent_keeping(
             project.store.blobs().read_verified(&entry.hash)
         })?),
     };
+    let stops = project.stops_secret_names();
     let (mut blocked, mut ignored) = (Vec::new(), Vec::new());
     for f in files.iter().filter(|f| f.content.is_some()) {
         if rules.is_ignored(&f.path) {
             ignored.push(f.path.as_str());
-        } else if is_blocked_path(&f.path) {
+        } else if stops && is_blocked_path(&f.path) {
             blocked.push(f.path.as_str());
         }
     }
     if !blocked.is_empty() {
         return Err(JigError::new(
             ErrorCode::BlockedPath,
-            format!(
-                "blocked by security rules and not ignored: {}",
-                blocked.join(", ")
-            ),
+            jig_scan::blocked_message(&blocked),
         )
         .with_details(json!({"paths": blocked})));
     }
@@ -516,6 +517,7 @@ fn preview(
     base: Option<u64>,
     extras: &crate::dossier::LandExtras,
     allow_mass_delete: bool,
+    motive: &str,
 ) -> Result<Value> {
     // The union may write joined contents: a collection must not run under it.
     let _gate = project.ext.gate.enter();
@@ -531,7 +533,18 @@ fn preview(
     next.check_new_names(&old)?;
     let mine = diff(&old, &next);
     let settings = &cfg.land;
-    let warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
+    let mut warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
+    warnings.extend(crate::landfilter::secret_gate(
+            project,
+            &cfg,
+            &mine,
+            &[
+                ("motivo", motive),
+                ("tarea", extras.record_task.as_deref().unwrap_or("")),
+                ("notas", extras.notes.as_deref().unwrap_or("")),
+            ],
+                &[extras.author.as_deref().unwrap_or("")],
+        )?);
     project.check_land_size(&old, &mine)?;
     project.store.check_new_entries(&mine)?;
     if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
@@ -656,7 +669,23 @@ impl Server {
         next.check_new_names(&old)?;
         let mine = diff(&old, &next);
         let settings = &cfg.land;
-        let warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
+        let mut warnings =
+            crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
+        warnings.extend(crate::landfilter::secret_gate(
+            project,
+            &cfg,
+            &mine,
+            &[
+                ("motivo", motive),
+                ("tarea", extras.record_task.as_deref().unwrap_or("")),
+                ("notas", extras.notes.as_deref().unwrap_or("")),
+            ],
+                &[
+                extras.author.as_deref().unwrap_or(""),
+                args.opt_str("human")?.unwrap_or(""),
+                responsible.as_ref().map_or("", |r| r.id.as_str()),
+            ],
+        )?);
         project.check_land_size(&old, &mine)?;
         project.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
@@ -674,6 +703,23 @@ impl Server {
             crate::clobber::guard(project, &cfg, base.unwrap_or(tip.0), &mine, &extras.replace)?;
         }
         let mut dossier = project.prepare_dossier(&extras)?;
+        // What a copy says of its change, taken only where the trunk bears it out.
+        if let Some(of) = extras.reapplies
+            && project.revert_list()?.iter().any(|(_, x)| *x == of)
+        {
+            dossier.links.push(Link {
+                kind: LinkKind::Reapplies,
+                to: TxId(of),
+            });
+        }
+        for &other in &extras.resolves_conflict_with {
+            if other > 0 && other <= tip.0 && dossier.links.len() < LINKS_MAX {
+                dossier.links.push(Link {
+                    kind: LinkKind::ResolvesConflictWith,
+                    to: TxId(other),
+                });
+            }
+        }
         if let Some(by) = &extras.merged_by {
             dossier
                 .evidence
@@ -681,15 +727,8 @@ impl Server {
                 .merged_by = Some(by.clone());
         }
         if !warnings.is_empty() {
-            let codes: Vec<String> = warnings
-                .iter()
-                .filter_map(|w| {
-                    let code = w["code"].as_str()?;
-                    Some(match w["path"].as_str() {
-                        Some(path) => format!("{code}: {path}"),
-                        None => code.to_string(),
-                    })
-                })
+            let codes: Vec<String> = (warnings.iter())
+                .filter_map(crate::landfilter::ficha_line)
                 .collect();
             dossier
                 .evidence
@@ -880,6 +919,7 @@ impl Server {
                 base,
                 &extras,
                 args.flag("allow_mass_delete"),
+                args.str("motive")?.trim(),
             );
         }
         take_blobs(&self.home, &project, &mut files, false)?;
@@ -935,6 +975,14 @@ mod tests {
         _home: tempfile::TempDir,
         _work: tempfile::TempDir,
         _src: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// As a project that existed before `[scan]`: `.env` is stopped by name.
+        fn as_before_scan(&self) {
+            std::fs::remove_file(self._home.path().join("projects/demo/scan_default.json"))
+                .unwrap();
+        }
     }
 
     fn fixture(config: Option<&str>) -> Fixture {
@@ -1011,8 +1059,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_project_takes_a_dot_env_sent_with_the_land() {
+        let fx = fixture(None);
+        let sent = json!([{"path": ".env", "content": "X=1\n"}]);
+        let entered = fx.land("l1", sent, json!({}));
+        assert_eq!(entered["result"]["tx"], 2, "{entered}");
+    }
+
+    #[test]
     fn a_refused_blocked_file_does_not_stay_for_the_next_land() {
         let fx = fixture(None);
+        fx.as_before_scan();
         let file = |path: &str| json!([{"path": path, "content": "x\n"}]);
         let refused = fx.land("l1", file(".env"), json!({}));
         assert_eq!(refused["error"]["code"], "BlockedPath", "{refused}");
@@ -1370,7 +1427,7 @@ mod tests {
     fn a_waiting_upload_counts_against_the_quota() {
         let fx = fixture(None);
         let taken = fx.ok("usage", "u", json!({"project": "demo"}));
-        let used = taken["bytes"].as_u64().unwrap() + taken["entry_bytes"].as_u64().unwrap();
+        let used = taken["used_bytes"].as_u64().unwrap();
         fx.ok(
             "project_quota",
             "q",
@@ -1448,6 +1505,7 @@ mod tests {
         assert_eq!(same["result"]["landed"], false, "{same}");
         let clash = fx.land("l3", file("a.txt", "mío\n"), json!({"base": "@1"}));
         assert_eq!(clash["error"]["details"]["reason"], "merge", "{clash}");
+        fx.as_before_scan();
         let blocked = fx.land("l4", file(".env", "X=1\n"), json!({}));
         assert_eq!(blocked["error"]["code"], "BlockedPath", "{blocked}");
         let held = fx.land("l5", file("z/a.txt", "x\n"), json!({}));

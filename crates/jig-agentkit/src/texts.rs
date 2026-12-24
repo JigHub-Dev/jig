@@ -25,7 +25,7 @@ impl Default for Agents<'_> {
     }
 }
 
-/// The paragraph that replaces "do not compile or test" where `agents_test = false`.
+/// The paragraph that replaces "build and test" where `agents_test = false`.
 fn no_tests(lang: Lang, check: Option<&str>) -> String {
     let what = check.map_or_else(
         || match lang {
@@ -52,8 +52,8 @@ pub fn block(lang: Lang, block_tests: &[String], agents: Agents<'_>) -> String {
     };
     if !agents.may_test {
         let fixed = match lang {
-            Lang::Es => "No compiles ni pruebes nada",
-            Lang::En => "Do not compile or test anything",
+            Lang::Es => "Compila y prueba como lo pida tu proyecto",
+            Lang::En => "Build and test as your project asks",
         };
         s = s
             .lines()
@@ -141,7 +141,7 @@ Ciclo, siempre dentro de tu carpeta (la que te dio `jig start`):
 3. `jig land \"por qué\"` entra tu cambio como `@N`. Si merece explicación, pasa la nota por la entrada estándar, sin crear un archivo en la carpeta: `jig land \"por qué\" --notes - <<'EOF'` (el porqué, decisiones, mediciones) y `EOF`; enlaces `--follows @N`, `--fixes @N`, `--relates @N`.
 4. Al terminar la tarea, `jig release` libera tu carpeta: `jig land` no lo hace solo. Si sigues trabajando, sigue editando y vuelve a entrar con `jig land`. `jig release` se niega (salida 16) si algo no entró; `--discard` lo suelta y el borrador queda en una foto.
 
-No compiles ni pruebes nada: ni `cargo`, ni clippy, ni fmt, ni `jig test`. Solo el servidor compila y prueba, al verificar lo que ya entró, según el modo del proyecto (`jig verify` lo dice; en manual, solo cuando alguien pide `jig verify --now`), y solo si el proyecto tiene verificación (`jig start` y `jig status` lo dicen; sin ella no des tu cambio por probado). Tras `land`, `sin verificar` no te pide nada.
+Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró, según el modo del proyecto (`jig verify` lo dice; en manual, solo cuando alguien pide `jig verify --now`), y solo si el proyecto tiene verificación (`jig start` y `jig status` lo dicen; sin ella no des tu cambio por probado). Tras `land`, `sin verificar` no te pide nada.
 `jig diff` muestra tu borrador contra su base y `jig diff @N` (o `jig show @N --diff`) el diff por archivo de un cambio entrado; `jig diff @A..@B` el neto entre dos estados del tronco. Siempre lista todos los archivos con sus +/-; `--stat` es solo esa lista y `--all` trae todo el texto (sin el tope de 120 KB).
 
 Lee la salida de cada comando: dice el siguiente paso.
@@ -165,7 +165,7 @@ The cycle, always inside your folder (the one `jig start` gave you):
 3. `jig land \"why\"` enters your change as `@N`. If it deserves an explanation, pass the note on standard input, without creating a file in the folder: `jig land \"why\" --notes - <<'EOF'` (the why, decisions, measurements) and `EOF`; links `--follows @N`, `--fixes @N`, `--relates @N`.
 4. When the task is done, `jig release` frees your folder: `jig land` does not do it by itself. If you carry on, keep editing and `jig land` again. `jig release` refuses (exit 16) if anything did not land; `--discard` drops it and the draft stays in a photo.
 
-Do not compile or test anything: no `cargo`, no clippy, no fmt, no `jig test`. Only the server compiles and tests, when it verifies what has entered, according to the project's mode (`jig verify` says which; in manual, only when someone asks for `jig verify --now`), and only if the project has verification (`jig start` and `jig status` say so; without it do not take your change as tested). After `land`, `unverified` asks nothing of you.
+Build and test as your project asks. The server also verifies what has entered, according to the project's mode (`jig verify` says which; in manual, only when someone asks for `jig verify --now`), and only if the project has verification (`jig start` and `jig status` say so; without it do not take your change as tested). After `land`, `unverified` asks nothing of you.
 `jig diff` shows your draft against its base and `jig diff @N` (or `jig show @N --diff`) the per-file diff of a landed change; `jig diff @A..@B` the net difference between two trunk states. It always lists every file with its +/-; `--stat` is only that list and `--all` brings all the text (no 120 KB cap).
 
 Read the output of every command: it names the next step.
@@ -182,14 +182,15 @@ More: `jig help` and `jig help <topic>`.
 pub const SKILL: &str = include_str!("../../../agent-kit/skills/jig/SKILL.md");
 
 /// The sentence of the skill that depends on the project.
-const SKILL_NO_BUILD: &str = "No compiles ni pruebes nada (ni `cargo`, ni clippy, ni fmt, ni `jig test`): solo el servidor compila y prueba, una vez,\nal verificar después de entrar.";
+const SKILL_BUILD: &str =
+    "Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró.";
 
 /// [`SKILL`] as this project's agents must read it.
 pub fn skill(agents: Agents<'_>) -> String {
     if agents.may_test {
         SKILL.to_string()
     } else {
-        SKILL.replace(SKILL_NO_BUILD, &no_tests(Lang::Es, agents.check))
+        SKILL.replace(SKILL_BUILD, &no_tests(Lang::Es, agents.check))
     }
 }
 
@@ -204,8 +205,8 @@ mod tests {
             check: Some("go vet ./..."),
         };
         for (lang, old, new) in [
-            (Lang::Es, "No compiles", "no corras pruebas"),
-            (Lang::En, "Do not compile", "do not run tests"),
+            (Lang::Es, "Compila y prueba como", "no corras pruebas"),
+            (Lang::En, "Build and test as", "do not run tests"),
         ] {
             let b = block(lang, &[], off);
             assert!(!b.contains(old), "{b}");
@@ -213,7 +214,7 @@ mod tests {
             assert!(block(lang, &[], Agents::default()).contains(old));
         }
         let s = skill(off);
-        assert!(!s.contains("No compiles ni pruebes") && s.contains("no corras pruebas"));
+        assert!(!s.contains("Compila y prueba como") && s.contains("no corras pruebas"));
         assert_eq!(skill(Agents::default()), SKILL);
     }
 
@@ -226,7 +227,9 @@ mod tests {
             assert!(b.lines().count() < 32, "short");
         }
         assert!(block(Lang::Es, &["make test".into()], Agents::default()).contains("`make test`"));
-        assert!(block(Lang::Es, &[], Agents::default()).contains("No compiles ni pruebes nada"));
+        for text in [block(Lang::Es, &[], Agents::default()), SKILL.to_string()] {
+            assert!(!text.contains("No compiles"), "{text}");
+        }
         // F8: the note goes over stdin, `jig diff` is named, conflicts have marks.
         for lang in [Lang::Es, Lang::En] {
             let b = block(lang, &[], Agents::default());
@@ -236,17 +239,13 @@ mod tests {
             );
             assert!(b.contains("<<<<<<< mine"), "{b}");
         }
-        assert!(
-            block(Lang::Es, &[], Agents::default()).contains("Solo el servidor compila y prueba")
-        );
+        assert!(block(Lang::Es, &[], Agents::default()).contains("el servidor verifica"));
         assert!(
             SKILL.contains("--notes -")
                 && SKILL.contains("jig resolve <ruta>")
                 && SKILL.contains("jig diff")
         );
-        assert!(
-            block(Lang::En, &[], Agents::default()).contains("Do not compile or test anything")
-        );
+        assert!(!block(Lang::En, &[], Agents::default()).contains("Do not compile"));
     }
 
     #[test]

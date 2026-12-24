@@ -553,6 +553,32 @@ fn usage_errors_and_missing_folder_marker_exit_with_2() {
 }
 
 #[test]
+fn a_push_from_a_loose_folder_picks_no_project() {
+    let env = Env::new();
+    let project = env.project(&[]);
+    env.jig(project.path(), &["import", ".", "--project", "demo"]);
+    let loose = tempfile::tempdir().unwrap();
+    for args in [
+        &["push", "--dry-run"][..],
+        &["push", "--check-tip"][..],
+        &["push", "https://h.test", "otro", "--confirm", "x"][..],
+    ] {
+        let out = env.jig(loose.path(), args);
+        assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+        for needle in ["--project", "demo", "jig init"] {
+            assert!(out.stderr.contains(needle), "{needle}: {}", out.stderr);
+        }
+    }
+    for (dir, args) in [
+        (loose.path(), &["push", "--dry-run", "--project", "demo"][..]),
+        (project.path(), &["push", "--dry-run"][..]),
+    ] {
+        let out = env.jig(dir, args);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    }
+}
+
+#[test]
 fn an_unreachable_server_exits_with_5_and_autostart_can_be_disabled() {
     let env = Env::new();
     let dir = tempfile::tempdir().unwrap();
@@ -683,20 +709,24 @@ fn the_server_dies_between_commands_and_jig_starts_it_again() {
 }
 
 #[test]
-fn blocked_paths_are_refused_with_a_clear_message() {
+fn a_new_project_says_which_env_files_entered_or_stayed_out() {
     let env = Env::new();
     let project = env.project(&[]);
     write(project.path(), "config/.env", "TOKEN=1");
     write(project.path(), ".gitignore", "");
     let out = env.jig(project.path(), &["import", ".", "--project", "demo"]);
-    assert_eq!(out.code, 1);
-    assert!(
-        out.stderr.contains("Rutas bloqueadas por seguridad"),
-        "{}",
-        out.stderr
-    );
-    assert!(out.stderr.contains("config/.env"));
-    assert!(!json!(out.stderr).to_string().contains("TOKEN"));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for needle in ["ENTRARON", "config/.env", ".gitignore", "[scan]"] {
+        assert!(out.stdout.contains(needle), "{needle}: {}", out.stdout);
+    }
+    assert!(!out.stdout.contains("TOKEN"), "{}", out.stdout);
+    write(project.path(), "jig.toml", "[scan]\nenv = \"block\"\n");
+    let out = env.jig(project.path(), &["import", ".", "--project", "otro"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for needle in ["NO entr", "config/.env (", "): lo bloquea [scan]"] {
+        assert!(out.stdout.contains(needle), "{needle}: {}", out.stdout);
+    }
+    assert!(!out.stdout.contains("TOKEN"), "{}", out.stdout);
 }
 
 #[test]
@@ -1164,4 +1194,119 @@ fn log_searches_the_reasons_of_a_trunk_other_than_the_folders() {
         "{}",
         here.stdout
     );
+}
+
+#[test]
+fn jigd_says_its_version_and_an_older_server_is_said_to_be_older() {
+    let o = Command::new(jigd_path()).arg("--version").output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let said = String::from_utf8_lossy(&o.stdout);
+    let own = format!("jigd {}", env!("CARGO_PKG_VERSION"));
+    assert!(said.starts_with(&own), "{said}");
+
+    let env = Env::new();
+    let src = env.project(&[]);
+    let imported = env.jig(
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    );
+    assert_eq!(imported.code, 0, "{}", imported.stderr);
+    // The server that runs here says no release: it is older than a `jig` of one.
+    let newer = [("JIG_ASSUME_BUILT_FROM", "99999")];
+    let o = env.jig_full(env.work.path(), &["--version"], true, None, &newer);
+    assert!(o.stdout.contains("anterior a este jig"), "{}", o.stdout);
+    let same = env.jig(env.work.path(), &["--version"]);
+    assert!(
+        !same.stdout.contains("anterior a este jig"),
+        "{}",
+        same.stdout
+    );
+}
+
+#[test]
+fn git_upload_without_git_says_that_git_is_needed() {
+    let env = Env::new();
+    let repo = tempfile::tempdir().unwrap();
+    let none = tempfile::tempdir().unwrap();
+    let path = [("PATH", none.path().to_str().unwrap())];
+    let o = env.jig_full(
+        env.work.path(),
+        &[
+            "git",
+            "upload",
+            repo.path().to_str().unwrap(),
+            "--project",
+            "demo",
+        ],
+        true,
+        None,
+        &path,
+    );
+    assert_ne!(o.code, 0);
+    assert!(
+        o.stderr
+            .contains("necesitas git instalado para subir un repositorio git"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("os error"), "{}", o.stderr);
+}
+
+#[test]
+fn init_and_import_say_which_files_were_left_out() {
+    let env = Env::new();
+    let base = tempfile::tempdir().unwrap();
+    let src = base.path().join("grande");
+    std::fs::create_dir_all(src.join("datos")).unwrap();
+    write(&src, "a.txt", "x\n");
+    std::fs::write(src.join("datos/peso.csv"), vec![b'a'; 11 << 20]).unwrap();
+    let dir = src.to_str().unwrap();
+    let said = env.jig(&src, &["init"]);
+    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
+    for needle in ["NO entr", "datos/peso.csv (11,0 MiB)", "max_file_bytes"] {
+        assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
+    }
+    let said = env.jig(base.path(), &["import", dir, "--project", "otro"]);
+    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
+    for needle in ["NO entr", "datos/peso.csv (11,0 MiB)", "max_file_bytes"] {
+        assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
+    }
+    for args in [
+        &["init", dir, "--project", "tres", "--json"][..],
+        &["import", dir, "--project", "cuatro", "--json"][..],
+    ] {
+        let said = env.jig(base.path(), args);
+        let reply: Value = serde_json::from_str(&said.stdout).unwrap();
+        let left = &reply["result"]["excluded"][0];
+        assert_eq!(left["path"], "datos/peso.csv", "{reply}");
+        assert_eq!(left["size"], 11 << 20, "{reply}");
+    }
+}
+
+#[test]
+fn init_says_which_symlinks_leave_the_folder() {
+    let env = Env::new();
+    let base = tempfile::tempdir().unwrap();
+    let src = base.path().join("enlaces");
+    std::fs::create_dir_all(&src).unwrap();
+    write(base.path(), "fuera.txt", "x\n");
+    write(&src, "a.txt", "x\n");
+    std::os::unix::fs::symlink("a.txt", src.join("dentro")).unwrap();
+    std::os::unix::fs::symlink("../fuera.txt", src.join("sale")).unwrap();
+    let said = env.jig(&src, &["init"]);
+    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
+    for needle in [
+        "NO entr",
+        "sale: es un enlace simbólico que sale del proyecto",
+    ] {
+        assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
+    }
+    assert!(!said.stdout.contains("max_file_bytes"), "{}", said.stdout);
+    let dir = src.to_str().unwrap();
+    let said = env.jig(base.path(), &["init", dir, "--project", "otro", "--json"]);
+    let reply: Value = serde_json::from_str(&said.stdout).unwrap();
+    assert_eq!(reply["result"]["excluded_count"], 1, "{reply}");
+    let left = &reply["result"]["excluded"][0];
+    assert_eq!(left["path"], "sale", "{reply}");
+    assert_eq!(left["link"], true, "{reply}");
 }

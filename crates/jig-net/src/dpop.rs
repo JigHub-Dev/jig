@@ -162,6 +162,8 @@ pub struct Holder<'a> {
     pub address: Option<&'a str>,
     /// The client is one of `[[net.limits.identity]]`.
     pub listed: bool,
+    /// A cap of its own for `person`, in place of the common one.
+    pub most: Option<usize>,
 }
 
 /// The first 16 bytes of a SHA-256: of a fixed size, whatever the client wrote.
@@ -365,6 +367,7 @@ impl Replay {
             person,
             address: None,
             listed: false,
+            most: None,
         };
         self.register_for(&holder, proof, window_s, || at(now_s, now_s))
     }
@@ -409,14 +412,15 @@ impl Replay {
         } else {
             self.ceiling - self.reserve.min(self.ceiling)
         };
-        let least = self.floor.min(self.per_person);
+        let per_person = holder.most.unwrap_or(self.per_person);
+        let least = self.floor.min(per_person);
         let room = if total >= end {
             0
         } else if holder.listed || total < self.most {
-            self.per_person
+            per_person
         } else if total < share_until {
             let persons = seen.held.len() + usize::from(holds == 0);
-            (self.most / persons).max(self.floor).min(self.per_person)
+            (self.most / persons).max(self.floor).min(per_person)
         } else {
             let left = (end - total) as u128;
             let stretch = (end - share_until) as u128;
@@ -623,6 +627,7 @@ mod tests {
                 person,
                 address: Some(address),
                 listed,
+                most: None,
             };
             replay.register_for(&holder, &proof(&n.to_string(), 1000), 60, || at(1000, 1000))
         };
@@ -647,6 +652,7 @@ mod tests {
                 person,
                 address: None,
                 listed,
+                most: None,
             };
             replay.register_for(&holder, &proof(&n.to_string(), 1000), 60, || at(1000, 1000))
         };
@@ -680,6 +686,7 @@ mod tests {
             person: "a",
             address: None,
             listed: false,
+            most: None,
         };
         replay
             .register_for(&holder, &proof(jti, iat), 60, || at(wall_s, mono_s))
@@ -770,5 +777,31 @@ mod tests {
             assert!(!seen_at(&replay, &n.to_string(), wall, wall, 0));
         }
         assert_eq!(jumps(&replay), 0);
+    }
+
+    #[test]
+    fn a_holder_with_a_cap_of_its_own_passes_the_common_one() {
+        let replay = Replay::default();
+        let fill = |person: &str, most: Option<usize>| {
+            let holder = Holder {
+                person,
+                address: None,
+                listed: true,
+                most,
+            };
+            (0..MAX_PER_PERSON + 100)
+                .take_while(|n| {
+                    let p = proof(&format!("{person}-{n}"), 1000);
+                    replay
+                        .register_for(&holder, &p, 60, || at(1000, 1000))
+                        .is_ok()
+                })
+                .count()
+        };
+        assert_eq!(
+            fill("service", Some(MAX_PER_PERSON + 50)),
+            MAX_PER_PERSON + 50
+        );
+        assert_eq!(fill("other", None), MAX_PER_PERSON);
     }
 }

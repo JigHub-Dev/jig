@@ -257,7 +257,13 @@ mod tests {
         // Skips the guard: only for copies and for projects nobody can open yet.
         assert_eq!(
             files(["append", "_unsynced("].concat()),
-            ["gc/scale_tests.rs", "gitbridge.rs", "replica.rs"]
+            [
+                "gc/scale_tests.rs",
+                "gitbridge.rs",
+                // A project staged by `push_apply`: nobody can open it yet.
+                "history_push.rs",
+                "replica.rs"
+            ]
         );
         assert_eq!(
             files(["store", ".append("].concat()),

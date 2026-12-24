@@ -9,10 +9,19 @@ use jig_store::Store;
 use jig_types::{Author, Change, ChangeOp, Manifest, NameIndex, TxKind, TxRecord};
 
 use super::*;
+use crate::CONFIG_FILE;
 use crate::dossier::GateEvidence;
 use crate::inline_land::{InlineFile, applied, check_sent_keeping, refuse_over_quota};
-use crate::CONFIG_FILE;
 use crate::util::{busy, now_ms};
+
+/// When a commit was made, as its committer says; now for one that says none, or a later one.
+fn commit_time(committer: &str) -> u64 {
+    let said = crate::gitbridge::ident_seconds(committer).saturating_mul(1000);
+    match said {
+        0 => now_ms(),
+        said => said.min(now_ms()),
+    }
+}
 
 /// What the walk of a history leaves for the write.
 struct Chain {
@@ -222,9 +231,11 @@ impl Server {
                 continue;
             }
             let settings = &cfg.land;
-            let warnings =
+            let mut warnings =
                 crate::landfilter::screen(store, settings, project.widens_filter(), &mine)
                     .map_err(wrap)?;
+            // The `[scan]` of the destination, on the contents as they would enter, as `land` does.
+            warnings.extend(crate::landfilter::secret_gate(project, &cfg, &mine, &[], &[]).map_err(wrap)?);
             check_land_size(project, &old, &mine).map_err(wrap)?;
             store.check_new_entries(&mine).map_err(wrap)?;
             if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
@@ -238,8 +249,7 @@ impl Server {
             )
             .map_err(wrap)?;
             if mine.iter().any(|c| {
-                c.path.as_str() == CONFIG_FILE
-                    || jig_scan::RULE_FILES.contains(&c.path.file_name())
+                c.path.as_str() == CONFIG_FILE || jig_scan::RULE_FILES.contains(&c.path.file_name())
             }) {
                 crate::land::validate_config_change(store, &next, &old).map_err(wrap)?;
             }
@@ -321,7 +331,7 @@ impl Server {
                 task: extras.record_task.clone().unwrap_or_default(),
                 author: crate::batch::recorded_author(&author),
                 folder: None,
-                time_unix_ms: now_ms(),
+                time_unix_ms: commit_time(&step.commit.committer),
                 dossier,
             });
             chain.queued.push((sha, Some(place)));

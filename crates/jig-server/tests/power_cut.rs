@@ -1,4 +1,4 @@
-//! What a power cut leaves behind: folder cards of zeros. Real `jigd`, real files.
+//! What a power cut leaves behind: files of zeros. Real `jigd`, real files.
 
 mod common;
 
@@ -73,8 +73,7 @@ fn a_project_that_cannot_recover_does_not_take_the_server_down() {
     d.import("demo", project.path(), true);
     d.import("sano", project.path(), true);
     d.stop();
-    // A card that cannot be read at all: not ours to move, so the project says why it is not served.
-    std::fs::create_dir_all(d.home.path().join("projects/demo/folders/demo-07.json")).unwrap();
+    zero(&d.home.path().join("projects/demo/project.json"));
 
     d.restart();
 
@@ -82,4 +81,62 @@ fn a_project_that_cannot_recover_does_not_take_the_server_down() {
     d.err("log", json!({"project": "demo"}));
     let health = d.ok("health", json!({}))["problems"].to_string();
     assert!(health.contains("demo"), "{health}");
+}
+
+/// The same for a card that fails to read, not to parse (a bad sector; here a directory in its place).
+#[test]
+fn a_folder_card_that_cannot_be_read_is_set_aside_and_the_project_is_served() {
+    let mut d = Daemon::launch();
+    let project = synthetic_project(&[]);
+    d.import("demo", project.path(), true);
+    let (kept, _) = d.start("demo", "queda", "a1");
+    d.stop();
+    let cards = d.home.path().join("projects/demo/folders");
+    std::fs::create_dir(cards.join("demo-07.json")).unwrap();
+
+    d.restart();
+
+    d.ok("status", json!({"folder": kept}));
+    let health = d.ok("health", json!({}))["problems"].to_string();
+    assert!(health.contains("demo-07.json.corrupt-"), "{health}");
+    assert!(!cards.join("demo-07.json").exists());
+}
+
+#[test]
+fn gc_verify_finds_a_content_of_zeros_that_has_the_right_length() {
+    let mut d = Daemon::launch();
+    let project = synthetic_project(&[]);
+    d.import("demo", project.path(), true);
+    let sound = d.ok(
+        "gc",
+        json!({"project": "demo", "dry_run": true, "verify": true}),
+    );
+    assert_eq!(sound["pack_check"]["problems"], json!([]), "{sound}");
+    assert!(
+        sound["pack_check"]["loose"].as_u64().unwrap() > 0,
+        "{sound}"
+    );
+    d.stop();
+    let text = std::fs::read(project.path().join("README.md")).unwrap();
+    let hex = jig_types::Hash::of(&text).to_hex();
+    let blob = d
+        .home
+        .path()
+        .join(format!("projects/demo/blobs/{}/{}", &hex[..2], &hex[2..]));
+    let mut mode = std::fs::metadata(&blob).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
+    std::fs::set_permissions(&blob, mode).unwrap();
+    zero(&blob);
+
+    d.restart();
+
+    let found = d.ok(
+        "gc",
+        json!({"project": "demo", "dry_run": true, "verify": true}),
+    );
+    let problems = found["pack_check"]["problems"].to_string();
+    assert!(
+        problems.contains(&hex) && problems.contains("README.md"),
+        "{found}"
+    );
 }

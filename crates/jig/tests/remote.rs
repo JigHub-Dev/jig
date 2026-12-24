@@ -301,11 +301,16 @@ impl Machine {
 
     /// Writes the token this machine presents.
     fn allow(&self, cloud: &Cloud, key: &Key, scope: &str) {
+        std::fs::write(&self.token, self.grant(cloud, key, scope)).unwrap();
+    }
+
+    /// A token of `scope` for this machine.
+    fn grant(&self, cloud: &Cloud, key: &Key, scope: &str) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let token = cloud.issuer.jws(
+        cloud.issuer.jws(
             &json!({"alg": "Ed25519", "typ": "at+jwt", "kid": "k1"}),
             &json!({
                 "iss": ISS, "aud": cloud.url, "sub": self.name, "scope": scope, "client_id": "jig",
@@ -313,8 +318,7 @@ impl Machine {
                 "jti": format!("{}-{}", self.name, scope.len()), "iat": now, "exp": now + 3600,
                 "cnf": {"jkt": key.thumbprint()},
             }),
-        );
-        std::fs::write(&self.token, token).unwrap();
+        )
     }
 
     /// Leaves in the token file one that expired an hour ago.
@@ -389,7 +393,7 @@ impl Machine {
         machine
     }
 
-    fn jig(&self, cloud: &Cloud, cwd: &Path, args: &[&str]) -> Out {
+    fn command(&self, cloud: &Cloud, cwd: &Path, args: &[&str]) -> Command {
         // `old`: the directory of a released `jig` and `jigd`, run in place of these.
         let old = OLD.with(|o| o.borrow().clone());
         let jig = old.as_ref().map_or_else(
@@ -424,7 +428,11 @@ impl Machine {
         if patience > 0 {
             command.env("JIG_TEST_APPLY_PATIENCE_MS", patience.to_string());
         }
-        let o = command.output().unwrap();
+        command
+    }
+
+    fn jig(&self, cloud: &Cloud, cwd: &Path, args: &[&str]) -> Out {
+        let o = self.command(cloud, cwd, args).output().unwrap();
         Out {
             ok: o.status.success(),
             code: o.status.code(),
@@ -718,6 +726,11 @@ fn git_upload_leaves_secrets_and_big_files_out_and_says_so_before_and_after() {
             ],
         );
     };
+    write(
+        repo.path(),
+        "jig.toml",
+        "[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+    );
     write(repo.path(), "a.txt", "uno\n");
     write(repo.path(), ".env", "TOKEN=no-sale-de-aqui\n");
     write(repo.path(), ".env.example", "TOKEN=\n");
@@ -764,6 +777,11 @@ fn git_import_reads_the_repository_here_with_and_without_history() {
     ana.allow(&cloud, &key, "all:read all:land all:create");
     let repo = temp("i");
     git_in(repo.path(), &["init", "-q", "-b", "trunk"]);
+    write(
+        repo.path(),
+        "jig.toml",
+        "[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+    );
     for name in ["a.txt", ".env"] {
         write(repo.path(), name, "x\n");
         git_in(repo.path(), &["add", "-A"]);
@@ -1304,6 +1322,41 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     eva.must(&cloud, &e, &["land", "grande"]);
     assert_eq!(tip(&cloud.server), 3, "once");
     assert_eq!(read(&e, "grande.txt"), big);
+}
+
+/// A power cut can leave a content of the copy full of zeros with its length: the first `sync` of
+/// the server's next process brings it again.
+#[test]
+fn a_content_of_zeros_in_a_copy_is_fetched_again_from_the_server() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "texto.txt", "contenido que se va a perder\n");
+    ana.must(&cloud, &a, &["land", "uno"]);
+    let replica = ana
+        .home
+        .path()
+        .join("remotes")
+        .join(cloud.url.trim_start_matches("https://"));
+    let hex = jig_types::Hash::of(b"contenido que se va a perder\n").to_hex();
+    let blob = replica.join(format!("projects/demo/blobs/{}/{}", &hex[..2], &hex[2..]));
+    let length = std::fs::metadata(&blob).unwrap().len() as usize;
+    let killed = Command::new("pkill")
+        .args(["-9", "-f"])
+        .arg(replica.file_name().unwrap())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    std::fs::set_permissions(&blob, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    std::fs::write(&blob, vec![0; length]).unwrap();
+
+    ana.must(&cloud, &a, &["sync"]);
+
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        b"contenido que se va a perder\n"
+    );
 }
 
 #[test]
@@ -2975,6 +3028,168 @@ fn a_clone_with_an_expired_token_says_so_and_not_whether_the_project_exists() {
     assert_eq!(said("demo"), said("nada"));
 }
 
+#[test]
+fn an_upload_waiting_its_turn_says_so_at_the_first_refusal() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("t");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(repo.path(), "a.txt", "uno\n");
+    git_in(repo.path(), &["add", "-A"]);
+    git_in(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Ana",
+            "-c",
+            "user.email=ana@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "c",
+        ],
+    );
+    let turn = json!({"ok": false, "error": {"code": "Busy", "message": "ocupado",
+        "details": {"reason": "apply_busy"}}});
+    cloud.server.rig("history_apply", Some(turn));
+    let source = repo.path().to_str().unwrap();
+    let args = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "turno",
+        "git",
+        "upload",
+        source,
+    ];
+    let mut child = ana
+        .command(&cloud, ana.scratch.path(), &args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let asked = || {
+        let applies = cloud.server.received();
+        (applies.iter())
+            .filter(|r| r.contains("\"op\":\"history_apply\""))
+            .count()
+    };
+    let lines = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut at_first = None;
+    for line in std::io::BufRead::lines(lines) {
+        if line.unwrap().contains("esperando turno") {
+            at_first = Some(asked());
+            cloud.server.rig("history_apply", None);
+            break;
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(at_first, Some(1));
+}
+
+#[test]
+fn stats_shows_the_space_the_server_counts_and_its_quota() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let ask = ["--server", &cloud.url, "--project", "demo", "stats"];
+    let free = ana.must(&cloud, ana.scratch.path(), &ask);
+    assert!(free.contains("Espacio en el servidor"), "{free}");
+    assert!(free.contains("sin tope"), "{free}");
+    let set = json!({"id": "q", "op": "project_quota",
+        "args": {"project": "demo", "quota_bytes": 100 * 1024 * 1024}});
+    assert_eq!(cloud.server.handle_value(set)["ok"], true);
+    let capped = ana.must(&cloud, ana.scratch.path(), &ask);
+    assert!(capped.contains("de 100,0 MiB"), "{capped}");
+    // In a clone the quota that counts is the server's, not the copy's.
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "a");
+    let cloned = ana.must(&cloud, &folder, &["stats"]);
+    assert!(cloned.contains("de 100,0 MiB"), "{cloned}");
+}
+
+/// Points the session of `machine` at an issuer of its own that renews to a token of `scope`;
+/// answers how many times it was asked.
+fn renews_to(cloud: &Cloud, machine: &Machine, scope: &str) -> Arc<AtomicU64> {
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let dir = machine.replica_dir(cloud);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    let reply = json!({"access_token": machine.grant(cloud, &key, scope), "refresh_token": "r2"})
+        .to_string();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    let tls = Arc::new(tls);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/token", listener.local_addr().unwrap());
+    let ca = dir.join("ca.pem");
+    let both =
+        std::fs::read_to_string(cloud.cfg.path().join("cert.pem")).unwrap() + &certified.cert.pem();
+    std::fs::write(&ca, both).unwrap();
+    let session = json!({"server": cloud.url, "issuer": ISS, "token_endpoint": url,
+        "ca_file": ca, "client_id": "jig"});
+    std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
+    std::fs::write(dir.join("refresh"), "r1").unwrap();
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut session = rustls::ServerConnection::new(Arc::clone(&tls)).unwrap();
+            let mut io = rustls::Stream::new(&mut session, &mut stream);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The form is the last thing sent and names the refresh token.
+            while !String::from_utf8_lossy(&request).contains("refresh_token=") {
+                let Ok(n @ 1..) = io.read(&mut buf) else {
+                    break;
+                };
+                request.extend_from_slice(&buf[..n]);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(
+                io,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = io.flush();
+            session.send_close_notify();
+            let _ = session.write_tls(&mut stream);
+        }
+    });
+    asked
+}
+
+#[test]
+fn a_token_from_before_the_project_is_renewed_once_and_the_clone_works() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:otro:read");
+    let asked = renews_to(&cloud, &ana, "project:demo:read project:demo:land");
+    ana.clone_demo(&cloud);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_real_refusal_renews_once_and_not_again_at_once() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:otro:read");
+    let asked = renews_to(&cloud, &ana, "project:otro:read");
+    let target = format!("{}/demo", cloud.url);
+    for _ in 0..2 {
+        let refused = ana.jig(&cloud, ana.scratch.path(), &["clone", &target]);
+        assert!(!refused.ok, "{}", refused.text);
+        assert!(refused.text.contains("jig login"), "{}", refused.text);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
 /// A repository of the person's with a secret at the tip (`.env`) and one only in its history.
 fn secretive() -> TempDir {
     let repo = temp("k");
@@ -3516,6 +3731,11 @@ fn a_copy_of_a_left_out_secret_is_named_and_still_goes() {
     let ana = uploader_of(&cloud);
     let repo = temp("t");
     git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(
+        repo.path(),
+        "jig.toml",
+        "[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+    );
     write(repo.path(), ".env", "TOKEN=abc\n");
     write(repo.path(), "copia.txt", "TOKEN=abc\n");
     git_in(repo.path(), &["add", "-A", "-f"]);
@@ -3532,6 +3752,41 @@ fn a_copy_of_a_left_out_secret_is_named_and_still_goes() {
         said.contains("copia.txt se ha subido y es idéntico a .env"),
         "{said}"
     );
+}
+
+/// A new project has no brakes: the secrets of a history go in with it; a public one says so.
+#[test]
+fn git_upload_to_a_new_project_without_scan_takes_its_secrets() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = secretive();
+    let source = repo.path().to_str().unwrap();
+    for (op, more) in [
+        ("project_create", json!({"project": "libre"})),
+        (
+            "project_access",
+            json!({"project": "libre", "public": true}),
+        ),
+    ] {
+        let done = cloud
+            .server
+            .handle_value(json!({"id": op, "op": op, "args": more}));
+        assert_eq!(done["ok"], true, "{done}");
+    }
+    let mut args = vec!["--server", &cloud.url, "--project", "libre"];
+    args.extend(["git", "upload", source]);
+    let said = ana.must(&cloud, ana.scratch.path(), &args);
+    for path in [".env: env", "id.pem: key"] {
+        assert!(
+            said.contains(&format!("{path} en un proyecto público")),
+            "{said}"
+        );
+    }
+    assert!(!said.contains("cámbiala"), "{said}");
+    let file = cloud.server.handle_value(
+        json!({"id": "c", "op": "cat", "args": {"project": "libre", "path": ".env"}}),
+    );
+    assert_eq!(file["ok"], true, "{file}");
 }
 
 /// The server applies one history at a time: two uploads at once both go in, the second after its
@@ -4047,7 +4302,7 @@ fn a_retry_after_the_apply_finished_is_answered_the_same() {
         .iter()
         .filter(|r| r.contains("\"op\":\"history_apply\""))
         .map(|r| serde_json::from_str(r).unwrap())
-        .last()
+        .next_back()
         .unwrap();
     let ask = |id: &str, change: &dyn Fn(&mut Value)| {
         let mut request = asked.clone();
@@ -4123,9 +4378,8 @@ fn many_git_mirrors_at_once_load_one_at_a_time() {
                     } else {
                         json!({"project": "demo", "known_of": ["0".repeat(40)]})
                     };
-                    let mut turned_away = 0;
-                    for attempt in 0..20 {
-                        let reply = ask(format!("m{n}-{attempt}"), args.clone());
+                    for turned_away in 0..20 {
+                        let reply = ask(format!("m{n}-{turned_away}"), args.clone());
                         if reply["ok"] == true {
                             return turned_away;
                         }
@@ -4135,7 +4389,6 @@ fn many_git_mirrors_at_once_load_one_at_a_time() {
                             reply["error"]["details"]["reason"], "bundle_busy",
                             "{reply}"
                         );
-                        turned_away += 1;
                         std::thread::sleep(Duration::from_secs(1));
                     }
                     panic!("never served");
@@ -4220,13 +4473,42 @@ fn callers_that_hang_up_do_not_pile_loads_up() {
     assert!(server.mirror_loads() <= 11, "{}", server.mirror_loads());
 }
 
+/// `jig git mirror --sync` while another load has the turn for longer than one is waited for.
+#[test]
+fn git_mirror_of_the_cli_waits_its_turn() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let server = &cloud.server;
+    server.slow_mirror_loads(Duration::from_secs(12));
+    std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            server.handle_value(json!({"id": "o", "op": "git_mirror",
+                "args": {"project": "demo", "sync": true}}))
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        server.slow_mirror_loads(Duration::ZERO);
+        let args = [
+            "--project",
+            "demo",
+            "--server",
+            &cloud.url,
+            "git",
+            "mirror",
+            "--sync",
+        ];
+        let mirror = ana.jig(&cloud, ana.scratch.path(), &args);
+        assert!(mirror.ok, "{}", mirror.text);
+        assert_eq!(other.join().unwrap()["ok"], true);
+    });
+}
+
 #[test]
 fn a_push_without_new_fills_a_project_just_created() {
     let cloud = cloud();
     let ana = uploader_of(&cloud);
-    let made = cloud.server.handle_value(
-        json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}),
-    );
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}));
     assert_eq!(made["ok"], true, "{made}");
     let source = temp("o");
     write(source.path(), "a.txt", "uno\n");
@@ -4238,7 +4520,13 @@ fn a_push_without_new_fills_a_project_just_created() {
     let from = source.path().to_str().unwrap();
     ana.must(&cloud, cwd, &["import", from, "--project", origin.as_str()]);
     let push = |more: &[&str]| {
-        let mut args = vec!["push", cloud.url.as_str(), "destino", "--project", origin.as_str()];
+        let mut args = vec![
+            "push",
+            cloud.url.as_str(),
+            "destino",
+            "--project",
+            origin.as_str(),
+        ];
         args.extend(more);
         ana.must(&cloud, cwd, &args)
     };
@@ -4248,7 +4536,12 @@ fn a_push_without_new_fills_a_project_just_created() {
     push(&["--confirm", id]);
 
     let received = cloud.server.received();
-    for op in ["push_state", "history_missing", "history_pack", "push_apply"] {
+    for op in [
+        "push_state",
+        "history_missing",
+        "history_pack",
+        "push_apply",
+    ] {
         let name = format!("\"op\":\"{op}\"");
         let sent: Vec<&String> = received.iter().filter(|r| r.contains(&name)).collect();
         assert!(!sent.is_empty(), "{op}: {received:?}");
@@ -4261,11 +4554,21 @@ fn a_push_without_new_fills_a_project_just_created() {
         .server
         .handle_value(json!({"id": "s", "op": "push_state", "args": {"project": "destino"}}));
     assert_eq!(state["result"]["pushed_up_to"], 1, "{state}");
+    let again = push(&["--json"]);
+    let again: Value = serde_json::from_str(again.trim()).unwrap();
+    assert_eq!(again["result"]["up_to_date"], true, "{again}");
+    assert_eq!(again["result"]["tip"], 1, "{again}");
     // A second push sends only what came after.
     let folder = ana.must(
         &cloud,
         cwd,
-        &["--project", origin.as_str(), "--json", "start", "otro cambio"],
+        &[
+            "--project",
+            origin.as_str(),
+            "--json",
+            "start",
+            "otro cambio",
+        ],
     );
     let folder: Value = serde_json::from_str(folder.trim()).unwrap();
     let folder = PathBuf::from(folder["result"]["path"].as_str().unwrap());
@@ -4284,9 +4587,9 @@ fn a_push_without_new_fills_a_project_just_created() {
 fn a_push_of_a_history_with_a_revert_fills_a_project() {
     let cloud = cloud();
     let ana = uploader_of(&cloud);
-    let made = cloud.server.handle_value(
-        json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}),
-    );
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}));
     assert_eq!(made["ok"], true, "{made}");
     let source = temp("o");
     write(source.path(), "a.txt", "uno\n");
@@ -4306,19 +4609,29 @@ fn a_push_of_a_history_with_a_revert_fills_a_project() {
         write(&folder, name, "algo\n");
         ana.must(&cloud, &folder, &["land", name]);
     }
-    ana.must(&cloud, cwd, &[
+    ana.must(
+        &cloud,
+        cwd,
+        &[
             "--project",
             origin.as_str(),
             "revert",
             "@3",
             "--reason",
             "no iba",
-        ]);
+        ],
+    );
     ana.must(&cloud, &folder, &["sync"]);
     write(&folder, "d.txt", "mas\n");
     ana.must(&cloud, &folder, &["land", "d"]);
     let push = |more: &[&str]| {
-        let mut args = vec!["push", cloud.url.as_str(), "destino", "--project", origin.as_str()];
+        let mut args = vec![
+            "push",
+            cloud.url.as_str(),
+            "destino",
+            "--project",
+            origin.as_str(),
+        ];
         args.extend(more);
         ana.must(&cloud, cwd, &args)
     };
@@ -4329,4 +4642,684 @@ fn a_push_of_a_history_with_a_revert_fills_a_project() {
         .server
         .handle_value(json!({"id": "s", "op": "push_state", "args": {"project": "destino"}}));
     assert_eq!(state["result"]["pushed_up_to"], 5, "{state}");
+}
+
+// The copy that follows the server: several machines on one project (309).
+
+#[test]
+fn an_open_folder_follows_the_server_by_itself_and_keeps_its_edits() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let e = eva.start(&cloud, "e");
+    write(&e, "mio.txt", "de eva, sin entrar\n");
+    write(&a, "otro.txt", "de ana\n");
+    ana.must(&cloud, &a, &["land", "de ana"]);
+
+    let said = eva.must(&cloud, &e, &["status"]);
+    assert!(said.contains("se puso al día"), "{said}");
+    assert_eq!(read(&e, "otro.txt"), "de ana\n");
+    assert_eq!(read(&e, "mio.txt"), "de eva, sin entrar\n");
+    let again = eva.must(&cloud, &e, &["status"]);
+    assert!(!again.contains("se puso al día"), "{again}");
+
+    // The same task again: the folder comes back at the tip.
+    write(&a, "mas.txt", "más\n");
+    ana.must(&cloud, &a, &["land", "más"]);
+    assert_eq!(eva.start(&cloud, "e"), e);
+    assert_eq!(read(&e, "mas.txt"), "más\n");
+    assert_eq!(read(&e, "mio.txt"), "de eva, sin entrar\n");
+
+    // A clash: nothing of the folder is touched, and it is said.
+    write(&e, "texto.txt", "UNO\ndos de eva\ntres\n");
+    write(&a, "texto.txt", "UNO\ndos de ana\ntres\n");
+    write(&a, "tercero.txt", "3\n");
+    ana.must(&cloud, &a, &["land", "dos"]);
+    let said = eva.must(&cloud, &e, &["status"]);
+    assert!(said.contains("Conflictos con el tronco"), "{said}");
+    assert!(!said.contains("se puso al día"), "{said}");
+    assert_eq!(read(&e, "texto.txt"), "UNO\ndos de eva\ntres\n");
+    assert!(!e.join("tercero.txt").exists());
+}
+
+#[test]
+fn without_a_connection_a_folder_is_worked_on_and_a_land_enters_once_later() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    write(&a, "otro.txt", "sin red\n");
+
+    let status = ana.must(&cloud, &a, &["status"]);
+    assert!(status.contains("sin respuesta"), "{status}");
+    let diff = ana.must(&cloud, &a, &["diff"]);
+    assert!(diff.contains("sin red"), "{diff}");
+    for args in [&["log"][..], &["sync"], &["land", "sin red"]] {
+        let out = ana.jig(&cloud, &a, args);
+        assert!(!out.ok, "{args:?}: {}", out.text);
+        assert!(out.text.contains("sin respuesta"), "{args:?}: {}", out.text);
+    }
+    let again = ana.jig(&cloud, &a, &["land", "sin red"]);
+    assert!(!again.ok, "{}", again.text);
+    assert_eq!(tip(&cloud.server), 1);
+    assert_eq!(read(&a, "otro.txt"), "sin red\n");
+
+    cloud.mend();
+    ana.must(&cloud, &a, &["land", "sin red"]);
+    assert_eq!(tip(&cloud.server), 2);
+    assert!(!a.join(".jig/pending.json").exists());
+}
+
+/// A umask of 002, the default of many Linux, writes files the server would not record.
+#[cfg(unix)]
+#[test]
+fn a_landed_file_the_group_may_write_is_not_left_as_a_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "otro.txt", "de ana\n");
+    std::fs::set_permissions(a.join("otro.txt"), std::fs::Permissions::from_mode(0o664)).unwrap();
+    ana.must(&cloud, &a, &["land", "de ana"]);
+    ana.must(&cloud, &a, &["release"]);
+}
+
+/// Both `land` at the same time.
+fn land_both(cloud: &Cloud, one: (&Machine, &Path), two: (&Machine, &Path)) -> (Out, Out) {
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let land = |(machine, folder): (&Machine, &Path)| {
+            together.wait();
+            machine.jig(cloud, folder, &["land", &machine.name])
+        };
+        let other = scope.spawn(move || land(two));
+        let first = land(one);
+        (first, other.join().unwrap())
+    })
+}
+
+#[test]
+fn two_machines_that_land_at_once_end_at_the_same_tip() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let e = eva.start(&cloud, "e");
+
+    for round in 0..3u64 {
+        write(&a, &format!("a{round}.txt"), "a\n");
+        write(&e, &format!("e{round}.txt"), "e\n");
+        let (one, two) = land_both(&cloud, (&ana, &a), (&eva, &e));
+        assert!(one.ok && two.ok, "{}\n{}", one.text, two.text);
+        assert_eq!(tip(&cloud.server), 3 + 2 * round);
+    }
+    for (machine, folder) in [(&ana, &a), (&eva, &e)] {
+        machine.must(&cloud, folder, &["status"]);
+        for name in ["a0.txt", "a2.txt", "e0.txt", "e2.txt"] {
+            assert!(folder.join(name).is_file(), "{}: {name}", machine.name);
+        }
+        let status = machine.must(&cloud, folder, &["--json", "status"]);
+        let status: Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["result"]["base_tx"], 7, "{status}");
+        assert_eq!(status["result"]["tip"], 7, "{status}");
+    }
+
+    write(&a, "texto.txt", "UNO\ndos de ana\ntres\n");
+    write(&e, "texto.txt", "UNO\ndos de eva\ntres\n");
+    let (one, two) = land_both(&cloud, (&ana, &a), (&eva, &e));
+    assert!(one.ok != two.ok, "{}\n{}", one.text, two.text);
+    assert_eq!(tip(&cloud.server), 8);
+    let (lost, folder) = if one.ok { (two, &e) } else { (one, &a) };
+    assert!(lost.text.contains("texto.txt"), "{}", lost.text);
+    let marked = read(folder, "texto.txt");
+    assert!(
+        marked.contains("<<<<<<<")
+            && marked.contains("dos de ana")
+            && marked.contains("dos de eva"),
+        "{marked}"
+    );
+}
+
+#[test]
+#[ignore = "waits for the minute tick"]
+fn a_running_copy_brings_the_trunk_without_being_asked() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let e = eva.start(&cloud, "e");
+    write(&a, "otro.txt", "de ana\n");
+    ana.must(&cloud, &a, &["land", "de ana"]);
+    std::thread::sleep(Duration::from_secs(75));
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    eva.must(&cloud, &e, &["status"]);
+    assert_eq!(read(&e, "otro.txt"), "de ana\n");
+}
+
+#[test]
+#[ignore = "a measurement, not a check"]
+fn how_long_the_orders_of_a_copy_take() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let e = eva.start(&cloud, "e");
+    const ROUNDS: usize = 15;
+    let mut times: [(&str, Vec<Duration>); 5] =
+        ["start", "cat", "land", "status", "status tras un land"].map(|n| (n, Vec::new()));
+    let mut timed = |slot: usize, m: &Machine, cwd: &Path, args: &[&str]| {
+        let from = Instant::now();
+        m.must(&cloud, cwd, args);
+        times[slot].1.push(from.elapsed());
+    };
+    for round in 0..ROUNDS {
+        let task = format!("t{round}");
+        let at = ["--server", &cloud.url, "--project", "demo"];
+        let start = [&at[..], &["start", &task]].concat();
+        timed(0, &ana, ana.scratch.path(), &start);
+        let a = ana.start(&cloud, &task);
+        timed(1, &ana, &a, &["cat", "texto.txt"]);
+        write(&a, &format!("f{round}.txt"), "x\n");
+        timed(2, &ana, &a, &["land", "uno"]);
+        timed(3, &ana, &a, &["status"]);
+        timed(4, &eva, &e, &["status"]);
+        ana.must(&cloud, &a, &["release"]);
+    }
+    for (name, mut all) in times {
+        all.sort();
+        println!(
+            "latencia {name}: mediana {:?}, máx {:?}",
+            all[all.len() / 2],
+            all[all.len() - 1]
+        );
+    }
+}
+
+/// Every kind of link and every order that until now was only tried on a project of this machine.
+#[test]
+fn every_link_and_every_order_of_a_folder_works_from_a_copy() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let authority = cloud.url.trim_start_matches("https://");
+    let dir = ana.home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
+    let scopes = "project:demo:read project:demo:land project:demo:note project:demo:admin";
+    ana.allow(&cloud, &key, scopes);
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let ask = |op: &str, args: Value| {
+        cloud
+            .server
+            .handle_value(json!({"id": "", "op": op, "args": args}))["result"]
+            .clone()
+    };
+    let links = |tx: u64| ask("show", json!({"project": "demo", "tx": tx}))["links"].to_string();
+    let mut wrong = Vec::new();
+    let mut tried = |name: &str, args: &[&str]| {
+        let out = ana.jig(&cloud, &a, args);
+        if !out.ok {
+            wrong.push(format!("{name} {args:?}: {}", out.text));
+        }
+        out
+    };
+
+    write(&a, "uno.txt", "1\n");
+    tried("land", &["land", "uno"]);
+    for (n, kind) in ["--follows", "--fixes", "--relates"].iter().enumerate() {
+        write(&a, &format!("enlace{n}.txt"), "x\n");
+        tried("link", &["land", "enlazado", kind, "@2"]);
+    }
+    let declared = [links(3), links(4), links(5)].join(" ");
+    for kind in ["follows", "fixes", "relates"] {
+        assert!(declared.contains(kind), "{declared}");
+    }
+
+    // Taken back from the copy, and brought again.
+    tried("revert", &["revert", "@2", "--reason", "no era"]);
+    assert_eq!(tip(&cloud.server), 6, "revert: {}", links(6));
+    tried("sync", &["sync"]);
+    assert!(!a.join("uno.txt").exists());
+    tried("reapply", &["reapply", "@2"]);
+    let again = ana.start(&cloud, "reaplicar @2: uno");
+    assert_eq!(read(&again, "uno.txt"), "1\n");
+    let out = ana.jig(&cloud, &again, &["land", "otra vez"]);
+    assert!(out.ok, "land tras reapply: {}", out.text);
+    assert_eq!(tip(&cloud.server), 7);
+    assert!(links(7).contains("reapplies"), "{}", links(7));
+    write(&again, "despues.txt", "d\n");
+    ana.must(&cloud, &again, &["land", "después"]);
+    assert!(!links(8).contains("reapplies"), "{}", links(8));
+    ana.must(&cloud, &again, &["release"]);
+
+    tried("note", &["note", "@3", "revisado"]);
+    let shown = ask("show", json!({"project": "demo", "tx": 3})).to_string();
+    assert!(shown.contains("revisado"), "note: {shown}");
+    tried(
+        "mark",
+        &["mark", "create", "v1", "@3", "--fixed", "primera"],
+    );
+    tried("mark", &["mark", "list"]);
+    let marks = ask("markers", json!({"project": "demo"})).to_string();
+    assert!(marks.contains("v1"), "mark: {marks}");
+    tried("show", &["show", "@7"]);
+    tried("log", &["log"]);
+    tried("sync", &["sync"]);
+    tried("why", &["why", "despues.txt"]);
+    let graft = ana.jig(&cloud, &a, &["graft", "v1@3", "no aqui"]);
+    assert!(!graft.ok && graft.text.contains("copia"), "{}", graft.text);
+
+    write(&a, "uno.txt", "suelto\n");
+    tried("discard", &["discard", "--all"]);
+    write(&a, "dos.txt", "a\n");
+    write(&a, "tres.txt", "b\n");
+    tried(
+        "split",
+        &[
+            "split", "--paths", "dos.txt", "--motive", "dos", "--then", "--paths", "tres.txt",
+            "--motive", "tres",
+        ],
+    );
+    assert_eq!(tip(&cloud.server), 10, "split");
+    tried("release", &["release"]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 309: the server runs no command (`server_exec` off), so the copy regenerates what two changes of
+/// the same generated file need, and sends the result as part of its own change.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_regenerates_for_a_server_that_runs_nothing() {
+    let cloud = cloud_with(false);
+    let toml = "[[merge.rules]]\npaths = [\"lock.txt\"]\nrule = \"regenerate\"\ncommand = \"sort deps.txt > lock.txt\"\n";
+    let files = |deps: &str| json!([{"path": "deps.txt", "content": deps}, {"path": "lock.txt", "content": deps}]);
+    land_files(
+        &cloud,
+        "toml",
+        json!([
+            {"path": "jig.toml", "content": toml},
+            {"path": "deps.txt", "content": "a\nm\nz\n"},
+            {"path": "lock.txt", "content": "a\nm\nz\n"},
+        ]),
+    );
+    let off = cloud.server.handle_value(
+        json!({"id": "", "op": "project_server_exec", "args": {"project": "demo", "allow": false}}),
+    );
+    assert_eq!(off["ok"], true, "{off}");
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let_jigd_run(&ana, &cloud, "demo");
+    let bo = Machine::new(&cloud, "bo");
+    bo.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let b = bo.start(&cloud, "b");
+    write(&a, "deps.txt", "a\nm\ny\nz\n");
+    write(&a, "lock.txt", "a\nm\ny\nz\n");
+    write(&b, "deps.txt", "a\nm\nz\nzz\n");
+    write(&b, "lock.txt", "a\nm\nz\nzz\n");
+    land_files(&cloud, "primero", files("a\nb\nm\nz\n"));
+
+    // The command came from the server: it runs only once this machine's person approves it.
+    let asked = ana.jig(&cloud, &a, &["land", "segundo"]);
+    assert!(!asked.ok, "{}", asked.text);
+    let hash = hash_in(&asked.text);
+    assert!(approve(&ana, &cloud, &hash).ok);
+    let before = tip(&cloud.server);
+    let landed = ana.must(&cloud, &a, &["land", "segundo"]);
+    assert!(landed.contains("lock.txt"), "{landed}");
+    assert_eq!(tip(&cloud.server), before + 1);
+    assert_eq!(read(&a, "deps.txt"), "a\nb\nm\ny\nz\n");
+    assert_eq!(read(&a, "lock.txt"), "a\nb\nm\ny\nz\n");
+
+    // A copy that runs nothing either is told how, and does it by hand.
+    let refused = bo.jig(&cloud, &b, &["land", "tercero"]);
+    assert!(!refused.ok, "{}", refused.text);
+    assert!(
+        refused.text.contains("server-exec demo on"),
+        "{}",
+        refused.text
+    );
+    let synced = bo.must(&cloud, &b, &["sync"]);
+    assert!(synced.contains("Por regenerar: lock.txt"), "{synced}");
+    write(&b, "lock.txt", "a\nb\nm\ny\nz\nzz\n");
+    bo.must(&cloud, &b, &["land", "tercero"]);
+
+    // Undoing the first change needs the file regenerated: said, and nothing enters.
+    let before = tip(&cloud.server);
+    // A copy does not revert (its trunk is the server's): asked of the server.
+    let reverted = cloud.server.handle_value(
+        json!({"id": "r", "op": "revert", "args": {"project": "demo", "tx": 3, "motive": "rompe"}}),
+    );
+    assert_eq!(reverted["ok"], false, "{reverted}");
+    assert!(
+        reverted["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pide regenerar lock.txt"),
+        "{reverted}"
+    );
+    assert_eq!(tip(&cloud.server), before);
+}
+
+/// The presence rows of the cloud once `ready` likes them: the copy announces itself apart.
+fn presence(cloud: &Cloud, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let ask = json!({"id": "f", "op": "folders", "args": {"project": "demo"}});
+    let from = Instant::now();
+    loop {
+        let reply = cloud.server.handle_value(ask.clone());
+        let rows = reply["result"]["folders"].as_array().cloned().unwrap();
+        if ready(&rows) || from.elapsed() > Duration::from_secs(20) {
+            return rows;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_copy_tells_the_server_who_works_on_what_until_it_releases() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let a = ana.start(&cloud, "arreglar");
+    let rows = presence(&cloud, |r| r.len() == 1);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["agent"], "ana", "{rows:?}");
+    assert_eq!(rows[0]["task"], "arreglar");
+
+    write(&a, "otro.txt", "de ana\n");
+    ana.must(&cloud, &a, &["status"]);
+    let rows = presence(&cloud, |r| r[0]["paths"] == json!(["otro.txt"]));
+    assert_eq!(rows[0]["paths"], json!(["otro.txt"]), "{rows:?}");
+
+    eva.start(&cloud, "mirar");
+    assert_eq!(presence(&cloud, |r| r.len() == 2).len(), 2);
+
+    ana.must(&cloud, &a, &["land", "de ana"]);
+    let landed = |r: &Value| r["agent"] == "ana" && r["base"] == 2 && r["paths"] == json!([]);
+    let rows = presence(&cloud, |r| r.iter().any(landed));
+    assert!(rows.iter().any(landed), "{rows:?}");
+    // A named agent of the same person has its own row, signed like what it enters.
+    let out = ana
+        .command(
+            &cloud,
+            ana.scratch.path(),
+            &[
+                "--server",
+                &cloud.url,
+                "--project",
+                "demo",
+                "start",
+                "otra cosa",
+            ],
+        )
+        .env("JIG_AGENT", "robot")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let robot = |r: &Value| r["agent"] == "ana/robot";
+    let rows = presence(&cloud, |r| r.iter().any(robot));
+    assert!(rows.iter().any(robot), "{rows:?}");
+    let folder = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+        .unwrap();
+    // The folder is the robot's: it is released under its name.
+    let out = ana
+        .command(&cloud, &folder, &["release"])
+        .env("JIG_AGENT", "robot")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!presence(&cloud, |r| !r.iter().any(robot)).iter().any(robot));
+
+    ana.must(&cloud, &a, &["release"]);
+    let rows = presence(&cloud, |r| r.len() == 1);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["agent"], "eva");
+}
+
+#[test]
+fn the_agent_of_a_persons_session_is_told_of_its_revert_and_its_release_closes_its_row() {
+    let cloud = cloud();
+    // Its token names the same identity and person: a person's own session.
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let as_x = |cwd: &Path, args: &[&str]| -> String {
+        let mut command = ana.command(&cloud, cwd, args);
+        let out = command.env("JIG_AGENT", "x").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "jig {args:?}: {text}{errors}");
+        text
+    };
+    let server = ["--server", &cloud.url, "--project", "demo", "--json"];
+    let start = [&server[..], &["start", "arreglar"]].concat();
+    let reply: Value = serde_json::from_str(&as_x(ana.scratch.path(), &start)).unwrap();
+    let a = PathBuf::from(reply["result"]["path"].as_str().unwrap());
+    write(&a, "otro.txt", "de x\n");
+    as_x(&a, &["land", "de x"]);
+    let show = json!({"id": "s", "op": "show", "args": {"project": "demo", "tx": 2}});
+    let record = cloud.server.handle_value(show);
+    assert_eq!(record["result"]["agent"], "ana/x", "{record}");
+    let reverted = cloud.server.handle_value(
+        json!({"id": "r", "op": "revert", "args": {"project": "demo", "tx": 2, "motive": "rompe"}}),
+    );
+    assert_eq!(reverted["ok"], true, "{reverted}");
+    let synced: Value = serde_json::from_str(&as_x(&a, &["--json", "sync"])).unwrap();
+    assert_eq!(synced["result"]["reverted"][0]["tx"], 2, "{synced}");
+    let its_row = |r: &Value| r["agent"] == "ana/x";
+    let rows = presence(&cloud, |r| r.iter().any(its_row));
+    assert!(rows.iter().any(its_row), "{rows:?}");
+    as_x(&a, &["release"]);
+    let rows = presence(&cloud, |r| r.is_empty());
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_clone_of_a_project_that_only_receives_does_not_invite_to_work_in_it() {
+    let cloud = cloud();
+    let link = cloud._home.path().join("projects/demo/pushed_from.json");
+    std::fs::write(
+        link,
+        r#"{"linked_origin":"x","pushed_up_to":1,"rules":"r"}"#,
+    )
+    .unwrap();
+    let ana = Machine::new(&cloud, "ana");
+    let target = format!("{}/demo", cloud.url);
+    let text = ana.must(&cloud, ana.scratch.path(), &["clone", &target, "copia"]);
+    assert!(text.contains("solo recibe"), "{text}");
+    for invite in ["jig land", " start "] {
+        assert!(!text.contains(invite), "{invite}: {text}");
+    }
+    assert_eq!(
+        read(&ana.scratch.path().join("copia"), "otro.txt"),
+        "nada\n"
+    );
+}
+
+#[test]
+fn projects_after_a_login_lists_those_of_the_server() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read");
+    let text = ana.must(&cloud, ana.scratch.path(), &["projects"]);
+    assert!(text.contains(&cloud.url) && text.contains("demo"), "{text}");
+    assert!(!text.contains("No hay proyectos"), "{text}");
+    let json = ana.must(&cloud, ana.scratch.path(), &["--json", "projects"]);
+    let json: Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!(
+        json["result"]["servers"][0]["projects"][0], "demo",
+        "{json}"
+    );
+}
+
+#[test]
+fn git_upload_keeps_the_dates_of_the_commits() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = temp("g");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    write(repo.path(), "a.txt", "uno\n");
+    git_in(repo.path(), &["add", "-A"]);
+    let made = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["-c", "user.name=Ana", "-c", "user.email=ana@example.com"])
+        .args(["commit", "-q", "-m", "antiguo"])
+        .env("GIT_AUTHOR_DATE", "1577934245 +0000")
+        .env("GIT_COMMITTER_DATE", "1577934245 +0000")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let source = repo.path().to_str().unwrap();
+    ana.must(
+        &cloud,
+        ana.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "git",
+            "upload",
+            source,
+            "--project",
+            "historia",
+        ],
+    );
+    let log = cloud
+        .server
+        .handle_value(json!({"id": "l", "op": "log", "args": {"project": "historia"}}));
+    let records = log["result"]["records"].as_array().unwrap();
+    let dated = records
+        .iter()
+        .any(|r| r["time_unix_ms"] == 1_577_934_245_000u64);
+    assert!(dated, "{log}");
+}
+
+#[test]
+fn a_copy_asks_its_server_what_is_green_and_says_when_it_cannot() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let panel = json!({"ok": true, "result": {"project": "demo", "enabled": true, "mode": "manual",
+        "tip": 1, "unverified": 0, "green": {"tx": 1, "scope": "full", "kind": "", "time_ms": 1}}});
+    cloud.server.rig("verify_status", Some(panel));
+    let said = ana.must(&cloud, &a, &["verify"]);
+    assert!(said.contains("@verde: @1"), "{said}");
+    let said = ana.must(&cloud, &a, &["status"]);
+    assert!(said.contains("@verde @1"), "{said}");
+    cloud.server.rig("verify_status", None);
+
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    let out = ana.jig(&cloud, &a, &["verify"]);
+    assert!(
+        !out.ok && out.text.contains("no puedo preguntar al servidor"),
+        "{}",
+        out.text
+    );
+    let said = ana.must(&cloud, &a, &["status"]);
+    assert!(said.contains("no puedo preguntar al servidor"), "{said}");
+    assert!(!said.contains("sin @verde"), "{said}");
+}
+
+#[test]
+fn hot_zones_count_the_agents_of_other_machines() {
+    let cloud = cloud_with(false);
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let call = |op: &str, args: Value| {
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": "h", "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{op}: {reply}");
+        reply["result"].clone()
+    };
+    let here = call(
+        "start",
+        json!({"project": "demo", "task": "aqui", "agent": "bea"}),
+    );
+    let local = PathBuf::from(here["path"].as_str().unwrap());
+    std::fs::create_dir_all(local.join("zona")).unwrap();
+    write(&local, "zona/comun.txt", "de bea\n");
+    let id = local.file_name().unwrap().to_str().unwrap();
+    call("status", json!({"folder": id}));
+
+    let a = ana.start(&cloud, "alla");
+    std::fs::create_dir_all(a.join("zona")).unwrap();
+    write(&a, "zona/comun.txt", "de ana\n");
+    ana.must(&cloud, &a, &["status"]);
+    presence(&cloud, |r| {
+        r.iter()
+            .any(|f| f["paths"] == json!(["zona/comun.txt"]) && f["agent"] == "ana")
+    });
+
+    let board = call("board", json!({"project": "demo"}));
+    let hot = board["hot_zones"].as_array().unwrap();
+    assert_eq!(hot.len(), 1, "{board}");
+    assert_eq!(hot[0]["folders"].as_array().unwrap().len(), 2, "{board}");
+    assert_eq!(hot[0]["shared_paths"], json!(["zona/comun.txt"]), "{board}");
+}
+
+/// `jig hook <event>` of a machine, with `input` on its standard input.
+fn hook(machine: &Machine, cloud: &Cloud, event: &str, input: &Value) -> String {
+    let mut child = machine
+        .command(cloud, machine.scratch.path(), &["hook", event])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut child.stdin.take().unwrap(),
+        input.to_string().as_bytes(),
+    )
+    .unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+}
+
+#[test]
+fn a_copy_says_which_row_a_sub_agent_hangs_from_and_when_it_ends() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "jefe");
+    std::fs::write(
+        a.join(".jig").join("agent-kit.json"),
+        json!({"subagents": {"enabled": true, "mode": "isolated"}}).to_string(),
+    )
+    .unwrap();
+    let input = json!({"hook_event_name": "SubagentStart", "cwd": a, "session_id": "s",
+        "agent_type": "general-purpose", "agent_id": "abc123"});
+    let said = hook(&ana, &cloud, "subagent-start", &input);
+    let child = |r: &Value| r["parent"].is_string();
+    let rows = presence(&cloud, |r| r.iter().any(child));
+    let born = rows
+        .iter()
+        .find(|r| child(r))
+        .unwrap_or_else(|| panic!("{said} {rows:?}"));
+    let parent = rows.iter().find(|r| r["id"] == born["parent"]).unwrap();
+    assert_eq!(born["agent_parent"], parent["agent"], "{rows:?}");
+
+    let input = json!({"hook_event_name": "SubagentStop", "cwd": a, "session_id": "s",
+        "agent_type": "general-purpose", "agent_id": "abc123"});
+    hook(&ana, &cloud, "subagent-stop", &input);
+    let ask = json!({"id": "e", "op": "events", "args": {"project": "demo", "after": 0}});
+    let from = Instant::now();
+    loop {
+        let reply = cloud.server.handle_value(ask.clone());
+        let events = reply["result"]["events"].to_string();
+        if events.contains("child_finished") {
+            break;
+        }
+        assert!(from.elapsed() < Duration::from_secs(20), "{reply}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

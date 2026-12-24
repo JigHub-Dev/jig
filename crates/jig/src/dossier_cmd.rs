@@ -168,7 +168,10 @@ pub fn show(r: &Value, full: bool) -> String {
     let origin = &r["declared_origin"];
     if origin.is_object() {
         out.push_str("\n== Declarado por el servidor de origen, no comprobado aquí ==\n");
-        out.push_str(&format!("proyecto de origen: {}\n", flat(s(origin, "project_id"))));
+        out.push_str(&format!(
+            "proyecto de origen: {}\n",
+            flat(s(origin, "project_id"))
+        ));
         if origin["check"].is_object() {
             out.push_str(&format!(
                 "check: {} ({})\n",
@@ -184,7 +187,10 @@ pub fn show(r: &Value, full: bool) -> String {
         .map(|f| flat(f.as_str().unwrap_or_default()))
         .collect();
     if !omitted.is_empty() {
-        out.push_str(&format!("No publicado por el origen: {}.\n", omitted.join(", ")));
+        out.push_str(&format!(
+            "No publicado por el origen: {}.\n",
+            omitted.join(", ")
+        ));
     }
     let seen = &r["server_saw"];
     if seen.is_object() && r["public_view"] == true {

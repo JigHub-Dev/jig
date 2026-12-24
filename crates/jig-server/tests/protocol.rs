@@ -61,6 +61,14 @@ fn round_trip_import_start_edit_status_land_log_show_cat_export() {
     let mut changed = paths(&show);
     changed.sort();
     assert_eq!(changed, ["README.md", "src/mod1/file1.rs", "src/new.rs"]);
+    for change in show["changes"].as_array().unwrap() {
+        if change["op"] == "delete" {
+            assert!(change["hash"].is_null(), "{change}");
+            continue;
+        }
+        let at = json!({"project": "demo", "tx": 2, "path": change["path"]});
+        assert_eq!(change["hash"], d.ok("cat", at)["hash"], "{change}");
+    }
 
     let cat = d.ok(
         "cat",
@@ -475,20 +483,23 @@ fn a_blocked_path_that_is_not_ignored_is_rejected() {
     let d = Daemon::launch();
     let bad = tempfile::tempdir().unwrap();
     write(bad.path(), "src/a.rs", "x");
-    write(bad.path(), ".env", "SECRET=1");
-    let e = d.err("import", json!({"project": "bad", "dir": bad.path()}));
-    assert_eq!(e["code"], "BlockedPath");
-    assert_eq!(e["details"]["paths"], json!([".env"]));
-    assert!(
-        !d.home.path().join("projects/bad").exists(),
-        "no half-created project"
-    );
-    let listed = d.ok("projects", json!({}));
-    assert_eq!(listed["projects"], json!([]));
+    write(bad.path(), ".env", "SECRET=hunter2-value");
+    // A new project takes it and says so; its own `[scan]` keeps it out, naming path and rule.
+    let r = d.import("open", bad.path(), false);
+    assert_eq!(r["secrets_entered"], json!([".env"]), "{r}");
+    assert!(!r.to_string().contains("hunter2-value"), "{r}");
+    write(bad.path(), "jig.toml", "[scan]\nenv = \"block\"\n");
+    let r = d.import("kept", bad.path(), false);
+    assert_eq!(r["excluded"][0]["path"], ".env", "{r}");
+    assert!(r["excluded"][0]["why"].as_str().unwrap().contains("[scan]"), "{r}");
+    assert!(!r.to_string().contains("hunter2-value"), "{r}");
+    std::fs::remove_file(bad.path().join("jig.toml")).unwrap();
 
     // Ignored, the same file is fine; and inside a folder a new blocked file is refused.
     write(bad.path(), ".gitignore", ".env\n");
     d.import("good", bad.path(), false);
+    // As a project that existed before `[scan]`: new ones stop nothing.
+    std::fs::remove_file(d.home.path().join("projects/good/scan_default.json")).unwrap();
     let (f, p) = d.start("good", "secretos", "a1");
     assert!(
         !p.join(".env").exists(),

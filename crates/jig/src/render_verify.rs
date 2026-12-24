@@ -22,6 +22,9 @@ fn reason_text(reason: &str) -> &'static str {
         "multiple_culprits" => "más de un cambio rompe las pruebas",
         "search_exhausted" => "se agotaron las corridas de la búsqueda",
         "revert_not_clean" => "el culpable no se puede deshacer sin choque con cambios posteriores",
+        "revert_needs_regeneration" => {
+            "deshacer el culpable pide regenerar archivos y este servidor no ejecuta comandos: deshazlo en tu copia (jig start, deja los archivos como antes, regenera y jig land)"
+        }
         "unstable_failure" => "el fallo no se repitió con el culpable",
         "no_baseline" => "todavía no hay un @verde con el que comparar",
         "tip_moving" => "el tronco avanzaba demasiado rápido para revertir",
@@ -103,6 +106,20 @@ fn held_lines(trunk: &Value) -> String {
             } else {
                 String::new()
             };
+            if let Some(revert) = h["reverted_by"].as_u64() {
+                let paths: Vec<&str> = h["back_paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let back = n(h, "back_by");
+                return format!(
+                    "{state}Sospecha sin confirmar sobre @{tx} ({}): se revirtió en @{revert}, pero @{back} vuelve a traer parte ({}); decide una persona (si es falsa alarma, jig verify --dismiss @{tx} \"motivo\"). Para salir: jig revert @{back}, o entra un arreglo.\n",
+                    s(h, "agent"),
+                    term::line(&paths.join(", ")),
+                );
+            }
             format!(
                 "{state}Sospecha sin confirmar sobre @{tx} ({}): no se ha revertido; decide una persona (jig verify --json dice quién dijo qué; si es falsa alarma, jig verify --dismiss @{tx} \"motivo\"). Si el servidor no puede ejecutar pruebas y solo hay un runner, nunca se revierte solo tras un fallo que informó un runner. Para salir: jig revert @{tx}, o entra un arreglo.\n",
                 s(h, "agent"),
@@ -240,6 +257,11 @@ fn incident_detail(trunk: &Value) -> String {
 fn trunk_line(trunk: &Value, will_verify: &Value) -> String {
     if !trunk.is_object() {
         return String::new();
+    }
+    if let Some(why) = trunk["unknown"].as_str() {
+        return format!(
+            "Verde: no puedo preguntar al servidor ({why}); no significa que no haya.\n"
+        );
     }
     let green =
         trunk
@@ -444,6 +466,21 @@ fn authorship_lines(a: &Value) -> String {
 }
 
 /// `jig land`.
+/// The `warnings` of a change that entered (or would), one line each.
+pub(crate) fn warning_lines(r: &Value) -> String {
+    (r["warnings"].as_array().into_iter().flatten())
+        .map(|w| {
+            let (message, next) = (s(w, "message"), s(w, "next"));
+            let gap = match () {
+                _ if next.is_empty() => "",
+                _ if message.ends_with('.') => " ",
+                _ => ". ",
+            };
+            format!("Aviso ({}): {message}{gap}{next}\n", s(w, "code"))
+        })
+        .collect()
+}
+
 pub fn land(r: &Value) -> String {
     if r["dry_run"] == true {
         let list = |k: &str| -> String {
@@ -482,14 +519,7 @@ pub fn land(r: &Value) -> String {
         }
     }
     out.push_str(&authorship_lines(&r["authorship"]));
-    for w in r["warnings"].as_array().into_iter().flatten() {
-        out.push_str(&format!(
-            "Aviso ({}): {} {}\n",
-            s(w, "code"),
-            s(w, "message"),
-            s(w, "next")
-        ));
-    }
+    out.push_str(&warning_lines(r));
     if let Some(rest) = r["stays_as_draft"].as_array().filter(|a| !a.is_empty()) {
         out.push_str(&format!(
             "{} archivo(s) siguen como borrador en la carpeta.\n",
@@ -1396,7 +1426,8 @@ pub fn gc(r: &Value) -> String {
     if pc.is_object() {
         let problems = pc["problems"].as_array().map_or(0, Vec::len);
         out.push_str(&format!(
-            "Comprobación de paquetes: {} paquetes, {} contenidos, {} bytes, {} problemas.\n",
+            "Comprobación del almacén: {} sueltos, {} paquetes, {} contenidos empaquetados, {} bytes, {} problemas.\n",
+            n(pc, "loose"),
             n(pc, "packs"),
             n(pc, "objects"),
             n(pc, "bytes"),
@@ -1563,6 +1594,13 @@ mod tests {
         let fixed =
             held_lines(&json!({"held": [{"tx": 2, "agent": "a", "still_red": false, "green": 3}]}));
         assert!(!fixed.contains("rojas"), "{fixed}");
+        let back = held_lines(&json!({"held": [{"tx": 4, "agent": "a", "still_red": true,
+            "reverted_by": 5, "back_by": 6, "back_paths": ["src/comun.txt"]}]}));
+        assert!(
+            back.contains("se revirtió en @5, pero @6 vuelve a traer parte (src/comun.txt)"),
+            "{back}"
+        );
+        assert!(!back.contains("no se ha revertido"), "{back}");
     }
 
     #[test]

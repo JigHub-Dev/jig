@@ -15,7 +15,8 @@ static RECEIVED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 static STALLS: Mutex<Vec<(PathBuf, Duration, Duration)>> = Mutex::new(Vec::new());
 static STALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// By server: how long each load of the Git mirror lasts longer, how many run and the most at once.
-static LOADS: Mutex<Option<HashMap<PathBuf, (Duration, u64, u64)>>> = Mutex::new(None);
+static LOADS: Mutex<Option<Loads>> = Mutex::new(None);
+type Loads = HashMap<PathBuf, (Duration, u64, u64)>;
 
 static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use jig_store::{ManifestBase, manifest_record, manifest_record_base};
 use jig_types::{Change, ChangeOp, Entry, ErrorCode, Hash, JigError, Manifest, RelPath};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 type Result<T> = std::result::Result<T, JigError>;
@@ -44,7 +45,7 @@ pub struct Step {
 }
 
 /// The published history as far as it has been computed.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Filtered {
     tree: Manifest,
     /// The hash and record depth of `tree`; `None` before the first `@N`.

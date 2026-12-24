@@ -501,9 +501,18 @@ impl Project {
         allow_mass_delete: bool,
         undo: bool,
     ) -> Result<Vec<Value>> {
-        let settings = self.tip_config()?.land;
+        let cfg = self.tip_config()?;
+        let settings = cfg.land.clone();
         let mut warnings = Vec::new();
         for (before, after) in &merged.steps {
+            // The `[scan]` of the destination; an undo is never refused.
+            if !undo {
+                warnings.extend(crate::landfilter::brought_gate(
+                    self,
+                    &cfg,
+                    &diff(before, after),
+                )?);
+            }
             warnings.extend(crate::landfilter::screen(
                 &self.store,
                 &settings,
@@ -548,7 +557,9 @@ impl Project {
                 None => Vec::new(),
             };
             let clashes_at = merged.clash.as_ref().map(|(from, _)| label(*from));
-            let warnings = self.graft_screen(&merged, req.allow_mass_delete, false)?;
+            let mut warnings = self.graft_screen(&merged, req.allow_mass_delete, false)?;
+            let said = self.graft_texts(req, who)?;
+            warnings.extend(said.iter().cloned());
             let net = diff(&merged.tip_manifest, &merged.result);
             let reasons = self.hold_reasons(
                 &merged.tip_manifest,
@@ -605,7 +616,7 @@ impl Project {
                 .with_details(json!({"reason": "needs_squash", "reasons": reasons})));
             }
             if !reasons.is_empty() {
-                return self.graft_hold(source, steps[0], req, who, &merged, &net, reasons);
+                return self.graft_hold(source, steps[0], req, who, &merged, &net, reasons, &said);
             }
             let trees: Vec<&Manifest> = merged
                 .steps
@@ -614,7 +625,7 @@ impl Project {
                 .collect();
             let _pinned = self.pin_trees(&trees)?;
             drop(gate);
-            match self.graft_submit(source, steps, req, who, &merged)? {
+            match self.graft_submit(source, steps, req, who, &merged, &said)? {
                 Some(response) => return Ok(response),
                 // The destination moved and now clashes: merge again to say where.
                 None => continue,
@@ -623,6 +634,29 @@ impl Project {
         Err(crate::util::busy(
             "el destino avanzó demasiado rápido; vuelve a intentar el injerto",
         ))
+    }
+
+    /// What the `[scan]` of the destination says of the reason, task and notes a graft writes, as
+    /// `land` asks it of its own: the refusal, or the warnings.
+    fn graft_texts(&self, req: &GraftRequest<'_>, who: &GraftWho) -> Result<Vec<Value>> {
+        let texts = [
+            ("motivo", req.motive),
+            ("tarea", who.task.as_str()),
+            ("notas", req.extras.notes.as_deref().unwrap_or("")),
+        ];
+        let people: Vec<&str> = [who.author.human.as_deref()]
+            .into_iter()
+            .chain([who.author.responsible.as_ref().map(|r| r.id.as_str())])
+            .flatten()
+            .collect();
+        let mut said =
+            crate::landfilter::secret_gate(self, &self.tip_config()?, &[], &texts, &people)?;
+        // The private list is of the person at this machine: asked where a folder says who works.
+        if !who.folder.is_empty() {
+            let words = crate::landfilter::private_words(&self.home);
+            said.extend(crate::landfilter::private_gate(self, &words, &[], &texts)?);
+        }
+        Ok(said)
     }
 
     fn graft_motive(source: &Source, motive: &str, from: u64, to: u64) -> String {
@@ -665,9 +699,17 @@ impl Project {
         merged: &Merged,
         net: &[Change],
         reasons: Vec<Value>,
+        said: &[Value],
     ) -> Result<Value> {
         let motive = Self::graft_motive(source, req.motive, step.0, step.1);
-        let dossier = self.graft_dossier(source, step, req)?;
+        let mut dossier = self.graft_dossier(source, step, req)?;
+        let seen = crate::landfilter::brought_gate(
+            self,
+            &self.tip_config()?,
+            &diff(&merged.tip_manifest, &merged.result),
+        )?;
+        crate::landfilter::note_warnings(&mut dossier, &seen);
+        crate::landfilter::note_warnings(&mut dossier, said);
         let base = self.store.put_manifest(&merged.tip_manifest)?;
         let photo = self.store.put_manifest(&merged.result)?;
         self.store.sync_blobs()?;
@@ -704,11 +746,19 @@ impl Project {
         req: &GraftRequest<'_>,
         who: &GraftWho,
         merged: &Merged,
+        said: &[Value],
     ) -> Result<Option<Value>> {
         let group = (steps.len() > 1).then(crate::batch::next_group);
+        let cfg = self.tip_config()?;
+        let mut warnings = said.to_vec();
         let mut jobs = Vec::with_capacity(steps.len());
         for (&(from, to), (before, after)) in steps.iter().zip(&merged.steps) {
             let (reply, inbox) = channel();
+            let seen = crate::landfilter::brought_gate(self, &cfg, &diff(before, after))?;
+            let mut dossier = self.graft_dossier(source, (from, to), req)?;
+            crate::landfilter::note_warnings(&mut dossier, &seen);
+            crate::landfilter::note_warnings(&mut dossier, said);
+            warnings.extend(seen);
             jobs.push((
                 Job {
                     request_id: if steps.len() == 1 {
@@ -727,7 +777,7 @@ impl Project {
                     task: who.task.clone(),
                     author: who.author.clone(),
                     approved_by: None,
-                    dossier: self.graft_dossier(source, (from, to), req)?,
+                    dossier,
                     group,
                     judge_exact: true,
                     writer: crate::writer::Writer::current(),
@@ -786,6 +836,9 @@ impl Project {
             }
         }
         crate::batch::carry_check(&mut response, &landed);
+        if !warnings.is_empty() {
+            response["warnings"] = Value::Array(warnings);
+        }
         match landed.last() {
             Some(last) => {
                 response["tx"] = last["tx"].clone();
@@ -986,11 +1039,13 @@ impl FolderCtx<'_> {
             self.p.store.sync_blobs()?;
             if merged.merged != photo.manifest {
                 let base = self.base()?;
-                self.rebase_apply(
+                self.rebase_apply_noting(
                     &photo.manifest,
                     &merged.merged,
                     &base,
                     TxId(self.card.base_tx),
+                    None,
+                    Some(record.clone()),
                 )?;
             }
             self.card.graft = Some(record.clone());
@@ -1084,13 +1139,20 @@ impl FolderCtx<'_> {
         }
         self.p.store.sync_blobs()?;
         let base = self.base()?;
-        self.rebase_apply(&photo.manifest, &write, &base, TxId(self.card.base_tx))?;
-        self.card.marked = marked;
-        self.card.graft = Some(Graft {
+        let graft = Graft {
             exact: false,
             ..record
-        });
-        self.save()?;
+        };
+        let tx = TxId(self.card.base_tx);
+        self.rebase_apply_noting(
+            &photo.manifest,
+            &write,
+            &base,
+            tx,
+            Some(marked),
+            Some(graft),
+        )?;
+        crate::util::crash_point("marks_written");
         Ok(Step::Marked(json!({
             "reason": "graft_conflict",
             "folder": self.card.id,

@@ -35,7 +35,7 @@
 //! that of a restore cut short (`.<home>.replaced-*`) and that of the home the backup was taken from,
 //! or of the one given instead ([`RestoreOptions::revoked_from`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -69,12 +69,13 @@ const STATE_DIRS: [&str; 6] = [
     "receipts", "verify", "dossier", "repair", "markers", "folders",
 ];
 /// Files of a project copied as they are.
-const STATE_FILES: [&str; 6] = [
+const STATE_FILES: [&str; 7] = [
     "project.json",
     "server.json",
     // Freeze windows (`jigd`): a restored project is still frozen.
     "freezes.json",
     crate::SERVER_EXEC_FILE,
+    crate::SCAN_DEFAULT_FILE,
     crate::ORIGIN_FILE,
     // The link of a project that receives `jig push` (`jigd`).
     "pushed_from.json",
@@ -591,10 +592,7 @@ fn complete_bases(src: &Path, dst: &Path, c: &mut Counts) -> Result<()> {
         if !view.has(&base) {
             let hex = base.to_hex();
             let plain = Path::new(&hex[..2]).join(&hex[2..]);
-            for relative in [
-                plain,
-                manifests::record_path(Path::new(""), &base),
-            ] {
+            for relative in [plain, manifests::record_path(Path::new(""), &base)] {
                 let (from, to) = (src.join(&relative), dst.join(&relative));
                 if !from.is_file() {
                     continue;
@@ -864,10 +862,12 @@ fn check_closure(
         if let Some(p) = progress {
             p.manifests_checked.fetch_add(1, Ordering::Relaxed);
         }
-        let manifest = match blobs.manifest(&record.manifest).and_then(|found| match found {
-            Some((tree, _)) => Ok(tree),
-            None => Manifest::from_bytes(&blobs.read_verified(&record.manifest)?),
-        }) {
+        let manifest = match blobs
+            .manifest(&record.manifest)
+            .and_then(|found| match found {
+                Some((tree, _)) => Ok(tree),
+                None => Manifest::from_bytes(&blobs.read_verified(&record.manifest)?),
+            }) {
             Ok(m) => m,
             Err(e) => {
                 note(
@@ -1203,7 +1203,14 @@ fn verify_project(
     if deep {
         let files = list_loose_blobs(&blobs_root, report, name);
         let (bytes, bad) = hash_blobs(&files, threads());
-        for (hash, _, _, _) in manifests::list_records_in(&blobs_root) {
+        // In the order of the history, each record finds the tree it rests on already rebuilt; in
+        // the order of the folders, each one walked its chain again.
+        let order: HashMap<Hash, usize> = (all_records.iter().enumerate())
+            .map(|(at, r)| (r.manifest, at))
+            .collect();
+        let mut records = manifests::list_records_in(&blobs_root);
+        records.sort_by_key(|(hash, ..)| order.get(hash).copied().unwrap_or(usize::MAX));
+        for (hash, _, _, _) in records {
             match view.manifest(&hash) {
                 Ok(Some((_, bytes))) => {
                     report.hashed += 1;

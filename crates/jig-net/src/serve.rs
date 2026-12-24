@@ -7,14 +7,16 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -25,6 +27,7 @@ use jig_types::JigError;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -144,6 +147,161 @@ struct SetOnDrop(Arc<AtomicBool>);
 impl Drop for SetOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Set in the extensions of every request: the big answers of its connection that have not left yet.
+/// They may take as long as they take while they move; a connection that stalls with one of them
+/// is closed, which drops what it holds.
+#[derive(Clone, Default)]
+pub struct Sending(Arc<SendState>);
+
+#[derive(Default)]
+struct SendState {
+    /// What the connection has written to its socket.
+    written: AtomicU64,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// Each one not sent yet, with its window and the least bytes to move in it.
+    alive: Vec<(Weak<()>, Duration, u64)>,
+    /// When the window began, and what had been written then.
+    mark: Option<(Instant, u64)>,
+}
+
+/// The bytes of one of them and what they hold, until the last of them is sent or dropped.
+struct Timed<H> {
+    bytes: Vec<u8>,
+    _sending: Arc<()>,
+    _held: H,
+}
+
+impl<H> AsRef<[u8]> for Timed<H> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Sending {
+    /// `bytes` as a body that holds `held` until they are sent: at least `min` of them, or of what
+    /// else the connection carries, in each `window`.
+    pub fn body(
+        &self,
+        bytes: Vec<u8>,
+        window: Duration,
+        min: u64,
+        held: impl Send + 'static,
+    ) -> Body {
+        let alive = Arc::new(());
+        self.held()
+            .alive
+            .push((Arc::downgrade(&alive), window, min));
+        let bytes = Bytes::from_owner(Timed {
+            bytes,
+            _sending: alive,
+            _held: held,
+        });
+        UnsyncBoxBody::new(Full::new(bytes))
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.0.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether one is still leaving.
+    fn pending(&self) -> bool {
+        let mut held = self.held();
+        held.alive.retain(|(alive, ..)| alive.strong_count() > 0);
+        !held.alive.is_empty()
+    }
+
+    /// Whether a whole window has passed with one pending and too little written.
+    fn stalled(&self) -> bool {
+        if !self.pending() {
+            self.held().mark = None;
+            return false;
+        }
+        let written = self.0.written.load(Ordering::Relaxed);
+        let mut held = self.held();
+        let Some((_, window, min)) = held.alive.last().cloned() else {
+            return false;
+        };
+        match held.mark {
+            Some((since, at)) if since.elapsed() >= window => {
+                held.mark = Some((Instant::now(), written));
+                written - at < min
+            }
+            Some(_) => false,
+            None => {
+                held.mark = Some((Instant::now(), written));
+                false
+            }
+        }
+    }
+}
+
+/// A stream that counts what it takes to write.
+struct Counted<S> {
+    inner: S,
+    sending: Sending,
+}
+
+impl<S> Counted<S> {
+    fn count(&self, n: usize) {
+        self.sending
+            .0
+            .written
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let done = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &done {
+            self.count(*n);
+        }
+        done
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let done = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &done {
+            self.count(*n);
+        }
+        done
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -421,6 +579,10 @@ pub fn serve<H: RunnerHost>(
     Ok(handle)
 }
 
+/// The most a socket keeps without having sent it: with the system's own buffer a slow reader is
+/// seen to move only every few megabytes.
+const UNSENT_MAX: u32 = 128 * 1024;
+
 /// Accepts connections on `listener` forever; a connection beyond the cap is closed at once.
 async fn accept_loop<H: RunnerHost>(
     core: Arc<Core<H>>,
@@ -451,6 +613,7 @@ async fn accept_loop<H: RunnerHost>(
             continue;
         };
         let _ = tcp.set_nodelay(true);
+        jig_fs::keep_little_unsent(tcp.as_fd(), UNSENT_MAX);
         let (core, tls) = (Arc::clone(&core), tls.clone());
         tokio::spawn(async move {
             let _permit = permit;
@@ -462,9 +625,9 @@ async fn accept_loop<H: RunnerHost>(
                     else {
                         return;
                     };
-                    serve_connection(core, TokioIo::new(stream), Conn { peer }).await;
+                    serve_connection(core, stream, Conn { peer }).await;
                 }
-                None => serve_connection(core, TokioIo::new(tcp), Conn { peer }).await,
+                None => serve_connection(core, tcp, Conn { peer }).await,
             }
         });
     }
@@ -533,18 +696,25 @@ impl HttpBody for Busy {
 /// Serves one accepted connection (already past TLS if there is any) until it ends or idles out.
 async fn serve_connection<H: RunnerHost, IO>(core: Arc<Core<H>>, io: IO, conn: Conn)
 where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let state = Arc::new(ConnState {
         started: Instant::now(),
         active: AtomicUsize::new(0),
         last_ms: AtomicU64::new(0),
     });
+    let sending = Sending::default();
+    let io = TokioIo::new(Counted {
+        inner: io,
+        sending: sending.clone(),
+    });
     let service = {
         let core = Arc::clone(&core);
         let state = Arc::clone(&state);
+        let sending = sending.clone();
         service_fn(move |req| {
             let (core, state) = (Arc::clone(&core), Arc::clone(&state));
+            let sending = sending.clone();
             async move {
                 let _active = state.guard();
                 // In a task of its own: a client that goes away drops this future and not the
@@ -555,6 +725,7 @@ where
                 let _gone = SetOnDrop(Arc::clone(&gone.0));
                 let mut req: Request<Incoming> = req;
                 req.extensions_mut().insert(gone);
+                req.extensions_mut().insert(sending);
                 let served = tokio::spawn(handle(core, conn, req)).await;
                 let response = served.unwrap_or_else(|_| {
                     let why = "error interno al atender la petición";
@@ -584,12 +755,16 @@ where
     let connection = server.serve_connection(io, service);
     tokio::pin!(connection);
     let idle = core.cfg.idle_timeout;
-    let tick = (idle / 2).max(Duration::from_millis(50));
+    let tick = (idle / 2).clamp(Duration::from_millis(50), Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = &mut connection => return,
             () = tokio::time::sleep(tick) => {
-                if state.active.load(Ordering::SeqCst) == 0 && state.idle_for() >= idle {
+                if sending.stalled()
+                    || !sending.pending()
+                        && state.active.load(Ordering::SeqCst) == 0
+                        && state.idle_for() >= idle
+                {
                     return;
                 }
             }

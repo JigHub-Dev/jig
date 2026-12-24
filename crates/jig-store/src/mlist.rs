@@ -201,7 +201,11 @@ fn write_ops(ops: &[Op<'_>]) -> Vec<u8> {
             kind | if e.mode.is_some() { HAS_MODE } else { 0 }
         });
         out.push(tag);
-        let shared = previous.iter().zip(path).take_while(|(a, b)| a == b).count();
+        let shared = previous
+            .iter()
+            .zip(path)
+            .take_while(|(a, b)| a == b)
+            .count();
         put_number(&mut out, shared as u64);
         put_number(&mut out, (path.len() - shared) as u64);
         out.extend_from_slice(&path[shared..]);
@@ -341,7 +345,11 @@ pub fn manifest_from_record(record: &[u8], base: &Manifest, hash: &Hash) -> Resu
 /// The record that keeps `tree`, whose canonical JSON is `size` bytes long, as changes against
 /// `base` (its hash, its tree and its depth). Whole without a base, when the chain under it is full,
 /// or when the changes are most of the tree.
-pub(crate) fn encode(tree: &Manifest, size: u64, base: Option<(Hash, &Manifest, u8)>) -> Result<Vec<u8>> {
+pub(crate) fn encode(
+    tree: &Manifest,
+    size: u64,
+    base: Option<(Hash, &Manifest, u8)>,
+) -> Result<Vec<u8>> {
     let tree = canonical(tree);
     let empty = Manifest::new();
     let mut chosen = None;

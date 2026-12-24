@@ -251,12 +251,53 @@ const SHORT_FIELDS: [(&str, &str, usize); 12] = [
     ("session", "la sesión", limits::LABEL_MAX),
 ];
 
-/// Every request is refused here if a short field it enters with is over its limit.
+/// The free texts a person or an agent writes: they keep line breaks and tabs.
+const TEXT_FIELDS: [&str; 9] = [
+    "task",
+    "record_task",
+    "subtask",
+    "motive",
+    "reason",
+    "purpose",
+    "review_reason",
+    "note",
+    "notes",
+];
+
+/// Refuses a text the request enters with that carries control characters.
+fn refuse_control_characters(op: &str, args: &Args<'_>) -> Result<()> {
+    let refuse = |key: &str, value: &Value, lines: bool| match value.as_str() {
+        Some(text) if limits::has_control(text, lines) => Err(JigError::invalid(format!(
+            "'{key}' lleva caracteres de control"
+        ))
+        .with_details(json!({"reason": "control_characters", "field": key}))),
+        _ => Ok(()),
+    };
+    for key in TEXT_FIELDS {
+        refuse(key, &args.0[key], true)?;
+    }
+    // Elsewhere `text` narrows what is read.
+    if op == "note" {
+        refuse("text", &args.0["text"], true)?;
+    }
+    for key in ["human", "model", "session"] {
+        refuse(key, &args.0[key], false)?;
+    }
+    for group in args.0["groups"].as_array().into_iter().flatten() {
+        refuse("task", &group["task"], true)?;
+        refuse("motive", &group["motive"], true)?;
+    }
+    Ok(())
+}
+
+/// Every request is refused here if a short field it enters with is over its limit or a text
+/// carries control characters.
 pub(crate) fn refuse_long_fields(op: &str, args: &Args<'_>) -> Result<()> {
     // Their arguments narrow what is read; nothing of them is recorded.
     if matches!(op, "log" | "search" | "stats" | "cuts") {
         return Ok(());
     }
+    refuse_control_characters(op, args)?;
     // `as` is an agent only in `land`; `by` is one in the marker operations, and elsewhere it is
     // cut to `BY_MAX`.
     let agents = [

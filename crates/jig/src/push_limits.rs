@@ -1,8 +1,11 @@
 //! What the receiver of `push_apply` refuses in a ficha, looked at before anything is sent. A mirror
 //! of the checks of `history_push_check.rs` in `jig-server`: what changes there changes here.
 
+use jig_types::limits::has_control;
 use jig_types::{LinkKind, limits};
 use serde_json::Value;
+
+use crate::dossier_cmd::NOTES_MAX;
 
 /// How far ahead of the receiver's clock the date of a change may be.
 const AHEAD_MS: u64 = 5 * 60 * 1000;
@@ -10,6 +13,9 @@ const AHEAD_MS: u64 = 5 * 60 * 1000;
 const MAX_LINKS: usize = 1_000;
 const MAX_DECLARED: usize = 32;
 
+/// The most bytes of all the commands of a ficha together, and the most zones.
+pub(crate) const COMMAND_MAX: usize = 16 * 1024;
+pub(crate) const ZONES_MAX: usize = 100;
 /// The most characters each text of a ficha may have.
 const TEXTS: [(&str, usize); 4] = [
     ("agent", limits::AGENT_PATH_MAX),
@@ -46,24 +52,38 @@ pub(crate) fn problem(ficha: &Value, now_ms: u64) -> Option<String> {
     for (field, max) in TEXTS {
         let length = ficha[field].as_str().map_or(0, |t| t.chars().count());
         if length > max {
-            return Some(format!("{field} tiene {length} caracteres y el tope es {max}"));
+            return Some(format!(
+                "{field} tiene {length} caracteres y el tope es {max}"
+            ));
         }
     }
-    for (field, lines) in [
-        ("agent", false),
-        ("task", true),
-        ("reason", true),
-        ("notes", true),
-    ] {
-        let Some(text) = ficha[field].as_str() else {
-            continue;
-        };
-        let text = match lines {
-            true => text.replace("\r\n", "\n"),
-            false => text.to_string(),
-        };
-        let control = |c: char| c.is_control() && !(lines && matches!(c, '\n' | '\t'));
-        if text.chars().any(control) {
+    if (ficha["agent"].as_str()).is_some_and(|a| limits::check_agent("agent", a).is_err()) {
+        return Some("agent pasa de su tope".into());
+    }
+    if (ficha["notes"].as_str()).is_some_and(|t| t.len() > NOTES_MAX) {
+        return Some("las notas pasan de su tope".into());
+    }
+    let origin = &ficha["declared_origin"];
+    if (origin["green"].as_str()).is_some_and(|g| !matches!(g, "fast" | "full")) {
+        return Some("green solo dice fast o full".into());
+    }
+    let zones = origin["zones"].as_array().map_or(&[][..], Vec::as_slice);
+    let commands = std::iter::once(&origin["check"]).chain(zones);
+    let bytes = |c: &Value| c["command"].as_str().map_or(0, str::len);
+    if zones.len() > ZONES_MAX || commands.clone().map(bytes).sum::<usize>() > COMMAND_MAX {
+        return Some("un comando declarado pasa de su tope".into());
+    }
+    let texts = [
+        ("agent", &ficha["agent"], false),
+        ("model", &ficha["model"], false),
+        ("task", &ficha["task"], true),
+        ("reason", &ficha["reason"], true),
+        ("notes", &ficha["notes"], true),
+    ];
+    for (field, text, lines) in
+        (texts.into_iter()).chain(commands.map(|c| ("command", &c["command"], true)))
+    {
+        if text.as_str().is_some_and(|t| has_control(t, lines)) {
             return Some(format!("{field} lleva caracteres de control"));
         }
     }

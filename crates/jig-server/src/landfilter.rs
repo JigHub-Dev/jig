@@ -15,10 +15,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use jig_core::Glob;
-use jig_scan::{RULE_FILES, TreeRules, is_blocked_path};
+use jig_core::review::{Action, Effective, Finder, Source, Words, effective_scan, named};
+use jig_scan::{RULE_FILES, TreeRules, is_blocked_path, link_stays_inside};
 use jig_store::Store;
-use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, JigError, Manifest, RelPath, zone_key};
+use jig_types::{
+    Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, zone_key,
+};
 use serde_json::{Value, json};
+
+use crate::config::ProjectConfig;
+use crate::project::Project;
 
 use crate::settings::LandSettings;
 use crate::util::Result;
@@ -32,7 +38,7 @@ const MARKER_WINDOW: usize = 2048;
 /// How many files an error or a warning list names.
 const LIST_CAP: usize = 20;
 /// The longest target of a symbolic link.
-pub(crate) const MAX_LINK: usize = 4095;
+pub(crate) use jig_scan::MAX_LINK;
 const BUILD_DIRS: [&str; 3] = ["node_modules", "target", ".venv"];
 const LOCKFILES: [&str; 18] = [
     "Cargo.lock",
@@ -233,43 +239,263 @@ impl Filter {
     }
 }
 
-/// Refuses a link that does not stay inside the project, or one in the place of an ignore file.
-/// `..` may only lead the target, and never above the root; after a name no more of them, since
-/// that name may itself be a link.
+const LEFT_LINK: &str =
+    "es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar)";
+
+/// Refuses a link that [`link_stays_inside`] does not accept.
 pub(crate) fn check_link(path: &RelPath, target: &[u8]) -> Result<()> {
-    let refuse = || {
-        JigError::invalid(format!(
-            "{}: es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar) y no puede entrar; haz que apunte dentro del proyecto con una ruta relativa, o bórralo, y repite",
-            path.as_str()
-        ))
-        .with_details(json!({"reason": "unsafe_symlink", "path": path.as_str()}))
-    };
-    let name = path.file_name();
-    if target.is_empty()
-        || target.len() > MAX_LINK
-        || target.contains(&0)
-        || target.starts_with(b"/")
-        || RULE_FILES.iter().any(|r| zone_key(r) == zone_key(name))
-    {
-        return Err(refuse());
+    if link_stays_inside(path, target) {
+        return Ok(());
     }
-    let mut above = path.components().count() - 1;
-    let mut named = false;
-    for part in target.split(|b| *b == b'/') {
-        match part {
-            b"" | b"." => {}
-            b".." if !named && above > 0 => above -= 1,
-            b".." => return Err(refuse()),
-            _ => named = true,
-        }
-    }
-    Ok(())
+    Err(JigError::invalid(format!(
+        "{}: es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar) y no puede entrar; haz que apunte dentro del proyecto con una ruta relativa, o bórralo, y repite",
+        path.as_str()
+    ))
+    .with_details(json!({"reason": "unsafe_symlink", "path": path.as_str()})))
 }
 
 /// [`check_link`] for a link whose content is in the store.
 fn check_stored_link(store: &Store, path: &RelPath, entry: &Entry) -> Result<()> {
     let target = store.blobs().read_range(&entry.hash, 0, MAX_LINK + 1)?;
     check_link(path, &target)
+}
+
+/// What the `[scan]` in force says of the `.env` and key files a change adds or modifies, by name,
+/// and of the keys written inside its files: the `BlockedPath` of a `jig.toml` that blocks them, else the warnings. The brakes of a project
+/// without `[scan]` rules act earlier (see [`Project::stops_secret_names`]).
+pub(crate) fn secret_gate(
+    project: &Project,
+    cfg: &ProjectConfig,
+    mine: &[Change],
+    texts: &[(&str, &str)],
+    people: &[&str],
+) -> Result<Vec<Value>> {
+    gate(project, cfg, mine, texts, people, false)
+}
+
+/// [`secret_gate`] for content that comes from another trunk or from the history, which no photo
+/// and no sent file went through: the brakes of a project without `[scan]` rules act here too.
+pub(crate) fn brought_gate(
+    project: &Project,
+    cfg: &ProjectConfig,
+    mine: &[Change],
+) -> Result<Vec<Value>> {
+    gate(project, cfg, mine, &[], &[], true)
+}
+
+/// Writes in the ficha the warnings a change entered with: their code and path or field.
+pub(crate) fn note_warnings(dossier: &mut jig_types::Dossier, warnings: &[Value]) {
+    if warnings.is_empty() {
+        return;
+    }
+    dossier
+        .evidence
+        .get_or_insert_with(Default::default)
+        .warnings
+        .extend(warnings.iter().filter_map(ficha_line));
+}
+
+/// The line of one warning in the ficha; never the type nor the value found.
+pub(crate) fn ficha_line(warning: &Value) -> Option<String> {
+    let code = warning["code"].as_str()?;
+    Some(match (warning["path"].as_str(), warning["field"].as_str()) {
+        (Some(path), _) => format!("{code}: {path}"),
+        (None, Some(field)) => format!("{code}: campo:{field}"),
+        (None, None) => code.to_string(),
+    })
+}
+
+fn gate(
+    project: &Project,
+    cfg: &ProjectConfig,
+    mine: &[Change],
+    texts: &[(&str, &str)],
+    people: &[&str],
+    brought: bool,
+) -> Result<Vec<Value>> {
+    let default = jig_store::read_scan_default(project.store.root_dir());
+    let scan = effective_scan(cfg.scan.as_ref(), default);
+    let public = scan.public_warning && project.is_public_project()?;
+    let listed = |patterns: &[String], path: &str| {
+        patterns
+            .iter()
+            .any(|p| Glob::new(p).is_ok_and(|g| g.matches_exact(path)))
+    };
+    let finder = Finder::new(&scan);
+    let (mut blocked, mut warnings) = (Vec::new(), Vec::new());
+    for change in mine {
+        let entry = match &change.op {
+            ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => e,
+            ChangeOp::Delete(_) => continue,
+        };
+        let path = change.path.as_str();
+        let kept_out = listed(&scan.out, path)
+            && !scan
+                .allow
+                .iter()
+                .any(|x| x.class == "out" && listed(std::slice::from_ref(&x.path), path));
+        if kept_out {
+            blocked.push((path, "out".to_string(), None));
+            continue;
+        }
+        if !is_blocked_path(&change.path) {
+            let warned = public && !listed(&scan.public_warning_off, path);
+            if (!finder.looks() && !warned) || !matches!(entry.kind, EntryKind::File { .. }) {
+                continue;
+            }
+            let bytes = project.store.blobs().read_verified(&entry.hash)?;
+            // A public project is warned of a key even when the rule is off.
+            let keys = match scan.keys_content {
+                Action::Off if warned => Action::Warn,
+                rule => rule,
+            };
+            for found in finder.find(keys, Some(path), &bytes) {
+                let line = Some(found.line);
+                let key = found.class == "keys";
+                if found.action == Action::Block {
+                    let kind = if key { "key".to_string() } else { found.class };
+                    blocked.push((path, kind, line));
+                } else if key && warned {
+                    warnings.push(public_secret(path, "key", line));
+                } else {
+                    warnings.push(scan_warn(path, &found.class, line));
+                }
+            }
+            continue;
+        }
+        let name = zone_key(change.path.file_name());
+        let env = name == ".env" || name.starts_with(".env.");
+        let (class, action, kind) = if env {
+            ("env", scan.env, "env")
+        } else {
+            ("keys", scan.keys, "key")
+        };
+        let allowed = scan.allow.iter().any(|a| {
+            a.class == class
+                && a.value.is_none()
+                && Glob::new(&a.path).is_ok_and(|g| g.matches_exact(path))
+        });
+        if allowed {
+            continue;
+        }
+        if action == Action::Block {
+            if brought || scan.source == Source::Project {
+                blocked.push((path, kind.to_string(), None));
+            }
+        } else if public && !listed(&scan.public_warning_off, path) {
+            warnings.push(public_secret(path, kind, None));
+        } else if action == Action::Warn {
+            warnings.push(scan_warn(path, class, None));
+        }
+    }
+    let mut said = Vec::new();
+    for &(field, text) in texts {
+        if scan.people != Action::Off
+            && let Some(line) = named(text, people)
+        {
+            if scan.people == Action::Block {
+                said.push((field, "people".to_string(), line));
+            } else {
+                warnings.push(text_warn(field, "people", line));
+            }
+        }
+        for found in finder.find(scan.keys_content, None, text.as_bytes()) {
+            if found.action == Action::Block {
+                said.push((field, found.class, found.line));
+            } else {
+                warnings.push(text_warn(field, &found.class, found.line));
+            }
+        }
+    }
+    if let Some((field, class, line)) = said.first() {
+        let findings: Vec<Value> = blocked
+            .iter()
+            .map(|(path, kind, line)| {
+                json!({"path": path, "field": null, "type": kind, "line": line})
+            })
+            .chain(said.iter().map(|(field, kind, line)| {
+                json!({"path": null, "field": field, "type": kind, "line": line})
+            }))
+            .collect();
+        let paths: Vec<&str> = blocked.iter().map(|(path, ..)| *path).collect();
+        return Err(JigError::new(
+            ErrorCode::BlockedPath,
+            format!(
+                "Texto bloqueado por [scan] de jig.toml (\"block\"): {field}, línea {line}: {class}. \
+                 Quítalo del texto y repite el land."
+            ),
+        )
+        .with_details(json!({"reason": "scan", "paths": paths, "findings": findings})));
+    }
+    if !blocked.is_empty() {
+        let paths: Vec<&str> = blocked.iter().map(|(path, ..)| *path).collect();
+        if scan.source == Source::Today {
+            return Err(JigError::new(
+                ErrorCode::BlockedPath,
+                jig_scan::blocked_message(&paths),
+            )
+            .with_details(json!({"paths": paths})));
+        }
+        let findings: Vec<Value> = blocked
+            .iter()
+            .map(|(path, kind, line)| {
+                json!({"path": path, "field": null, "type": kind, "line": line})
+            })
+            .collect();
+        let class = match blocked[0].1.as_str() {
+            "key" => "keys",
+            class => class,
+        };
+        return Err(JigError::new(
+            ErrorCode::BlockedPath,
+            format!(
+                "Rutas bloqueadas por [scan] de jig.toml (\"block\"): {}. Si es un falso positivo, \
+                 entra primero en jig.toml:\n[[scan.allow]]\nclass = \"{class}\"\npath = \"{}\"\n\
+                 reason = \"por qué puede entrar\"",
+                paths.join(", "),
+                paths[0],
+            ),
+        )
+        .with_details(json!({"reason": "scan", "paths": paths, "findings": findings})));
+    }
+    Ok(warnings)
+}
+
+fn public_secret(path: &str, kind: &str, line: Option<usize>) -> Value {
+    let at = line.map_or_else(|| path.to_string(), |n| format!("{path}:{n}"));
+    json!({
+        "code": "public_secret",
+        "path": path,
+        "type": kind,
+        "line": line,
+        "message": format!("{at}: {kind} en un proyecto público; cualquiera puede verlo"),
+        "next": "cambia las claves; para no avisar: [scan] public_warning_off",
+    })
+}
+
+fn text_warn(field: &str, class: &str, line: usize) -> Value {
+    json!({
+        "code": "scan_warn",
+        "path": null,
+        "field": field,
+        "type": class,
+        "line": line,
+        "message": format!("{field}, línea {line}: {class}"),
+        "next": "no escribas ese dato en los textos del cambio",
+    })
+}
+
+fn scan_warn(path: &str, class: &str, line: Option<usize>) -> Value {
+    let at = line.map_or_else(|| path.to_string(), |n| format!("{path}:{n}"));
+    json!({
+        "code": "scan_warn",
+        "path": path,
+        "field": null,
+        "type": class,
+        "line": line,
+        "message": format!("{at}: {class}"),
+        "next": "quítalo o declara [[scan.allow]]",
+    })
 }
 
 /// Screens what a `land` adds or modifies: the error names every refused file, why and how to fix
@@ -387,6 +613,121 @@ pub(crate) struct Offered {
     pub(crate) deleted: bool,
 }
 
+/// Whether `scan` keeps the secret-named `path` out: the class of its name blocks and no
+/// `[[scan.allow]]` without a value admits it.
+pub(crate) fn keeps_name(scan: &Effective, path: &str) -> bool {
+    let name = zone_key(path.rsplit('/').next().unwrap_or(path));
+    let (class, action) = match name == ".env" || name.starts_with(".env.") {
+        true => ("env", scan.env),
+        false => ("keys", scan.keys),
+    };
+    action == Action::Block
+        && !scan.allow.iter().any(|a| {
+            a.class == class
+                && a.value.is_none()
+                && Glob::new(&a.path).is_ok_and(|g| g.matches_exact(path))
+        })
+}
+
+/// The `[scan]` of the `jig.toml` that arrives with an upload to a destination that has none of its
+/// own: what it blocks stays out too, over the destination's default. `None` is one that cannot be
+/// read, which holds back every secret.
+pub(crate) fn arriving_scan(config: Option<&ProjectConfig>) -> Effective {
+    let valid = |c: &&ProjectConfig| c.scan.as_ref().is_none_or(|s| s.validate().is_ok());
+    match config.filter(valid) {
+        Some(c) => effective_scan(c.scan.as_ref(), jig_types::ScanDefault::None),
+        None => Effective {
+            keys_content: Action::Block,
+            ..effective_scan(None, jig_types::ScanDefault::Today)
+        },
+    }
+}
+
+/// What looking inside one version of an upload says.
+#[derive(Default)]
+pub(crate) struct Looked {
+    /// Why it stays out; the value is never named.
+    pub(crate) why: Option<String>,
+    pub(crate) warnings: Vec<Value>,
+}
+
+/// Looks in `bytes` by `finder`, as a `land` does: what blocks keeps the version out, what warns is
+/// said, and a `public` destination is warned of a key even when the rule is off.
+pub(crate) fn look_at(
+    finder: &Finder<'_>,
+    scan: &Effective,
+    public: bool,
+    path: &str,
+    bytes: &[u8],
+) -> Looked {
+    let public = public
+        && scan.public_warning
+        && !(scan.public_warning_off.iter())
+            .any(|p| Glob::new(p).is_ok_and(|g| g.matches_exact(path)));
+    let keys = match scan.keys_content {
+        Action::Off if public => Action::Warn,
+        rule => rule,
+    };
+    let mut looked = Looked::default();
+    for found in finder.find(keys, Some(path), bytes) {
+        let (class, line) = (&found.class, found.line);
+        if found.action == Action::Block {
+            looked.why.get_or_insert_with(|| {
+                format!(
+                    "{class} en la línea {line}: lo bloquea [scan] (\"block\"); para que vaya: [[scan.allow]] class = \"{class}\", path = \"{path}\", reason = \"…\" en su jig.toml"
+                )
+            });
+        } else if public && class == "keys" {
+            (looked.warnings).push(public_secret(path, "key", Some(line)));
+        } else {
+            looked.warnings.push(scan_warn(path, class, Some(line)));
+        }
+    }
+    looked
+}
+
+/// [`look_at`] the content of a version in the store; not of links nor of secret names, which go
+/// by their name.
+pub(crate) fn look_inside(
+    store: &Store,
+    scan: &Effective,
+    public: bool,
+    path: &RelPath,
+    link: bool,
+    hash: &Hash,
+) -> Result<Looked> {
+    let finder = Finder::new(scan);
+    if (!finder.looks() && !public) || link || is_blocked_path(path) {
+        return Ok(Looked::default());
+    }
+    let bytes = store.blobs().read_verified(hash)?;
+    Ok(look_at(&finder, scan, public, path.as_str(), &bytes))
+}
+
+/// The warnings of an upload, one for each file and class.
+#[derive(Default)]
+pub(crate) struct Warned(BTreeMap<String, Value>);
+
+impl Warned {
+    pub(crate) fn add(&mut self, warnings: Vec<Value>) {
+        for w in warnings {
+            let text = |key: &str| w[key].as_str().unwrap_or("").to_string();
+            let at = format!("{}\n{}", text("path"), text("type"));
+            self.0.entry(at).or_insert(w);
+        }
+    }
+
+    /// Adds them to the `warnings` of an answer, if there are any.
+    pub(crate) fn tell(&self, response: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut all = response["warnings"].as_array().cloned().unwrap_or_default();
+        all.extend(self.0.values().take(LIST_CAP).cloned());
+        response["warnings"] = Value::Array(all);
+    }
+}
+
 pub(crate) struct ImportScreen {
     filter: Filter,
     rules: Option<TreeRules>,
@@ -395,6 +736,16 @@ pub(crate) struct ImportScreen {
     pub(crate) commit: Option<String>,
     /// Also leaves out what the security rules block, as a `land` refuses it.
     pub(crate) secrets: bool,
+    /// The `[scan]` that says which secret names `secrets` leaves out; without one, all of them.
+    pub(crate) scan: Option<Effective>,
+    /// The [`arriving_scan`] of a destination without a `jig.toml`.
+    pub(crate) arriving: Option<Effective>,
+    /// What [`Self::arriving`] warns of in what is taken.
+    pub(crate) warned: Warned,
+    /// For a preview: the rules of the destination's own `jig.toml`, which refuse an upload.
+    pub(crate) refusing: Option<Effective>,
+    /// For a preview: the files [`Self::refusing`] would refuse the upload for, each with why.
+    refused: BTreeMap<String, String>,
     /// How many of the files left out the report names.
     pub(crate) listed: usize,
     /// When the import that sweeps must have ended.
@@ -409,6 +760,11 @@ impl ImportScreen {
             excluded: BTreeMap::new(),
             commit: None,
             secrets: false,
+            scan: None,
+            arriving: None,
+            warned: Warned::default(),
+            refusing: None,
+            refused: BTreeMap::new(),
             listed: LIST_CAP,
             deadline: None,
         }
@@ -437,7 +793,9 @@ impl ImportScreen {
             let link = match entry.kind {
                 EntryKind::Symlink => match check_stored_link(store, path, &entry) {
                     Ok(()) => None,
-                    Err(e) if e.details["reason"] == "unsafe_symlink" => Some(e.message),
+                    Err(e) if e.details["reason"] == "unsafe_symlink" => {
+                        Some(LEFT_LINK.to_string())
+                    }
                     Err(e) => return Err(e),
                 },
                 _ => None,
@@ -449,13 +807,47 @@ impl ImportScreen {
             } else {
                 match self.filter.check(store, path, &entry)? {
                     Verdict::Refused { why, .. } => why,
-                    _ => continue,
+                    _ => {
+                        let link = entry.kind == EntryKind::Symlink;
+                        if let Some(scan) = &self.arriving {
+                            let looked =
+                                look_inside(store, scan, false, path, link, &entry.hash)?;
+                            match looked.why {
+                                Some(why) => {
+                                    manifest.entries.remove(path);
+                                    self.leave(path, why, true);
+                                }
+                                None => self.warned.add(looked.warnings),
+                            }
+                        }
+                        continue;
+                    }
                 }
             };
             manifest.entries.remove(path);
             self.leave(path, why, false);
         }
         Ok(())
+    }
+
+    /// For a directory that becomes a project: takes out the `.env` and key files that `scan` blocks
+    /// by name, and answers those that enter.
+    pub(crate) fn sweep_names(&mut self, scan: &Effective, manifest: &mut Manifest) -> Vec<String> {
+        let named: Vec<RelPath> = (manifest.entries.iter())
+            .filter(|(path, entry)| entry.kind != EntryKind::Dir && is_blocked_path(path))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let mut entered = Vec::new();
+        for path in named {
+            if keeps_name(scan, path.as_str()) {
+                manifest.entries.remove(&path);
+                let why = "lo bloquea [scan] de jig.toml (\"block\")".to_string();
+                self.leave(&path, why, true);
+            } else {
+                entered.push(path.as_str().to_string());
+            }
+        }
+        entered
     }
 
     /// Why `path` was left out, if it was.
@@ -478,7 +870,7 @@ impl ImportScreen {
     pub(crate) fn keep(&mut self, path: &str) {
         if let Some(left) = self.excluded.get_mut(path) {
             left.kept = true;
-            if left.secret {
+            if left.secret && left.why == SECRET {
                 left.why = KEPT_SECRET.to_string();
             }
         }
@@ -486,7 +878,10 @@ impl ImportScreen {
 
     /// Whether `path` is left out before its content is even read: a secret, when `secrets`.
     pub(crate) fn blocks(&mut self, path: &RelPath) -> bool {
-        let blocked = self.secrets && is_blocked_path(path);
+        let blocked = self.secrets
+            && is_blocked_path(path)
+            && ((self.scan.as_ref()).is_none_or(|scan| keeps_name(scan, path.as_str()))
+                || (self.arriving.as_ref()).is_some_and(|scan| keeps_name(scan, path.as_str())));
         if blocked {
             self.leave(path, SECRET.to_string(), true);
         }
@@ -531,7 +926,7 @@ impl ImportScreen {
                         self.leave(&f.path, why, false);
                         true
                     }
-                    _ => false,
+                    _ => self.preview_inside(f),
                 }
             };
             if !out {
@@ -541,6 +936,48 @@ impl ImportScreen {
             }
         }
         Ok(())
+    }
+
+    /// For a preview: looks in a file sent whole as the upload will. Whether it would be left out.
+    fn preview_inside(&mut self, f: &Offered) -> bool {
+        let path = f.path.as_str();
+        let listed = |patterns: &[String]| {
+            (patterns.iter()).any(|p| Glob::new(p).is_ok_and(|g| g.matches_exact(path)))
+        };
+        let whole = !f.link && f.head.len() as u64 == f.size && !is_blocked_path(&f.path);
+        let inside = |scan: &Effective| {
+            let found = whole.then(|| look_at(&Finder::new(scan), scan, false, path, &f.head));
+            found.unwrap_or_default()
+        };
+        if let Some(scan) = &self.refusing {
+            let out = listed(&scan.out)
+                && !(scan.allow.iter())
+                    .any(|a| a.class == "out" && listed(std::slice::from_ref(&a.path)));
+            let why = match out {
+                true => Some("lo bloquea [scan] out".to_string()),
+                false => inside(scan).why,
+            };
+            if let Some(why) = why {
+                self.refused.insert(path.to_string(), why);
+            }
+        }
+        let Some(looked) = self.arriving.as_ref().map(inside) else {
+            return false;
+        };
+        match looked.why {
+            Some(why) => {
+                self.leave(&f.path, why, true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The files a preview says the upload would be refused for.
+    pub(crate) fn refused(&self) -> Vec<Value> {
+        (self.refused.iter().take(self.listed))
+            .map(|(path, why)| json!({"path": path, "why": why}))
+            .collect()
     }
 
     /// How many were left out, and the first of them with the reason.
@@ -559,6 +996,9 @@ impl ImportScreen {
             .take(self.listed)
             .map(|(path, left)| {
                 let mut entry = json!({"path": path, "why": left.why});
+                if left.secret {
+                    entry["secret"] = json!(true);
+                }
                 if let Some(commit) = &left.commit {
                     entry["commit"] = json!(commit);
                     entry["exposed_in_git"] = json!(left.secret);
@@ -581,6 +1021,16 @@ mod tests {
             hash: Hash::of(b"x"),
             size,
             mode: None,
+        }
+    }
+
+    #[test]
+    fn a_secret_name_is_kept_out_only_by_a_class_that_blocks() {
+        let born = effective_scan(None, jig_types::ScanDefault::None);
+        let before = effective_scan(None, jig_types::ScanDefault::Today);
+        for path in [".env", "a/.env.local", "k/id_rsa", "x/.aws/credentials"] {
+            assert!(keeps_name(&before, path), "{path}");
+            assert!(!keeps_name(&born, path), "{path}");
         }
     }
 
@@ -722,4 +1172,85 @@ mod deadline_tests {
         let e = check_deadline(Some(Instant::now())).unwrap_err();
         assert!(e.message.contains("límite de tiempo"), "{e:?}");
     }
+}
+
+/// The private words of the person of this machine, from `private/words` of their jig home. The
+/// daemon of a copy has its own home inside it, under `remotes`.
+pub(crate) fn private_words(home: &std::path::Path) -> Words {
+    let person = match home.parent() {
+        Some(parent) if parent.file_name().is_some_and(|n| n == "remotes") => parent.parent(),
+        _ => Some(home),
+    };
+    person
+        .and_then(|home| std::fs::read_to_string(home.join("private").join("words")).ok())
+        .map(|text| Words::parse(&text))
+        .unwrap_or_default()
+}
+
+/// Looks for the private words in what a folder's `land` adds, modifies or says. The refusal and
+/// the warnings give the line of the list, never the word.
+pub(crate) fn private_gate(
+    project: &Project,
+    words: &Words,
+    mine: &[Change],
+    texts: &[(&str, &str)],
+) -> Result<Vec<Value>> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    // (path, field, line of the list, line of the text)
+    let mut found: Vec<(Option<&str>, Option<&str>, usize, usize)> = Vec::new();
+    for change in mine {
+        let entry = match &change.op {
+            ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => e,
+            ChangeOp::Delete(_) => continue,
+        };
+        if !matches!(entry.kind, EntryKind::File { .. }) {
+            continue;
+        }
+        let bytes = project.store.blobs().read_verified(&entry.hash)?;
+        if let Some((listed, line)) = words.find(&bytes) {
+            found.push((Some(change.path.as_str()), None, listed, line));
+        }
+    }
+    for &(field, text) in texts {
+        if let Some((listed, line)) = words.find(text.as_bytes()) {
+            found.push((None, Some(field), listed, line));
+        }
+    }
+    let said = |path: Option<&str>, field: Option<&str>, listed: usize, line: usize| {
+        let at = path.or(field).unwrap_or_default();
+        format!("{at}, línea {line}: palabra privada, línea {listed} de tu lista")
+    };
+    if words.action() == Action::Block && !found.is_empty() {
+        let (path, field, listed, line) = found[0];
+        let findings: Vec<Value> = found
+            .iter()
+            .map(|(path, field, _, line)| {
+                json!({"path": path, "field": field, "type": "private", "line": line})
+            })
+            .collect();
+        return Err(JigError::new(
+            ErrorCode::BlockedPath,
+            format!(
+                "{}. Quítala y repite el land (la lista está en private/words de tu carpeta de jig).",
+                said(path, field, listed, line)
+            ),
+        )
+        .with_details(json!({"reason": "scan", "findings": findings})));
+    }
+    Ok(found
+        .into_iter()
+        .map(|(path, field, listed, line)| {
+            json!({
+                "code": "scan_warn",
+                "path": path,
+                "field": field,
+                "type": "private",
+                "line": line,
+                "message": said(path, field, listed, line),
+                "next": "quita la palabra",
+            })
+        })
+        .collect())
 }

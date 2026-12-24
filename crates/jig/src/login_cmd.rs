@@ -4,10 +4,54 @@ use std::path::PathBuf;
 
 use jig_runner::client::Key;
 use jig_runner::login::{AGENT_CLIENT_ID, Https, LoginRequest, login};
-use jig_runner::remote::{key_file, server_url, session_dir};
+use jig_runner::remote::{Remote, key_file, server_url, session_dir};
 use jig_types::{JigError, Result};
+use serde_json::{Value, json};
 
+use crate::client::{Client, new_request_id};
 use crate::discover::default_home;
+
+/// What each server this machine logged in to answers to `projects`: `{url, projects, public}`, or
+/// `{url, error}`.
+pub fn projects(home: &std::path::Path) -> Vec<Value> {
+    let mut servers: Vec<(String, PathBuf)> = std::fs::read_dir(home.join("remotes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let saved = std::fs::read(entry.path().join("session.json")).ok()?;
+            let saved: Value = serde_json::from_slice(&saved).ok()?;
+            let url = server_url(saved["server"].as_str()?).ok()?;
+            // Only the directory of that server: a session copied elsewhere is not asked.
+            (session_dir(home, &url) == entry.path()).then(|| (url, entry.path()))
+        })
+        .collect();
+    servers.sort();
+    servers
+        .into_iter()
+        .map(|(url, dir)| {
+            let asked = Remote::open(&dir, &url)
+                .map_err(|e| e.message)
+                .and_then(|remote| {
+                    let client = Client {
+                        socket: dir.join("jigd.sock"),
+                        home: dir.clone(),
+                        autostart: false,
+                        remote: Some(remote),
+                    };
+                    client
+                        .call(&new_request_id(), "projects", json!({}))
+                        .map_err(|u| u.0)
+                });
+            match asked {
+                Ok(r) if r["ok"] == true => json!({"url": url,
+                    "projects": r["result"]["projects"], "public": r["result"]["public"]}),
+                Ok(r) => json!({"url": url, "error": r["error"]["message"]}),
+                Err(e) => json!({"url": url, "error": e}),
+            }
+        })
+        .collect()
+}
 
 const USAGE: &str = "uso: jig login <https://servidor> [--ca <pem>] [--issuer URL] [--name X]
 Guarda la sesión (0600) en ~/.jig/remotes/<servidor>. Después: jig --server <https://servidor> log,

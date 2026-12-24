@@ -14,6 +14,7 @@
 //! * Git has no empty directories and only the modes 100644, 100755 and 120000: empty directories
 //!   and finer permission bits do not exist in the mirror (jig keeps them; see `jig export`).
 
+use crate::stop::check_stop;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -500,6 +501,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
                 let mut prev = store.manifest(done)?;
                 let mut from = tip_sha.clone();
                 for n in done.0 + 1..=upto.0 {
+                    check_stop()?;
                     let record = store.record(TxId(n))?;
                     let cur = store.read_manifest(&record.manifest)?;
                     write_commit(&mut out, store, &record, &prev, &cur, from.as_deref())?;
@@ -516,6 +518,8 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         };
         let status = child.wait()?;
         let stderr_text = reader.join().unwrap_or_default();
+        // A stream cut on purpose makes `fast-import` fail: that is not what went wrong.
+        check_stop()?;
         if !status.success() {
             return Err(git_err("fast-import", &stderr_text).server_path(dest));
         }

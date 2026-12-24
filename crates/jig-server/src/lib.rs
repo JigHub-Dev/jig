@@ -7,6 +7,8 @@
 mod activity;
 mod affected;
 mod agent_settings;
+mod answer;
+pub use answer::{Piece as AnswerPlace, collect as collect_answer};
 mod approval;
 mod auth;
 mod authorship;
@@ -40,6 +42,7 @@ mod gitbundle;
 mod gitcaps;
 mod gitindex;
 mod gitupload;
+mod gone;
 mod graft;
 mod group_migration;
 mod history;

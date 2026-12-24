@@ -25,6 +25,7 @@ mod jwks;
 mod lo_ajeno;
 mod public;
 mod server_exec;
+mod slow_reader;
 mod stream;
 mod token_revoke;
 

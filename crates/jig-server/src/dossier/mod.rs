@@ -19,8 +19,7 @@ use crate::project::Project;
 use crate::util::{Result, lock, now_ms, op_name};
 use post::PostNotes;
 
-/// The longest notes a change may carry.
-pub const NOTES_MAX_BYTES: usize = 256 * 1024;
+pub(crate) use jig_types::limits::NOTES_MAX_BYTES;
 /// The most links a change may declare.
 pub const LINKS_MAX: usize = 32;
 /// The most changes `why` and `log` list.
@@ -43,6 +42,9 @@ pub(crate) struct LandExtras {
     pub merged_by: Option<String>,
     pub notes: Option<String>,
     pub links: Vec<(String, u64)>,
+    /// The reverted change a copy's `land` brings back, and the changes whose clash it settled.
+    pub reapplies: Option<u64>,
+    pub resolves_conflict_with: Vec<u64>,
     /// The notes file the agent passed, relative to the folder, when it lies inside it.
     pub notes_file: Option<String>,
     /// The Git commit the change comes from (a `git push` through `git-remote-jig`).
@@ -103,6 +105,12 @@ impl DossierState {
 
     pub(crate) fn extras_for(&self, folder: &str) -> Option<LandExtras> {
         lock(&self.extras).get(folder).cloned()
+    }
+
+    /// Forgets what was worked out from the trunk's records.
+    pub(crate) fn forget_history(&self) {
+        PATHS.remove(&self.id.0);
+        lock(&self.blame_cache).clear();
     }
 
     pub(crate) fn clear_extras(&self, folder: &str) {
@@ -950,6 +958,7 @@ impl Project {
             return Ok(json!({"resolved": note.id, "tx": note.tx, "already_closed": !was_open}));
         }
         let tx = self.tx_id(tx)?;
+        self.check_quota_with(text.map_or(0, str::len) as u64)?;
         let note = self
             .post_notes()
             .add(tx.0, kind, agent, person, text.unwrap_or(""))?;

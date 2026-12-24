@@ -511,7 +511,9 @@ mod tests {
         ];
         let mut seed = 7u64;
         let mut roll = |n: usize| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize % n
         };
         for _ in 0..4000 {
@@ -526,7 +528,10 @@ mod tests {
                     next.insert(path, file(2));
                 }
             }
-            let removed = before.entries.keys().filter(|k| !next.entries.contains_key(*k));
+            let removed = before
+                .entries
+                .keys()
+                .filter(|k| !next.entries.contains_key(*k));
             let added: Vec<&RelPath> = (next.entries.keys())
                 .filter(|k| !before.entries.contains_key(*k))
                 .collect();

@@ -32,6 +32,7 @@ mod push_fichas;
 mod push_limits;
 mod push_manifests;
 mod push_paths;
+mod push_walk;
 mod remote_helper;
 mod render;
 mod render_board;
@@ -660,7 +661,17 @@ impl App {
                 if r.is_ok() && self.client.remote.is_none() {
                     newcomer::remember_source(&self.client.home, &abs, &project);
                 }
-                self.finish(r, |v| render::import(v, &abs.to_string_lossy()))
+                let r = r.map(|mut r| {
+                    newcomer::size_left_out(&mut r["result"], &abs);
+                    r
+                });
+                self.finish(r, |v| {
+                    format!(
+                        "{}{}",
+                        render::import(v, &abs.to_string_lossy()),
+                        newcomer::left_out_text(v)
+                    )
+                })
             }
             Command::Start { task, link } => {
                 let project = match self.project() {
@@ -707,7 +718,7 @@ impl App {
             Command::Status => {
                 let r = self.request(
                     "status",
-                    json!({"folder": fid(), "agent": agent, "no_photo": self.cli.no_photo}),
+                    json!({"folder": fid(), "agent": agent, "no_photo": self.cli.no_photo, "follow": true}),
                 );
                 let detail = self.cli.detail;
                 let shown = self.finish(
@@ -912,11 +923,11 @@ impl App {
                 }
             }),
             Command::GitMirror { sync } => self.with_project(|p| {
-                let r = self.request("git_mirror", json!({"project": p, "sync": sync}));
+                let r = self.mirror_in_turn("git_mirror", json!({"project": p, "sync": sync}));
                 self.finish(r, render_verify::git_mirror)
             }),
             Command::GitIndex { from, to } => self.with_project(|p| {
-                let r = self.request("git_index", json!({"project": p, "from": from.as_deref().map(|f| f.trim_start_matches('@')).and_then(|f| f.parse::<u64>().ok()), "to": to.as_deref().map(|f| f.trim_start_matches('@')).and_then(|f| f.parse::<u64>().ok())}));
+                let r = self.mirror_in_turn("git_index", json!({"project": p, "from": from.as_deref().map(|f| f.trim_start_matches('@')).and_then(|f| f.parse::<u64>().ok()), "to": to.as_deref().map(|f| f.trim_start_matches('@')).and_then(|f| f.parse::<u64>().ok())}));
                 self.finish(r, render_verify::git_index)
             }),
             Command::Blame { tx, path, follow } => self.with_project(|p| {
@@ -952,7 +963,17 @@ impl App {
                 self.run_diff("diff", args, *all, *stat)
             }),
             Command::Projects => {
-                let r = self.request("projects", json!({}));
+                let mut r = self.request("projects", json!({}));
+                // Outside a folder and with no `--server`: also those of each server logged in to.
+                if self.client.remote.is_none()
+                    && self.folder.is_none()
+                    && let Ok(reply) = &mut r
+                {
+                    let servers = login_cmd::projects(&self.client.home);
+                    if !servers.is_empty() {
+                        reply["result"]["servers"] = Value::Array(servers);
+                    }
+                }
                 self.finish(r, render::projects)
             }
             Command::ShowDiff {
@@ -1271,15 +1292,15 @@ impl App {
             Command::Gc {
                 dry_run,
                 repack,
-                verify_packs,
+                verify,
                 max_depth,
             } => self.with_project(|p| {
                 let mut args = json!({"project": p, "dry_run": *dry_run});
                 if *repack {
                     args["repack"] = json!(true);
                 }
-                if *verify_packs {
-                    args["verify_packs"] = json!(true);
+                if *verify {
+                    args["verify"] = json!(true);
                 }
                 if let Some(d) = max_depth {
                     args["max_depth"] = json!(*d);
@@ -1440,7 +1461,9 @@ impl App {
         match names.as_slice() {
             [one] => Ok((*one).to_string()),
             [] => {
-                err("No hay proyectos todavía: jig import <carpeta> --project <nombre>.\n");
+                err(
+                    "No hay proyectos todavía: haz jig init en la carpeta de tu proyecto (o jig import <carpeta> --project <nombre>) y después repite la orden; para subirlo, jig push.\n",
+                );
                 Err(EXIT_USAGE)
             }
             many => {
@@ -1640,7 +1663,7 @@ impl App {
                     err(&format!("{}.\n", term::line(&message)));
                 } else {
                     err(&format!(
-                        "No se pudo hablar con jigd: {}. Se puede reintentar.\n",
+                        "No se pudo hablar con jigd: {}. Se puede reintentar: tus cambios siguen en la carpeta. Cuando jigd responda, jig status dice cómo quedó; si no está hecho, repite la orden (un land repetido no entra dos veces).\n",
                         term::line(&message)
                     ));
                 }
@@ -2130,7 +2153,7 @@ impl App {
                 ));
             } else {
                 out(&format!(
-                    "No hay nada ligero que correr: el proyecto no declara [commands] check ni agent_test. Los agentes no compilan ni prueban.{afterwards}\nSiguiente paso: jig land \"por qué\".\n"
+                    "No hay nada ligero que correr: el proyecto no declara [commands] check ni agent_test.{afterwards}\nSiguiente paso: jig land \"por qué\".\n"
                 ));
             }
             return 0;

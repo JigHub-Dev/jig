@@ -18,6 +18,7 @@ mod origin;
 mod pack;
 mod record;
 mod runners;
+mod scan_default;
 mod server_exec;
 mod trunks;
 mod zframe;
@@ -53,6 +54,7 @@ pub use pack::{
 };
 pub use record::{Record, RecordEncoder};
 pub use runners::{read_revoked, revoked_file, seen_file, write_revoked};
+pub use scan_default::{SCAN_DEFAULT_FILE, read_scan_default, write_scan_default};
 pub use server_exec::{
     SERVER_EXEC_FILE, ServerExecMigration, allow_server_exec_where_unset,
     mark_server_exec_migrated, migrate_server_exec, read_server_exec, server_exec_needs_review,
@@ -640,6 +642,12 @@ impl Store {
         Ok(tree)
     }
 
+    /// Drops the parsed tree of `hash` from the process cache: for what walks a whole history and
+    /// will not read it again.
+    pub fn forget_manifest(&self, hash: &Hash) {
+        MANIFESTS.remove(&(self.root.clone(), *hash));
+    }
+
     /// The depth of the record of the manifest `hash` (0 when kept whole): what a client needs,
     /// with its tree, to write records that follow it.
     pub fn manifest_depth(&self, hash: &Hash) -> Result<u8> {
@@ -776,11 +784,27 @@ impl Store {
     /// Whether reverting `of` undoes a change, rather than bringing a reverted one back: an even
     /// number of reversions lies under `of`.
     pub fn reverting_undoes(&self, of: TxId) -> Result<bool> {
+        self.undoes_after(of, &[])
+    }
+
+    /// [`Store::reverting_undoes`] when `earlier` enter before the change that asks: they are read
+    /// from there, not from the log, which does not have them yet.
+    fn undoes_after(&self, of: TxId, earlier: &[TxRecord]) -> Result<bool> {
         let (mut at, mut undoes) = (of, true);
-        while let jig_types::TxKind::Revert { of } = self.record(at)?.kind {
+        loop {
+            let kind = match earlier.iter().rev().find(|r| r.id == at) {
+                Some(record) => record.kind,
+                None => self.record(at)?.kind,
+            };
+            let jig_types::TxKind::Revert { of } = kind else {
+                return Ok(undoes);
+            };
+            // A change only reverts an earlier one.
+            if of >= at {
+                return Ok(undoes);
+            }
             (at, undoes) = (of, !undoes);
         }
-        Ok(undoes)
     }
 
     fn origin(&self) -> Result<&Manifest> {
@@ -862,7 +886,7 @@ impl Store {
             let next = self.read_manifest(&record.manifest)?;
             self.check_new_names(&next, self.tip())?;
         }
-        let entries = self.entries_after(record)?;
+        let entries = self.entries_after(record, &[])?;
         self.log.append(record)?;
         self.blobs.set_trunk_entries(&self.trunk, entries);
         Ok(())
@@ -921,7 +945,7 @@ impl Store {
     /// The checks of [`Store::append`] for each record, counting what the ones before it add.
     fn admit_all(&self, records: &[TxRecord], names_checked: bool) -> Result<()> {
         let mut before: Option<Manifest> = None;
-        for record in records {
+        for (at, record) in records.iter().enumerate() {
             if !self.blobs.contains(&record.manifest) {
                 return Err(JigError::not_found(format!(
                     "manifest blob {} does not exist",
@@ -942,7 +966,7 @@ impl Store {
                 }
                 before = Some(next);
             }
-            let entries = self.entries_after(record)?;
+            let entries = self.entries_after(record, &records[..at])?;
             self.blobs.set_trunk_entries(&self.trunk, entries);
         }
         Ok(())
@@ -952,11 +976,13 @@ impl Store {
     /// adds. A reversion that undoes a change always enters, also when it is what crosses a limit:
     /// nobody is left with a broken change for lack of quota. One that puts a reverted change back is
     /// an addition like any other.
-    fn entries_after(&self, record: &TxRecord) -> Result<u64> {
+    fn entries_after(&self, record: &TxRecord, earlier: &[TxRecord]) -> Result<u64> {
         let held = self.blobs.trunk_entries(&self.trunk);
         let after = self.counted_after(&record.changes)?;
         let undo = match record.kind {
-            jig_types::TxKind::Revert { of } => record.by_verifier || self.reverting_undoes(of)?,
+            jig_types::TxKind::Revert { of } => {
+                record.by_verifier || self.undoes_after(of, earlier)?
+            }
             _ => false,
         };
         if !undo {
@@ -984,7 +1010,7 @@ impl Store {
                 record.manifest
             )));
         }
-        let entries = self.entries_after(record)?;
+        let entries = self.entries_after(record, &[])?;
         self.log.append_with(record, false)?;
         self.blobs.set_trunk_entries(&self.trunk, entries);
         Ok(())

@@ -143,7 +143,15 @@ fn start(args: &[String]) -> Result<()> {
         Some((link, name.to_string()))
     };
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(SERVER_FILE), &server)?;
+    // Without it the clone's commands would not wait for approval: it must survive a power cut.
+    jig_fs::write_atomic(
+        &dir.join(SERVER_FILE),
+        server.as_bytes(),
+        jig_fs::WriteOptions {
+            durable: true,
+            ..Default::default()
+        },
+    )?;
     let client = Client {
         socket: jig_fs::socket_path(&dir),
         home: dir.clone(),
@@ -165,11 +173,12 @@ fn start(args: &[String]) -> Result<()> {
             &reply["error"],
         )));
     }
+    let receive_only = reply["result"]["receive_only"] == true;
     let by_hand = match link {
-        Some(_) => String::new(),
-        None => {
+        None if !receive_only => {
             format!(" Para trabajar: jig --server {server} --project {project} start \"tarea\"")
         }
+        _ => String::new(),
     };
     let project = reply["result"]["project"]
         .as_str()
@@ -179,7 +188,11 @@ fn start(args: &[String]) -> Result<()> {
         "{project} de {server} en @{}.{by_hand}\n",
         reply["result"]["tx"]
     ));
-    if anonymous {
+    if receive_only {
+        crate::out(&format!(
+            "{project} solo recibe las subidas de otro servidor: aquí puedes leerlo (jig log, jig show, jig cat) y clonarlo, pero no entran cambios. Se cambia en el proyecto de origen.\n"
+        ));
+    } else if anonymous {
         crate::out(&format!(
             "Sin sesión: el clon es de solo lectura (start y sync funcionan). Para proponer cambios: jig login {server}\n"
         ));
@@ -206,9 +219,12 @@ fn start(args: &[String]) -> Result<()> {
         crate::link::quoted(Path::new(&name))
     );
     crate::link::make(&dir, &link, &folder, &again)?;
-    crate::out(&format!(
-        "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n"
-    ));
+    crate::out(&match receive_only {
+        true => format!("Sus archivos están en {name}.\n"),
+        false => format!(
+            "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n"
+        ),
+    });
     Ok(())
 }
 

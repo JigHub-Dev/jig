@@ -271,6 +271,13 @@ impl Server {
     /// `history_pack(project, data, new: false)`: a lot of contents of a history for a project
     /// that exists.
     pub(crate) fn history_pack(&self, args: &Args<'_>) -> Result<Value> {
+        let outcome = self.pack_one(args);
+        self.drop_if_over_quota(args, &outcome);
+        outcome
+    }
+
+    fn pack_one(&self, args: &Args<'_>) -> Result<Value> {
+        self.refuse_disk_full()?;
         if args.flag("new") {
             return Err(bad(
                 "pack_new",
@@ -329,7 +336,7 @@ impl Server {
                     lot.keep(&hash, false, content)?;
                 }
             }
-            return finish(&project, args, lot);
+            return finish(self, &project, args, lot);
         }
         // What this lot carries, rebuilt: a later record may be a delta against it.
         let mut seen: HashMap<Hash, (Vec<u8>, u8)> = HashMap::new();
@@ -401,13 +408,16 @@ impl Server {
             }
             lot.keep(&hash, true, kept)?;
         }
-        finish(&project, args, lot)
+        finish(self, &project, args, lot)
     }
 }
 
 /// Appends what a whole lot brought.
-fn finish(project: &Project, args: &Args<'_>, lot: Lot<'_>) -> Result<Value> {
-    project.check_staging_quota(lot.added)?;
+fn finish(server: &Server, project: &Project, args: &Args<'_>, lot: Lot<'_>) -> Result<Value> {
+    // Again before storing: the disk may have filled while the lot was read.
+    server.refuse_disk_full()?;
+    server.check_pending_uploads(args, lot.added)?;
+    project.check_staging_quota(lot.added, server.intake.staging_slack())?;
     let stored = lot.batch.len();
     staging::of(lot.room).append(lot.batch)?;
     in_use(lot.room, args);

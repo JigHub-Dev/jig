@@ -46,6 +46,9 @@ pub struct StatCache {
     /// The most files and links one scan may find.
     #[serde(skip)]
     pub(crate) entries: Limit,
+    /// The project stops no `.env` or key file in a photo.
+    #[serde(skip)]
+    pub(crate) lets_secrets: LetsSecrets,
 }
 
 /// A setting of the caller, never part of the cache's identity.
@@ -59,6 +62,18 @@ impl PartialEq for Limit {
 }
 
 impl Eq for Limit {}
+
+/// A setting of the caller, never part of the cache's identity; off unless the caller says.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LetsSecrets(pub(crate) bool);
+
+impl PartialEq for LetsSecrets {
+    fn eq(&self, _: &LetsSecrets) -> bool {
+        true
+    }
+}
+
+impl Eq for LetsSecrets {}
 
 /// Counters that never make two caches differ: `(full walks, partial listings)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,6 +128,7 @@ impl StatCache {
             walks: Walks::default(),
             intake: Limit::default(),
             entries: Limit::default(),
+            lets_secrets: LetsSecrets::default(),
         }
     }
 
@@ -120,6 +136,12 @@ impl StatCache {
     /// contents the store does not hold.
     pub fn set_intake_limit(&mut self, bytes: Option<u64>) {
         self.intake = Limit(bytes);
+    }
+
+    /// From now on a scan with this cache takes `.env` and key files like any other (`true`), or
+    /// fails with `BlockedPath` on one that is not ignored (`false`, the default).
+    pub fn set_lets_secrets(&mut self, lets: bool) {
+        self.lets_secrets = LetsSecrets(lets);
     }
 
     /// From now on a full walk with this cache stops, before storing what is left, once it finds

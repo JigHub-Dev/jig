@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use jig_store::Trial;
-use jig_types::{Change, ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest};
+use jig_store::{Store, Trial};
+use jig_types::{Change, ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -62,6 +62,13 @@ pub struct Intake {
     pub refused_upload_s: u64,
     /// Seconds what a history upload left waiting is kept without being used.
     pub history_upload_ttl_s: u64,
+    /// While this file exists no upload is taken: whoever watches the disk makes it.
+    pub disk_full_file: Option<std::path::PathBuf>,
+    /// Megabytes a history on its way in may take over the quota of its project, at least.
+    pub staging_slack_mb: u64,
+    /// Megabytes the waiting uploads of one identity may take together. Left out: its cap in bytes
+    /// for projects (`[net.limits] projects_quota_gb`), when it has one.
+    pub history_pending_per_identity_mb: Option<u64>,
     /// `[net] import_allow_private`: whether `git_import` from the network may reach addresses that
     /// are not public.
     #[serde(skip)]
@@ -157,6 +164,9 @@ impl Default for Intake {
             apply_max: 1,
             refused_upload_s: 3600,
             history_upload_ttl_s: 86_400,
+            disk_full_file: None,
+            staging_slack_mb: 512,
+            history_pending_per_identity_mb: None,
             import_allow_private: false,
             quota: EntryQuota::default(),
         }
@@ -178,6 +188,10 @@ impl crate::server::Server {
 }
 
 impl Intake {
+    pub(crate) fn staging_slack(&self) -> u64 {
+        self.staging_slack_mb.saturating_mul(MB)
+    }
+
     /// Puts `[quota]` on the contents of a project.
     pub(crate) fn apply_entry_rules(&self, blobs: &jig_store::BlobStore) {
         blobs.set_entry_rules(self.quota.entry_min_bytes, self.quota.files_per_project);
@@ -240,6 +254,42 @@ pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
     intake.import_allow_private = file.net.import_allow_private;
     intake.quota = file.quota;
     Ok(intake)
+}
+
+impl crate::server::Server {
+    /// `QuotaExceeded` (`disk_full`) while `[intake] disk_full_file` exists.
+    pub(crate) fn refuse_disk_full(&self) -> Result<()> {
+        if !(self.intake.disk_full_file.as_ref()).is_some_and(|f| f.exists()) {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            "el disco del servidor está casi lleno: no admite subidas por ahora",
+        )
+        .with_details(json!({"reason": "disk_full"})))
+    }
+
+    /// `QuotaExceeded` (`pending_uploads`) when `more` bytes would take what the identity of the
+    /// request has waiting, in all its rooms, over its limit.
+    pub(crate) fn check_pending_uploads(&self, args: &Args<'_>, more: u64) -> Result<()> {
+        let max = (self.intake.history_pending_per_identity_mb)
+            .map(|mb| mb.saturating_mul(MB))
+            .or_else(|| args.0["owner_caps"]["bytes"].as_u64());
+        let Some(max) = max else {
+            return Ok(());
+        };
+        let waiting = crate::history::owner_waiting_bytes(&self.home, args);
+        if waiting.saturating_add(more) <= max {
+            return Ok(());
+        }
+        Err(JigError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "tus subidas a medias ocupan {waiting} bytes y su tope es {max}: termínalas o espera a que caduquen"
+            ),
+        )
+        .with_details(json!({"reason": "pending_uploads", "waiting_bytes": waiting, "max": max})))
+    }
 }
 
 /// Whether `e` says the content was not stored for lack of room.
@@ -324,7 +374,8 @@ impl Project {
     }
 
     /// What counts against the quota: the contents on disk that are not known to be garbage, the
-    /// uploads that wait for their `land`, the Git mirrors and the minimum of every entry.
+    /// uploads that wait for their `land`, the Git mirrors, the records and the minimum of every
+    /// entry.
     fn used_bytes(&self) -> u64 {
         let (usage, unreferenced) = self.disk();
         (usage.loose_bytes + usage.pack_bytes)
@@ -332,6 +383,7 @@ impl Project {
             .saturating_add(crate::uploads::waiting_contents(&self.home, self))
             .saturating_add(crate::lifecycle::bytes_below(&self.mirrors()))
             .saturating_add(self.store.blobs().entry_charge())
+            .saturating_add(record_bytes(self.store.root_dir()))
     }
 
     /// `InvalidArgument` (`land_too_large`) when what `changes` adds over `base` is more than one
@@ -400,6 +452,8 @@ impl Project {
             "recoverable_bytes": usage.loose_bytes + unreferenced,
             "upload_bytes": crate::uploads::waiting_bytes(&self.home, self),
             "mirror_bytes": crate::lifecycle::bytes_below(&self.mirrors()),
+            "record_bytes": record_bytes(self.store.root_dir()),
+            "used_bytes": self.used_bytes(),
             "changes": tip,
             "tip_bytes": tip_bytes,
             "entries": self.store.blobs().entries(),
@@ -442,21 +496,62 @@ impl Project {
     }
 }
 
-/// The least a history on its way in may take over the quota of its project.
-const STAGING_SLACK: u64 = 512 * 1024 * 1024;
+/// The bytes of what a project keeps outside its contents and that grows with each request: the
+/// records of every trunk, the notes written afterwards and the markers.
+pub(crate) fn record_bytes(root: &Path) -> u64 {
+    use crate::lifecycle::bytes_below;
+    let trunks: u64 = std::fs::read_dir(root.join("trunks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|trunk| bytes_below(&trunk.path().join("log")))
+        .sum();
+    ["log", "dossier", "markers"]
+        .iter()
+        .map(|dir| bytes_below(&root.join(dir)))
+        .sum::<u64>()
+        + trunks
+}
+
+/// What `records` will add to a log.
+pub(crate) fn size_of_records(records: &[TxRecord]) -> Result<u64> {
+    // The frame of each record: its length and its checksum, rounded up.
+    const FRAME: u64 = 16;
+    records.iter().try_fold(0, |sum, record| {
+        Ok(sum + serde_json::to_vec(record)?.len() as u64 + FRAME)
+    })
+}
+
+/// `QuotaExceeded` when a project not yet published cannot hold `records` besides its contents.
+pub(crate) fn check_staged_records(staged: &Store, records: &[TxRecord]) -> Result<()> {
+    let usage = staged.blobs().usage();
+    let used = usage.loose_bytes
+        + usage.pack_bytes
+        + record_bytes(staged.dir())
+        + size_of_records(records)?;
+    let quota = staged.blobs().ceiling();
+    if used <= quota {
+        return Ok(());
+    }
+    Err(JigError::new(
+        ErrorCode::QuotaExceeded,
+        format!("lo subido ocupa {used} bytes y el tope del proyecto es {quota}"),
+    )
+    .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
+}
 
 impl Project {
     /// The quota of a history on its way in: what waits of it is not part of the project, and much
     /// of it never will be (trees). The project and all that waits may reach twice the quota, or
-    /// [`STAGING_SLACK`] over it; what enters is held to the quota itself.
-    pub(crate) fn check_staging_quota(&self, more: u64) -> Result<()> {
+    /// `slack` over it (`[intake] staging_slack_mb`); what enters is held to the quota itself.
+    pub(crate) fn check_staging_quota(&self, more: u64, slack: u64) -> Result<()> {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(());
         };
         let used = self
             .used_bytes()
             .saturating_add(crate::history::waiting_bytes(&self.home, self.base_name()));
-        if used.saturating_add(more) <= quota.saturating_add(quota.max(STAGING_SLACK)) {
+        if used.saturating_add(more) <= quota.saturating_add(quota.max(slack)) {
             return Ok(());
         }
         Err(JigError::new(

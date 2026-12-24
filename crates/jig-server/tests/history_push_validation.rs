@@ -1,5 +1,5 @@
-//! A hostile client of `push_apply` (jig to jig, contract v2), against a real `jigd`. Every bad
-//! push must be refused and leave nothing behind.
+//! What `push_apply` validates (jig to jig, contract v2), against a real `jigd`. A rejected push
+//! leaves nothing behind.
 
 mod common;
 
@@ -260,7 +260,7 @@ impl Server {
     fn refused(&self, case: &str, project: &str, push: &Push, reasons: &[&str]) {
         let before = self.state(project);
         let reply = self.send(project, push);
-        assert_eq!(reply["ok"], false, "HOLE, {case}: accepted: {reply}");
+        assert_eq!(reply["ok"], false, "accepted or changed, {case}: accepted: {reply}");
         let reason = reply["error"]["details"]["reason"].as_str().unwrap_or("");
         assert!(
             reasons.is_empty() || reasons.contains(&reason),
@@ -269,7 +269,7 @@ impl Server {
         assert_eq!(
             self.state(project),
             before,
-            "HOLE, {case}: something changed"
+            "accepted or changed, {case}: something changed"
         );
         self.d.ok("ping", json!({}));
     }
@@ -292,12 +292,9 @@ impl Server {
 const BAD: &[&str] = &["bad_ficha", "field_too_long", "impersonation_fields"];
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn a_true_push_keeps_its_numbers_and_claims_no_proof() {
+fn a_push_keeps_its_numbers_and_records_no_verification() {
     let s = Server::new();
-    let push = Push::range(1, 3)
-        .with("human", json!("impostor"))
-        .with("responsible", json!("impostor"));
+    let push = Push::range(1, 3);
     let done = s.accept("p", &push);
     assert_eq!(done["pushed_up_to"], 3, "{done}");
     assert_eq!(s.d.tip("p"), 3);
@@ -306,19 +303,17 @@ fn a_true_push_keeps_its_numbers_and_claims_no_proof() {
             s.d.ok("show", json!({"project": "p", "tx": tx}))
                 .to_string();
         for never in [
-            "impostor",
             "\"by_verifier\":true",
             "\"green\":\"full\"",
             "\"evidence\":[{",
         ] {
-            assert!(!shown.contains(never), "HOLE: @{tx} says {never}: {shown}");
+            assert!(!shown.contains(never), "@{tx} says {never}: {shown}");
         }
     }
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn fields_that_would_impersonate_are_refused() {
+fn identity_and_verification_fields_are_rejected() {
     let s = Server::new();
     for field in [
         "responsible",
@@ -364,8 +359,7 @@ fn fields_that_would_impersonate_are_refused() {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn numbers_that_are_not_contiguous_are_refused() {
+fn non_contiguous_numbers_are_rejected() {
     let s = Server::new();
     let reasons = ["tx_not_contiguous", "non_fast_forward", "bad_ficha"];
     for (case, numbers) in [
@@ -386,7 +380,6 @@ fn numbers_that_are_not_contiguous_are_refused() {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
 fn a_destination_with_its_own_history_takes_no_push() {
     let s = Server::new();
     // It came from Git.
@@ -426,7 +419,6 @@ fn a_destination_with_its_own_history_takes_no_push() {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
 fn a_project_linked_to_one_origin_takes_no_other() {
     let s = Server::new();
     s.accept("p", &Push::range(1, 2));
@@ -461,7 +453,6 @@ fn a_project_linked_to_one_origin_takes_no_other() {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
 fn a_linked_project_only_receives() {
     let s = Server::new();
     s.accept("p", &Push::range(1, 2));
@@ -477,7 +468,7 @@ fn a_linked_project_only_receives() {
             json!({"project": "p", "tx": 2, "agent": "a", "motive": "no"}),
         ),
         ("trunk_create", json!({"project": "p", "name": "otro"})),
-        ("project_server_exec", json!({"project": "p", "on": true})),
+        ("project_server_exec", json!({"project": "p", "allow": true})),
         (
             "graft",
             json!({"project": "p", "source": "p@1", "motive": "no", "agent": "a"}),
@@ -487,7 +478,7 @@ fn a_linked_project_only_receives() {
         let reply = s.d.call(op, args);
         assert_eq!(
             reply["ok"], false,
-            "HOLE: {op} on a linked project: {reply}"
+            "{op} on a linked project: {reply}"
         );
         assert_eq!(
             reply["error"]["details"]["reason"], "linked_receive_only",
@@ -505,7 +496,7 @@ fn a_linked_project_only_receives() {
         "history_apply",
         json!({"project": "p", "hash": Hash::of(&file).to_hex(), "agent": "a"}),
     );
-    assert_eq!(reply["ok"], false, "HOLE: a plain history entered: {reply}");
+    assert_eq!(reply["ok"], false, "a plain history entered: {reply}");
     assert_eq!(s.d.tip("p"), tip);
 }
 
@@ -519,8 +510,7 @@ fn with_tree(files: &[(&str, &[u8])]) -> impl FnOnce(&mut Value) {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn a_manifest_that_lies_or_names_what_it_may_not_is_refused() {
+fn manifests_that_do_not_match_or_hold_reserved_paths_are_rejected() {
     let s = Server::new();
     let one = content(1);
     s.bad_ficha(
@@ -545,14 +535,9 @@ fn a_manifest_that_lies_or_names_what_it_may_not_is_refused() {
         with_tree(&[("x.txt", b"nunca mandado")]),
         &["unknown_blob"],
     );
-    for path in [
-        "../fuera",
-        "/etc/passwd",
-        "a/../b",
-        ".jig/folder.json",
-        ".env",
-        "clave.pem",
-    ] {
+    // `.env` and key files by name are not reserved paths: since the 309 `[scan]` contract they
+    // enter by default and only a project's `[scan]` stops them (its own tests).
+    for path in ["../fuera", "/etc/passwd", "a/../b", ".jig/folder.json"] {
         s.bad_ficha(&format!("the path {path}"), with_tree(&[(path, &one)]), &[]);
     }
     s.bad_ficha(
@@ -563,16 +548,45 @@ fn a_manifest_that_lies_or_names_what_it_may_not_is_refused() {
 }
 
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn malicious_fichas_are_refused() {
+fn notes_over_cap_are_rejected() {
+    let s = Server::new();
+    s.bad_ficha(
+        "notes over the cap",
+        |f| f["notes"] = json!("a".repeat((256 << 10) + 1)),
+        BAD,
+    );
+    s.accept(
+        "p",
+        &Push::new(&[{
+            let mut f = ficha(1);
+            f["notes"] = json!("a".repeat(256 << 10));
+            f
+        }]),
+    );
+}
+
+#[test]
+fn oversized_or_malformed_fichas_are_rejected() {
     let s = Server::new();
     let long = "a".repeat(1 << 20);
-    for field in ["agent", "model", "task", "reason", "notes"] {
+    for field in ["agent", "model", "task", "reason"] {
         s.bad_ficha(&format!("a huge {field}"), |f| f[field] = json!(long), BAD);
     }
     s.bad_ficha(
         "a huge check command",
         |f| f["declared_origin"]["check"] = json!({"command": long, "duration_ms": 1}),
+        BAD,
+    );
+    for green in [json!("yes"), json!(""), json!(true)] {
+        s.bad_ficha(
+            &format!("green = {green}"),
+            |f| f["declared_origin"]["green"] = green.clone(),
+            BAD,
+        );
+    }
+    s.bad_ficha(
+        "a control character in a command",
+        |f| f["declared_origin"]["zones"] = json!([{"command": "a\u{1b}[2J", "duration_ms": 1}]),
         BAD,
     );
     s.bad_ficha(
@@ -652,10 +666,9 @@ fn malicious_fichas_are_refused() {
     assert!(!s.exists("nuevo"));
 }
 
-/// Control characters: refused, or never shown back as they came.
+/// Control characters: rejected, or never shown back as they came.
 #[test]
-#[ignore = "espera la pieza 1 (push_apply)"]
-fn control_characters_do_not_reach_the_record() {
+fn control_characters_are_not_recorded() {
     for (n, field) in ["agent", "task", "reason", "notes", "model"]
         .iter()
         .enumerate()
@@ -670,10 +683,112 @@ fn control_characters_do_not_reach_the_record() {
                 s.d.ok("show", json!({"project": project, "tx": 2}))
                     .to_string();
             for raw in ["\\u001b", "\\u0000"] {
-                assert!(!shown.contains(raw), "HOLE: {field} keeps {raw}: {shown}");
+                assert!(!shown.contains(raw), "{field} keeps {raw}: {shown}");
             }
         } else {
             assert!(!s.exists(&project), "{field}: {reply}");
         }
     }
+}
+
+/// `@n` on the same tree as `@1`, with the largest commands a ficha may declare.
+fn heavy(n: u64, agent: &str) -> Push {
+    let mut f = ficha(1);
+    f["n"] = json!(n);
+    f["parent"] = json!(n - 1);
+    f["kind"] = json!({"type": "land"});
+    f["agent"] = json!(agent);
+    f["manifest_record"] = Value::Null;
+    f["declared_origin"]["check"] = json!({"command": "c".repeat(16_000), "duration_ms": 1});
+    Push::new(&[f])
+        .with("new", json!(false))
+        .with("expect_pushed_up_to", json!(n - 1))
+}
+
+const QUOTA: u64 = 100_000;
+
+fn small_project(s: &Server) {
+    s.accept("p", &Push::range(1, 1));
+    s.d.ok(
+        "project_quota",
+        json!({"project": "p", "quota_bytes": QUOTA}),
+    );
+}
+
+fn log_bytes(s: &Server) -> u64 {
+    let log = s.d.home.path().join("projects/p/log/trunk.log");
+    std::fs::metadata(log).unwrap().len()
+}
+
+fn over_quota(reply: &Value) -> bool {
+    reply["error"]["code"] == "QuotaExceeded"
+}
+
+#[test]
+fn records_count_against_the_quota_in_repeated_pushes() {
+    let s = Server::new();
+    small_project(&s);
+    let mut entered = 1;
+    let refused = loop {
+        let reply = s.send("p", &heavy(entered + 1, "ana"));
+        if reply["ok"] != true {
+            break reply;
+        }
+        entered += 1;
+        assert!(entered < 20, "the quota never stopped the pushes");
+    };
+    assert!(over_quota(&refused), "{refused}");
+    assert!(log_bytes(&s) <= QUOTA, "{}", log_bytes(&s));
+    let usage = s.d.ok("usage", json!({"project": "p"}));
+    assert!(
+        usage["record_bytes"].as_u64().unwrap() >= log_bytes(&s),
+        "{usage}"
+    );
+    let before = s.state("p");
+    assert!(over_quota(&s.send("p", &heavy(entered + 1, "ana"))));
+    assert_eq!(s.d.tip("p"), entered);
+    assert_eq!(before.map(|b| b.0), Some(entered));
+}
+
+#[test]
+fn one_push_of_many_records_does_not_pass_the_quota() {
+    let s = Server::new();
+    small_project(&s);
+    let fichas: Vec<Value> = (2..=12)
+        .map(|n| {
+            let mut f: Value = serde_json::from_slice(&heavy(n, "ana").fichas).unwrap();
+            f["declared_origin"]["project_id"] = json!(ORIGIN);
+            f
+        })
+        .collect();
+    let push = Push::new(&fichas)
+        .with("new", json!(false))
+        .with("expect_pushed_up_to", json!(1));
+    let reply = s.send("p", &push);
+    assert!(over_quota(&reply), "{reply}");
+    assert_eq!(s.d.tip("p"), 1);
+    assert!(log_bytes(&s) < 2_000);
+}
+
+#[test]
+fn concurrent_pushes_do_not_pass_the_quota() {
+    let s = Server::new();
+    small_project(&s);
+    let mut stopped = false;
+    for _ in 0..20 {
+        let next = s.d.tip("p") + 1;
+        let replies: Vec<Value> = std::thread::scope(|scope| {
+            let sending: Vec<_> = (0..4)
+                .map(|who| {
+                    let s = &s;
+                    scope.spawn(move || s.send("p", &heavy(next, &format!("agent-{who}"))))
+                })
+                .collect();
+            sending.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(replies.iter().filter(|r| r["ok"] == true).count() <= 1);
+        stopped |= replies.iter().any(over_quota);
+    }
+    assert!(stopped, "the quota never stopped the pushes");
+    assert!(log_bytes(&s) <= QUOTA, "{}", log_bytes(&s));
 }

@@ -5,12 +5,14 @@
 //! under `/tmp`, named after a hash of the home, so server and client agree without talking.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 
 /// The longest unix socket path, in bytes (`sun_path` less its final NUL).
 pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
@@ -57,6 +59,90 @@ pub fn trusted_socket(socket: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Writes `bytes` to `stream` for as long as the other end keeps taking them: it gives up when a
+/// whole `window` passes with fewer than `min` bytes taken. There is no limit on the total time.
+pub fn write_paced(
+    stream: &UnixStream,
+    mut bytes: &[u8],
+    window: Duration,
+    min: usize,
+) -> io::Result<()> {
+    let window = window.max(Duration::from_millis(1));
+    let mut until = Instant::now() + window;
+    let mut taken = 0;
+    stream.set_nonblocking(true)?;
+    let mut writer = stream;
+    let outcome = loop {
+        if bytes.is_empty() {
+            break Ok(());
+        }
+        let now = Instant::now();
+        if now >= until {
+            if taken < min {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
+            (until, taken) = (now + window, 0);
+        }
+        match writer.write(bytes) {
+            Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                bytes = &bytes[n..];
+                taken += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let left = until.saturating_duration_since(Instant::now());
+                let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: one `pollfd` on the stack, and a count of one. An interrupted or failed
+                // wait goes around: the write says what is wrong.
+                unsafe { libc::poll(&mut fds, 1, ms) };
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    outcome
+}
+
+/// Whether the other end of the unix socket `fd` has closed it. One that only stopped writing has
+/// not left on Linux; no client of jig does that.
+pub fn hung_up(fd: RawFd) -> bool {
+    let mut fds = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one `pollfd` on the stack, a count of one and no wait; a closed or unknown
+    // descriptor is only reported in `revents`.
+    let ready = unsafe { libc::poll(&mut fds, 1, 0) };
+    ready > 0 && fds.revents & libc::POLLHUP != 0
+}
+
+/// Makes the TCP socket `fd` report room to write only once less than `max` bytes wait to be sent,
+/// so that a writer sees a slow reader move instead of waiting for megabytes of buffer to empty.
+/// A system that refuses it keeps its own.
+pub fn keep_little_unsent(fd: BorrowedFd<'_>, max: u32) {
+    #[cfg(target_os = "macos")]
+    const OPTION: libc::c_int = 0x201;
+    #[cfg(not(target_os = "macos"))]
+    const OPTION: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+    // SAFETY: an option of a borrowed descriptor, from a value on the stack with its size.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            OPTION,
+            std::ptr::from_ref(&max).cast(),
+            size_of::<u32>() as libc::socklen_t,
+        );
+    }
 }
 
 /// Connects to `socket`. In the short directory it first requires the directory to exist and pass the

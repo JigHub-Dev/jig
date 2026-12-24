@@ -51,6 +51,13 @@ pub struct PendingApply {
     pub base: Hash,
     /// Trunk transaction recorded with that base.
     pub base_tx: u64,
+    /// When the write puts conflict marks: the marked files the card then knows. In the intent, so
+    /// that a server killed midway never leaves marks it does not know are marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked: Option<Vec<MarkedFile>>,
+    /// The graft the write carries over, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graft: Option<jig_types::Graft>,
 }
 
 /// Where a folder sits in the tree of agents (P14). Empty for an ordinary folder.

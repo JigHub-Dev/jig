@@ -1146,7 +1146,7 @@ fn gc_repack_packs_versions_as_deltas_and_everything_still_reads_them() {
     assert_eq!(dry["packs"]["packs"], 0, "a dry run publishes nothing");
     let done = d.ok(
         "gc",
-        json!({"project": "p", "grace_s": 0, "repack": true, "verify_packs": true}),
+        json!({"project": "p", "grace_s": 0, "repack": true, "verify": true}),
     );
     assert!(done["repack"]["deltas"].as_u64().unwrap() >= 10, "{done}");
     assert_eq!(done["packs"]["packs"], 1, "{done}");

@@ -103,6 +103,28 @@ pub(crate) fn reader(dir: &Path) -> Result<CatFile, String> {
     CatFile::open_with(cmd).map_err(|e| e.message)
 }
 
+impl History {
+    /// Also sends the contents of the secrets in `taken`, which the server says it takes.
+    pub(crate) fn send_secrets(
+        &mut self,
+        dir: &Path,
+        taken: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let mut cat = reader(dir)?;
+        for (path, oid, ..) in &self.files {
+            if !oid.is_empty() && taken.contains(path) {
+                let bytes = cat.read_object(oid, "blob").map_err(|e| e.message)?;
+                let hash = Hash::of(&bytes).to_hex();
+                self.objects.insert(hash, (oid.clone(), "blob"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reads objects once each and notes what will be sent.
 struct Objects {
     cat: CatFile,

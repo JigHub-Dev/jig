@@ -201,6 +201,7 @@ impl Server {
     /// `blob_put(project, hash, offset, data, last)`: one part of one content. Sending a part again
     /// writes the same bytes in the same place.
     pub(crate) fn blob_put(&self, args: &Args<'_>) -> Result<Value> {
+        self.refuse_disk_full()?;
         let project = self.project(args.str("project")?)?;
         project.ensure_open()?;
         let part = Part::of(args)?;

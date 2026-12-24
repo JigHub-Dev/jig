@@ -234,7 +234,7 @@ pub enum Command {
     VerifyAccept { tx: u64, reason: String },
     /// `jig reapply @N`.
     Reapply { tx: String },
-    /// `jig revert @N [--reason "..."] [--dry-run]`.
+    /// `jig revert @N --reason "..." [--dry-run]`.
     Revert {
         tx: String,
         reason: Option<String>,
@@ -247,11 +247,11 @@ pub enum Command {
         recheck: bool,
         wait: bool,
     },
-    /// `jig gc [--dry-run] [--repack [--max-depth N]] [--verify-packs]`.
+    /// `jig gc [--dry-run] [--repack [--max-depth N]] [--verify-blobs]`.
     Gc {
         dry_run: bool,
         repack: bool,
-        verify_packs: bool,
+        verify: bool,
         max_depth: Option<u64>,
     },
     /// `jig leftovers`.
@@ -531,7 +531,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut folder_path: Option<String> = None;
     let mut groups: Vec<SplitGroupArg> = Vec::new();
     let mut cur_group = SplitGroupArg::default();
-    let (mut repack_flag, mut verify_packs_flag) = (false, false);
+    let (mut repack_flag, mut verify_flag) = (false, false);
     let mut max_depth_flag: Option<u64> = None;
     let mut history_flag = false;
     let mut include_secrets = false;
@@ -698,7 +698,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     })?);
             }
             "--repack" => repack_flag = true,
-            "--verify-packs" => verify_packs_flag = true,
+            "--verify-blobs" => verify_flag = true,
             "--max-depth" => {
                 max_depth_flag = Some(
                     value(&mut iter, "--max-depth")?
@@ -1335,7 +1335,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 reason: reason_flag,
                 allow_mass_delete,
             },
-            _ => return Err("uso: jig revert @N [--reason \"motivo\"] [--dry-run]".into()),
+            _ => return Err("uso: jig revert @N --reason \"motivo\" [--dry-run]".into()),
         },
         Some("repair") => match rest.as_slice() {
             [_] if recheck && once => {
@@ -1361,10 +1361,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Command::Gc {
                 dry_run,
                 repack: repack_flag,
-                verify_packs: verify_packs_flag,
+                verify: verify_flag,
                 max_depth: max_depth_flag,
             },
-            "gc [--dry-run] [--repack [--max-depth N]] [--verify-packs]",
+            "gc [--dry-run] [--repack [--max-depth N]] [--verify-blobs]",
         )?,
         Some(name) if crate::derive_cmd::is_ours(name, &rest) => {
             Command::Derive(crate::derive_cmd::parse(name, &rest, derive_flags, extra.until.clone())?)
@@ -1372,13 +1372,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some(name) if crate::approval_cmd::is_ours(name) => {
             Command::Approval(crate::approval_cmd::parse(name, &rest, &approval_flags)?)
         }
-        Some(name) if crate::trunk_cmd::is_ours(name) => Command::Trunk(crate::trunk_cmd::parse(
-            name,
-            &rest,
-            trunk_flags,
-            extra.from.clone(),
-            extra.to.clone(),
-        )?),
+        Some(name) if crate::trunk_cmd::is_ours(name) => {
+            trunk_flags.notes_file = notes_file.clone();
+            Command::Trunk(crate::trunk_cmd::parse(
+                name,
+                &rest,
+                trunk_flags,
+                extra.from.clone(),
+                extra.to.clone(),
+            )?)
+        }
         Some(name) if crate::ops_cmd::is_ours(name) => {
             Command::Ops(crate::ops_cmd::parse(name, &rest, ops_flags)?)
         }
@@ -1980,6 +1983,8 @@ mod tests {
         assert_eq!(replaced.replace, ["a.go", "b.go"]);
         assert!(p(&["land", "x", "--replace"]).is_err());
         assert!(p(&["land", "x", "--notes", "f.md"]).is_err());
+        let graft = p(&["graft", "t@2", "m", "--notes", "-"]).unwrap();
+        assert!(format!("{:?}", graft.command).contains("notes_file: Some(\"-\")"));
         assert!(
             matches!(p(&["land", "x", "--notes", "-"]).unwrap().command, Command::Land { notes_file: Some(n), .. } if n == "-")
         );

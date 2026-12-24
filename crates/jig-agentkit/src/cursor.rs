@@ -131,7 +131,7 @@ mod tests {
     fn the_cursor_rule_in_english() {
         let text = rule_file(Lang::En, &[], Agents::default());
         assert!(text.contains("Version control with jig"));
-        assert!(text.contains("Do not compile or test anything"));
+        assert!(text.contains("Build and test as"));
         assert!(!text.contains("Control de versiones"));
         assert!(is_untouched(&text));
     }

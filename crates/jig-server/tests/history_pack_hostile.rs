@@ -185,7 +185,7 @@ impl Server {
     fn intact(&self) {
         let report = self.d.ok(
             "gc",
-            json!({"project": "p", "dry_run": true, "verify_packs": true}),
+            json!({"project": "p", "dry_run": true, "verify": true}),
         );
         assert_eq!(report["pack_problems"], json!([]), "{report}");
         assert_eq!(report["pack_check"]["problems"], json!([]), "{report}");
@@ -247,7 +247,11 @@ fn a_base_must_be_earlier_and_of_this_project() {
     let s = Server::new();
     let base = innocent();
     let (delta, _) = grown(&base, b"sin base\n");
-    s.refused("base that does not exist", &[delta.clone()], &["pack_base"]);
+    s.refused(
+        "base that does not exist",
+        std::slice::from_ref(&delta),
+        &["pack_base"],
+    );
     s.refused(
         "base later in the lot",
         &[delta.clone(), full(&base)],
@@ -627,38 +631,58 @@ fn line(repo: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-#[test]
-fn a_secret_or_a_binary_hidden_in_a_delta_meets_the_same_filter() {
-    let s = Server::new();
+const HIDDEN_KEY: &str = "AAAAprueba";
+const HIDDEN_VALUE: &str = "de-mentira";
+
+/// A history of one commit whose `.env`, key file and program travel as deltas of an innocent file.
+struct Hidden {
+    records: Vec<Rec>,
+    history: Vec<u8>,
+    files: [(&'static str, Vec<u8>); 3],
+}
+
+/// With `filler` more files: enough of them make the server keep the upload in a pack.
+fn hidden_history(filler: usize) -> Hidden {
     let base = innocent();
-    let marker = "-----BEGIN ".to_string() + "PRIVATE KEY-----\nAAAAprueba\n";
+    let marker = "-----BEGIN ".to_string() + "PRIVATE KEY-----\n" + HIDDEN_KEY + "\n";
+    let token = format!("TOKEN={HIDDEN_VALUE}\n");
     let program = b"\x7fELF\x02\x01\x01\0";
-    let hidden: [(&str, Vec<u8>); 3] = [
-        (".env", [&base[..], b"TOKEN=de-mentira\n"].concat()),
+    let files: [(&str, Vec<u8>); 3] = [
+        (".env", [&base[..], token.as_bytes()].concat()),
         ("server.pem", [&base[..], marker.as_bytes()].concat()),
         ("herramienta", [&program[..], &base[..]].concat()),
     ];
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "-q"]);
     std::fs::write(repo.path().join("a.txt"), &base).unwrap();
-    for (name, content) in &hidden {
+    for (name, content) in &files {
         std::fs::write(repo.path().join(name), content).unwrap();
     }
+    let mut names: Vec<String> = ["a.txt", "b.txt", ".env", "server.pem", "herramienta"]
+        .map(String::from)
+        .to_vec();
     write(repo.path(), "b.txt", "normal\n");
+    let mut records = vec![full(&base), full(b"normal\n")];
+    for n in 0..filler {
+        let (name, text) = (format!("f{n}.txt"), format!("relleno {n}\n"));
+        write(repo.path(), &name, &text);
+        records.push(full(text.as_bytes()));
+        names.push(name);
+    }
     git(repo.path(), &["add", "-f", "-A"]);
     git(repo.path(), &["commit", "-q", "-m", "uno"]);
 
     let commit = git(repo.path(), &["cat-file", "commit", "HEAD"]);
     let tree_id = line(repo.path(), &["rev-parse", "HEAD^{tree}"]);
     let tree = git(repo.path(), &["cat-file", "tree", &tree_id]);
-    let mut records = vec![full(&base), full(b"normal\n"), full(&commit), full(&tree)];
+    records.extend([full(&commit), full(&tree)]);
     let mut blobs = serde_json::Map::new();
-    for name in ["a.txt", "b.txt", ".env", "server.pem", "herramienta"] {
+    for name in names {
         let oid = line(repo.path(), &["rev-parse", &format!("HEAD:{name}")]);
         let bytes = git(repo.path(), &["cat-file", "blob", &oid]);
         blobs.insert(oid, json!(Hash::of(&bytes).to_hex()));
     }
-    for (name, content) in &hidden {
+    for (name, content) in &files {
         let delta = if *name == "herramienta" {
             // The program's header goes in front: literal bytes, then the whole base.
             let mut payload = Vec::new();
@@ -686,25 +710,111 @@ fn a_secret_or_a_binary_hidden_in_a_delta_meets_the_same_filter() {
         "trees": [Hash::of(&tree).to_hex()], "blobs": blobs});
     let history = format!("{history}\n").into_bytes();
     records.push(full(&history));
-    s.accept(&records);
+    Hidden {
+        records,
+        history,
+        files,
+    }
+}
 
-    let applied = s.d.ok(
-        "history_apply",
-        json!({"project": "p", "hash": Hash::of(&history).to_hex(), "agent": "subidor"}),
-    );
-    let excluded: Vec<&str> = applied["excluded"]
+impl Server {
+    fn apply(&self, history: &[u8], takes_secrets: bool) -> Value {
+        let reply = self.d.ok(
+            "history_apply",
+            json!({"project": "p", "hash": Hash::of(history).to_hex(), "agent": "subidor",
+                   "takes_secrets": takes_secrets}),
+        );
+        let said = reply.to_string();
+        assert!(
+            !said.contains(HIDDEN_KEY) && !said.contains(HIDDEN_VALUE),
+            "a value was said: {said}"
+        );
+        reply
+    }
+
+    /// `content` is left out of the project: not stored, and not served by its hash.
+    fn gone(&self, name: &str, content: &[u8]) {
+        let hash = Hash::of(content);
+        assert_eq!(
+            self.missing("p", &[hash]),
+            1,
+            "HOLE: the content of {name} stayed in the project"
+        );
+        self.d.err(
+            "trunk_blobs",
+            json!({"project": "p", "tx": self.d.tip("p"), "hashes": [hash.to_hex()]}),
+        );
+    }
+}
+
+fn excluded(reply: &Value) -> Vec<&str> {
+    reply["excluded"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|e| e["path"].as_str())
-        .collect();
-    for (name, content) in &hidden {
-        assert!(excluded.contains(name), "HOLE: {name} entered: {applied}");
-        assert_eq!(
-            s.missing("p", &[Hash::of(content)]),
-            1,
-            "HOLE: the content of {name} stayed in the project"
+        .collect()
+}
+
+/// The filter that blocks: a client that does not take `[scan]` has every secret name kept out.
+fn withheld(filler: usize, refused_first: bool) {
+    let s = Server::new();
+    let h = hidden_history(filler);
+    if refused_first {
+        // The history comes before its contents are all there, and is sent again.
+        let short: Vec<Rec> = (h.records.iter())
+            .filter(|r| r.hash != Hash::of(b"normal\n"))
+            .cloned()
+            .collect();
+        s.accept(&short);
+        let error = s.d.err(
+            "history_apply",
+            json!({"project": "p", "hash": Hash::of(&h.history).to_hex(), "agent": "subidor"}),
         );
+        assert_eq!(error["details"]["reason"], "unknown_blob", "{error}");
+    }
+    s.accept(&h.records);
+    let applied = s.apply(&h.history, false);
+    for (name, content) in &h.files {
+        assert!(
+            excluded(&applied).contains(name),
+            "HOLE: {name} entered: {applied}"
+        );
+        s.gone(name, content);
+    }
+    assert_eq!(s.missing("p", &[Hash::of(&innocent())]), 0);
+    assert_eq!(s.missing("p", &[Hash::of(b"normal\n")]), 0);
+    s.intact();
+}
+
+#[test]
+fn a_secret_or_a_binary_hidden_in_a_delta_meets_the_same_filter() {
+    withheld(0, false);
+}
+
+#[test]
+fn what_the_filter_leaves_out_does_not_stay_in_a_pack() {
+    withheld(80, false);
+}
+
+#[test]
+fn what_an_earlier_attempt_sent_does_not_stay_either() {
+    withheld(80, true);
+}
+
+#[test]
+fn without_a_filter_for_secrets_they_go_up_and_only_the_binary_stays_out() {
+    let s = Server::new();
+    let h = hidden_history(80);
+    s.accept(&h.records);
+    let applied = s.apply(&h.history, true);
+    for (name, content) in &h.files {
+        if *name == "herramienta" {
+            s.gone(name, content);
+        } else {
+            assert!(!excluded(&applied).contains(name), "{name}: {applied}");
+            assert_eq!(s.missing("p", &[Hash::of(content)]), 0, "{name}");
+        }
     }
     s.intact();
 }

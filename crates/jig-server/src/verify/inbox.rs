@@ -69,6 +69,10 @@ struct Source {
     tx: Option<u64>,
     revert_tx: Option<u64>,
     agent: String,
+    /// The person `agent` was signed for.
+    person: Option<String>,
+    /// Whether the trunk is a copy's, where every folder is one session's.
+    in_copy: bool,
     responsible: Option<Responsible>,
     tests: Value,
     summary: String,
@@ -101,9 +105,14 @@ impl Asker {
 }
 
 impl Source {
+    /// Whether `agent` is who made the change.
+    fn is_of(&self, agent: &str) -> bool {
+        crate::cuts::signed_by(&self.agent, self.person.as_deref(), agent, self.in_copy)
+    }
+
     /// Whether `asker` may take it at `now`, leaving aside whether somebody else holds it.
     fn may_take(&self, asker: &Asker, now: u64) -> bool {
-        if asker.admin || asker.agent.as_deref() == Some(self.agent.as_str()) {
+        if asker.admin || asker.agent.as_deref().is_some_and(|a| self.is_of(a)) {
             return true;
         }
         // After the author's turn, whoever answers for the same verified party.
@@ -179,6 +188,8 @@ impl Project {
                 tx: Some(of),
                 revert_tx: Some(revert_tx),
                 agent: original.author.agent,
+                person: original.author.human,
+                in_copy: self.replica().is_some(),
                 responsible: original.author.responsible,
                 tests: report.get("tests").cloned().unwrap_or_else(|| json!([])),
                 summary: report["summary"]
@@ -198,12 +209,20 @@ impl Project {
             });
         }
         for stuck in self.stuck_approvals() {
+            // An approval keeps no `human`: a verified person answering for it signed it as theirs.
+            let person = stuck
+                .responsible
+                .as_ref()
+                .filter(|r| r.verified && r.kind == jig_types::ResponsibleKind::Person)
+                .map(|_| crate::cuts::agent_root(&stuck.agent).to_string());
             out.push(Source {
                 id: self.notice_id('C', stuck.number),
                 kind: "conflict",
                 tx: None,
                 revert_tx: None,
                 agent: stuck.agent,
+                person,
+                in_copy: self.replica().is_some(),
                 responsible: stuck.responsible,
                 tests: json!([]),
                 summary: stuck.summary,
@@ -338,7 +357,7 @@ impl Server {
         Ok(project
             .notice_sources()?
             .iter()
-            .filter(|s| s.agent == agent && is_open(state_of(s, &book, now)))
+            .filter(|s| s.is_of(agent) && is_open(state_of(s, &book, now)))
             .take(20)
             .map(|s| project.notice_json(s, &book, &asker, now))
             .collect())
@@ -573,6 +592,8 @@ mod tests {
             tx: Some(6),
             revert_tx: Some(7),
             agent: "ana".into(),
+            person: None,
+            in_copy: false,
             responsible: Some(Responsible {
                 kind: jig_types::ResponsibleKind::Org,
                 id: "acme".into(),

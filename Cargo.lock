@@ -482,6 +482,7 @@ dependencies = [
  "regex",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",
@@ -511,7 +512,10 @@ version = "0.1.0"
 dependencies = [
  "jig-fs",
  "jig-types",
+ "regex",
+ "serde",
  "tempfile",
+ "toml",
  "unicode-normalization",
 ]
 
@@ -563,6 +567,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jig-fs",
  "jig-types",
  "ring",
  "rustls",
@@ -659,6 +664,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

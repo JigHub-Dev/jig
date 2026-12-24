@@ -2,22 +2,23 @@
 //! replacements, or leave it out. Pure and deterministic: the result depends only on the destination
 //! path, the bytes and the rules.
 //!
-//! Secrets (private keys, tokens of known shape and `name = value` credentials) always leave the
-//! version out and are never replaced. Personal data (addresses, public IPs, home folders, working
+//! Secrets (private keys, tokens of known shape and `name = value` credentials) are never replaced.
+//! They leave the version out unless the `[scan]` in force lets them go, and then their paths are
+//! named. Personal data (addresses, public IPs, home folders, working
 //! notes) is only looked for when the project has push rules. Long random words are counted, never
 //! blocking. Exceptions (`<project>.allow`) are per class, path and value.
 // The command that calls this is not wired yet.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 
+use jig_core::Glob;
+#[cfg(test)]
+use jig_core::review::{ASSIGNED, PRIVATE_KEY, TOKEN};
+use jig_core::review::{entropy, homes, mails, public_ips, secrets, utf16};
 use regex::bytes::{Regex, RegexBuilder};
 
-const PRIVATE_KEY: &str = "clave privada";
-const TOKEN: &str = "token";
-const ASSIGNED: &str = "clave=valor";
 const EMAIL: &str = "correo";
 const PUBLIC_IP: &str = "IP pública";
 const HOME: &str = "ruta de una cuenta";
@@ -46,7 +47,7 @@ pub enum Outcome<'a> {
 }
 
 /// Counts per class, without any value. `entropy_paths` is for a report that stays on this machine.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     /// Versions left out; `omitted` counts each once per class that left it out.
     pub omitted_versions: u64,
@@ -55,23 +56,9 @@ pub struct Stats {
     pub excepted: BTreeMap<String, u64>,
     pub entropy: u64,
     pub entropy_paths: BTreeSet<String>,
-}
-
-impl Stats {
-    pub fn merge(&mut self, other: Stats) {
-        for (into, from) in [
-            (&mut self.replaced, other.replaced),
-            (&mut self.omitted, other.omitted),
-            (&mut self.excepted, other.excepted),
-        ] {
-            for (class, n) in from {
-                *into.entry(class).or_default() += n;
-            }
-        }
-        self.omitted_versions += other.omitted_versions;
-        self.entropy += other.entropy;
-        self.entropy_paths.extend(other.entropy_paths);
-    }
+    /// The paths published with a key inside.
+    #[serde(default)]
+    pub secret_paths: BTreeSet<String>,
 }
 
 struct Replace {
@@ -95,6 +82,15 @@ pub struct ContentRules {
     /// Whether personal data is looked for: set when any rules file has a rule. The caller sets it
     /// too when the project has a path list.
     pub strict: bool,
+    /// Whether a version with a key inside leaves: `[scan]` says `off` or `warn`.
+    pub keys_pass: bool,
+    /// `[[scan.allow]]` of `keys`: where, and which value (all of the file without one).
+    pub admitted: Vec<(Glob, Option<regex::Regex>)>,
+    /// Whether `.env` files, and key files, leave by their name; `[[scan.allow]]` of either
+    /// class without a value lets its own (`true` for `env`).
+    pub lets_env: bool,
+    pub lets_keys: bool,
+    pub admitted_names: Vec<(bool, Glob)>,
 }
 
 /// The rule lines of a file with their numbers.
@@ -190,8 +186,17 @@ impl ContentRules {
         // Secrets are looked for before any replacement, so that no rule can hide one.
         let seen = decoded.as_deref().unwrap_or(bytes);
         let mut blocked = Vec::new();
+        // A file that leaves by its name is not looked into, and is named.
+        let named = crate::git_history::is_secret(path) && self.takes(path);
+        let mut keyed = named;
         for (class, value) in secrets(seen) {
-            self.judge(class, path, value, &mut blocked, stats);
+            if self.admits(path, value) {
+                *stats.excepted.entry(class.into()).or_default() += 1;
+            } else if self.keys_pass || named {
+                keyed = true;
+            } else {
+                self.judge(class, path, value, &mut blocked, stats);
+            }
         }
         if !blocked.is_empty() {
             return omit(blocked, stats);
@@ -251,7 +256,26 @@ impl ContentRules {
         for (class, n) in replaced {
             *stats.replaced.entry(class).or_default() += n;
         }
+        if keyed {
+            stats.secret_paths.insert(path.to_string());
+        }
         Outcome::Publish(out)
+    }
+
+    /// Whether a file named like a secret goes out.
+    pub fn takes(&self, path: &str) -> bool {
+        let name = jig_types::zone_key(path.rsplit('/').next().unwrap_or(path));
+        let env = name == ".env" || name.starts_with(".env.");
+        let lets = if env { self.lets_env } else { self.lets_keys };
+        lets || (self.admitted_names.iter())
+            .any(|(of_env, at)| *of_env == env && at.matches_exact(path))
+    }
+
+    fn admits(&self, path: &str, value: &[u8]) -> bool {
+        let value = String::from_utf8_lossy(value);
+        self.admitted.iter().any(|(at, only)| {
+            at.matches_exact(path) && only.as_ref().is_none_or(|only| only.is_match(&value))
+        })
     }
 
     fn allowed(&self, class: &str, path: &str, value: &[u8]) -> bool {
@@ -356,25 +380,6 @@ fn in_the_case_of<'a>(found: &[u8], with: &'a str) -> Cow<'a, [u8]> {
     }
 }
 
-fn utf16(bytes: &[u8]) -> Option<Vec<u8>> {
-    let big = match bytes {
-        [0xff, 0xfe, ..] => false,
-        [0xfe, 0xff, ..] => true,
-        _ => return None,
-    };
-    let rest = &bytes[2..];
-    let unit = if big {
-        u16::from_be_bytes
-    } else {
-        u16::from_le_bytes
-    };
-    let units = rest.as_chunks::<2>().0.iter().map(|pair| unit(*pair));
-    let text: String = char::decode_utf16(units)
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
-    Some(text.into_bytes())
-}
-
 /// Where the content ends for each line that is exactly `title`: before the line end that precedes it.
 fn cut_points(text: &[u8], title: &str) -> Vec<usize> {
     let mut at = 0usize;
@@ -393,67 +398,6 @@ fn fixed(expr: &str) -> Regex {
     Regex::new(expr).expect("a fixed expression compiles")
 }
 
-static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| fixed(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"));
-static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-    fixed(concat!(
-        r"(?-u:\b)(?:ghp_[A-Za-z0-9]{36}|gh[ousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}",
-        r"|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|sk_live_[A-Za-z0-9]{20,}",
-        r"|sk-ant-[A-Za-z0-9_-]{30,}|sk-proj-[A-Za-z0-9_-]{30,}|npm_[A-Za-z0-9]{36}",
-        r"|xox[abprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,}",
-        r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?-u:\b)",
-    ))
-});
-const SECRET_NAME: &str =
-    r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)";
-/// A quoted value given to a name that says it is a credential.
-static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-    fixed(&format!(
-        r#"(?i){SECRET_NAME}[\w.-]*["']?[ \t]*(?::=|=>|=|:)[ \t]*["']([^"'\s]{{8,}})["']"#
-    ))
-});
-/// The same without quotes, only as a whole line of a settings file.
-static BARE: LazyLock<Regex> = LazyLock::new(|| {
-    fixed(&format!(
-        r#"(?im)^[ \t]*(?:export[ \t]+|-[ \t]+)?[\w.-]*{SECRET_NAME}[\w.-]*[ \t]*[=:][ \t]*([^\s"'#(){{}}\[\];,<>$&|]{{8,}})[ \t\r]*(?:#.*)?$"#
-    ))
-});
-
-/// A value that could be a credential and is not a placeholder, a name or a type.
-fn looks_secret(value: &[u8]) -> bool {
-    value.iter().any(u8::is_ascii_digit)
-        && value.iter().any(u8::is_ascii_alphabetic)
-        // Routes, URNs and addresses of a service name a place, not a credential.
-        && !matches!(value.first(), Some(b'$' | b'{' | b'<' | b'%' | b'/'))
-        && !value.starts_with(b"urn:")
-        && !(value.starts_with(b"http") && !value.contains(&b'@'))
-        && entropy(value) >= 3.0
-}
-
-fn secrets(text: &[u8]) -> impl Iterator<Item = (&'static str, &[u8])> {
-    let keys = KEY_BLOCK
-        .find_iter(text)
-        .map(|m| (PRIVATE_KEY, m.as_bytes()));
-    let tokens = TOKENS.find_iter(text).map(|m| (TOKEN, m.as_bytes()));
-    let assigned = [&QUOTED, &BARE]
-        .into_iter()
-        .flat_map(move |r| r.captures_iter(text))
-        .filter_map(|c| c.get(1))
-        .map(|m| m.as_bytes())
-        .filter(|v| looks_secret(v))
-        .map(|v| (ASSIGNED, v));
-    keys.chain(tokens).chain(assigned)
-}
-
-static MAIL: LazyLock<Regex> =
-    LazyLock::new(|| fixed(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})"));
-static SAFE_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
-    fixed(concat!(
-        r"(?i)(?:(^|\.)(example|test|invalid|localhost)(\.[a-z]{2,})?$",
-        r"|(^|\.)(ejemplo\.com|example\.(com|org|net))$|\.(service|zip|rev)$)",
-    ))
-});
-static IPV4: LazyLock<Regex> = LazyLock::new(|| fixed(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}"));
-static HOMES: LazyLock<Regex> = LazyLock::new(|| fixed(r"/(?:Users|home)/[A-Za-z][\w.-]+"));
 static NOTES: LazyLock<Regex> = LazyLock::new(|| {
     fixed(concat!(
         "docs",
@@ -461,51 +405,10 @@ static NOTES: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-fn word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn public(address: &[u8]) -> bool {
-    let Some(ip) = std::str::from_utf8(address)
-        .ok()
-        .and_then(|a| a.parse::<Ipv4Addr>().ok())
-    else {
-        return false;
-    };
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && (18..20).contains(&b)))
-}
-
 fn personal(text: &[u8]) -> impl Iterator<Item = (&'static str, &[u8])> {
-    let mail = MAIL
-        .captures_iter(text)
-        .filter(|c| !SAFE_DOMAIN.is_match(&c[1]))
-        .filter_map(|c| c.get(0))
-        .map(|m| (EMAIL, m.as_bytes()));
-    let ips = IPV4
-        .find_iter(text)
-        .filter(move |m| {
-            let joined = |b: Option<&u8>| b.is_some_and(|b| word(*b) || *b == b'.');
-            !joined(text[..m.start()].last()) && !joined(text.get(m.end())) && public(m.as_bytes())
-        })
-        .map(|m| (PUBLIC_IP, m.as_bytes()));
-    let homes = HOMES
-        .find_iter(text)
-        .filter(move |m| {
-            !text[..m.start()]
-                .last()
-                .is_some_and(|b| word(*b) || b"}./-".contains(b))
-        })
-        .map(|m| (HOME, m.as_bytes()));
+    let mail = mails(text).map(|m| (EMAIL, m));
+    let ips = public_ips(text).map(|m| (PUBLIC_IP, m));
+    let homes = homes(text).map(|m| (HOME, m));
     let notes = NOTES.find_iter(text).map(|m| (WORK_NOTE, m.as_bytes()));
     mail.chain(ips).chain(homes).chain(notes)
 }
@@ -513,21 +416,6 @@ fn personal(text: &[u8]) -> impl Iterator<Item = (&'static str, &[u8])> {
 static LONG: LazyLock<Regex> = LazyLock::new(|| fixed(r"[A-Za-z0-9+/_=-]{32,}"));
 static DIGESTS: LazyLock<Regex> =
     LazyLock::new(|| fixed(r"sha256:[0-9a-f]{64}|h1:[A-Za-z0-9+/=]{44}"));
-
-fn entropy(value: &[u8]) -> f64 {
-    let mut seen = [0u32; 256];
-    for b in value {
-        seen[usize::from(*b)] += 1;
-    }
-    let len = value.len() as f64;
-    seen.iter()
-        .filter(|n| **n > 0)
-        .map(|n| {
-            let p = f64::from(*n) / len;
-            -p * p.log2()
-        })
-        .sum()
-}
 
 fn random_words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     // Digests are blanked by skipping the words that overlap one.
@@ -751,5 +639,31 @@ mod tests {
                 .unwrap();
             assert_eq!((e.file, e.line), (".replace", 2));
         }
+    }
+
+    #[test]
+    fn keys_leave_only_when_scan_lets_them_and_their_paths_are_named() {
+        let body = format!("key = {KEY}\n");
+        let mut rules = ContentRules::parse("", "", "").unwrap();
+        let mut stats = Stats::default();
+        assert!(matches!(
+            rules.apply("a.txt", body.as_bytes(), &mut stats),
+            Outcome::Omit(_)
+        ));
+        assert!(stats.secret_paths.is_empty());
+
+        rules.admitted = vec![(Glob::new("tests/**").unwrap(), None)];
+        assert!(matches!(
+            rules.apply("tests/a.txt", body.as_bytes(), &mut stats),
+            Outcome::Publish(_)
+        ));
+        assert!(stats.secret_paths.is_empty());
+
+        rules.keys_pass = true;
+        assert!(matches!(
+            rules.apply("a.txt", body.as_bytes(), &mut stats),
+            Outcome::Publish(_)
+        ));
+        assert_eq!(stats.secret_paths, BTreeSet::from(["a.txt".to_string()]));
     }
 }

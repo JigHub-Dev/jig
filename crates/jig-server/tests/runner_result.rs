@@ -930,6 +930,13 @@ fn a_held_change_is_reverted_by_hand_after_showing_what_touches_it() {
     assert_eq!(done["tx"], 5, "{done}");
     assert_eq!(done["human_verified"], false, "{done}");
     assert!(lab.held().is_empty(), "{}", lab.status());
+    // A later change that brings it back lists it again, saying that it was reverted. A new agent: the
+    // folder of `b` already holds that text and would have nothing to enter.
+    lab.land("c", "src/a.txt", "BREAK\n");
+    let held = lab.held();
+    assert_eq!(held[0]["reverted_by"], 5, "{}", lab.status());
+    assert_eq!(held[0]["back_by"], 6, "{}", lab.status());
+    assert_eq!(held[0]["back_paths"], json!(["src/a.txt"]), "{}", lab.status());
 }
 
 /// A runner that only heartbeats loses the job: the turn is free for other projects, and what it
@@ -1381,4 +1388,57 @@ fn the_same_change_reverted_twice_is_still_followed() {
     verified(&lab, |s| s["green"]["tx"] == 5);
     revert(&lab, 5);
     verified(&lab, |s| auto_reverted(s, 6, 7));
+}
+
+/// 309: undoing the culprit needs a file regenerated and this server runs nothing: no revert, and an
+/// incident that says who undoes it and how.
+#[test]
+fn a_revert_that_needs_regenerating_goes_back_to_the_author() {
+    let extra =
+        "[[merge.rules]]\npaths = [\"lock.txt\"]\nrule = \"regenerate\"\ncommand = \"true\"\n";
+    let lab = Lab::custom(false, "cargo", extra);
+    lab.ok(
+        "project_server_exec",
+        json!({"project": "demo", "allow": false}),
+    );
+    lab.claim(0);
+    lab.ok("verify_now", json!({"project": "demo"}));
+    lab.report(&lab.job(), 0, "", "");
+    lab.wait_green(1);
+    lab.land("b", "lock.txt", "base\n");
+    let started = lab.ok(
+        "start",
+        json!({"project": "demo", "task": "t", "agent": "a"}),
+    );
+    let folder = Path::new(started["path"].as_str().unwrap());
+    std::fs::write(folder.join("src/a.txt"), "BREAK\n").unwrap();
+    std::fs::write(folder.join("lock.txt"), "x\n").unwrap();
+    lab.ok(
+        "land",
+        json!({"folder": started["folder"], "agent": "a", "motive": "m"}),
+    );
+    lab.land("c", "lock.txt", "y\n");
+    lab.ok("verify_now", json!({"project": "demo"}));
+
+    let mut broken = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while lab.status()["incident"].is_null() {
+        assert!(Instant::now() < deadline, "no incident: {}", lab.status());
+        let claimed = lab.claim(500);
+        if claimed["job"].is_null() {
+            continue;
+        }
+        let file = lab.file_of("runner:mini", &lab.key, &claimed);
+        let bad = broken.get_or_insert_with(|| file.clone());
+        lab.report(&claimed, i32::from(*bad == file), "", "");
+    }
+    let status = lab.status();
+    assert_eq!(
+        status["incident"]["reason"], "revert_needs_regeneration",
+        "{status}"
+    );
+    assert!(
+        status["reverts"].as_array().is_none_or(Vec::is_empty),
+        "{status}"
+    );
 }

@@ -123,7 +123,7 @@ impl Client {
                 )));
             }
             let project = args["project"].as_str();
-            return match remote.request_renewing(id, op, &args) {
+            return match remote.request(id, op, &args) {
                 Ok(reply) => Ok(readable(reply, remote.url(), project)),
                 Err(e) if e.details["reason"] == "login_revoked" => Ok(readable(
                     json!({"ok": false, "error": {"code": "Unauthenticated", "message": e.message}}),
@@ -274,6 +274,14 @@ impl Client {
         let log = self.home.join("jigd.err");
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let said = said.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+        // The new one found the home taken: a `jigd` lives that does not answer.
+        if said.contains("ya hay un jigd usando") {
+            return format!(
+                "el servidor no responde en su socket {} ({error}), aunque hay un jigd vivo usando {}. Siguiente paso: espera unos segundos y repite; si sigue igual, termina ese proceso jigd (jig service status) y repite",
+                self.socket.display(),
+                self.home.display()
+            );
+        }
         format!(
             "jigd no arrancó en {} ({error}). {said} Detalle en {}",
             self.socket.display(),

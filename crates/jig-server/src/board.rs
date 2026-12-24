@@ -120,17 +120,38 @@ impl Project {
         let (tip, _, cfg) = self.tip_state()?;
         let occupants = self.occupants(None, now)?;
         let mut folders = Vec::new();
-        let mut by_zone: BTreeMap<String, Vec<(&Occupant, usize)>> = BTreeMap::new();
+        // Who is in each zone and with which files: the folders of this server, and whoever only
+        // announced itself from another machine (`presence`).
+        let mut by_zone: BTreeMap<String, Vec<(Value, Vec<String>)>> = BTreeMap::new();
+        for row in self.presence_rows() {
+            let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for p in &row.paths {
+                zones
+                    .entry(cfg.board.zone_of(p))
+                    .or_default()
+                    .push(p.clone());
+            }
+            for (zone, files) in zones {
+                let who = json!({
+                    "folder": row.id,
+                    "agent": row.agent,
+                    "responsible": row.responsible.as_ref().map(|r| &r.id),
+                    "task": row.task,
+                });
+                by_zone.entry(zone).or_default().push((who, files));
+            }
+        }
         for o in &occupants {
             let zones = o.zones(&cfg);
             let mut zone_list: Vec<(&String, usize)> =
                 zones.iter().map(|(z, p)| (z, p.len())).collect();
             zone_list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-            for (zone, files) in &zone_list {
+            for (zone, files) in &zones {
+                let files = files.iter().map(|f| f.to_string()).collect();
                 by_zone
-                    .entry((*zone).clone())
+                    .entry(zone.clone())
                     .or_default()
-                    .push((o, *files));
+                    .push((o.who(), files));
             }
             let listed: Vec<&str> = o.paths.iter().map(String::as_str).take(PATHS_CAP).collect();
             folders.push(json!({
@@ -154,10 +175,8 @@ impl Project {
                 continue;
             }
             let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-            for (o, _) in members {
-                for p in o.paths.iter().filter(|p| cfg.board.zone_of(p) == *zone) {
-                    *seen.entry(p).or_default() += 1;
-                }
+            for p in members.iter().flat_map(|(_, files)| files) {
+                *seen.entry(p).or_default() += 1;
             }
             let shared: Vec<&str> = seen
                 .into_iter()
@@ -167,9 +186,9 @@ impl Project {
                 .collect();
             hot.push(json!({
                 "zone": zone,
-                "folders": members.iter().map(|(o, files)| {
-                    let mut w = o.who();
-                    w["files"] = json!(files);
+                "folders": members.iter().map(|(who, files)| {
+                    let mut w = who.clone();
+                    w["files"] = json!(files.len());
                     w
                 }).collect::<Vec<_>>(),
                 "shared_paths": shared,

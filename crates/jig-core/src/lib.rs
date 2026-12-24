@@ -6,13 +6,19 @@
 
 mod batch;
 mod diff;
+mod find;
 mod glob;
 mod jsonkeys;
 mod lines;
 mod merge;
 mod order;
+mod personal;
 mod plan;
+pub mod review;
+#[cfg(test)]
+mod review_tests;
 mod rules;
+mod secrets;
 mod sequence;
 mod setlines;
 

@@ -37,7 +37,7 @@ fn folders_without_a_template_clone_before_and_after_a_repack() {
 
     let done = d.ok(
         "gc",
-        json!({"project": "p", "grace_s": 0, "repack": true, "verify_packs": true}),
+        json!({"project": "p", "grace_s": 0, "repack": true, "verify": true}),
     );
     assert_eq!(done["pack_check"]["problems"], json!([]), "{done}");
     let third = start(&d, "tres");
@@ -73,7 +73,7 @@ fn a_packed_project_gets_its_cache_with_the_first_folder_and_loses_it_with_the_t
     let project = synthetic_project(&[]);
     d.import("p", project.path(), false);
     let readme = "# Synthetic\n";
-    let repack = json!({"project": "p", "grace_s": 0, "repack": true, "verify_packs": true});
+    let repack = json!({"project": "p", "grace_s": 0, "repack": true, "verify": true});
     d.ok("gc", repack.clone());
     assert!(!loose(&d, readme), "with no folder everything is packed");
 

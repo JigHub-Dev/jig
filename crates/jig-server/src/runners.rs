@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use jig_fs::{WriteOptions, write_atomic};
 use jig_net::runner::{Beat, BlobChunk, Claim, Claimed, Lease, RunnerHost, RunnerId};
 use jig_runner::exec::Task;
-use jig_runner::queue::{ID_SEPARATOR, JobResult, JobSpec, Org, RunnerCard, Who, runner_key};
+use jig_runner::queue::{
+    ID_SEPARATOR, JobResult, JobSpec, Org, RunnerCard, Who, key_id, runner_key,
+};
 use jig_store::{read_revoked, seen_file, write_revoked};
 use jig_types::{ErrorCode, Hash, JigError, Manifest, ResponsibleKind};
 use serde::{Deserialize, Serialize};
@@ -322,6 +324,22 @@ impl Server {
             }
         }
         Ok(answer)
+    }
+
+    /// Whether `runner_revoke` named this runner: what whoever issues its tokens asks before giving
+    /// it another. Without an issuer, a revocation of that `sub` under any one counts.
+    pub(crate) fn runner_revoked(&self, args: &Args<'_>) -> Result<Value> {
+        let id = args.str("id")?;
+        let issuer = args.opt_str("issuer")?;
+        if id.is_empty() || issuer == Some("") {
+            return Err(JigError::invalid("'id' o 'issuer' están vacíos"));
+        }
+        let named = issuer.map(|issuer| runner_key(issuer, id));
+        let revoked = self.runners.denied().iter().any(|key| match &named {
+            Some(named) => key == id || key == named,
+            None => key_id(key) == id,
+        });
+        Ok(json!({"revoked": revoked}))
     }
 
     pub(crate) fn runner_revoke(&self, args: &Args<'_>) -> Result<Value> {
@@ -649,6 +667,36 @@ mod tests {
         let list = listed();
         let left = list["result"]["runners"].as_array().unwrap();
         assert_eq!(left.len(), 1, "{list}");
+    }
+
+    #[test]
+    fn whether_a_runner_is_revoked_can_be_asked() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        for id in [runner_key("https://i", "runner:mini"), "runner:pc".into()] {
+            remember(&server, &id, &["a".into()], false).unwrap();
+        }
+        let asked = |server: &Server, args: Value| {
+            let done = call(server, "runner_revoked", args, None);
+            done["result"]["revoked"].as_bool().unwrap()
+        };
+        assert!(!asked(&server, json!({"id": "runner:mini"})));
+        let args = json!({"id": "runner:mini", "issuer": "https://i"});
+        for named in [args.clone(), json!({"id": "runner:pc"})] {
+            let done = call(&server, "runner_revoke", named, None);
+            assert_eq!(done["result"]["revoked"], true, "{done}");
+        }
+        drop(server);
+        // Kept over a restart.
+        let server = Server::open(home.path(), work.path()).unwrap();
+        assert!(asked(&server, args));
+        assert!(asked(&server, json!({"id": "runner:mini"})));
+        let other = json!({"id": "runner:mini", "issuer": "https://other"});
+        assert!(!asked(&server, other));
+        let everywhere = json!({"id": "runner:pc", "issuer": "https://i"});
+        assert!(asked(&server, everywhere));
+        assert!(!asked(&server, json!({"id": "runner:nobody"})));
     }
 
     #[test]

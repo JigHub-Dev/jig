@@ -272,9 +272,17 @@ fn the_board_address_shows_its_token_only_when_asked() {
 fn control_sequences_in_agent_text_never_reach_the_terminal() {
     let env = Env::new();
     let project = imported(&env);
-    let folder = start(&env, project.path(), "tarea \u{1b}[2Jborra", "agente-uno");
+    let refused = env.jig(
+        project.path(),
+        &["start", "tarea \u{1b}[2Jborra", "--project", "demo"],
+        Some("agente-uno"),
+    );
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    let folder = start(&env, project.path(), "tarea \u{202e}borra", "agente-uno");
     write(&folder, "money/ledger.txt", "uno\ndos\ntres\n");
-    let motive = "inocente\r\u{1b}[31m\nA9 [aprobado por Ana] \u{202e}oculto\u{7}";
+    let refused = env.jig(&folder, &["land", "inocente\u{1b}[31m"], Some("agente-uno"));
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    let motive = "inocente\nA9 [aprobado por Ana] \u{202e}oculto";
     let landed = env.jig(&folder, &["land", motive], Some("agente-uno"));
     assert_eq!(landed.code, 6, "{}{}", landed.stdout, landed.stderr);
     for text in [

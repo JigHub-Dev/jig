@@ -13,7 +13,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -96,7 +98,7 @@ const LEAVE_CHECK: Duration = Duration::from_millis(100);
 /// Set when the client a wait is for goes away. Only the wait for events looks at it: it changes
 /// nothing, so it can stop half way.
 #[derive(Debug, Clone, Default)]
-pub struct Leave(Arc<AtomicBool>);
+pub struct Leave(Arc<AtomicBool>, Option<RawFd>);
 
 thread_local! {
     static LEAVE: RefCell<Option<Leave>> = const { RefCell::new(None) };
@@ -184,7 +186,13 @@ impl Drop for Gone {
 impl Leave {
     /// The one a transport sets once its client has left.
     pub fn from_flag(flag: Arc<AtomicBool>) -> Leave {
-        Leave(flag)
+        Leave(flag, None)
+    }
+
+    /// The one of a local client: gone once its end of `stream` is closed. `stream` outlives the
+    /// work run [`Leave::during`].
+    pub(crate) fn from_socket(stream: &UnixStream) -> Leave {
+        Leave(Arc::default(), Some(stream.as_raw_fd()))
     }
 
     /// To be kept by whatever lasts as long as the client is there.
@@ -193,7 +201,7 @@ impl Leave {
     }
 
     pub fn left(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) || self.1.is_some_and(jig_fs::hung_up)
     }
 
     /// Runs `work` on this thread; the waits for events in it end once the client has left.
@@ -211,7 +219,7 @@ impl Leave {
     }
 }
 
-fn left() -> bool {
+pub(crate) fn left() -> bool {
     LEAVE.with_borrow(|l| l.as_ref().is_some_and(Leave::left))
 }
 

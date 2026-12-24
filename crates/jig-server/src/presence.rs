@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jig_types::{Hash, JigError, Responsible, TxId};
+use jig_types::{Author, Hash, JigError, Responsible, TxId};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -58,6 +58,9 @@ impl Project {
     fn row_finished(&self, row: &Row, unlanded: Option<u64>, now: u64) -> Value {
         let tip = self.store.tip().0;
         let first = tip.saturating_sub(RECENT_RECORDS).max(1);
+        let in_copy = self.replica().is_some();
+        let mine =
+            |a: &Author| crate::cuts::signed_by(&a.agent, a.human.as_deref(), &row.agent, in_copy);
         let entered: Vec<u64> = if tip == 0 {
             Vec::new()
         } else {
@@ -65,7 +68,7 @@ impl Project {
                 .records(first..=tip)
                 .unwrap_or_default()
                 .iter()
-                .filter(|r| r.author.agent == row.agent && r.time_unix_ms >= row.since_ms)
+                .filter(|r| mine(&r.author) && r.time_unix_ms >= row.since_ms)
                 .map(|r| r.id.0)
                 .collect()
         };
@@ -287,5 +290,47 @@ mod tests {
         let events = ok("events", json!({"project": "demo", "after": 0})).to_string();
         assert!(events.contains("\"expired\":false"), "{events}");
         assert!(events.contains("\"expired\":true"), "{events}");
+    }
+
+    #[test]
+    fn a_persons_session_finds_what_its_agent_entered_and_its_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let ok = |op: &str, args: Value| -> Value {
+            let line = json!({"id": "", "op": op, "args": args}).to_string();
+            let reply = server.handle_line(line.as_bytes());
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply["result"].clone()
+        };
+        ok("import", json!({"project": "demo", "dir": src.path()}));
+        let row = json!({"project": "demo", "agent": "ana", "task": "t", "base": "@1",
+                         "parent": "P-x", "since_ms": 0});
+        ok("presence", row.clone());
+        // As the network signs the land of an agent under a person's own session.
+        let signed = json!({"project": "demo", "task": "t", "agent": "ana/x", "human": "ana"});
+        let folder = ok("start", signed);
+        let path = std::path::PathBuf::from(folder["path"].as_str().unwrap());
+        std::fs::write(path.join("a.txt"), "dos\n").unwrap();
+        let args = json!({"folder": folder["folder"], "motive": "m", "agent": "ana/x"});
+        let tx = ok("land", args)["tx"].clone();
+        ok(
+            "revert",
+            json!({"project": "demo", "tx": tx, "motive": "rompe"}),
+        );
+        let said = ok("presence", row);
+        assert_eq!(said["notices"][0]["tx"], tx, "{said}");
+        assert_eq!(said["notices"][0]["can_claim"], true, "{said}");
+        let ended = json!({"project": "demo", "agent": "ana", "end": {"unlanded": 0}});
+        ok("presence", ended);
+        // `folders` also lists the folder this test works in: only a presence row has a `P-` id.
+        let rows = ok("folders", json!({"project": "demo"}))["folders"].clone();
+        let announced = |r: &Value| r["id"].as_str().is_some_and(|id| id.starts_with("P-"));
+        assert!(!rows.as_array().unwrap().iter().any(announced), "{rows}");
+        let events = ok("events", json!({"project": "demo", "after": 0}));
+        let entered = format!("\"entered\":[{tx}]");
+        assert!(events.to_string().contains(&entered), "{events}");
     }
 }

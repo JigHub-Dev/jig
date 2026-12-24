@@ -169,6 +169,7 @@ impl Project {
             )
         })?;
         let mut cache = StatCache::default();
+        cache.set_lets_secrets(!self.stops_secret_names());
         let tree = scan(&dir, &self.store, &mut cache)
             .map_err(|e| {
                 refuse(

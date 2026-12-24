@@ -385,7 +385,7 @@ impl Server {
             std::fs::create_dir_all(&scratch)?;
             write_inline_files(&scratch, &files)?;
             let slot = self.prepare_new(&staged, args)?;
-            let (count, manifest, excluded) = import_tree(
+            let (count, manifest, excluded, _) = import_tree(
                 &staged,
                 &scratch,
                 false,
@@ -602,6 +602,9 @@ impl Server {
         // Whoever waited on these finds the project retired and writes nothing.
         drop(held);
         drop(quiet);
+        for (key, _) in &instances {
+            crate::history::drop_uploads_of_deleted(&self.home, key);
+        }
         for (_, p) in &instances {
             // Wakes the background threads so that they see the project is gone and end.
             p.search_notify();

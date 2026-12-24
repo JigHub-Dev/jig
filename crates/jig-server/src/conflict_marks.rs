@@ -382,7 +382,9 @@ impl FolderCtx<'_> {
         if write != photo.manifest {
             self.p.store.sync_blobs()?;
             let tx = TxId(self.card.base_tx);
-            self.rebase_apply(&photo.manifest, &write, &base, tx)?;
+            let marked = Some(keep.clone());
+            self.rebase_apply_noting(&photo.manifest, &write, &base, tx, marked, None)?;
+            crate::util::crash_point("marks_written");
         }
         let changed = marked_before != keep;
         self.card.marked = keep;

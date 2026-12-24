@@ -412,3 +412,29 @@ fn health_says_that_the_clock_went_back() {
     replay.set_back_for_test(fx.server.dpop_clock.get().unwrap(), 100);
     assert!(health().contains("retrocedió 100 s"), "{}", health());
 }
+
+#[test]
+fn an_exception_may_hold_the_dpop_proofs_it_was_given() {
+    let limits = format!(
+        "[[net.limits.identity]]\nissuer = \"{}\"\nclient_id = \"client-1\"\nsub = \"web-app\"\n\
+         dpop_proofs = 6\n",
+        super::ISS
+    );
+    TEST_CAPS.set(Some((3, 1000, 1, usize::MAX)));
+    let fx = Fixture::start(&limits, "");
+    TEST_CAPS.set(None);
+    runtime().block_on(async {
+        for (sub, passing) in [("web-app", 6), ("agent-x", 3)] {
+            let mut who = Client::new("all:read");
+            who.sub = sub;
+            let mut passed = 0;
+            for _ in 0..8 {
+                let r = fx
+                    .call(&who, false, "log", json!({"project": "demo"}))
+                    .await;
+                passed += u32::from(r.status == 200);
+            }
+            assert_eq!(passed, passing, "{sub}");
+        }
+    });
+}

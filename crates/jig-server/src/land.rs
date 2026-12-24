@@ -7,7 +7,7 @@ use jig_core::draft;
 use jig_store::Store;
 use jig_types::{
     Author, Change, ChangeOp, Entry, EntryKind, ErrorCode, FolderId, Hash, JigError, Manifest,
-    RelPath, TxId,
+    RelPath, TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -466,29 +466,62 @@ impl FolderCtx<'_> {
         if !same {
             return Ok(None);
         }
-        if self.card.base_tx < tx {
-            // The change entered but the folder was never written (the server stopped in between):
-            // write it now, from the photo the land took.
-            let landed = self.p.store.manifest(TxId(tx))?;
-            // The graft the card held entered with it.
-            self.card.graft = None;
-            let from = match entry
-                .check
-                .as_ref()
-                .and_then(|c| c.get("photo"))
-                .and_then(Value::as_str)
-                .and_then(|h| Hash::from_hex(h).ok())
-            {
-                Some(hash) => self.p.store.read_manifest(&hash)?,
-                None => self.photo("land")?.manifest,
-            };
-            if let Err(e) = self.rebase_apply(&from, &landed, &landed, TxId(tx)) {
-                let mut response = entry.response;
-                response["warnings"] = json!([folder_not_updated(tx, &e)]);
-                return Ok(Some(response));
-            }
+        if self.card.base_tx < tx
+            && let Err(e) = self.finish_land(&entry, &record)
+        {
+            let mut response = entry.response;
+            response["warnings"] = json!([folder_not_updated(tx, &e)]);
+            return Ok(Some(response));
         }
         Ok(Some(entry.response))
+    }
+
+    /// Writes the folder a `land` that entered never got to write (the server stopped in between),
+    /// from the photo that `land` took (which holds only what it took: the rest stays as draft).
+    fn finish_land(&mut self, entry: &ledger::LedgerEntry, record: &TxRecord) -> Result<()> {
+        let landed = self.p.store.manifest(record.id)?;
+        // The graft the card held entered with it.
+        self.card.graft = None;
+        let taken = entry.check.as_ref().and_then(|c| c.get("photo"));
+        let from = match taken
+            .and_then(Value::as_str)
+            .and_then(|h| Hash::from_hex(h).ok())
+        {
+            Some(hash) => self.p.store.read_manifest(&hash)?,
+            None => self.photo("land")?.manifest,
+        };
+        self.rebase_apply(&from, &landed, &landed, record.id)?;
+        Ok(())
+    }
+
+    /// After a restart: a `land` of this folder whose record is in the trunk and whose folder was
+    /// never written is finished now, so that the next command does not send the change again.
+    pub(crate) fn finish_interrupted_land(&mut self) -> Result<()> {
+        let tip = self.p.store.tip().0;
+        let first = (self.card.base_tx + 1)
+            .max(tip.saturating_sub(RECENT_RECORDS))
+            .max(1);
+        if first > tip {
+            return Ok(());
+        }
+        let mine = FolderId(self.card.id.clone());
+        let records = self.p.store.records(first..=tip)?;
+        let Some(record) = records.iter().rfind(|r| r.folder.as_ref() == Some(&mine)) else {
+            return Ok(());
+        };
+        let manifest = record.manifest.to_hex();
+        let entry = ledger::find(&self.p.home, |e| {
+            e.op == "land"
+                && e.check.as_ref().is_some_and(|c| c["own"] == true)
+                && e.response["tx"].as_u64() == Some(record.id.0)
+                && e.response["manifest"].as_str() == Some(manifest.as_str())
+        });
+        // Only a `land` of what this folder held: a `graft` or an approved change names a folder
+        // without taking its files.
+        match entry {
+            Some(entry) => self.finish_land(&entry, record),
+            None => Ok(()),
+        }
     }
 
     /// The oldest-to-newest search for the transaction that holds the folder's draft: the latest
@@ -667,6 +700,26 @@ impl FolderCtx<'_> {
             self.p.widens_filter(),
             &mine,
         )?);
+        let task = (extras.record_task.as_ref()).or(self.card.task.as_ref());
+        let texts = [
+            ("motivo", motive),
+            ("tarea", task.map_or("", String::as_str)),
+            ("notas", extras.notes.as_deref().unwrap_or("")),
+        ];
+        let people: Vec<&str> = [extras.author.as_deref(), self.card.human.as_deref()]
+            .into_iter()
+            .chain([self.card.responsible.as_ref().map(|r| r.id.as_str())])
+            .flatten()
+            .collect();
+        warnings.extend(crate::landfilter::secret_gate(
+            self.p,
+            &tip_config,
+            &mine,
+            &texts,
+            &people,
+        )?);
+        let words = crate::landfilter::private_words(&self.p.home);
+        warnings.extend(crate::landfilter::private_gate(self.p, &words, &mine, &texts)?);
         self.p.check_land_size(&base, &mine)?;
         self.p.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
@@ -711,15 +764,8 @@ impl FolderCtx<'_> {
         self.require_test_for_reverted(&mine, &photo)?;
         let mut dossier = self.declared_dossier(&photo, note.as_ref())?;
         if !warnings.is_empty() {
-            let codes: Vec<String> = warnings
-                .iter()
-                .filter_map(|w| {
-                    let code = w["code"].as_str()?;
-                    Some(match w["path"].as_str() {
-                        Some(path) => format!("{code}: {path}"),
-                        None => code.to_string(),
-                    })
-                })
+            let codes: Vec<String> = (warnings.iter())
+                .filter_map(crate::landfilter::ficha_line)
                 .collect();
             dossier
                 .evidence

@@ -40,11 +40,12 @@ pub use peer::{has_ancestor, parent_pid, peer_pid, peer_user};
 pub use procs::{Sweeper, pid_record, pid_record_matches, process_identity};
 pub use socket::{
     BIND_DIR, SOCKET_PATH_MAX, catch_termination, check_socket_len, connect_socket,
-    create_short_socket_dir, is_short_socket, prepare_short_dir, remove_on_termination,
-    short_socket_dir, socket_path, termination_requested, trusted_socket,
+    create_short_socket_dir, hung_up, is_short_socket, keep_little_unsent, prepare_short_dir,
+    remove_on_termination, short_socket_dir, socket_path, termination_requested, trusted_socket,
+    write_paced,
 };
 pub use sys::{
     barrier_fsync, drive_flushes, flush_batch, fsync_submit, full_fsync, full_fsync_path,
     kill_process_group, lock_exclusive_within, process_alive, submitted_syncs, swap, sync_dir,
-    terminate, thread_cpu_time, try_lock_exclusive,
+    terminate, thread_cpu_time, try_lock_exclusive, unreadable,
 };

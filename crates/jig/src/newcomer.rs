@@ -262,6 +262,10 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         ));
         return 0;
     }
+    // The line of `jigd` is of the one that is running, which an update does not restart by itself.
+    let older = (server.as_ref())
+        .zip(crate::stale::own_release())
+        .is_some_and(|(s, own)| crate::stale::release_of(s) < own);
     let server = match server {
         None => "jigd: no responde".to_string(),
         Some(s) => match s["version"].as_str() {
@@ -273,7 +277,90 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         "{}\n{server}\n",
         version_line("jig", own, built_from().map(|n| n.to_string()).as_deref())
     ));
+    if older {
+        out(
+            "El jigd en marcha es anterior a este jig: reinícialo para usar la versión nueva (si lo lleva jig service: jig service install; si no, deténlo y el siguiente comando arranca el nuevo).\n",
+        );
+    }
     0
+}
+
+/// Adds its `size` to each file an `import` of `dir` left out, when `dir` is on this machine.
+pub(crate) fn size_left_out(result: &mut Value, dir: &std::path::Path) {
+    for left in result["excluded"].as_array_mut().into_iter().flatten() {
+        let found = left["path"]
+            .as_str()
+            .and_then(|p| std::fs::symlink_metadata(dir.join(p)).ok());
+        if let Some(found) = found {
+            if found.is_symlink() {
+                left["link"] = json!(true);
+                continue;
+            }
+            left["size"] = json!(found.len());
+        }
+    }
+}
+
+/// The `.env` and key files that are now in the project, by name and never by content.
+fn secrets_text(result: &Value) -> String {
+    let names: Vec<String> = (result["secrets_entered"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(term::line)
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let more = match names.len().saturating_sub(20) {
+        0 => String::new(),
+        n => format!(" y {n} más"),
+    };
+    format!(
+        "Aviso: ENTRARON en el proyecto, con su contenido: {}{more}. Un proyecto nuevo no frena .env ni claves. Para que no entren: añádelos a .gitignore (o pon en jig.toml [scan] env = \"block\", keys = \"block\") antes de jig init. Si ya entraron, quedan en la historia: cambia esas claves.\n",
+        names[..names.len().min(20)].join(", ")
+    )
+}
+
+/// What an `import` did not take, so that nobody believes the whole directory entered.
+pub(crate) fn left_out_text(result: &Value) -> String {
+    let listed = result["excluded"].as_array().map_or(&[][..], Vec::as_slice);
+    let total = result["excluded_count"].as_u64().unwrap_or(0);
+    let entered = secrets_text(result);
+    if listed.is_empty() {
+        return entered;
+    }
+    let mut out = entered;
+    out += &format!("Aviso: {total} archivo(s) NO entraron en el proyecto:\n");
+    for left in listed {
+        let size = left["size"].as_u64().map_or_else(String::new, |n| {
+            format!(" ({})", crate::metrics_cmd::size_text(n))
+        });
+        out.push_str(&format!(
+            "  {}{size}: {}\n",
+            term::line(text(left, "path")),
+            term::line(text(left, "why"))
+        ));
+    }
+    let more = total.saturating_sub(listed.len() as u64);
+    if more > 0 {
+        out.push_str(&format!("  … y {more} más\n"));
+    }
+    if listed.iter().any(|l| l["link"] == true) {
+        out.push_str(
+            "Un enlace simbólico entra si apunta dentro del proyecto con una ruta relativa.\n",
+        );
+    }
+    if listed.iter().any(|l| l["secret"] == true) {
+        out.push_str(
+            "Para que un .env o archivo de clave entre: [scan] env o keys en jig.toml (\"warn\" u \"off\").\n",
+        );
+    }
+    if listed.iter().all(|l| l["link"] == true || l["secret"] == true) {
+        return out;
+    }
+    out.push_str(
+        "Para incluir uno: en jig.toml añade su ruta a [land] allow (o ajusta [land] max_file_bytes, el tope por archivo), entra ese cambio con jig land, copia el archivo a tu carpeta y repite jig land.\n",
+    );
+    out
 }
 
 impl App {
@@ -320,7 +407,7 @@ impl App {
             );
             return EXIT_USAGE;
         };
-        let imported = match self.request(
+        let mut imported = match self.request(
             "import",
             json!({"project": project, "dir": abs, "template": template}),
         ) {
@@ -334,6 +421,8 @@ impl App {
             }
         };
         remember_source(&self.client.home, &abs, &project);
+        size_left_out(&mut imported["result"], &abs);
+        let left_out = left_out_text(&imported["result"]);
         let files = imported["result"]["files"].as_u64().unwrap_or(0);
         let summary = format!(
             "Proyecto {project} creado desde {shown} (@1, {files} archivo(s)). Esa carpeta queda como está: edita en la de jig.\n"
@@ -349,10 +438,18 @@ impl App {
         );
         if started.is_err() {
             err(&format!(
-                "{summary}Falta tu carpeta: jig start \"tarea\" --project {project}\n"
+                "{summary}{left_out}Falta tu carpeta: jig start \"tarea\" --project {project}\n"
             ));
         }
-        self.finish(started, |v| format!("{}{summary}", render_verify::start(v)))
+        let started = started.map(|mut started| {
+            for key in ["excluded", "excluded_count", "secrets_entered"] {
+                started["result"][key] = imported["result"][key].take();
+            }
+            started
+        });
+        self.finish(started, |v| {
+            format!("{}{summary}{left_out}", render_verify::start(v))
+        })
     }
 
     /// The folders with a path of the project in context, or of every project without one.

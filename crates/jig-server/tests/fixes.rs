@@ -472,7 +472,7 @@ fn tree_files(root: &std::path::Path) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn r5_git_directories_are_never_imported_and_secrets_block_the_import() {
+fn r5_git_directories_are_never_imported_and_scan_keeps_secrets_out() {
     let d = Daemon::launch();
     let project = synthetic_project(&[
         (
@@ -491,20 +491,33 @@ fn r5_git_directories_are_never_imported_and_secrets_block_the_import() {
     assert!(!p.join("vendor/lib/.git").exists());
     assert!(p.join("vendor/lib/lib.rs").exists());
 
-    for secret in [
+    // A new project blocks nothing by itself and says what entered; its `[scan]` keeps them out.
+    let block = "[scan]\nenv = \"block\"\nkeys = \"block\"\n";
+    for (n, secret) in [
         "id_rsa",
         "deploy/.aws/credentials",
         ".npmrc",
         "keys/cert.p12",
-    ] {
-        let leaky = synthetic_project(&[(secret, "secret")]);
-        let e = d.err(
-            "import",
-            json!({"project": "leaky", "dir": leaky.path(), "template": false}),
-        );
-        assert_eq!(e["code"], "BlockedPath", "{secret}: {e}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let open = synthetic_project(&[(secret, "hunter2-value")]);
+        let r = d.import(&format!("open{n}"), open.path(), false);
+        assert_eq!(r["secrets_entered"], json!([secret]), "{r}");
+        assert!(!r.to_string().contains("hunter2-value"), "{r}");
+
+        let kept = synthetic_project(&[(secret, "hunter2-value"), ("jig.toml", block)]);
+        let name = format!("kept{n}");
+        let r = d.import(&name, kept.path(), false);
+        assert_eq!(r["secrets_entered"], json!([]), "{r}");
+        assert_eq!(r["excluded"][0]["path"], secret, "{r}");
+        let why = r["excluded"][0]["why"].as_str().unwrap();
+        assert!(why.contains("[scan]"), "{r}");
+        assert!(!r.to_string().contains("hunter2-value"), "{r}");
+        let cat = d.call("cat", json!({"project": name, "path": secret}));
+        assert_eq!(cat["ok"], false, "{cat}");
     }
-    assert_eq!(d.ok("projects", json!({}))["projects"], json!(["demo"]));
 }
 
 // ---------------------------------------------------------------------------------------------

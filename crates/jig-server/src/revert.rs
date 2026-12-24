@@ -263,6 +263,17 @@ impl Project {
             if nothing {
                 return Ok(self.revert_nothing(of));
             }
+            // Said here: the queue would answer as to a folder's `land`, and a revert has no folder.
+            if !result.regenerate.is_empty()
+                && let Some(off) = self.exec_off()
+            {
+                let paths: Vec<&str> = result.regenerate.iter().map(|r| r.path.as_str()).collect();
+                return Err(JigError::new(
+                    ErrorCode::Unsupported,
+                    crate::rulemerge::revert_by_hand(of.0, &result.regenerate),
+                )
+                .with_details(json!({"reason": off, "reverts": of.0, "paths": paths})));
+            }
             self.store.sync_blobs()?;
             if !reasons.is_empty() {
                 return self.revert_hold(req, &merged, &net, reasons);
@@ -292,6 +303,20 @@ impl Project {
         })
     }
 
+    /// What the `[scan]` in force says of a revert that brings content back; an undo is never
+    /// refused.
+    fn revert_gate(
+        &self,
+        req: &RevertRequest<'_>,
+        before: &Manifest,
+        after: &Manifest,
+    ) -> Result<Vec<Value>> {
+        if self.store.reverting_undoes(req.of)? {
+            return Ok(Vec::new());
+        }
+        crate::landfilter::brought_gate(self, &self.tip_config()?, &diff(before, after))
+    }
+
     fn revert_dossier(&self, req: &RevertRequest<'_>) -> Result<Dossier> {
         let mut d = self.prepare_dossier(&req.extras)?;
         d.reverts = Some(req.of);
@@ -309,7 +334,9 @@ impl Project {
         net: &[jig_types::Change],
         reasons: Vec<Value>,
     ) -> Result<Value> {
-        let dossier = self.revert_dossier(req)?;
+        let mut dossier = self.revert_dossier(req)?;
+        let seen = self.revert_gate(req, &merged.tip_manifest, &merged.result)?;
+        crate::landfilter::note_warnings(&mut dossier, &seen);
         let base = self.store.put_manifest(&merged.tip_manifest)?;
         let photo = self.store.put_manifest(&merged.result)?;
         self.store.sync_blobs()?;
@@ -344,6 +371,9 @@ impl Project {
         let (after, before) = &merged.steps[0];
         let photo_hash = self.store.put_manifest(before)?;
         let (reply, inbox) = channel();
+        let warnings = self.revert_gate(req, after, before)?;
+        let mut dossier = self.revert_dossier(req)?;
+        crate::landfilter::note_warnings(&mut dossier, &warnings);
         let job = Job {
             request_id: req.request_id.to_string(),
             folder: String::new(),
@@ -357,7 +387,7 @@ impl Project {
             task: req.task.clone(),
             author: req.author.clone(),
             approved_by: None,
-            dossier: self.revert_dossier(req)?,
+            dossier,
             group: None,
             judge_exact: false,
             writer: crate::writer::Writer::current(),
@@ -376,6 +406,9 @@ impl Project {
                     "reverts": req.of.0,
                 });
                 crate::batch::carry_check(&mut response, std::slice::from_ref(&l.response));
+                if !warnings.is_empty() {
+                    response["warnings"] = json!(warnings);
+                }
                 Ok(response)
             }
             Outcome::Empty => Ok(self.revert_nothing(req.of)),

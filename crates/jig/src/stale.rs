@@ -23,7 +23,7 @@ const STOP_WAIT: Duration = Duration::from_secs(600);
 static SEEN: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 /// The release this CLI is of. `JIG_ASSUME_BUILT_FROM` says it for builds without one (tests).
-fn own_release() -> Option<u64> {
+pub(crate) fn own_release() -> Option<u64> {
     std::env::var("JIG_ASSUME_BUILT_FROM")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -48,7 +48,7 @@ fn ping(client: &Client) -> Option<(Value, u32)> {
 }
 
 /// The release of a `ping`; a `jigd` that says none is older than any that does.
-fn release_of(ping: &Value) -> u64 {
+pub(crate) fn release_of(ping: &Value) -> u64 {
     ping["built_from"]
         .as_str()
         .and_then(|v| v.trim().trim_start_matches('@').parse().ok())

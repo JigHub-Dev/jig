@@ -30,6 +30,9 @@ use crate::project::{Project, write_template};
 use crate::usage::Intake;
 use crate::util::{Args, Result, busy, lock, now_ms};
 
+/// Files, manifest, what was left out (count and list) and the secrets that entered.
+type Imported = (usize, Hash, (usize, Vec<Value>), Vec<String>);
+
 mod approvals;
 mod health;
 
@@ -357,6 +360,9 @@ fn scoped_request_id(id: &str, caller: Option<&Value>, op: &str, args: &Value) -
 const RETRY_AFTER_S: u64 = 2;
 /// Left before a drained server ends: responses still being written, the notice of each open stream.
 const FLUSH: Duration = Duration::from_secs(1);
+/// Without requests for this long, the caches are let go.
+const IDLE_RELEASE: Duration = Duration::from_secs(45);
+
 /// Operations that only wait: a stop does not wait for them.
 const WAITING_OPS: [&str; 2] = ["events", "runner_claim"];
 
@@ -475,6 +481,10 @@ pub struct Server {
     grace_s: AtomicU64,
     /// Operations being served, but the ones that only wait.
     working: AtomicUsize,
+    /// When a request last ended, in milliseconds since `born`; what is idle long enough goes.
+    last_request: AtomicU64,
+    born: Instant,
+    idle_release: Duration,
     /// The places of `project_copy`; the network listener sets its caps.
     pub(crate) copies: crate::copy_slots::CopySlots,
     /// The turns of the reads of the copies (`trunk_*`).
@@ -549,6 +559,8 @@ impl Server {
         policy: ServerPolicy,
         hooks: Hooks,
     ) -> Result<Server> {
+        // Before anything is written: without its volume, this home is an empty folder.
+        jig_fs::check_volume(home).map_err(JigError::invalid)?;
         if !home.exists() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -619,6 +631,9 @@ impl Server {
             draining: AtomicBool::new(false),
             grace_s: AtomicU64::new(0),
             working: AtomicUsize::new(0),
+            last_request: AtomicU64::new(0),
+            born: Instant::now(),
+            idle_release: IDLE_RELEASE,
             copies: Default::default(),
             reads: Default::default(),
             dpop_clock: OnceLock::new(),
@@ -740,15 +755,21 @@ impl Server {
         jig_runner::redact::error(error, &roots);
     }
 
-    /// [`Server::scrub`] for every error a successful answer or an event keeps: the objects that
-    /// [`kept_error`] marked. Nothing else of `value` is touched.
+    /// Makes what a successful answer or an event says fit to leave by the network: the fields that
+    /// say where something is on this disk are taken out, and every error it keeps (the objects
+    /// that [`kept_error`] marked) gets [`Server::scrub`]. Nothing else of `value` is touched.
     pub fn scrub_kept(&self, value: &mut Value) {
+        drop_server_paths(value);
+        self.scrub_marked(value);
+    }
+
+    fn scrub_marked(&self, value: &mut Value) {
         match value {
             Value::Object(map) if map.contains_key(jig_runner::redact::SERVER_PATHS) => {
                 self.scrub(value);
             }
-            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_kept(v)),
-            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_kept(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_marked(v)),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_marked(v)),
             _ => {}
         }
     }
@@ -756,6 +777,11 @@ impl Server {
     /// What the successful answer to `op` says of errors, made fit to leave by the network.
     pub fn scrub_result(&self, op: &str, result: &mut Value) {
         self.scrub_kept(result);
+        // Its `next` names where the backup is.
+        if op == "project_delete" && result.get("backup").is_some_and(Value::is_object) {
+            result["next"] =
+                json!("el nombre queda libre; la copia la recupera quien administra el servidor");
+        }
         // Lists that are error messages written as plain text.
         let (list, key) = match op {
             "project_delete" => ("warnings", None),
@@ -987,6 +1013,7 @@ impl Server {
         self.hooks.serving.store(true, Ordering::SeqCst);
         crate::verify::start_all(self);
         self.start_markers_tick();
+        self.start_idle_release();
         self.start_auto_gc(self.auto_gc.clone());
         for project in self.all_instances() {
             crate::search::start_if_serving(&project);
@@ -1316,6 +1343,11 @@ impl Server {
         let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(&request)))
             .unwrap_or_else(|_| Err(JigError::internal("error interno al atender la petición")));
         self.log_request(&request, &outcome, started.elapsed().as_millis() as u64);
+        // Those who only ask whether the server is there do not keep it busy.
+        if !matches!(op, "ping" | "health" | "events") {
+            self.last_request
+                .store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
         if let Err(e) = &outcome {
             self.record_cut(&request, e);
         }
@@ -2689,6 +2721,58 @@ impl Server {
             .collect()
     }
 
+    /// Sets how long without requests before the caches are let go.
+    pub fn with_idle_release(mut self, after: Duration) -> Server {
+        self.idle_release = after;
+        self
+    }
+
+    /// Lets go, once per quiet spell, of what can be read again from disk.
+    fn start_idle_release(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let after = self.idle_release;
+        let step = (after / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
+        let _ = std::thread::Builder::new()
+            .name("jig-idle".into())
+            .spawn(move || {
+                let mut released = None;
+                loop {
+                    std::thread::sleep(step);
+                    let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
+                        return;
+                    };
+                    let last = server.last_request.load(Ordering::Relaxed);
+                    let quiet = server
+                        .born
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(last));
+                    if released != Some(last)
+                        && quiet >= after
+                        && server.working.load(Ordering::SeqCst) == 0
+                    {
+                        server.release_memory();
+                        released = Some(last);
+                    }
+                }
+            });
+    }
+
+    fn release_memory(&self) {
+        for project in self.all_instances() {
+            project.dossier.forget_history();
+            project.release_folder_caches();
+        }
+        jig_store::release_caches();
+        crate::search::release_indexes();
+        jig_fs::trim_heap();
+    }
+
+    /// How many folders have their last scan in memory.
+    pub fn folder_caches_held(&self) -> usize {
+        let all = self.all_instances();
+        all.iter().map(|p| p.folder_caches_held()).sum()
+    }
+
     /// Sets the size at which `activity.log` rotates.
     pub fn with_activity_max_bytes(self, bytes: u64) -> Server {
         self.activity.set_max_bytes(bytes);
@@ -2738,7 +2822,7 @@ pub(crate) fn import_tree(
     author: Author,
     widens_filter: bool,
     caps: crate::usage::TreeCaps,
-) -> Result<(usize, Hash, (usize, Vec<Value>), Vec<String>)> {
+) -> Result<Imported> {
     let mut cache = StatCache::new();
     // Which names stay out is `[scan]`'s to say, below.
     cache.set_lets_secrets(true);
@@ -2992,6 +3076,32 @@ fn error_response(id: Value, e: &JigError) -> Value {
 pub(crate) fn kept_error(mut said: Value, e: &JigError) -> Value {
     said[jig_runner::redact::SERVER_PATHS] = json!(e.server_paths);
     said
+}
+
+/// The fields of an answer that say where something is on this disk. Only the local socket gives
+/// them: by the network they are taken out. A path of a repository is relative, so it stays.
+const SERVER_PATH_KEYS: [&str; 7] = [
+    "path",
+    "dir",
+    "home",
+    "socket",
+    "blob",
+    "backup",
+    "info_before",
+];
+
+fn drop_server_paths(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, v| {
+                !(SERVER_PATH_KEYS.contains(&key.as_str())
+                    && v.as_str().is_some_and(|s| Path::new(s).is_absolute()))
+            });
+            map.values_mut().for_each(drop_server_paths);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_server_paths),
+        _ => {}
+    }
 }
 
 /// An error with the paths it marked, for [`Server::scrub`] to take out. Every transport either

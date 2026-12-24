@@ -371,7 +371,8 @@ mod tests {
 
     #[test]
     fn a_second_export_waits_a_bounded_time_and_is_told_why() {
-        let held = turn(Duration::ZERO).unwrap();
+        // The turn is the process's: other tests of this binary export too.
+        let held = turn(Duration::from_secs(120)).unwrap();
         let refused = std::thread::scope(|s| {
             s.spawn(|| turn(Duration::from_millis(60)).map(|_| ()))
                 .join()
@@ -386,6 +387,6 @@ mod tests {
             refused.message
         );
         drop(held);
-        drop(turn(Duration::from_secs(5)).unwrap());
+        drop(turn(Duration::from_secs(120)).unwrap());
     }
 }

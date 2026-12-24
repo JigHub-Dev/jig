@@ -780,9 +780,13 @@ fn n17_the_answers_match_the_socket_for_every_read_operation() {
             let net = fx
                 .call_id(&me, n % 2 == 0, op, args.clone(), &id, &[])
                 .await;
-            let local = fx
+            let mut local = fx
                 .server
                 .handle_value(json!({"id": id, "op": op, "args": args}));
+            // By the network the fields that say where something is on this disk do not leave.
+            if let Some(result) = local.get_mut("result") {
+                fx.server.scrub_result(op, result);
+            }
             assert_eq!(net.json(), local, "{op} {args}");
             if local["ok"] == false {
                 let code = local["error"]["code"].as_str().unwrap();
@@ -2141,5 +2145,50 @@ fn what_jigd_answers_is_what_the_public_api_gives() {
         );
         let raw = crate::with_token(|| Some("token_expired"), || fx.local_raw("land", land));
         same_bytes(&reply.json(), &outside(&fx.server, "land", raw), "error");
+    });
+}
+
+/// No string of `said` names a folder of this server.
+fn assert_no_server_path(fx: &Fixture, said: &Value) {
+    let text = said.to_string();
+    let home = fx.local("ping", json!({}))["home"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for root in [home, fx.work_dir().display().to_string()] {
+        assert!(!text.contains(&root), "{root}: {text}");
+    }
+}
+
+#[test]
+fn what_leaves_by_the_network_says_no_path_of_the_server() {
+    let fx = Fixture::start("", "");
+    let me = Client::new("all:read all:admin");
+    fx.local(
+        "start",
+        json!({"project": "demo", "task": "rutas", "agent": "agent-x"}),
+    );
+    let asked = [
+        ("cat", json!({"project": "demo", "path": "README.md"})),
+        (
+            "cat",
+            json!({"project": "demo", "path": "README.md", "inline": true}),
+        ),
+        ("folders", json!({"project": "demo"})),
+        ("status", json!({"project": "demo"})),
+        ("events", json!({"project": "demo", "after": 0})),
+        ("health", json!({})),
+    ];
+    // The local socket still says where the content is.
+    assert!(fx.local(asked[0].0, asked[0].1.clone())["blob"].is_string());
+    runtime().block_on(async {
+        for (op, args) in asked {
+            let said = fx.call(&me, true, op, args.clone()).await.json();
+            assert_no_server_path(&fx, &said);
+            if op == "cat" {
+                assert_eq!(said["ok"], true, "{said}");
+                assert!(said["result"].get("blob").is_none(), "{said}");
+            }
+        }
     });
 }

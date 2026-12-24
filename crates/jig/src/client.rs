@@ -12,6 +12,8 @@ use jig_runner::remote::{Remote, forget_local_reasons};
 use jig_runner::retry;
 use serde_json::{Value, json};
 
+use crate::service::Turn;
+
 /// The file that marks a jig home as the one of a server's clones, with the server's URL.
 pub const SERVER_FILE: &str = "server.url";
 /// After this long with nobody connected, the `jigd` of a server's clones stops.
@@ -44,6 +46,8 @@ struct Failed {
     why: String,
     /// The connection was open and was lost: a server that restarts.
     dropped: bool,
+    /// The wait for the server was already made: asking again only repeats it.
+    last: bool,
 }
 
 impl Failed {
@@ -51,11 +55,16 @@ impl Failed {
         Failed {
             why,
             dropped: false,
+            last: false,
         }
     }
 
     fn dropped(why: String) -> Failed {
-        Failed { why, dropped: true }
+        Failed {
+            why,
+            dropped: true,
+            last: false,
+        }
     }
 }
 
@@ -144,6 +153,7 @@ impl Client {
         loop {
             attempt += 1;
             let mut grace = None;
+            let mut last = false;
             let (outcome, hint, restarting) = match self.try_once(&line) {
                 Ok(response) => match retry::shutting_down(&response) {
                     Some(hint) => {
@@ -156,7 +166,10 @@ impl Client {
                         return Ok(response);
                     }
                 },
-                Err(e) => (Err(e.why), None, e.dropped),
+                Err(e) => {
+                    last = e.last;
+                    (Err(e.why), None, e.dropped)
+                }
             };
             if restarting && let Some(budget) = wait.restarting(grace) {
                 crate::err(&format!(
@@ -174,7 +187,8 @@ impl Client {
                     attempt < jig_runner::remote::attempts_of(op).min(ATTEMPTS),
                 ),
             };
-            if !more {
+            // During a restart the server's own budget rules.
+            if !more || (last && wait.until().is_none()) {
                 return outcome.map_err(|last| {
                     crate::cuts_local::record(&self.home, op, &args, "Unavailable", &last);
                     Unavailable(last)
@@ -191,7 +205,7 @@ impl Client {
     }
 
     fn try_once(&self, line: &str) -> Result<Value, Failed> {
-        let stream = self.connect().map_err(Failed::unreached)?;
+        let stream = self.connect()?;
         // `&UnixStream` writes and reads: one descriptor for the connection, not two.
         let mut writer = &stream;
         writer
@@ -221,27 +235,41 @@ impl Client {
         Ok(response)
     }
 
-    fn connect(&self) -> Result<UnixStream, String> {
+    fn connect(&self) -> Result<UnixStream, Failed> {
         // Here, so that no command can leave it out.
         if !crate::discover::known_home(&self.home) {
-            return Err(crate::discover::unknown_home(&self.home));
+            return Err(Failed::unreached(crate::discover::unknown_home(&self.home)));
         }
-        jig_fs::check_socket_len(&self.socket)?;
+        jig_fs::check_socket_len(&self.socket).map_err(Failed::unreached)?;
         // Before connecting: what stops is started again below.
         if self.autostart {
             crate::stale::replace_older(self);
         }
-        jig_fs::trusted_socket(&self.socket).map_err(|e| e.to_string())?;
+        jig_fs::trusted_socket(&self.socket).map_err(|e| Failed::unreached(e.to_string()))?;
         match jig_fs::connect_socket(&self.socket) {
             Ok(s) => Ok(s),
             Err(first) => {
                 if !self.autostart {
-                    return Err(format!(
+                    return Err(Failed::unreached(format!(
                         "jigd no responde en {} ({first})",
                         self.socket.display()
-                    ));
+                    )));
                 }
-                let mut server = self.start_server()?;
+                // Not while `jig service` works, nor over the service of this home.
+                let reach = || jig_fs::connect_socket(&self.socket).ok();
+                let _starting = match crate::service::turn_to_start(&self.home, &self.socket, reach)
+                {
+                    Turn::Reached(s) => return Ok(s),
+                    Turn::Start(lock) => lock,
+                    Turn::Refused(why) => {
+                        return Err(Failed {
+                            why,
+                            dropped: false,
+                            last: true,
+                        });
+                    }
+                };
+                let mut server = self.start_server().map_err(Failed::unreached)?;
                 let started = Instant::now();
                 let mut gone: Option<Instant> = None;
                 loop {
@@ -259,7 +287,7 @@ impl Client {
                             if started.elapsed() > START_WAIT
                                 || gone.is_some_and(|t| t.elapsed() > EXITED_WAIT)
                             {
-                                return Err(self.not_started(&e));
+                                return Err(Failed::unreached(self.not_started(&e)));
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }

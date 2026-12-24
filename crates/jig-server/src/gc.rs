@@ -732,6 +732,17 @@ impl Project {
             }
         }
 
+        // The search index of a closed trunk goes: a search there builds it again.
+        let mut search_indexes_removed = Vec::new();
+        for trunk in std::iter::once(self).chain(siblings.iter().map(Arc::as_ref)) {
+            if trunk.closed.load(std::sync::atomic::Ordering::Acquire) && trunk.has_search_index() {
+                if !o.dry_run {
+                    trunk.forget_search()?;
+                }
+                search_indexes_removed.push(trunk.trunk().to_string());
+            }
+        }
+
         // 2. From here on the store records what is stored or found present, and every folder's
         // in-memory scan state (which vouches that unchanged contents are in the store) is forgotten.
         let blobs_api = self.store.blobs();
@@ -905,13 +916,8 @@ impl Project {
         } = &mut *memory;
         manifests.retain(|hash, _| marks.expanded.contains(hash) || logged.contains(hash));
 
-        let unreferenced: Vec<u64> = blobs_api
-            .packed_stored()
-            .into_iter()
-            .filter(|(h, _)| !marks.roots.contains(h))
-            .map(|(_, stored)| stored)
-            .collect();
-        let unreferenced_bytes: u64 = unreferenced.iter().sum();
+        let (unreferenced, unreferenced_bytes) =
+            blobs_api.packed_stored_total(|h| !marks.roots.contains(h));
         if !o.dry_run {
             GcState {
                 last_unix_ms: now_ms(),
@@ -931,7 +937,7 @@ impl Project {
         };
         Ok(json!({
             "packs": blobs_api.pack_stats(),
-            "packed_unreferenced": unreferenced.len(),
+            "packed_unreferenced": unreferenced,
             "unreferenced_bytes": unreferenced_bytes,
             "repack": prepared.map(|p| p.report),
             "pack_check": pack_check,
@@ -945,6 +951,7 @@ impl Project {
             "bytes_removed": bytes,
             "receipts_removed": receipts_removed,
             "folders_removed": folders_removed,
+            "search_indexes_removed": search_indexes_removed,
             "roots": marks.roots.len(),
             "holds": holds,
             "blocked_ms": blocked.as_millis() as u64,

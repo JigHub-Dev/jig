@@ -797,7 +797,7 @@ impl FolderCtx<'_> {
             previous,
         })?;
         write_package(&dir.path, &package).map_err(JigError::from)?;
-        cache.set_lets_secrets(!self.p.stops_secret_names());
+        self.p.set_secret_brakes(&mut cache, &[&merged.merged])?;
         let prepared = scan(&dir.path, &self.p.store, &mut cache)?.manifest;
         let package_ms = started.elapsed().as_millis() as u64;
         let rules_before = rule_files(&dir.path);

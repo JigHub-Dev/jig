@@ -425,4 +425,3 @@ fn a_push_is_held_to_the_keys_rule_of_what_arrives_at_a_project_with_nothing() {
     let project = fx.server.project("p").unwrap();
     assert!(!project.store.blobs().contains(&Hash::of(&marker)));
 }
-

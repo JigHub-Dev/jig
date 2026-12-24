@@ -357,7 +357,7 @@ impl BlobView {
         BlobView {
             root: root.to_path_buf(),
             packs: PackSet::load(&root.join("packs"), None),
-            cache: Mutex::new(Cache::new(192 << 20)),
+            cache: Mutex::new(Cache::new(48 << 20)),
             parsed: Parsed::new(64 << 20),
         }
     }
@@ -380,7 +380,7 @@ impl BlobView {
             Ok(m) => m.is_file() && m.len() == size,
             Err(_) => match loose_header(&self.root, hash) {
                 Some(header) => header.size == size,
-                None => self.packs.map.get(hash).map(|(_, e)| e.size) == Some(size),
+                None => matches!(self.packs.find(hash), Ok(Some((_, e))) if e.size == size),
             },
         }
     }
@@ -388,7 +388,7 @@ impl BlobView {
     fn has(&self, hash: &Hash) -> bool {
         fs::symlink_metadata(self.path(hash)).is_ok()
             || loose_header(&self.root, hash).is_some()
-            || self.packs.map.contains_key(hash)
+            || matches!(self.packs.find(hash), Ok(Some(_)))
     }
 
     fn read_verified(&self, hash: &Hash) -> Result<Vec<u8>> {
@@ -414,7 +414,8 @@ impl BlobView {
     /// The tree and JSON of a manifest kept as a record, checked against its hash, and kept for
     /// the ones that rest on it.
     fn manifest(&self, hash: &Hash) -> Result<Option<(Manifest, Vec<u8>)>> {
-        let Some((tree, bytes)) = self.source(&[&self.packs]).rebuild(hash, &self.parsed)? else {
+        let Some((tree, bytes)) = self.source(&[&self.packs]).rebuild(hash, &[&self.parsed])?
+        else {
             return Ok(None);
         };
         let project = self.root.parent().unwrap_or(&self.root);
@@ -571,8 +572,14 @@ fn complete_bases(src: &Path, dst: &Path, c: &mut Counts) -> Result<()> {
     let mut next: Vec<Hash> = manifests::list_records_in(dst)
         .into_iter()
         .map(|(hash, ..)| hash)
-        .chain(view.packs.map.keys().copied())
         .collect();
+    // Of what the packs hold, only the records have a base to complete.
+    for found in view.packs.walk() {
+        let (hash, ..) = found?;
+        if view.packs.manifest_record(&hash)?.is_some() {
+            next.push(hash);
+        }
+    }
     let mut seen = HashSet::new();
     while let Some(hash) = next.pop() {
         if !seen.insert(hash) {
@@ -1001,25 +1008,31 @@ fn verify_packs(view: &BlobView, deep: bool, report: &mut VerifyReport, name: &s
             Err(e) => report.problem(format!("{name}: el paquete {}: {e}", pack.name)),
         }
     }
-    let cache = Mutex::new(Cache::new(192 << 20));
-    let mut objects: Vec<_> = view.packs.map.iter().collect();
-    objects.sort_by_key(|(_, (pack, e))| (*pack, e.offset));
-    for (hash, (_, entry)) in objects {
-        let read = match view.packs.manifest_record(hash) {
-            Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
-            Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
-            Err(e) => Err(e),
-        };
-        match read {
-            Ok(Some(())) => {
-                report.hashed += 1;
-                report.hashed_bytes += entry.size;
+    let cache = Mutex::new(Cache::new(48 << 20));
+    for (pi, pack) in view.packs.packs.iter().enumerate() {
+        let objects = view.packs.in_file_order(pi).unwrap_or_else(|e| {
+            report.problem(format!("{name}: el paquete {}: {}", pack.name, e.message));
+            Vec::new()
+        });
+        for (hash, entry) in &objects {
+            let read = match view.packs.manifest_record(hash) {
+                Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
+                Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
+                Err(e) => Err(e),
+            };
+            match read {
+                Ok(Some(())) => {
+                    report.hashed += 1;
+                    report.hashed_bytes += entry.size;
+                }
+                Ok(None) => {
+                    report.problem(format!("{name}: el objeto {hash} del paquete no se leyó"))
+                }
+                Err(e) => report.problem(format!(
+                    "{name}: el objeto {hash} del paquete: {}",
+                    e.message
+                )),
             }
-            Ok(None) => report.problem(format!("{name}: el objeto {hash} del paquete no se leyó")),
-            Err(e) => report.problem(format!(
-                "{name}: el objeto {hash} del paquete: {}",
-                e.message
-            )),
         }
     }
 }
@@ -1383,7 +1396,7 @@ fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<
         let view = BlobView::open(&blobs_dst);
         missing = check_closure(&view, &all_records, c.progress.as_deref()).0;
         packed = (
-            view.packs.map.len() as u64,
+            view.packs.walk().map_while(Result::ok).count() as u64,
             view.packs.packs.iter().map(|p| p.pack_len).sum(),
         );
         if missing.is_empty() {

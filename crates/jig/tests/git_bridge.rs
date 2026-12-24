@@ -187,6 +187,31 @@ fn commit(env: &Env, repo: &Path, message: &str, date: &str) {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+#[test]
+fn a_git_upload_says_which_env_files_go_in() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("con-env");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo, ".env", b"A=1\n");
+    write(&repo, "a.txt", b"uno\n");
+    commit(&env, &repo, "A", "2020-01-01T10:00:00+0000");
+    let source = repo.to_str().unwrap();
+    for (more, verb) in [(&["--dry-run"][..], "ENTRARÍAN"), (&[][..], "ENTRARON")] {
+        let mut args = vec!["--project", "nuevo", "git", "upload", source];
+        args.extend(more);
+        let o = env.jig(&args);
+        let said = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.code, 0, "{said}");
+        for needle in [verb, ".env", "[scan]"] {
+            assert!(said.contains(needle), "{needle}: {said}");
+        }
+        assert!(!said.contains("A=1"), "{said}");
+    }
+}
+
 /// A repository with a binary, an executable, a symlink, a rename, a merge and a deletion.
 /// First-parent history of `main`: A, B, D, M, E.
 fn history_repo(env: &Env) -> PathBuf {

@@ -420,7 +420,10 @@ fn refusal(op: &str, fail: &crate::Fail) -> String {
         crate::Fail::Server { error, .. } => error["message"].as_str().unwrap_or("sin motivo"),
         crate::Fail::Down(message) => message,
     };
-    format!("el destino no admite la subida ({op}): {}", term::line(said))
+    format!(
+        "el destino no admite la subida ({op}): {}",
+        term::line(said)
+    )
 }
 
 /// What a push is asked to do.
@@ -718,6 +721,12 @@ impl App {
             .map(|(path, what)| format!("{what}\t{path}"))
             .collect();
         let public = takes_there.and_then(|(.., public)| public);
+        // Without a destination nothing says what it takes: a count of zero would promise it.
+        if push.target.is_none() && !state.stats.secret_paths.is_empty() {
+            err(
+                "jig push: ensayo sin destino: no cuenta lo que el destino no admita por su [scan] (.env, claves). Con jig push <url> <destino> --dry-run lo cuenta.\n",
+            );
+        }
         let paths = state.stats.secret_paths.iter().map(String::as_str);
         let warnings = scan.warnings(paths, public);
         let detail = [
@@ -1118,9 +1127,15 @@ mod tests {
     #[test]
     fn a_listed_public_project_is_public_without_anonymous_reads() {
         let public = |info: Value| said_public(&info);
-        assert_eq!(public(json!({"public": false, "public_project": true})), Some(true));
+        assert_eq!(
+            public(json!({"public": false, "public_project": true})),
+            Some(true)
+        );
         assert_eq!(public(json!({"public": true})), Some(true));
-        assert_eq!(public(json!({"public": false, "public_project": false})), Some(false));
+        assert_eq!(
+            public(json!({"public": false, "public_project": false})),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1198,7 +1213,8 @@ mod tests {
             (&a, "omisión (token)".to_string()),
             (&b, "reemplazo".to_string()),
         ];
-        let held = [json!({"path": "k.txt", "rule": "el destino no lo admite", "next": "permítelo"})];
+        let held =
+            [json!({"path": "k.txt", "rule": "el destino no lo admite", "next": "permítelo"})];
         let said = tip_refusal(&fates, &held);
         assert!(said.contains("tip_blocked"), "{said}");
         assert!(said.contains("omisión (token): conf/a.txt"), "{said}");

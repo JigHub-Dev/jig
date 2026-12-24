@@ -208,10 +208,10 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
                 // A copy verifies nothing: what is green is asked of its server. A `land` already
                 // brings it, and who only looks (a hook) is not made to wait for the network.
                 Some(replica) => {
-                    if matches!(op, "start" | "sync") || (op == "status" && args.flag("follow")) {
-                        if let Some(trunk) = project.server_trunk_view(&replica) {
-                            result["trunk"] = trunk;
-                        }
+                    if (matches!(op, "start" | "sync") || (op == "status" && args.flag("follow")))
+                        && let Some(trunk) = project.server_trunk_view(&replica)
+                    {
+                        result["trunk"] = trunk;
                     }
                 }
                 None => {

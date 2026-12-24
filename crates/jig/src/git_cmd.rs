@@ -411,6 +411,25 @@ fn warn_twins(code: u8, files: &[(String, String, bool, String)], taken: &BTreeS
     }
 }
 
+/// The `.env` and key files that go in with an upload, by name and never by content: nothing stops
+/// them in a project that does not say so, and nobody must learn of it later. Empty without any.
+fn entering_text<'a>(paths: impl IntoIterator<Item = &'a str>, dry_run: bool) -> String {
+    let names: BTreeSet<String> = paths.into_iter().map(term::line).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let more = match names.len().saturating_sub(20) {
+        0 => String::new(),
+        n => format!(" y {n} más"),
+    };
+    let shown: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
+    let verb = if dry_run { "ENTRARÍAN" } else { "ENTRARON" };
+    format!(
+        "Aviso: {verb} en el proyecto, con su contenido: {}{more}. Este proyecto no frena esos nombres. Para que no entren: sácalos de la historia de Git, o pon en su jig.toml [scan] env = \"block\", keys = \"block\". Lo que ya entró queda en la historia: cambia esas claves.\n",
+        shown.join(", ")
+    )
+}
+
 /// The secrets of `all` that stay here.
 fn unsent(all: &[(String, String)], taken: &BTreeSet<String>) -> Vec<(String, String)> {
     (all.iter())
@@ -635,6 +654,8 @@ impl App {
             Ok(secrets) => secrets,
             Err(e) => return self.git_refuse(&e),
         };
+        // A bundle that goes, goes with every one of them.
+        let entering: Vec<String> = secrets.iter().map(|(path, _)| path.clone()).collect();
         // Those the destination's `[scan]` takes go as they are.
         let secrets = self.not_taken(&project, secrets);
         if !secrets.is_empty() {
@@ -696,8 +717,18 @@ impl App {
         let warnings = (response.as_ref().ok())
             .and_then(|r| r["result"]["warnings"].as_array().cloned())
             .unwrap_or_default();
+        let response = response.map(|mut r| {
+            if !entering.is_empty() {
+                r["result"]["secrets_entered"] = json!(entering);
+            }
+            r
+        });
+        let sent = response.is_ok();
         let code = self.finish(response, uploaded);
         err(&warnings_said(&warnings));
+        if sent {
+            err(&entering_text(entering.iter().map(String::as_str), false));
+        }
         code
     }
 
@@ -791,10 +822,17 @@ impl App {
         let response = response.map(|mut r| {
             mark_exposed(&mut r["result"], &unsent(&secrets, &taken));
             warnings = self.went_with(project, &taken, &mut r["result"]);
+            if !taken.is_empty() {
+                r["result"]["secrets_entered"] = json!(taken);
+            }
             r
         });
+        let sent = response.is_ok();
         let code = self.finish(response, uploaded);
         err(&warnings_said(&warnings));
+        if sent {
+            err(&entering_text(taken.iter().map(String::as_str), false));
+        }
         warn_twins(code, &history.files, &taken);
         Some(code)
     }
@@ -1127,7 +1165,16 @@ impl App {
             false => compared(&answer),
         };
         let refused = refused || answer["refused"].is_array();
+        // What the upload would take in by name, said before it does.
+        let entering: Vec<&str> = (secrets.iter())
+            .map(|(path, _)| path.as_str())
+            .filter(|path| would && !refused && (include_secrets || taken.contains(*path)))
+            .collect();
+        if !entering.is_empty() {
+            answer["secrets_entered"] = json!(entering);
+        }
         self.git_say(answer, &text);
+        err(&entering_text(entering, true));
         // A dry run ends as the upload would, so a script can trust it.
         match (refused, would) {
             (true, _) => EXIT_OTHER,
@@ -1147,8 +1194,10 @@ impl App {
             return all;
         };
         let info = &reply["result"];
-        let warnings = Scan::of(&info["scan"])
-            .warnings(taken.iter().map(String::as_str), crate::push_cmd::said_public(&info));
+        let warnings = Scan::of(&info["scan"]).warnings(
+            taken.iter().map(String::as_str),
+            crate::push_cmd::said_public(info),
+        );
         if !warnings.is_empty() {
             all.extend(warnings);
             r["warnings"] = Value::Array(all.clone());

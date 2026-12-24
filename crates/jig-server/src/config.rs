@@ -2,7 +2,7 @@
 
 use jig_core::{DEFAULT_MAX_BYTES, Glob, OnDuplicate, Rule, RuleSet, RuleSpec, SequenceRule};
 use jig_store::Store;
-use jig_types::{EntryKind, JigError, Manifest, RelPath};
+use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, RelPath};
 use serde::Deserialize;
 
 use crate::approval::ApprovalSettings;
@@ -228,10 +228,18 @@ impl ProjectConfig {
     /// Reads `jig.toml` from `manifest`; an absent file gives the defaults.
     pub fn from_manifest(store: &Store, manifest: &Manifest) -> Result<ProjectConfig> {
         let path = RelPath::new(CONFIG_FILE)?;
-        let Some(entry) = manifest
-            .get(&path)
-            .filter(|e| matches!(e.kind, EntryKind::File { .. }))
-        else {
+        ProjectConfig::from_entry(store, manifest.get(&path).copied())
+    }
+
+    /// As [`ProjectConfig::from_manifest`] for the manifest `hash`, without loading its tree: for
+    /// what goes through many versions.
+    pub(crate) fn from_stored(store: &Store, hash: &Hash) -> Result<ProjectConfig> {
+        let path = RelPath::new(CONFIG_FILE)?;
+        ProjectConfig::from_entry(store, store.manifest_entry(hash, &path)?)
+    }
+
+    fn from_entry(store: &Store, entry: Option<Entry>) -> Result<ProjectConfig> {
+        let Some(entry) = entry.filter(|e| matches!(e.kind, EntryKind::File { .. })) else {
             return Ok(ProjectConfig::default());
         };
         let text = String::from_utf8(store.read(&entry.hash)?)

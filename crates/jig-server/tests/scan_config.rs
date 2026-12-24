@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Daemon, synthetic_project, write};
+use common::{Daemon, read, synthetic_project, write};
 use serde_json::{Value, json};
 
 fn info(d: &Daemon, project: &str) -> Value {
@@ -179,9 +179,15 @@ fn a_project_said_public_warns_without_opening_anonymous_reading() {
         "project_access",
         json!({"project": "demo", "public_project": true}),
     );
-    assert_eq!((&said["public"], &said["public_project"]), (&json!(false), &json!(true)));
+    assert_eq!(
+        (&said["public"], &said["public_project"]),
+        (&json!(false), &json!(true))
+    );
     let found = info(&d, "demo");
-    assert_eq!((&found["public"], &found["public_project"]), (&json!(false), &json!(true)));
+    assert_eq!(
+        (&found["public"], &found["public_project"]),
+        (&json!(false), &json!(true))
+    );
     let (folder, dir) = d.start("demo", "env", "ana");
     write(&dir, ".env", "A=1\n");
     let landed = d.ok("land", json!({"folder": folder, "motive": "env"}));
@@ -197,7 +203,12 @@ fn a_refusal_names_the_rule_and_how_to_allow_it() {
     write(&dir, "web/.env", "A=secreto-largo\n");
     let e = d.err("land", json!({"folder": folder, "motive": "env"}));
     let said = e["message"].as_str().unwrap();
-    for part in ["scan_default", "[[scan.allow]]", "class = \"env\"", "web/.env"] {
+    for part in [
+        "scan_default",
+        "[[scan.allow]]",
+        "class = \"env\"",
+        "web/.env",
+    ] {
         assert!(said.contains(part), "{part}: {e}");
     }
     assert!(!said.contains("secreto-largo"), "{e}");
@@ -232,7 +243,10 @@ fn a_graft_obeys_the_scan_of_the_trunk_it_enters() {
 
     let (folder, dir) = d.start("demo", "reglas", "beto");
     write(&dir, "jig.toml", "[scan]\nkeys = \"block\"\n");
-    d.ok("land", json!({"folder": folder, "motive": "reglas", "agent": "beto"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "reglas", "agent": "beto"}),
+    );
     let tip = d.tip("demo");
     let graft = json!({"folder": folder, "agent": "beto", "source": "t@2", "motive": "trae"});
     let e = d.err("graft", graft.clone());
@@ -240,14 +254,23 @@ fn a_graft_obeys_the_scan_of_the_trunk_it_enters() {
     assert_eq!(d.tip("demo"), tip, "{e}");
 
     write(&dir, "jig.toml", "[scan]\nkeys = \"warn\"\n");
-    d.ok("land", json!({"folder": folder, "motive": "avisa", "agent": "beto"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "avisa", "agent": "beto"}),
+    );
     let grafted = d.ok("graft", graft);
     let said = grafted["warnings"].to_string();
-    assert!(said.contains("scan_warn") && said.contains("k/server.pem"), "{grafted}");
+    assert!(
+        said.contains("scan_warn") && said.contains("k/server.pem"),
+        "{grafted}"
+    );
     assert!(said.contains("b.txt"), "{grafted}");
     assert!(!said.contains("0123456789abcdefghij"), "{grafted}");
     let shown = d.ok("show", json!({"project": "demo", "tx": d.tip("demo")}));
-    assert!(shown.to_string().contains("scan_warn: k/server.pem"), "{shown}");
+    assert!(
+        shown.to_string().contains("scan_warn: k/server.pem"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -259,7 +282,10 @@ fn a_revert_of_a_revert_obeys_the_scan_in_force() {
     );
     let (folder, dir) = d.start("demo", "clave", "ana");
     write(&dir, "k/server.pem", "x\n");
-    d.ok("land", json!({"folder": folder, "motive": "entra", "agent": "ana"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "entra", "agent": "ana"}),
+    );
     let landed = d.tip("demo");
     let undone = d.ok(
         "revert",
@@ -267,7 +293,10 @@ fn a_revert_of_a_revert_obeys_the_scan_in_force() {
     );
     let (folder, dir) = d.start("demo", "reglas", "beto");
     write(&dir, "jig.toml", "[scan]\nkeys = \"block\"\n");
-    d.ok("land", json!({"folder": folder, "motive": "reglas", "agent": "beto"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "reglas", "agent": "beto"}),
+    );
     let tip = d.tip("demo");
     let e = d.err(
         "revert",
@@ -319,17 +348,27 @@ fn the_texts_of_a_land_follow_the_rules_too() {
     let d = Daemon::launch();
     d.ok("project_create", json!({"project": "demo"}));
     let (folder, dir) = d.start("demo", "texts", "ana");
-    write(&dir, "jig.toml", "[scan]\nemail = \"warn\"\nip = \"block\"\n");
+    write(
+        &dir,
+        "jig.toml",
+        "[scan]\nemail = \"warn\"\nip = \"block\"\n",
+    );
     d.ok("land", json!({"folder": folder, "motive": "rules"}));
     // Split so that this file carries no personal data.
     let mail = concat!("marta", "@", "correo.net");
     let ip = concat!("8.8", ".4.4");
     write(&dir, "a.txt", "one\n");
-    let e = d.err("land", json!({"folder": folder, "motive": format!("see {ip}")}));
+    let e = d.err(
+        "land",
+        json!({"folder": folder, "motive": format!("see {ip}")}),
+    );
     assert_eq!(e["code"], "BlockedPath", "{e}");
     assert_eq!(e["details"]["findings"][0]["field"], "motivo", "{e}");
     assert!(!e.to_string().contains(ip), "{e}");
-    let landed = d.ok("land", json!({"folder": folder, "motive": format!("ask {mail}")}));
+    let landed = d.ok(
+        "land",
+        json!({"folder": folder, "motive": format!("ask {mail}")}),
+    );
     let warning = &landed["warnings"][0];
     assert_eq!(
         (&warning["code"], &warning["field"], &warning["type"]),
@@ -355,7 +394,10 @@ fn the_private_words_of_the_machine_stop_a_land_without_being_said() {
     std::fs::write(&list, "!warn\nzarzamora\n").unwrap();
     let landed = d.ok("land", json!({"folder": folder, "motive": "plan"}));
     assert_eq!(landed["warnings"][0]["type"], "private", "{landed}");
-    assert!(!landed["warnings"].to_string().contains("zarzamora"), "{landed}");
+    assert!(
+        !landed["warnings"].to_string().contains("zarzamora"),
+        "{landed}"
+    );
 }
 
 #[test]
@@ -381,12 +423,13 @@ fn a_graft_scans_its_reason_and_notes() {
     );
     let (folder, dir) = d.start("demo", "reglas", "beto");
     write(&dir, "jig.toml", "[scan]\nkeys = \"block\"\n");
-    d.ok("land", json!({"folder": folder, "motive": "reglas", "agent": "beto"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "reglas", "agent": "beto"}),
+    );
     let tip = d.tip("demo");
     let token = concat!("ghp", "_0123456789abcdefghijABCDEFGHIJ012345");
-    let graft = |motive: &str, notes: &str| {
-        json!({"project": "demo", "agent": "beto", "source": "t@2", "motive": motive, "notes": notes})
-    };
+    let graft = |motive: &str, notes: &str| json!({"project": "demo", "agent": "beto", "source": "t@2", "motive": motive, "notes": notes});
     for (field, args) in [
         ("motivo", graft(token, "bien")),
         ("notas", graft("trae", token)),
@@ -399,11 +442,57 @@ fn a_graft_scans_its_reason_and_notes() {
     }
 
     write(&dir, "jig.toml", "[scan]\nkeys = \"warn\"\n");
-    d.ok("land", json!({"folder": folder, "motive": "avisa", "agent": "beto"}));
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "avisa", "agent": "beto"}),
+    );
     let grafted = d.ok("graft", graft("trae", token));
     let said = grafted["warnings"].to_string();
-    assert!(said.contains("scan_warn") && said.contains("notas"), "{grafted}");
+    assert!(
+        said.contains("scan_warn") && said.contains("notas"),
+        "{grafted}"
+    );
     assert!(!said.contains("0123456789abcdefghij"), "{grafted}");
     let shown = d.ok("show", json!({"project": "demo", "tx": d.tip("demo")}));
-    assert!(shown.to_string().contains("scan_warn: campo:notas"), "{shown}");
+    assert!(
+        shown.to_string().contains("scan_warn: campo:notas"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn what_the_trunk_already_holds_never_stops_a_folder() {
+    let d = Daemon::launch();
+    let source = synthetic_project(&[]);
+    write(source.path(), ".gitignore", "target/\n");
+    write(source.path(), ".env", "A=1\n");
+    write(source.path(), "certs/dev.pem", "not a real one\n");
+    d.import("demo", source.path(), false);
+    // A second folder, made before the trunk gets one more `.env`.
+    let (behind, behind_dir) = d.start("demo", "behind", "beto");
+    let (first, first_dir) = d.start("demo", "more", "ana");
+    write(&first_dir, "web/.env", "B=2\n");
+    d.ok("land", json!({"folder": first, "motive": "more"}));
+    // The project is now one from before `[scan]`, which stops these names.
+    std::fs::remove_file(default_file(&d, "demo")).unwrap();
+
+    d.ok("sync", json!({"folder": behind}));
+    assert_eq!(read(&behind_dir, "web/.env"), "B=2\n");
+    let (folder, dir) = d.start("demo", "one", "caro");
+    for (path, text) in [(".env", "A=1\n"), ("web/.env", "B=2\n")] {
+        assert_eq!(read(&dir, path), text);
+    }
+    assert_eq!(read(&dir, "certs/dev.pem"), "not a real one\n");
+    write(&dir, "note.txt", "x\n");
+    d.ok("land", json!({"folder": folder, "motive": "beside them"}));
+
+    // What would enter is still stopped: a changed one and a new one.
+    write(&dir, ".env", "A=2\n");
+    let e = d.err("land", json!({"folder": folder, "motive": "changed"}));
+    assert_eq!(e["code"], "BlockedPath", "{e}");
+    write(&dir, ".env", "A=1\n");
+    write(&dir, "api/.env", "C=3\n");
+    let e = d.err("land", json!({"folder": folder, "motive": "new"}));
+    assert_eq!(e["code"], "BlockedPath", "{e}");
+    assert_eq!(e["details"]["paths"], json!(["api/.env"]), "{e}");
 }

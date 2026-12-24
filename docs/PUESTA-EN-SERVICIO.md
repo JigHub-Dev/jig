@@ -113,6 +113,9 @@ Runners al restaurar:
   TERM, espera a que suelte el socket y arranca el servicio (`jigd` se recupera solo al arrancar); `--no-start` solo deja el archivo.
 - `status` sale con 0 solo si el archivo existe, el gestor lo da por corriendo y `jigd` responde; dice si el `jigd` que responde no es el del servicio.
 - `uninstall` descarga/detiene el servicio y borra el archivo; no toca datos. `print` escribe el archivo que se instalaría, sin tocar nada.
+- `install` espera a que el servicio anterior haya terminado antes de cargar el nuevo y reintenta si launchd responde error 5. Mientras `jig service`
+  trabaja, o si hay un servicio instalado para ese hogar, ninguna orden arranca un `jigd` suelto: espera al del servicio y, si no responde, dice el
+  siguiente paso.
 - Actualizar los binarios: copiar `jig` y `jigd` a `~/.jig/bin/` (como hasta ahora) y reiniciar el servicio:
   macOS `launchctl kickstart -k gui/$(id -u)/dev.jig.jigd`; Linux `systemctl [--user] restart jigd`. Ya no se hace `pkill` ni `nohup`.
   El reinicio es obligatorio: un `jigd` anterior pasa por alto `folder_root` y `from_folder`, que manda el cliente nuevo.

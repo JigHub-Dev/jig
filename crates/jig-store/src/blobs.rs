@@ -39,7 +39,7 @@ pub struct BlobStore {
     /// The packs (see `pack.rs`); blobs not found loose are looked up here.
     pub(crate) packs: RwLock<Arc<PackSet>>,
     /// Reconstructed contents of packed blobs read recently (bases of delta chains).
-    pub(crate) cache: Mutex<Cache>,
+    pub(crate) cache: &'static Mutex<Cache>,
     pending: Vec<Mutex<Vec<PathBuf>>>,
     sync_state: Mutex<SyncState>,
     synced: Condvar,
@@ -168,8 +168,7 @@ impl BlobStore {
             root: root.to_path_buf(),
             tmp,
             packs: RwLock::new(Arc::new(packs)),
-            // One per project: what they hold together grows with the projects, so each is small.
-            cache: Mutex::new(Cache::new(48 << 20)),
+            cache: &crate::pack::SHARED_CACHE,
             pending: (0..STRIPES).map(|_| Mutex::new(Vec::new())).collect(),
             sync_state: Mutex::new(SyncState::default()),
             synced: Condvar::new(),
@@ -196,12 +195,12 @@ impl BlobStore {
             let mut cached = locked(&self.loose_usage);
             *cached.get_or_insert_with(|| self.measure_loose())
         };
-        let packs = self.pack_stats();
+        let packs = self.packs_snapshot();
         BlobUsage {
             loose_count,
             loose_bytes,
-            packs: packs.packs,
-            pack_bytes: packs.pack_bytes,
+            packs: packs.packs.len() as u64,
+            pack_bytes: packs.pack_bytes(),
         }
     }
 
@@ -304,7 +303,7 @@ impl BlobStore {
         }
         let (_, loose) = *cached.get_or_insert_with(|| self.measure_loose());
         let used = loose
-            .saturating_add(self.pack_stats().pack_bytes)
+            .saturating_add(self.packs_snapshot().pack_bytes())
             .saturating_add(self.reserved.load(Ordering::SeqCst))
             .saturating_add(self.entry_charge());
         if used.saturating_add(bytes) <= ceiling {

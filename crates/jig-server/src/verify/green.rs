@@ -9,7 +9,7 @@ use super::settings::{Commands, Raised, Rules};
 use super::state::{self, Acceptance, Blocked, clip};
 use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::project::Project;
-use crate::util::{Result, now_ms};
+use crate::util::{Result, lock, now_ms};
 
 /// Something a verification did not run, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +94,19 @@ pub(crate) fn accept_command(tx: u64) -> String {
     format!("jig verify --accept-rules @{tx} --reason \"motivo\"")
 }
 
+/// What [`InForce`] comes from: the tip and what the verifier remembers.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Asked {
+    tip: u64,
+    rules: Option<Rules>,
+    raised: Raised,
+    rules_tx: Option<u64>,
+    rules_change: Option<u64>,
+    green: Option<u64>,
+}
+
 /// The rules that apply before the tip, as they are remembered.
+#[derive(Debug, Clone)]
 pub(crate) struct InForce {
     pub base: Rules,
     pub raised: Raised,
@@ -177,8 +189,12 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
 
 impl Project {
     fn config_at(&self, tx: u64) -> Option<ProjectConfig> {
-        let manifest = self.store.manifest_at(TxId(tx)).ok()?;
-        ProjectConfig::from_manifest(&self.store, &manifest).ok()
+        // `@0` has no record: it is the empty tree.
+        if tx == 0 {
+            return Some(ProjectConfig::default());
+        }
+        let manifest = self.store.record(TxId(tx)).ok()?.manifest;
+        ProjectConfig::from_stored(&self.store, &manifest).ok()
     }
 
     /// What the verifier remembers, or else the rules of the tree of the last green, with what every
@@ -194,13 +210,30 @@ impl Project {
                 last.map(|g| g.tx),
             )
         });
+        let tip = self.store.tip().0;
+        let asked = Asked {
+            tip,
+            rules: remembered.clone(),
+            raised: raised.clone(),
+            rules_tx: seen,
+            rules_change: changed,
+            green,
+        };
+        if let Some((from, answer)) = lock(&self.ext.verify.in_force).as_ref()
+            && *from == asked
+        {
+            return Some(answer.clone());
+        }
         let mut base = match remembered {
             Some(rules) => rules,
             None => self.config_at(green?)?.rules(),
         };
-        let tip = self.store.tip().0;
+        // What could not be read is asked again next time.
+        let mut whole = true;
         if let Some(from) = seen.or(green).filter(|from| *from < tip) {
-            for record in self.store.records(from + 1..=tip).unwrap_or_default() {
+            let records = self.store.records(from + 1..=tip);
+            whole = records.is_ok();
+            for record in records.unwrap_or_default() {
                 // What a change the verifier reverted raised goes with it. A take-back by anybody's
                 // own edit, reverting included, is still a weakening.
                 if let TxKind::Revert { of } = record.kind
@@ -222,14 +255,20 @@ impl Project {
                 if let Some(cfg) = self.config_at(record.id.0) {
                     raised.note(&base, &cfg.rules());
                     changed = Some(record.id.0);
+                } else {
+                    whole = false;
                 }
             }
         }
-        Some(InForce {
+        let answer = InForce {
             base,
             raised,
             changed,
-        })
+        };
+        if whole {
+            *lock(&self.ext.verify.in_force) = Some((asked, answer.clone()));
+        }
+        Some(answer)
     }
 
     /// The rules in force before the tip. A change to `jig.toml` is never verified under weaker rules

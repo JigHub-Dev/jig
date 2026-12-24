@@ -302,7 +302,10 @@ impl Acc {
             }
             FileKind::File | FileKind::Symlink => {}
         }
-        if !self.lets_secrets && is_blocked_path(&rel) {
+        if !self.lets_secrets
+            && is_blocked_path(&rel)
+            && !is_held(cache, &rel, path, st.kind == FileKind::Symlink)?
+        {
             self.blocked.push(rel);
             return Ok(());
         }
@@ -602,6 +605,20 @@ fn refuse_two_spellings(acc: &Acc) -> Result<()> {
         [a, b, ..] => Err(spelling_collision(a, b)),
         _ => Ok(()),
     }
+}
+
+/// Whether what is at `path` is what the caller said the trunk holds there. Only security-named
+/// files of a project that stops them get here, so reading them again costs little.
+fn is_held(cache: &StatCache, rel: &RelPath, path: &Path, link: bool) -> Result<bool> {
+    let Some(held) = cache.held.0.get(rel.as_str()) else {
+        return Ok(false);
+    };
+    let hash = if link {
+        Hash::of(std::fs::read_link(path)?.as_os_str().as_bytes())
+    } else {
+        Hash::of_reader(std::fs::File::open(path)?)?
+    };
+    Ok(held.contains(&(link, hash)))
 }
 
 fn blocked_error(blocked: &[RelPath]) -> JigError {

@@ -152,7 +152,8 @@ impl Drop for SetOnDrop {
 
 /// Set in the extensions of every request: the big answers of its connection that have not left yet.
 /// They may take as long as they take while they move; a connection that stalls with one of them
-/// is closed, which drops what it holds.
+/// is closed, which drops what it holds. The same goes for bytes taken from hyper that have not
+/// reached the socket (the TLS buffer).
 #[derive(Clone, Default)]
 pub struct Sending(Arc<SendState>);
 
@@ -160,15 +161,19 @@ pub struct Sending(Arc<SendState>);
 struct SendState {
     /// What the connection has written to its socket.
     written: AtomicU64,
+    /// Something was written and no flush has finished since.
+    unflushed: AtomicBool,
     held: Mutex<Held>,
 }
 
 #[derive(Default)]
 struct Held {
-    /// Each one not sent yet, with its window and the least bytes to move in it.
-    alive: Vec<(Weak<()>, Duration, u64)>,
+    /// Each one not sent yet.
+    alive: Vec<Weak<()>>,
     /// When the window began, and what had been written then.
     mark: Option<(Instant, u64)>,
+    /// The window and least bytes of the last one, which also rule what is left to flush.
+    last: Option<(Duration, u64)>,
 }
 
 /// The bytes of one of them and what they hold, until the last of them is sent or dropped.
@@ -195,9 +200,11 @@ impl Sending {
         held: impl Send + 'static,
     ) -> Body {
         let alive = Arc::new(());
-        self.held()
-            .alive
-            .push((Arc::downgrade(&alive), window, min));
+        {
+            let mut all = self.held();
+            all.alive.push(Arc::downgrade(&alive));
+            all.last = Some((window, min));
+        }
         let bytes = Bytes::from_owner(Timed {
             bytes,
             _sending: alive,
@@ -213,21 +220,25 @@ impl Sending {
     /// Whether one is still leaving.
     fn pending(&self) -> bool {
         let mut held = self.held();
-        held.alive.retain(|(alive, ..)| alive.strong_count() > 0);
+        held.alive.retain(|alive| alive.strong_count() > 0);
         !held.alive.is_empty()
     }
 
-    /// Whether a whole window has passed with one pending and too little written.
-    fn stalled(&self) -> bool {
-        if !self.pending() {
+    /// Whether something written may still be in this process.
+    fn unflushed(&self) -> bool {
+        self.0.unflushed.load(Ordering::Relaxed)
+    }
+
+    /// Whether a whole window has passed with something yet to leave and too little written. With
+    /// no window of its own, what is left to flush gets `idle` to move.
+    fn stalled(&self, idle: Duration) -> bool {
+        if !self.pending() && !self.unflushed() {
             self.held().mark = None;
             return false;
         }
         let written = self.0.written.load(Ordering::Relaxed);
         let mut held = self.held();
-        let Some((_, window, min)) = held.alive.last().cloned() else {
-            return false;
-        };
+        let (window, min) = held.last.unwrap_or((idle, 1));
         match held.mark {
             Some((since, at)) if since.elapsed() >= window => {
                 held.mark = Some((Instant::now(), written));
@@ -254,6 +265,9 @@ impl<S> Counted<S> {
             .0
             .written
             .fetch_add(n as u64, Ordering::Relaxed);
+        if n > 0 {
+            self.sending.0.unflushed.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -297,7 +311,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let done = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = &done {
+            self.sending.0.unflushed.store(false, Ordering::Relaxed);
+        }
+        done
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -760,8 +778,9 @@ where
         tokio::select! {
             _ = &mut connection => return,
             () = tokio::time::sleep(tick) => {
-                if sending.stalled()
+                if sending.stalled(idle)
                     || !sending.pending()
+                        && !sending.unflushed()
                         && state.active.load(Ordering::SeqCst) == 0
                         && state.idle_for() >= idle
                 {

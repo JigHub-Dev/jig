@@ -8,7 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jig_store::Store;
 use jig_types::{
-    Change, ChangeOp, ErrorCode, Hash, JigError, Link, LinkKind, Manifest, TxKind, limits::{self, NOTES_MAX_BYTES, has_control},
+    Change, ChangeOp, ErrorCode, Hash, JigError, Link, LinkKind, Manifest, TxKind,
+    limits::{self, NOTES_MAX_BYTES, has_control},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -362,7 +363,9 @@ mod tests {
             assert!(!read(|f| f[field] = json!("a\nb")), "{field}");
         }
         assert!(read(|f| f["notes"] = json!("a".repeat(NOTES_MAX_BYTES))));
-        assert!(!read(|f| f["notes"] = json!("a".repeat(NOTES_MAX_BYTES + 1))));
+        assert!(!read(
+            |f| f["notes"] = json!("a".repeat(NOTES_MAX_BYTES + 1))
+        ));
         let origin = |green: Value, command: &str| {
             json!({"project_id": "x", "green": green,
                 "check": {"command": command, "duration_ms": 1}})
@@ -371,12 +374,16 @@ mod tests {
             assert!(read(|f| f["declared_origin"] = origin(green, "a\nb")));
         }
         assert!(!read(|f| f["declared_origin"] = origin(json!("yes"), "a")));
-        assert!(!read(|f| f["declared_origin"] = origin(json!(null), "a\u{0}")));
+        assert!(!read(
+            |f| f["declared_origin"] = origin(json!(null), "a\u{0}")
+        ));
         let long = "a".repeat(COMMAND_MAX + 1);
         assert!(!read(|f| f["declared_origin"] = origin(json!(null), &long)));
         let half = json!({"command": "a".repeat(COMMAND_MAX / 2 + 1), "duration_ms": 1});
-        assert!(!read(|f| f["declared_origin"] =
-            json!({"project_id": "x", "zones": [half.clone(), half.clone()]})));
+        assert!(!read(
+            |f| f["declared_origin"] =
+                json!({"project_id": "x", "zones": [half.clone(), half.clone()]})
+        ));
         let zones = vec![json!({"command": "a", "duration_ms": 1}); ZONES_MAX + 1];
         assert!(!read(
             |f| f["declared_origin"] = json!({"project_id": "x", "zones": zones})

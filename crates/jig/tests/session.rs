@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 struct Out {
@@ -570,7 +570,10 @@ fn a_push_from_a_loose_folder_picks_no_project() {
         }
     }
     for (dir, args) in [
-        (loose.path(), &["push", "--dry-run", "--project", "demo"][..]),
+        (
+            loose.path(),
+            &["push", "--dry-run", "--project", "demo"][..],
+        ),
         (project.path(), &["push", "--dry-run"][..]),
     ] {
         let out = env.jig(dir, args);

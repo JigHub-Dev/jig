@@ -8,6 +8,7 @@ mod client_config;
 mod clone_cmd;
 mod cuts_local;
 mod derive_cmd;
+mod disco;
 mod discover;
 mod dossier_cmd;
 mod git_cmd;
@@ -196,6 +197,10 @@ fn run(args: &[String]) -> u8 {
             return EXIT_USAGE;
         };
         return newcomer::version(&home, cli.json);
+    }
+    // Works on the files and the mounts of the home, with `jigd` stopped: no server.
+    if let Command::Disco(cmd) = &cli.command {
+        return disco::run_cmd(cmd, cli.home.as_deref(), cli.json);
     }
     // A link of `jig clone` whose folder is gone: from inside it, or `status` next to it.
     if link::for_people()
@@ -637,7 +642,10 @@ impl App {
         let fid = || id.clone().unwrap_or(Value::Null);
         let agent = self.agent_id();
         match &self.cli.command {
-            Command::Help { .. } | Command::Hook { .. } | Command::Version => 0,
+            Command::Help { .. }
+            | Command::Hook { .. }
+            | Command::Version
+            | Command::Disco(_) => 0,
             Command::Update { check } => self.update(*check),
             Command::Init { dir, template } => self.init(dir.as_deref(), *template),
             Command::Open { target, editor } => self.open(target.as_deref(), *editor),
@@ -697,7 +705,18 @@ impl App {
                 );
                 let folder = r.as_ref().ok().and_then(|v| v["result"]["path"].as_str());
                 let folder = folder.map(std::path::PathBuf::from);
+                let mode = r
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["result"]["clone_mode"].as_str().map(str::to_string));
                 let code = self.finish(r, render_verify::start);
+                if !self.cli.json
+                    && let Some(home) = discover::default_home(self.cli.home.as_deref())
+                    && let Some(note) =
+                        disco::hint(&home, mode.as_deref(), cfg!(target_os = "linux"))
+                {
+                    out(note);
+                }
                 if let (Some((path, name)), Some(folder)) = (link, folder) {
                     let again = format!(
                         "jig --project {} start {} --link {}",

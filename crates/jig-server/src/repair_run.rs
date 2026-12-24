@@ -427,7 +427,7 @@ impl Project {
             Ok(c) => c,
             Err(e) => return Ok(stop("package_failed", e.message)),
         };
-        cache.set_lets_secrets(!self.stops_secret_names());
+        self.set_secret_brakes(&mut cache, &[&after])?;
         let prepared = scan(&dir.path, &self.store, &mut cache)?.manifest;
         let globs = rs
             .test_globs(&cfg.resolver)
@@ -493,7 +493,7 @@ impl Project {
             },
         )
         .map_err(JigError::from)?;
-        cache.set_lets_secrets(!self.stops_secret_names());
+        self.set_secret_brakes(&mut cache, &[&after])?;
         let prepared = scan(&dir.path, &self.store, &mut cache)?.manifest;
         let rules_before = rule_files(&dir.path);
         // 4. The repairer runs, confined like the resolver.

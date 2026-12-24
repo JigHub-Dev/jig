@@ -27,6 +27,11 @@ pub(crate) struct Pieces(Arc<AtomicUsize>);
 pub struct Piece(Arc<AtomicUsize>);
 
 impl Pieces {
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn take(&self) -> Result<Piece> {
         if self.0.fetch_add(1, Ordering::SeqCst) < PIECES {
             return Ok(Piece(Arc::clone(&self.0)));

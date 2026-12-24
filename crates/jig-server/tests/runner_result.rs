@@ -936,7 +936,12 @@ fn a_held_change_is_reverted_by_hand_after_showing_what_touches_it() {
     let held = lab.held();
     assert_eq!(held[0]["reverted_by"], 5, "{}", lab.status());
     assert_eq!(held[0]["back_by"], 6, "{}", lab.status());
-    assert_eq!(held[0]["back_paths"], json!(["src/a.txt"]), "{}", lab.status());
+    assert_eq!(
+        held[0]["back_paths"],
+        json!(["src/a.txt"]),
+        "{}",
+        lab.status()
+    );
 }
 
 /// A runner that only heartbeats loses the job: the turn is free for other projects, and what it

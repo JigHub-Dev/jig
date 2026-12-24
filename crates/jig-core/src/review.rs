@@ -5,9 +5,9 @@ use jig_types::ScanDefault;
 use serde::{Deserialize, Serialize};
 
 use crate::Glob;
-pub use crate::secrets::{ASSIGNED, PRIVATE_KEY, TOKEN, entropy, secrets, utf16};
 pub use crate::find::{Finder, Finding, Words, named};
 pub use crate::personal::{homes, mails, public_ips};
+pub use crate::secrets::{ASSIGNED, PRIVATE_KEY, TOKEN, entropy, secrets, utf16};
 
 /// The classes of the factory; a `[[scan.pattern]]` cannot take one of these names.
 pub const CLASSES: [&str; 7] = ["env", "keys", "email", "ip", "home", "people", "out"];

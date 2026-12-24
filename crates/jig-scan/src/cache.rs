@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use jig_fs::WriteOptions;
-use jig_types::{Hash, Result};
+use jig_types::{EntryKind, Hash, Manifest, Result};
 
+use crate::rules::is_blocked_path;
 use crate::warm::Warm;
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +50,23 @@ pub struct StatCache {
     /// The project stops no `.env` or key file in a photo.
     #[serde(skip)]
     pub(crate) lets_secrets: LetsSecrets,
+    /// The `.env` and key files the trunk already holds: taken as they are.
+    #[serde(skip)]
+    pub(crate) held: Held,
 }
+
+/// Security-named entries the caller vouches for, as `path -> (is a link, content)`; never part of
+/// the cache's identity.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Held(pub(crate) HashMap<String, Vec<(bool, Hash)>>);
+
+impl PartialEq for Held {
+    fn eq(&self, _: &Held) -> bool {
+        true
+    }
+}
+
+impl Eq for Held {}
 
 /// A setting of the caller, never part of the cache's identity.
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,6 +146,7 @@ impl StatCache {
             intake: Limit::default(),
             entries: Limit::default(),
             lets_secrets: LetsSecrets::default(),
+            held: Held::default(),
         }
     }
 
@@ -142,6 +160,21 @@ impl StatCache {
     /// fails with `BlockedPath` on one that is not ignored (`false`, the default).
     pub fn set_lets_secrets(&mut self, lets: bool) {
         self.lets_secrets = LetsSecrets(lets);
+    }
+
+    /// From now on a scan with this cache takes a `.env` or key file whose content one of `trees`
+    /// holds at that path: what is already in the trunk never stops a folder. A new one, or a
+    /// changed one, is still refused. Replaces what an earlier call said.
+    pub fn set_held_secrets(&mut self, trees: &[&Manifest]) {
+        self.held.0.clear();
+        for tree in trees {
+            for (path, entry) in &tree.entries {
+                if is_blocked_path(path) {
+                    let held = self.held.0.entry(path.as_str().to_string()).or_default();
+                    held.push((entry.kind == EntryKind::Symlink, entry.hash));
+                }
+            }
+        }
     }
 
     /// From now on a full walk with this cache stops, before storing what is left, once it finds

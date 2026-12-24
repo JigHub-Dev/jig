@@ -1,15 +1,21 @@
-//! The index on disk: metadata (JSON) plus one contiguous matrix of vectors, updated by content hash.
+//! The index on disk: an append-only journal of rows and an append-only file of vectors.
 //!
-//! Layout of a directory: `meta.json` (items, file hashes, the name of the matrix, its BLAKE3) and
-//! `vectors.<generation>.f32` (little-endian, `rows * dim`). A generation is written whole and then
-//! `meta.json` is renamed over the old one, so a reader sees the old index or the new one, never half.
-//! A matrix that does not match its checksum, or a `meta.json` that does not parse, is `Damaged`: the
-//! caller rebuilds from scratch. Everything in here can be rebuilt from the trunk.
+//! Layout of a directory: `meta.json` (format, embedder, dimension, encoding, generation),
+//! `vectors.<generation>.bin` (fixed-size records, one per slot) and `rows.<generation>.jsonl` (one line
+//! per update: what changed, how many slots there are now and the BLAKE3 of the vectors it added). An
+//! update appends only what is new; when too many slots are dead or the journal is long, a new
+//! generation is written whole and `meta.json` is renamed over the old one. A torn last line is ignored
+//! and cut off by the next update. An index in use holds its vectors if they are not too big, and reads
+//! them a piece at a time otherwise. Vectors that do not match their checksum, or a journal that does not parse, are `Damaged`:
+//! the caller rebuilds from scratch. Everything in here can be rebuilt from the trunk.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{Seek, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -18,10 +24,19 @@ use crate::chunk::{MAX_FILE_BYTES, chunk_text, is_indexable_path};
 use crate::embed::{Embedder, Role};
 use crate::{Result, SearchError};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const META_FILE: &str = "meta.json";
 /// Texts embedded per call to the embedder.
 const BATCH: usize = 32;
+/// Updates in one generation before it is written whole again.
+const MAX_RECORDS: usize = 128;
+/// Dead slots that are always tolerated; above this, more than a quarter of the live ones forces a
+/// rewrite.
+const DEAD_MIN: usize = 256;
+/// Bytes of vectors read at a time.
+const PIECE: usize = 1 << 18;
+/// Vectors up to this many bytes stay with an index once a search has read them.
+const HELD_MAX: usize = 96 << 20;
 
 /// What an item of the index is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,19 +76,145 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+/// How a vector is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Encoding {
+    /// Four bytes per component.
+    F32,
+}
+
+impl Encoding {
+    fn record(self, dim: usize) -> usize {
+        match self {
+            Encoding::F32 => dim * 4,
+        }
+    }
+
+    fn encode(self, v: &[f32], out: &mut Vec<u8>) {
+        match self {
+            Encoding::F32 => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        }
+    }
+
+    fn decode(self, record: &[u8]) -> Vec<f32> {
+        match self {
+            Encoding::F32 => {
+                let (words, _) = record.as_chunks::<4>();
+                words.iter().map(|b| f32::from_le_bytes(*b)).collect()
+            }
+        }
+    }
+
+    /// The dot product of `query` with a stored vector.
+    fn score(self, query: &[f32], record: &[u8]) -> f32 {
+        match self {
+            Encoding::F32 => dot(query, record),
+        }
+    }
+}
+
+/// How new indexes store their vectors.
+const ENCODING: Encoding = Encoding::F32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Meta {
+struct Head {
     version: u32,
     embedder: String,
     dim: usize,
+    encoding: Encoding,
     generation: u64,
-    vectors: String,
-    vectors_blake3: String,
+}
+
+impl Head {
+    fn vectors(&self) -> String {
+        format!("vectors.{}.bin", self.generation)
+    }
+    fn journal(&self) -> String {
+        format!("rows.{}.jsonl", self.generation)
+    }
+}
+
+/// The chunks of one file: the hash of its content and, per chunk, first line, last line, key and slot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FileRows {
+    h: String,
+    c: Vec<(u32, u32, String, u32)>,
+}
+
+/// One line of the journal.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Delta {
     /// Tip of the trunk the code was read at.
     tip: u64,
-    /// Every indexable file seen, with the BLAKE3 of its content.
-    files: BTreeMap<String, String>,
-    items: Vec<Item>,
+    /// Files cut again; `None` for one that left the trunk.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, Option<FileRows>>,
+    /// Cards added or embedded again: key and slot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cards: BTreeMap<u64, (String, u32)>,
+    /// Slots in the vectors file after this update.
+    slots: u32,
+    /// BLAKE3 of the vectors this update added.
+    sum: String,
+}
+
+/// What the journal adds up to.
+#[derive(Debug, Default)]
+struct State {
+    tip: u64,
+    files: BTreeMap<String, FileRows>,
+    cards: BTreeMap<u64, (String, u32)>,
+    slots: u32,
+}
+
+impl State {
+    fn apply(&mut self, d: Delta) {
+        self.tip = d.tip;
+        self.slots = d.slots;
+        for (path, rows) in d.files {
+            match rows {
+                Some(rows) => self.files.insert(path, rows),
+                None => self.files.remove(&path),
+            };
+        }
+        self.cards.extend(d.cards);
+    }
+
+    /// Rows in their order (code by path and line, then cards by change), and their slots.
+    fn rows(self) -> (BTreeMap<String, String>, Vec<Item>, Vec<u32>) {
+        let (mut files, mut items, mut slots) = (BTreeMap::new(), Vec::new(), Vec::new());
+        for (path, rows) in self.files {
+            for (s, e, x, slot) in rows.c {
+                items.push(Item {
+                    k: ItemKind::Code,
+                    p: path.clone(),
+                    s,
+                    e,
+                    t: 0,
+                    x,
+                });
+                slots.push(slot);
+            }
+            files.insert(path, rows.h);
+        }
+        for (t, (x, slot)) in self.cards {
+            items.push(card_item(t, x));
+            slots.push(slot);
+        }
+        (files, items, slots)
+    }
+}
+
+fn card_item(t: u64, x: String) -> Item {
+    Item {
+        k: ItemKind::Change,
+        p: String::new(),
+        s: 0,
+        e: 0,
+        t,
+        x,
+    }
 }
 
 /// A file of the trunk to index.
@@ -118,11 +259,24 @@ pub struct UpdateStats {
     pub ms: u64,
 }
 
-/// An index in memory: the items and the matrix.
+/// An index opened for use: the rows in memory, the vectors on disk.
 #[derive(Debug)]
 pub struct Index {
-    meta: Meta,
-    matrix: Vec<f32>,
+    head: Head,
+    tip: u64,
+    /// Every indexable file seen, with the BLAKE3 of its content.
+    files: BTreeMap<String, String>,
+    items: Vec<Item>,
+    /// Slot of the vector of each item.
+    slots: Vec<u32>,
+    /// Slots written in the vectors file, live or not.
+    total: u32,
+    /// Lines of the journal, and their bytes.
+    records: usize,
+    journal_len: u64,
+    vectors: Arc<File>,
+    /// All the vectors, after the first search of an index they fit.
+    held: OnceLock<Vec<u8>>,
 }
 
 /// What `load` found.
@@ -146,68 +300,123 @@ pub struct Hit {
 }
 
 impl Index {
-    /// What it takes in memory, roughly.
+    /// What it takes in memory once searched, roughly.
     pub fn weight(&self) -> u64 {
-        let items: usize = (self.meta.items.iter())
-            .map(|i| std::mem::size_of::<Item>() + i.p.len() + i.x.len())
+        let items: usize = (self.items.iter())
+            .map(|i| std::mem::size_of::<Item>() + 4 + i.p.len() + i.x.len())
             .sum();
-        let files: usize = (self.meta.files.iter())
+        let files: usize = (self.files.iter())
             .map(|(path, hash)| path.len() + hash.len() + 64)
             .sum();
-        (self.matrix.len() * 4 + items + files) as u64
+        (items + files + self.held_len().unwrap_or(0)) as u64
+    }
+    /// Bytes of vectors this index holds once searched; `None` if too big to hold.
+    fn held_len(&self) -> Option<usize> {
+        let len = self.total as usize * self.head.encoding.record(self.head.dim);
+        (len <= HELD_MAX).then_some(len)
     }
     /// Rows.
     pub fn rows(&self) -> usize {
-        self.meta.items.len()
+        self.items.len()
     }
     /// The items, in row order.
     pub fn items(&self) -> &[Item] {
-        &self.meta.items
+        &self.items
     }
     /// Tip of the trunk the code was indexed at.
     pub fn tip(&self) -> u64 {
-        self.meta.tip
+        self.tip
     }
     /// Embedder id the vectors belong to.
     pub fn embedder_id(&self) -> &str {
-        &self.meta.embedder
+        &self.head.embedder
     }
     /// Vector length.
     pub fn dim(&self) -> usize {
-        self.meta.dim
+        self.head.dim
     }
     /// Files indexed.
     pub fn file_count(&self) -> usize {
-        self.meta.files.len()
+        self.files.len()
     }
     /// How many rows are of `kind`.
     pub fn count(&self, kind: ItemKind) -> usize {
-        self.meta.items.iter().filter(|i| i.k == kind).count()
+        self.items.iter().filter(|i| i.k == kind).count()
     }
-    /// The vector of a row.
-    pub fn vector(&self, row: usize) -> &[f32] {
-        &self.matrix[row * self.meta.dim..(row + 1) * self.meta.dim]
+
+    fn record_of(&self, slot: u32) -> Result<Vec<u8>> {
+        let size = self.head.encoding.record(self.head.dim);
+        let mut record = vec![0u8; size];
+        self.vectors
+            .read_exact_at(&mut record, u64::from(slot) * size as u64)?;
+        Ok(record)
+    }
+
+    /// The vector of a row, read from disk.
+    pub fn vector(&self, row: usize) -> Result<Vec<f32>> {
+        Ok(self.head.encoding.decode(&self.record_of(self.slots[row])?))
+    }
+
+    /// All the vectors, read by the first search that wants them; `None` if too big to hold.
+    fn held(&self) -> Result<Option<&[u8]>> {
+        let Some(len) = self.held_len() else {
+            return Ok(None);
+        };
+        if let Some(all) = self.held.get() {
+            return Ok(Some(all));
+        }
+        let mut all = vec![0u8; len];
+        self.vectors.read_exact_at(&mut all, 0)?;
+        Ok(Some(self.held.get_or_init(|| all)))
+    }
+
+    /// One score per slot, reading the vectors a piece at a time.
+    fn streamed_scores(&self, query: &[f32]) -> Result<Vec<f32>> {
+        let size = self.head.encoding.record(self.head.dim);
+        let total = self.total as usize;
+        let per = (PIECE / size).max(1);
+        let mut piece = vec![0u8; per.min(total) * size];
+        let mut scores = Vec::with_capacity(total);
+        while scores.len() < total {
+            let n = per.min(total - scores.len());
+            let part = &mut piece[..n * size];
+            self.vectors
+                .read_exact_at(part, (scores.len() * size) as u64)?;
+            scores.extend((part.chunks_exact(size)).map(|r| self.head.encoding.score(query, r)));
+        }
+        Ok(scores)
     }
 
     /// The `n` rows most similar to `query` (best first), at most `per_file` chunks of one file.
-    /// Brute force: one dot product per row over the contiguous matrix.
+    /// Brute force: one dot product per stored vector.
     pub fn search(
         &self,
         query: &[f32],
         kind: Option<ItemKind>,
         n: usize,
         per_file: usize,
-    ) -> Vec<Hit> {
-        if n == 0 || query.len() != self.meta.dim {
-            return Vec::new();
+    ) -> Result<Vec<Hit>> {
+        if n == 0 || query.len() != self.head.dim {
+            return Ok(Vec::new());
         }
+        let size = self.head.encoding.record(self.head.dim);
+        let held = self.held()?;
+        let streamed = match held {
+            Some(_) => Vec::new(),
+            None => self.streamed_scores(query)?,
+        };
         let keep = (n * per_file.max(1) * 3).max(64);
         let mut heap: BinaryHeap<Reverse<Scored>> = BinaryHeap::with_capacity(keep + 1);
-        for (row, item) in self.meta.items.iter().enumerate() {
+        for (row, item) in self.items.iter().enumerate() {
             if kind.is_some_and(|k| k != item.k) {
                 continue;
             }
-            let score = dot(query, self.vector(row));
+            let slot = self.slots[row] as usize;
+            // Held vectors are scored only for the rows asked about.
+            let score = match held {
+                Some(all) => self.head.encoding.score(query, &all[slot * size..][..size]),
+                None => streamed[slot],
+            };
             if heap.len() < keep {
                 heap.push(Reverse(Scored(score, row)));
             } else if heap
@@ -223,7 +432,7 @@ impl Index {
         let mut per: HashMap<&str, usize> = HashMap::new();
         let mut hits = Vec::new();
         for Scored(score, row) in ranked {
-            let item = &self.meta.items[row];
+            let item = &self.items[row];
             if item.k == ItemKind::Code {
                 let seen = per.entry(item.p.as_str()).or_insert(0);
                 if *seen >= per_file.max(1) {
@@ -236,7 +445,7 @@ impl Index {
                 break;
             }
         }
-        hits
+        Ok(hits)
     }
 }
 
@@ -256,13 +465,16 @@ impl Ord for Scored {
     }
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+fn dot(a: &[f32], stored: &[u8]) -> f32 {
+    let (words, _) = stored.as_chunks::<4>();
     let mut acc = [0f32; 8];
-    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), words.as_chunks::<8>());
+    let tail: f32 = (ra.iter().zip(rb))
+        .map(|(x, y)| x * f32::from_le_bytes(*y))
+        .sum();
     for (x, y) in ca.iter().zip(cb) {
         for k in 0..8 {
-            acc[k] += x[k] * y[k];
+            acc[k] += x[k] * f32::from_le_bytes(y[k]);
         }
     }
     acc.iter().sum::<f32>() + tail
@@ -272,79 +484,202 @@ fn hash_hex(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
-/// The vectors of a file, read a piece at a time (never a second copy of all of them), with how many
-/// bytes it has and their checksum.
-fn read_matrix(path: &Path, floats: usize) -> std::io::Result<(Vec<f32>, u64, blake3::Hash)> {
-    let mut file = std::fs::File::open(path)?;
-    let mut matrix = Vec::with_capacity(floats.min(file.metadata()?.len() as usize / 4));
+/// BLAKE3 of `len` bytes of `file` from `from`, read a piece at a time.
+fn sum_of(file: &File, from: u64, len: u64) -> std::io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    let mut piece = vec![0u8; 1 << 16];
-    let (mut bytes, mut held) = (0u64, 0);
-    loop {
-        let read = match file.read(&mut piece[held..]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&piece[held..held + read]);
-        bytes += read as u64;
-        held += read;
-        let (whole, rest) = piece[..held].as_chunks::<4>();
-        matrix.extend(whole.iter().map(|b| f32::from_le_bytes(*b)));
-        let rest = rest.len();
-        piece.copy_within(held - rest..held, 0);
-        held = rest;
+    let mut piece = vec![0u8; PIECE.min(len as usize)];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(PIECE as u64) as usize;
+        file.read_exact_at(&mut piece[..n], from + done)?;
+        hasher.update(&piece[..n]);
+        done += n as u64;
     }
-    Ok((matrix, bytes, hasher.finalize()))
+    Ok(hasher.finalize())
+}
+
+fn damaged(why: impl std::fmt::Display) -> Loaded {
+    Loaded::Damaged(why.to_string())
 }
 
 /// Reads the index in `dir` if it was built by embedder `embedder_id` with `dim` dimensions.
 pub fn load(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
+    match load_once(dir, embedder_id, dim) {
+        // A rewrite may have replaced the generation between the two reads.
+        Loaded::Damaged(_) => load_once(dir, embedder_id, dim),
+        other => other,
+    }
+}
+
+#[derive(Deserialize)]
+struct Version {
+    version: u32,
+}
+
+fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
     let bytes = match std::fs::read(dir.join(META_FILE)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
-        Err(e) => return Loaded::Damaged(format!("meta.json: {e}")),
+        Err(e) => return damaged(format!("meta.json: {e}")),
     };
-    let meta: Meta = match serde_json::from_slice(&bytes) {
-        Ok(m) => m,
-        Err(e) => return Loaded::Damaged(format!("meta.json no se entiende: {e}")),
+    match serde_json::from_slice::<Version>(&bytes) {
+        Ok(v) if v.version != FORMAT_VERSION => return Loaded::Missing,
+        Ok(_) => {}
+        Err(e) => return damaged(format!("meta.json no se entiende: {e}")),
+    }
+    let head: Head = match serde_json::from_slice(&bytes) {
+        Ok(h) => h,
+        Err(e) => return damaged(format!("meta.json no se entiende: {e}")),
     };
-    if meta.version != FORMAT_VERSION || meta.embedder != embedder_id || meta.dim != dim {
+    if head.embedder != embedder_id || head.dim != dim || head.encoding != ENCODING {
         return Loaded::Missing;
     }
-    let (matrix, bytes, sum) = match read_matrix(&dir.join(&meta.vectors), meta.items.len() * dim) {
+    let size = head.encoding.record(dim) as u64;
+    let journal = match std::fs::read(dir.join(head.journal())) {
         Ok(b) => b,
-        Err(e) => return Loaded::Damaged(format!("{}: {e}", meta.vectors)),
+        Err(e) => return damaged(format!("{}: {e}", head.journal())),
     };
-    if bytes != (meta.items.len() * dim * 4) as u64 {
-        return Loaded::Damaged(format!(
-            "{} mide {bytes} bytes y debería medir {}",
-            meta.vectors,
-            meta.items.len() * dim * 4
-        ));
+    let vectors = match File::open(dir.join(head.vectors())) {
+        Ok(f) => f,
+        Err(e) => return damaged(format!("{}: {e}", head.vectors())),
+    };
+    let mut state = State::default();
+    let (mut records, mut journal_len) = (0, 0);
+    // Only whole lines count: what a crash left half written is cut off by the next update.
+    for line in journal.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let delta: Delta = match serde_json::from_slice(line) {
+            Ok(d) => d,
+            Err(e) => return damaged(format!("{} no se entiende: {e}", head.journal())),
+        };
+        let from = u64::from(state.slots) * size;
+        let Some(len) = (u64::from(delta.slots) * size).checked_sub(from) else {
+            return damaged(format!("{} retrocede", head.journal()));
+        };
+        match sum_of(&vectors, from, len) {
+            Ok(sum) if sum.to_hex().as_str() == delta.sum => {}
+            Ok(_) => {
+                return damaged(format!(
+                    "{} no coincide con su suma de control",
+                    head.vectors()
+                ));
+            }
+            Err(e) => return damaged(format!("{}: {e}", head.vectors())),
+        }
+        state.apply(delta);
+        records += 1;
+        journal_len += line.len() as u64;
     }
-    if sum.to_hex().as_str() != meta.vectors_blake3 {
-        return Loaded::Damaged(format!(
-            "{} no coincide con su suma de control",
-            meta.vectors
-        ));
+    if records == 0 {
+        return damaged(format!("{} está vacío", head.journal()));
     }
-    Loaded::Ready(Index { meta, matrix })
+    let (tip, total) = (state.tip, state.slots);
+    let (files, items, slots) = state.rows();
+    if slots.iter().any(|&s| s >= total) {
+        return damaged(format!("{} apunta fuera de los vectores", head.journal()));
+    }
+    Loaded::Ready(Index {
+        head,
+        tip,
+        files,
+        items,
+        slots,
+        total,
+        records,
+        journal_len,
+        vectors: Arc::new(vectors),
+        held: OnceLock::new(),
+    })
 }
 
-enum Src {
-    Old(usize),
-    New(usize),
+/// Whether `index` still is what `dir` holds.
+fn is_current(index: &Index, dir: &Path) -> bool {
+    let head = std::fs::read(dir.join(META_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Head>(&b).ok());
+    head.is_some_and(|h| h.generation == index.head.generation)
+        && std::fs::metadata(dir.join(index.head.journal()))
+            .is_ok_and(|m| m.len() == index.journal_len)
 }
 
-/// Brings the index in `dir` up to date and writes the new generation.
+/// Writes new vectors at the end of a vectors file, embedding them a batch at a time.
+struct Appender<'a> {
+    embedder: &'a dyn Embedder,
+    encoding: Encoding,
+    path: PathBuf,
+    /// Slots already there when this update began.
+    base: u32,
+    next: u32,
+    file: Option<File>,
+    texts: Vec<String>,
+    hasher: blake3::Hasher,
+    bytes: Vec<u8>,
+}
+
+impl Appender<'_> {
+    /// The slot the vector of `text` will have.
+    fn push(&mut self, text: String) -> Result<u32> {
+        self.texts.push(text);
+        let slot = self.next;
+        self.next += 1;
+        if self.texts.len() == BATCH {
+            self.flush()?;
+        }
+        Ok(slot)
+    }
+
+    fn open(&mut self) -> Result<&mut File> {
+        if self.file.is_none() {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&self.path)?;
+            let end = u64::from(self.base) * self.encoding.record(self.embedder.dim()) as u64;
+            // Cuts off what an update that did not finish left.
+            file.set_len(end)?;
+            file.seek(std::io::SeekFrom::Start(end))?;
+            self.file = Some(file);
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| SearchError("no pude abrir los vectores".into()))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.texts.is_empty() {
+            return Ok(());
+        }
+        let dim = self.embedder.dim();
+        let got = self.embedder.embed(&self.texts, Role::Passage)?;
+        if got.len() != self.texts.len() || got.iter().any(|v| v.len() != dim) {
+            return Err(SearchError(format!(
+                "el calculador de vectores {} devolvió vectores que no son de {dim} dimensiones",
+                self.embedder.id()
+            )));
+        }
+        self.texts.clear();
+        self.bytes.clear();
+        for v in &got {
+            self.encoding.encode(v, &mut self.bytes);
+        }
+        self.hasher.update(&self.bytes);
+        let bytes = std::mem::take(&mut self.bytes);
+        self.open()?.write_all(&bytes)?;
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+/// Brings the index in `dir` up to date, writing only what is new.
 ///
 /// `prev` is the index as loaded (ignored when it belongs to another embedder). `files` is every file of
 /// the trunk (only indexable ones are used); a file whose hash equals the indexed one is not read.
 /// `cards` are the change cards to add or refresh; cards already indexed with the same text, and cards not
 /// listed, stay as they are. A chunk or card whose text is already indexed keeps its vector, so only new
-/// texts reach the embedder.
+/// texts reach the embedder. `progress` counts files and cards gone through.
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     dir: &Path,
@@ -357,16 +692,28 @@ pub fn update(
     progress: Progress<'_>,
 ) -> Result<(Index, UpdateStats)> {
     let started = Instant::now();
-    let dim = embedder.dim();
-    let prev = prev.filter(|p| p.meta.embedder == embedder.id() && p.meta.dim == dim);
+    let (id, dim) = (embedder.id(), embedder.dim());
+    let mine = prev.filter(|p| p.head.embedder == id && p.head.dim == dim);
+    // Somebody else may have written since `prev` was read: then what is on disk counts.
+    let reloaded = match mine {
+        Some(p) if !is_current(p, dir) => match load(dir, &id, dim) {
+            Loaded::Ready(index) => Some(index),
+            _ => None,
+        },
+        _ => None,
+    };
+    let prev = match mine {
+        Some(p) if is_current(p, dir) => Some(p),
+        _ => reloaded.as_ref(),
+    };
     let mut stats = UpdateStats::default();
 
     let mut old_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut old_by_key: HashMap<&str, usize> = HashMap::new();
+    let mut old_by_key: HashMap<&str, u32> = HashMap::new();
     let mut old_card: HashMap<u64, usize> = HashMap::new();
     if let Some(p) = prev {
-        for (row, item) in p.meta.items.iter().enumerate() {
-            old_by_key.entry(item.x.as_str()).or_insert(row);
+        for (row, item) in p.items.iter().enumerate() {
+            old_by_key.entry(item.x.as_str()).or_insert(p.slots[row]);
             match item.k {
                 ItemKind::Code => old_by_path.entry(item.p.as_str()).or_default().push(row),
                 ItemKind::Change => {
@@ -382,203 +729,306 @@ pub fn update(
         .collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut plan: Vec<(Item, Src)> = Vec::new();
-    let mut texts: Vec<String> = Vec::new();
-    let mut text_of_key: HashMap<String, usize> = HashMap::new();
-    let mut new_files: BTreeMap<String, String> = BTreeMap::new();
-
-    let mut want = |item: Item, text: Option<&str>, plan: &mut Vec<(Item, Src)>| {
-        let src = if let Some(&row) = old_by_key.get(item.x.as_str()) {
-            Src::Old(row)
-        } else if let Some(&idx) = text_of_key.get(&item.x) {
-            Src::New(idx)
-        } else {
-            texts.push(text.unwrap_or_default().to_string());
-            text_of_key.insert(item.x.clone(), texts.len() - 1);
-            Src::New(texts.len() - 1)
-        };
-        plan.push((item, src));
+    let head = match prev {
+        Some(p) => p.head.clone(),
+        None => Head {
+            version: FORMAT_VERSION,
+            embedder: id.clone(),
+            dim,
+            encoding: ENCODING,
+            generation: generation_in(dir) + 1,
+        },
+    };
+    std::fs::create_dir_all(dir)?;
+    let base = prev.map_or(0, |p| p.total);
+    let mut out = Appender {
+        embedder,
+        encoding: head.encoding,
+        path: dir.join(head.vectors()),
+        base,
+        next: base,
+        file: None,
+        texts: Vec::new(),
+        hasher: blake3::Hasher::new(),
+        bytes: Vec::new(),
+    };
+    let mut fresh: HashMap<String, u32> = HashMap::new();
+    let mut slot_of = |key: &str, text: Option<&str>, out: &mut Appender<'_>| -> Result<u32> {
+        if let Some(&slot) = old_by_key.get(key).or_else(|| fresh.get(key)) {
+            return Ok(slot);
+        }
+        let slot = out.push(text.unwrap_or_default().to_string())?;
+        fresh.insert(key.to_string(), slot);
+        Ok(slot)
     };
 
-    for f in &sorted {
+    let mut delta = Delta {
+        tip,
+        ..Delta::default()
+    };
+    let mut new_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    let total_steps = sorted.len() + cards.len();
+    progress(0, total_steps);
+    for (step, f) in sorted.iter().enumerate() {
         new_files.insert(f.path.clone(), f.hash.clone());
-        let unchanged = prev.is_some_and(|p| p.meta.files.get(&f.path) == Some(&f.hash));
-        if unchanged {
+        if let Some(p) = prev
+            && p.files.get(&f.path) == Some(&f.hash)
+        {
             stats.files_kept += 1;
             for &row in old_by_path.get(f.path.as_str()).into_iter().flatten() {
-                let item = prev
-                    .map(|p| p.meta.items[row].clone())
-                    .unwrap_or_else(|| unreachable!());
-                plan.push((item, Src::Old(row)));
+                items.push(p.items[row].clone());
+                slots.push(p.slots[row]);
             }
             continue;
         }
         stats.files_changed += 1;
-        let Some(bytes) = read(&f.path) else { continue };
-        if bytes.len() > MAX_FILE_BYTES || bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
+        let mut rows = FileRows {
+            h: f.hash.clone(),
+            c: Vec::new(),
         };
-        for chunk in chunk_text(&text) {
+        let text = read(&f.path)
+            .filter(|b| b.len() <= MAX_FILE_BYTES && !b.contains(&0))
+            .and_then(|b| String::from_utf8(b).ok());
+        for chunk in text.iter().flat_map(|t| chunk_text(t)) {
             let embedded = format!("{}\n{}", f.path, chunk.text);
-            let item = Item {
+            let x = hash_hex(&embedded);
+            let slot = slot_of(&x, Some(&embedded), &mut out)?;
+            rows.c.push((chunk.start, chunk.end, x.clone(), slot));
+            items.push(Item {
                 k: ItemKind::Code,
                 p: f.path.clone(),
                 s: chunk.start,
                 e: chunk.end,
                 t: 0,
-                x: hash_hex(&embedded),
-            };
-            want(item, Some(&embedded), &mut plan);
+                x,
+            });
+            slots.push(slot);
         }
+        delta.files.insert(f.path.clone(), Some(rows));
+        progress(step + 1, total_steps);
     }
     if let Some(p) = prev {
-        stats.files_removed = p
-            .meta
-            .files
-            .keys()
-            .filter(|k| !new_files.contains_key(*k))
-            .count();
+        for gone in p.files.keys().filter(|k| !new_files.contains_key(*k)) {
+            delta.files.insert(gone.clone(), None);
+            stats.files_removed += 1;
+        }
     }
 
-    let mut by_tx: BTreeMap<u64, &Card> = BTreeMap::new();
-    for c in cards {
-        by_tx.insert(c.tx, c);
-    }
+    let by_tx: BTreeMap<u64, &Card> = cards.iter().map(|c| (c.tx, c)).collect();
     let mut card_rows: Vec<u64> = old_card.keys().copied().collect();
     card_rows.extend(by_tx.keys().copied());
     card_rows.sort_unstable();
     card_rows.dedup();
     for tx in card_rows {
-        let item = match by_tx.get(&tx) {
-            Some(c) => Item {
-                k: ItemKind::Change,
-                p: String::new(),
-                s: 0,
-                e: 0,
-                t: tx,
-                x: hash_hex(&c.text),
-            },
-            None => match old_card
-                .get(&tx)
-                .and_then(|r| prev.map(|p| p.meta.items[*r].clone()))
-            {
-                Some(item) => item,
+        let old = prev.and_then(|p| old_card.get(&tx).map(|&r| (&p.items[r].x, p.slots[r])));
+        let (x, slot) = match by_tx.get(&tx) {
+            Some(c) => {
+                let x = hash_hex(&c.text);
+                match old {
+                    Some((key, slot)) if *key == x => (x, slot),
+                    _ => {
+                        if !old_by_key.contains_key(x.as_str()) {
+                            stats.cards_new += 1;
+                        }
+                        let slot = slot_of(&x, Some(&c.text), &mut out)?;
+                        delta.cards.insert(tx, (x.clone(), slot));
+                        (x, slot)
+                    }
+                }
+            }
+            None => match old {
+                Some((x, slot)) => (x.clone(), slot),
                 None => continue,
             },
         };
-        let known = old_by_key.contains_key(item.x.as_str());
-        if !known && by_tx.contains_key(&tx) {
-            stats.cards_new += 1;
-        }
-        let text = by_tx.get(&tx).map(|c| c.text.as_str());
-        want(item, text, &mut plan);
+        items.push(card_item(tx, x));
+        slots.push(slot);
     }
+    out.flush()?;
+    progress(total_steps, total_steps);
 
-    let total = texts.len();
-    let mut fresh: Vec<f32> = Vec::with_capacity(total * dim);
-    progress(0, total);
-    for batch in texts.chunks(BATCH) {
-        let got = embedder.embed(batch, Role::Passage)?;
-        if got.len() != batch.len() || got.iter().any(|v| v.len() != dim) {
-            return Err(SearchError(format!(
-                "el calculador de vectores {} devolvió vectores que no son de {dim} dimensiones",
-                embedder.id()
-            )));
-        }
-        fresh.extend(got.into_iter().flatten());
-        progress(fresh.len() / dim.max(1), total);
-    }
-    stats.embedded = total;
-
-    drop(texts);
-    drop(text_of_key);
-    // A first build asks for every row, in order: what the embedder gave is the matrix.
-    let as_given = plan.len() == total
-        && (plan.iter().enumerate()).all(|(i, (_, src))| matches!(src, Src::New(n) if *n == i));
-    let (matrix, items) = if as_given {
-        (fresh, plan.into_iter().map(|(item, _)| item).collect())
-    } else {
-        let mut matrix = Vec::with_capacity(plan.len() * dim);
-        let mut items = Vec::with_capacity(plan.len());
-        for (item, src) in plan {
-            match src {
-                Src::Old(row) => {
-                    let p = prev.ok_or_else(|| SearchError("índice previo perdido".into()))?;
-                    matrix.extend_from_slice(p.vector(row));
-                    stats.reused += 1;
-                }
-                Src::New(idx) => matrix.extend_from_slice(&fresh[idx * dim..(idx + 1) * dim]),
-            }
-            items.push(item);
-        }
-        (matrix, items)
-    };
-    let items: Vec<Item> = items;
+    stats.embedded = (out.next - base) as usize;
+    stats.reused = slots.iter().filter(|&&s| s < base).count();
     stats.rows = items.len();
 
-    let generation = prev.map_or(1, |p| p.meta.generation + 1);
-    let mut hasher = blake3::Hasher::new();
-    for_raw(&matrix, |bytes| {
-        hasher.update(bytes);
-        Ok(())
-    })?;
-    let meta = Meta {
-        version: FORMAT_VERSION,
-        embedder: embedder.id(),
-        dim,
-        generation,
-        vectors: format!("vectors.{generation}.f32"),
-        vectors_blake3: hasher.finalize().to_hex().to_string(),
+    // Nothing moved: nothing is written.
+    if let Some(p) = prev
+        && p.tip == tip
+        && delta.files.is_empty()
+        && delta.cards.is_empty()
+    {
+        stats.ms = started.elapsed().as_millis() as u64;
+        let same = Index {
+            head,
+            tip,
+            files: new_files,
+            items,
+            slots,
+            total: p.total,
+            records: p.records,
+            journal_len: p.journal_len,
+            vectors: Arc::clone(&p.vectors),
+            held: OnceLock::new(),
+        };
+        return Ok((same, stats));
+    }
+
+    delta.slots = out.next;
+    delta.sum = out.hasher.finalize().to_hex().to_string();
+    out.open()?.sync_all()?;
+    let line = journal_line(&delta)?;
+    let journal = dir.join(head.journal());
+    let (records, journal_len) = match prev {
+        Some(p) => {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&journal)?;
+            f.set_len(p.journal_len)?;
+            f.seek(std::io::SeekFrom::Start(p.journal_len))?;
+            f.write_all(&line)?;
+            f.sync_all()?;
+            (p.records + 1, p.journal_len + line.len() as u64)
+        }
+        None => {
+            write_atomic(&journal, &line)?;
+            write_head(dir, &head)?;
+            remove_other_generations(dir, &head);
+            (1, line.len() as u64)
+        }
+    };
+    let mut index = Index {
+        total: out.next,
+        vectors: Arc::new(File::open(dir.join(head.vectors()))?),
+        head,
         tip,
         files: new_files,
         items,
+        slots,
+        records,
+        journal_len,
+        held: OnceLock::new(),
     };
-    write_generation(dir, &meta, &matrix)?;
+    let live = {
+        let mut used = index.slots.clone();
+        used.sort_unstable();
+        used.dedup();
+        used.len()
+    };
+    let dead = index.total as usize - live;
+    if dead > (live / 4).max(DEAD_MIN) || index.records > MAX_RECORDS {
+        compact(dir, &mut index)?;
+    }
     stats.ms = started.elapsed().as_millis() as u64;
-    Ok((Index { meta, matrix }, stats))
+    Ok((index, stats))
 }
 
-/// The bytes of the matrix, a piece at a time: never a second copy of all of it.
-fn for_raw(matrix: &[f32], mut take: impl FnMut(&[u8]) -> std::io::Result<()>) -> Result<()> {
-    let mut piece = Vec::with_capacity(1 << 16);
-    for part in matrix.chunks(1 << 14) {
-        piece.clear();
-        for x in part {
-            piece.extend_from_slice(&x.to_le_bytes());
+/// Writes a new generation with only the live vectors and a journal of one line.
+fn compact(dir: &Path, index: &mut Index) -> Result<()> {
+    let head = Head {
+        generation: index.head.generation + 1,
+        ..index.head.clone()
+    };
+    let tmp = dir.join(format!(".{}.tmp", head.vectors()));
+    let mut hasher = blake3::Hasher::new();
+    let mut moved: HashMap<u32, u32> = HashMap::new();
+    let mut slots = Vec::with_capacity(index.slots.len());
+    {
+        let mut f = std::io::BufWriter::new(File::create(&tmp)?);
+        for &old in &index.slots {
+            let next = moved.len() as u32;
+            let new = *moved.entry(old).or_insert(next);
+            if new == next {
+                let record = index.record_of(old)?;
+                hasher.update(&record);
+                f.write_all(&record)?;
+            }
+            slots.push(new);
         }
-        take(&piece)?;
+        f.flush()?;
+        f.get_ref().sync_all()?;
     }
+    std::fs::rename(&tmp, dir.join(head.vectors()))?;
+    let mut delta = Delta {
+        tip: index.tip,
+        slots: moved.len() as u32,
+        sum: hasher.finalize().to_hex().to_string(),
+        ..Delta::default()
+    };
+    for (path, h) in &index.files {
+        let rows = FileRows {
+            h: h.clone(),
+            c: Vec::new(),
+        };
+        delta.files.insert(path.clone(), Some(rows));
+    }
+    for (item, &slot) in index.items.iter().zip(&slots) {
+        match item.k {
+            ItemKind::Code => {
+                if let Some(Some(rows)) = delta.files.get_mut(&item.p) {
+                    rows.c.push((item.s, item.e, item.x.clone(), slot));
+                }
+            }
+            ItemKind::Change => {
+                delta.cards.insert(item.t, (item.x.clone(), slot));
+            }
+        }
+    }
+    let line = journal_line(&delta)?;
+    write_atomic(&dir.join(head.journal()), &line)?;
+    write_head(dir, &head)?;
+    remove_other_generations(dir, &head);
+    index.vectors = Arc::new(File::open(dir.join(head.vectors()))?);
+    index.head = head;
+    index.slots = slots;
+    index.total = delta.slots;
+    index.records = 1;
+    index.journal_len = line.len() as u64;
+    index.held = OnceLock::new();
     Ok(())
 }
 
-fn write_generation(dir: &Path, meta: &Meta, matrix: &[f32]) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let vectors = dir.join(&meta.vectors);
-    let tmp = dir.join(format!(".{}.tmp", meta.vectors));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        for_raw(matrix, |bytes| f.write_all(bytes))?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &vectors)?;
-    let tmp_meta = dir.join(".meta.json.tmp");
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp_meta)?);
-    serde_json::to_writer(&mut out, meta)
+fn journal_line(delta: &Delta) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(delta)
         .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?;
-    out.flush()?;
-    out.get_ref().sync_all()?;
-    std::fs::rename(&tmp_meta, dir.join(META_FILE))?;
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_head(dir: &Path, head: &Head) -> Result<()> {
+    let bytes = serde_json::to_vec(head)
+        .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?;
+    write_atomic(&dir.join(META_FILE), &bytes)
+}
+
+/// The generation `meta.json` names, of any format; 0 with none.
+fn generation_in(dir: &Path) -> u64 {
+    std::fs::read(dir.join(META_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["generation"].as_u64())
+        .unwrap_or(0)
+}
+
+fn remove_other_generations(dir: &Path, head: &Head) {
+    let keep = [head.vectors(), head.journal()];
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("vectors.") && *name != *meta.vectors {
+        if (name.starts_with("vectors.") || name.starts_with("rows."))
+            && !keep.iter().any(|k| *k == *name)
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    Ok(())
 }
 
 /// Removes the index in `dir` (the next update builds it from scratch).

@@ -92,7 +92,11 @@ impl<'a> Finder<'a> {
             first("ip", self.scan.ip, &mut public_ips(text));
             first("home", self.scan.home, &mut homes(text));
             for (name, action, pattern) in &self.patterns {
-                first(name, *action, &mut pattern.find_iter(text).map(|m| m.as_bytes()));
+                first(
+                    name,
+                    *action,
+                    &mut pattern.find_iter(text).map(|m| m.as_bytes()),
+                );
             }
         }
         out

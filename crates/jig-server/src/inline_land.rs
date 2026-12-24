@@ -467,11 +467,10 @@ pub(crate) fn check_sent_keeping(
         }
     }
     if !blocked.is_empty() {
-        return Err(JigError::new(
-            ErrorCode::BlockedPath,
-            jig_scan::blocked_message(&blocked),
-        )
-        .with_details(json!({"paths": blocked})));
+        return Err(
+            JigError::new(ErrorCode::BlockedPath, jig_scan::blocked_message(&blocked))
+                .with_details(json!({"paths": blocked})),
+        );
     }
     if !ignored.is_empty() {
         return Err(JigError::invalid(format!(
@@ -535,16 +534,16 @@ fn preview(
     let settings = &cfg.land;
     let mut warnings = crate::landfilter::screen(store, settings, project.widens_filter(), &mine)?;
     warnings.extend(crate::landfilter::secret_gate(
-            project,
-            &cfg,
-            &mine,
-            &[
-                ("motivo", motive),
-                ("tarea", extras.record_task.as_deref().unwrap_or("")),
-                ("notas", extras.notes.as_deref().unwrap_or("")),
-            ],
-                &[extras.author.as_deref().unwrap_or("")],
-        )?);
+        project,
+        &cfg,
+        &mine,
+        &[
+            ("motivo", motive),
+            ("tarea", extras.record_task.as_deref().unwrap_or("")),
+            ("notas", extras.notes.as_deref().unwrap_or("")),
+        ],
+        &[extras.author.as_deref().unwrap_or("")],
+    )?);
     project.check_land_size(&old, &mine)?;
     project.store.check_new_entries(&mine)?;
     if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {
@@ -680,7 +679,7 @@ impl Server {
                 ("tarea", extras.record_task.as_deref().unwrap_or("")),
                 ("notas", extras.notes.as_deref().unwrap_or("")),
             ],
-                &[
+            &[
                 extras.author.as_deref().unwrap_or(""),
                 args.opt_str("human")?.unwrap_or(""),
                 responsible.as_ref().map_or("", |r| r.id.as_str()),

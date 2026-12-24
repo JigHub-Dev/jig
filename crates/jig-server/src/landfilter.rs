@@ -298,11 +298,13 @@ pub(crate) fn note_warnings(dossier: &mut jig_types::Dossier, warnings: &[Value]
 /// The line of one warning in the ficha; never the type nor the value found.
 pub(crate) fn ficha_line(warning: &Value) -> Option<String> {
     let code = warning["code"].as_str()?;
-    Some(match (warning["path"].as_str(), warning["field"].as_str()) {
-        (Some(path), _) => format!("{code}: {path}"),
-        (None, Some(field)) => format!("{code}: campo:{field}"),
-        (None, None) => code.to_string(),
-    })
+    Some(
+        match (warning["path"].as_str(), warning["field"].as_str()) {
+            (Some(path), _) => format!("{code}: {path}"),
+            (None, Some(field)) => format!("{code}: campo:{field}"),
+            (None, None) => code.to_string(),
+        },
+    )
 }
 
 fn gate(
@@ -430,11 +432,10 @@ fn gate(
     if !blocked.is_empty() {
         let paths: Vec<&str> = blocked.iter().map(|(path, ..)| *path).collect();
         if scan.source == Source::Today {
-            return Err(JigError::new(
-                ErrorCode::BlockedPath,
-                jig_scan::blocked_message(&paths),
-            )
-            .with_details(json!({"paths": paths})));
+            return Err(
+                JigError::new(ErrorCode::BlockedPath, jig_scan::blocked_message(&paths))
+                    .with_details(json!({"paths": paths})),
+            );
         }
         let findings: Vec<Value> = blocked
             .iter()
@@ -810,8 +811,7 @@ impl ImportScreen {
                     _ => {
                         let link = entry.kind == EntryKind::Symlink;
                         if let Some(scan) = &self.arriving {
-                            let looked =
-                                look_inside(store, scan, false, path, link, &entry.hash)?;
+                            let looked = look_inside(store, scan, false, path, link, &entry.hash)?;
                             match looked.why {
                                 Some(why) => {
                                     manifest.entries.remove(path);

@@ -63,8 +63,9 @@ const APPROVALS_RETRY: Duration = Duration::from_secs(20);
 const PANEL_REVERTS: usize = 20;
 /// The first wait after an error of the verifier; it doubles with each consecutive one.
 const ERROR_WAIT: Duration = Duration::from_secs(2);
-/// How often a `manual` verifier looks for a request to run.
-const MANUAL_POLL: Duration = Duration::from_millis(500);
+/// How often a verifier with nothing to do looks by itself. What gives it something (a change that
+/// entered, a request to run, rules accepted) wakes it; this only covers a wake-up that was missed.
+const SWEEP: Duration = Duration::from_secs(120);
 /// How often an `idle` verifier looks at the machine.
 const IDLE_POLL: Duration = Duration::from_secs(5);
 /// The longest wait between two tries after consecutive errors.
@@ -1604,7 +1605,7 @@ impl Project {
                     ),
                 )?;
             }
-            return Ok(Duration::from_secs(1));
+            return Ok(SWEEP);
         };
         let forced = rt.take_forced();
         if forced {
@@ -1630,7 +1631,7 @@ impl Project {
             }
         }
         match v.mode {
-            Mode::Manual if !forced => return Ok(MANUAL_POLL),
+            Mode::Manual if !forced => return Ok(SWEEP),
             Mode::Idle
                 if !forced
                     && !self.remote_ready(&cfg)

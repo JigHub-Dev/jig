@@ -567,8 +567,7 @@ mod tests {
 
     #[test]
     fn a_graft_says_its_warnings_as_a_land_does() {
-        let warning =
-            serde_json::json!({"code": "scan_warn", "message": "notas, línea 1: keys", "next": "x"});
+        let warning = serde_json::json!({"code": "scan_warn", "message": "notas, línea 1: keys", "next": "x"});
         let line = "Aviso (scan_warn): notas, línea 1: keys. x\n";
         for r in [
             serde_json::json!({"grafted": [{"tx": 8}], "warnings": [warning]}),

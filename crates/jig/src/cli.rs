@@ -274,6 +274,8 @@ pub enum Command {
     Derive(crate::derive_cmd::DeriveCmd),
     /// `jig backup`, `restore`, `health` or `service` (phase 1, operation).
     Ops(crate::ops_cmd::OpsCmd),
+    /// `jig disco`: the copy-on-write volume of the home, on Linux.
+    Disco(crate::disco::DiscoCmd),
     /// `jig trunk create|list|show|close` and `jig graft` (P1): more than one trunk per project.
     Trunk(crate::trunk_cmd::TrunkCmd),
     /// `jig stats` (reversion rate by agent and model) and `jig cuts` (the stumbles agents had).
@@ -398,7 +400,7 @@ pub struct Cli {
 }
 
 /// One-line usage summary.
-pub const USAGE: &str = "uso: jig <init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|version|update|help> [argumentos] [--json]";
+pub const USAGE: &str = "uso: jig <init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|version|update|help> [argumentos] [--json]";
 
 const SPLIT_USAGE: &str = "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--replace <ruta>]... [--dry-run]  (lo que ningún grupo toma queda como borrador)";
 
@@ -504,6 +506,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut approval_flags = crate::approval_cmd::Flags::default();
     let mut derive_flags = crate::derive_cmd::Flags::default();
     let mut ops_flags = crate::ops_cmd::Flags::default();
+    let mut disco_flags = crate::disco::Flags::default();
     let mut trunk_flags = crate::trunk_cmd::Flags::default();
     let mut trunk_flag: Option<String> = None;
     let mut link_flag: Option<String> = None;
@@ -771,6 +774,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             flag if derive_flags.accept(flag, &mut iter)? => {}
             flag if trunk_flags.accept(flag, &mut iter)? => {}
             flag if ops_flags.accept(flag, &mut iter)? => {}
+            flag if disco_flags.accept(flag, &mut iter)? => {}
             flag if metrics_flags.accept(flag, &mut iter)? => {}
             flag if flag.starts_with("--") => return Err(format!("opción desconocida: {flag}")),
             _ => positional.push(arg.clone()),
@@ -1382,6 +1386,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 extra.to.clone(),
             )?)
         }
+        Some("disco") => Command::Disco(crate::disco::parse(
+            &rest,
+            disco_flags,
+            ops_flags.work(),
+        )?),
         Some(name) if crate::ops_cmd::is_ours(name) => {
             Command::Ops(crate::ops_cmd::parse(name, &rest, ops_flags)?)
         }

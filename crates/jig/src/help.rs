@@ -320,6 +320,12 @@ const COMMANDS: &[(&str, &str, &str, &str)] = &[
         "operacion",
     ),
     (
+        "disco",
+        "jig disco [estado | crear --gb N | ampliar --gb N | deshacer]",
+        "en Linux sin reflink (ext4): hogar y carpetas en un volumen copy-on-write propio.",
+        "operacion",
+    ),
+    (
         "stats",
         "jig stats [--since 30d] [--by agent,model|human|task]",
         "tasa de reversión por agente y modelo, y lo que ocupa el proyecto frente a su tope.",
@@ -536,7 +542,7 @@ Las zonas delicadas y los cambios revertidos exigen pruebas, pero las corre el s
   jig search \"¿dónde se calcula la IP del cliente?\"     archivos con líneas (ruta:inicio-fin) y cambios @N parecidos
   jig search \"...\" --code | --changes                   solo código o solo cambios (motivo, tarea, notas)
   jig search \"...\" -n 5 --json                          cuántos por lista; --json trae un objeto estable
-  jig search --status                                    estado del índice (se pone al día solo tras cada land, en segundo plano)
+  jig search --status                                    estado del índice (tras la primera pregunta, cada land entra en él en segundo plano)
   jig search --reindex                                   lo reconstruye desde cero (siempre se puede)
 Sin modelo de vectores instalado responde con búsqueda léxica (palabras y trozos de palabra parecidos, no sinónimos) y lo dice en la
 primera línea; con modelo, por significado. Después lee lo hallado con jig cat <ruta> o jig show @N.

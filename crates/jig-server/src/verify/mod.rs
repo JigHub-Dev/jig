@@ -61,6 +61,9 @@ struct Wake {
 #[derive(Debug, Default)]
 pub(crate) struct Runtime {
     pub state: Mutex<Option<state::State>>,
+    /// The last answer of `in_force` and what it was worked out from: it is asked for every few
+    /// hundred milliseconds, and it reads records and configurations.
+    pub(crate) in_force: Mutex<Option<(green::Asked, green::InForce)>>,
     pub running: Mutex<Option<Running>>,
     /// The runner of the run about to be noted in the history (P16 R5); `None` for the embedded one.
     pub ran_by: Mutex<Option<serde_json::Value>>,

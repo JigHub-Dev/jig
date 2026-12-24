@@ -483,6 +483,25 @@ fn write(folder: &Path, path: &str, text: &str) {
 }
 
 #[test]
+fn a_clone_of_a_trunk_with_an_env_file_gets_its_whole_folder() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let beto = Machine::new(&cloud, "beto");
+    ana.clone_demo(&cloud);
+    let hers = ana.start(&cloud, "entorno");
+    write(&hers, ".env", "A=1\n");
+    ana.must(&cloud, &hers, &["land", "entorno"]);
+    // A project from before `[scan]`: it stops these names when they enter.
+    let default = cloud._home.path().join("projects/demo/scan_default.json");
+    let _ = std::fs::remove_file(default);
+    let target = format!("{}/demo", cloud.url);
+    let cloned = beto.must(&cloud, beto.scratch.path(), &["clone", &target, "copia"]);
+    let folder = beto.scratch.path().join("copia");
+    assert_eq!(read(&folder, ".env"), "A=1\n", "{cloned}");
+    assert_eq!(read(&folder, "texto.txt"), "uno\ndos\ntres\n");
+}
+
+#[test]
 fn a_clone_warns_once_about_files_that_other_tools_run() {
     let cloud = cloud();
     let ana = Machine::new(&cloud, "ana");
@@ -4579,6 +4598,87 @@ fn a_push_without_new_fills_a_project_just_created() {
         .server
         .handle_value(json!({"id": "s2", "op": "push_state", "args": {"project": "destino"}}));
     assert_eq!(state["result"]["pushed_up_to"], 2, "{state}");
+}
+
+/// What the destination does not take by name is counted by the rehearsal as the push counts it.
+#[test]
+fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}));
+    assert_eq!(made["ok"], true, "{made}");
+    // A destination from before `[scan]`.
+    std::fs::remove_file(
+        cloud
+            ._home
+            .path()
+            .join("projects/destino/scan_default.json"),
+    )
+    .unwrap();
+    let source = temp("o");
+    write(source.path(), "a.txt", "uno\n");
+    let cwd = ana.scratch.path();
+    let origin = format!("origen-env-{}", std::process::id());
+    let from = source.path().to_str().unwrap();
+    ana.must(&cloud, cwd, &["import", from, "--project", origin.as_str()]);
+    let folder = ana.must(
+        &cloud,
+        cwd,
+        &["--project", origin.as_str(), "--json", "start", "env"],
+    );
+    let folder: Value = serde_json::from_str(folder.trim()).unwrap();
+    let folder = PathBuf::from(folder["result"]["path"].as_str().unwrap());
+    write(&folder, ".env", "A=1\n");
+    ana.must(&cloud, &folder, &["land", "env"]);
+    let push = |more: &[&str]| {
+        let mut args = vec![
+            "push",
+            cloud.url.as_str(),
+            "destino",
+            "--project",
+            origin.as_str(),
+        ];
+        args.extend(more);
+        ana.jig(&cloud, cwd, &args)
+    };
+    let result = |out: &Out| {
+        let line = out.text.lines().find(|l| l.starts_with('{'));
+        let said: Value = serde_json::from_str(line.expect(&out.text)).unwrap();
+        (said["ok"].clone(), said["result"].clone())
+    };
+    let held = |result: &Value| {
+        let held = result["held"].as_array().expect("held");
+        let paths: Vec<String> = (held.iter())
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect();
+        paths
+    };
+    // Held by name: it stays here and the tip is not blocked for it.
+    let mut id = String::new();
+    for rehearsal in ["--dry-run", "--check-tip"] {
+        let out = push(&[rehearsal, "--json"]);
+        assert!(out.ok, "{}", out.text);
+        let (ok, said) = result(&out);
+        assert_eq!(ok, true, "{said}");
+        assert_eq!(said["tip_blocked"], false, "{said}");
+        assert_eq!(held(&said), [".env"], "{said}");
+        id = said["report_id"].as_str().unwrap().to_string();
+    }
+    let real = push(&["--confirm", &id, "--json"]);
+    assert!(real.ok, "{}", real.text);
+    let (ok, said) = result(&real);
+    assert_eq!(ok, true, "{said}");
+    assert_eq!(held(&said), [".env"], "{said}");
+    let there = |path: &str| {
+        let args = json!({"project": "destino", "path": path});
+        cloud
+            .server
+            .handle_value(json!({"id": path, "op": "cat", "args": args}))
+    };
+    assert_eq!(there("a.txt")["ok"], true, "{}", there("a.txt"));
+    assert_eq!(there(".env")["ok"], false, "{}", there(".env"));
 }
 
 /// A history with a `revert` of one of the changes sent with it: the tree goes back to one already

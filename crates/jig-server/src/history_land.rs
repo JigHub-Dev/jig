@@ -235,7 +235,9 @@ impl Server {
                 crate::landfilter::screen(store, settings, project.widens_filter(), &mine)
                     .map_err(wrap)?;
             // The `[scan]` of the destination, on the contents as they would enter, as `land` does.
-            warnings.extend(crate::landfilter::secret_gate(project, &cfg, &mine, &[], &[]).map_err(wrap)?);
+            warnings.extend(
+                crate::landfilter::secret_gate(project, &cfg, &mine, &[], &[]).map_err(wrap)?,
+            );
             check_land_size(project, &old, &mine).map_err(wrap)?;
             store.check_new_entries(&mine).map_err(wrap)?;
             if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {

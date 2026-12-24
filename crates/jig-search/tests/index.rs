@@ -107,7 +107,7 @@ fn paths(index: &Index, hits: &[jig_search::Hit]) -> Vec<String> {
 
 fn ask(index: &Index, q: &str, kind: Option<ItemKind>) -> Vec<jig_search::Hit> {
     let v = HashEmbedder::default().vector(q);
-    index.search(&v, kind, 5, 2)
+    index.search(&v, kind, 5, 2).unwrap()
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn a_damaged_or_missing_index_is_reported_and_rebuilt_from_scratch() {
         panic!("a freshly written index must load");
     };
     assert_eq!(loaded.rows(), built.rows());
-    assert_eq!(loaded.vector(0), built.vector(0));
+    assert_eq!(loaded.vector(0).unwrap(), built.vector(0).unwrap());
     assert!(matches!(
         load(dir.path(), "other-model", 256),
         Loaded::Missing
@@ -286,4 +286,102 @@ fn search_is_deterministic_and_limits_chunks_per_file() {
         .count();
     assert!(from_many <= 2, "{from_many}");
     assert!(a.windows(2).all(|w| w[0].score >= w[1].score));
+}
+
+fn only(dir: &std::path::Path, prefix: &str) -> std::path::PathBuf {
+    let found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(found.len(), 1, "{prefix}: {found:?}");
+    found[0].clone()
+}
+
+/// Everything a search can see: the rows in order and the answers, scores included.
+fn seen(index: &Index) -> (Vec<jig_search::Item>, Vec<Vec<(usize, u32)>>) {
+    let answers = ["client ip", "invoice total", "warning cap", "brand new"]
+        .iter()
+        .map(|q| {
+            (ask(index, q, None).iter())
+                .map(|h| (h.row, h.score.to_bits()))
+                .collect()
+        })
+        .collect();
+    (index.items().to_vec(), answers)
+}
+
+#[test]
+fn an_update_appends_only_the_new_rows_and_answers_like_a_build_from_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Counting::new();
+    let mut t = project();
+    let (index, _) = run(dir.path(), None, &e, &t, &[]);
+    let vectors = only(dir.path(), "vectors.");
+    let journal = only(dir.path(), "rows.");
+    let before = std::fs::read(&vectors).unwrap();
+    let lines = std::fs::read(&journal).unwrap();
+
+    // Nothing changed at the same tip: not one byte is written.
+    let (index, _) = run(dir.path(), Some(&index), &e, &t, &[]);
+    assert_eq!(std::fs::read(&journal).unwrap(), lines);
+
+    t.0.insert("src/new.rs".into(), "fn brand_new_feature() {}\n".into());
+    let (index, stats) = run(dir.path(), Some(&index), &e, &t, &[]);
+    let after = std::fs::read(&vectors).unwrap();
+    assert_eq!(stats.embedded, 1);
+    assert_eq!(after.len(), before.len() + before.len() / (stats.rows - 1));
+    assert_eq!(after[..before.len()], before[..]);
+    assert!(std::fs::read(&journal).unwrap().starts_with(&lines));
+
+    let other = tempfile::tempdir().unwrap();
+    let (scratch, _) = run(other.path(), None, &e, &t, &[]);
+    assert_eq!(seen(&index), seen(&scratch));
+    let Loaded::Ready(loaded) = load(dir.path(), &e.id(), 256) else {
+        panic!("an appended index loads");
+    };
+    assert_eq!(seen(&loaded), seen(&scratch));
+
+    // A line a crash left half written is ignored, and cut off by the next update.
+    let mut torn = std::fs::read(&journal).unwrap();
+    torn.extend_from_slice(b"{\"tip\":9,\"fi");
+    std::fs::write(&journal, &torn).unwrap();
+    let Loaded::Ready(loaded) = load(dir.path(), &e.id(), 256) else {
+        panic!("a torn tail is not damage");
+    };
+    t.0.remove("src/limits.rs");
+    run(dir.path(), Some(&loaded), &e, &t, &[]);
+    let Loaded::Ready(again) = load(dir.path(), &e.id(), 256) else {
+        panic!("loads after the next update");
+    };
+    assert_eq!(again.file_count(), loaded.file_count() - 1);
+    // An index read before somebody else wrote does not undo what was written.
+    let (late, _) = run(dir.path(), Some(&loaded), &e, &t, &[]);
+    assert_eq!(seen(&late), seen(&again));
+}
+
+#[test]
+fn many_updates_are_compacted_and_answer_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Counting::new();
+    let mut t = project();
+    let (mut index, _) = run(dir.path(), None, &e, &t, &[]);
+    let first = only(dir.path(), "vectors.");
+    for i in 0..140 {
+        t.0.insert("src/new.rs".into(), format!("fn brand_new_{i}() {{}}\n"));
+        index = run(dir.path(), Some(&index), &e, &t, &[]).0;
+    }
+    let vectors = only(dir.path(), "vectors.");
+    assert_ne!(vectors, first, "a new generation was written");
+    let lines = std::fs::read_to_string(only(dir.path(), "rows.")).unwrap();
+    assert!(lines.lines().count() < 128, "{}", lines.lines().count());
+
+    let other = tempfile::tempdir().unwrap();
+    let (scratch, _) = run(other.path(), None, &e, &t, &[]);
+    assert_eq!(seen(&index), seen(&scratch));
+    let Loaded::Ready(loaded) = load(dir.path(), &e.id(), 256) else {
+        panic!("a compacted index loads");
+    };
+    assert_eq!(seen(&loaded), seen(&scratch));
 }

@@ -71,11 +71,35 @@ struct Inner {
     lines_in_file: usize,
     bytes_in_file: usize,
     next_seq: u64,
-    ring: VecDeque<Value>,
-    /// The bytes of each event of `ring`, and their sum.
-    sizes: VecDeque<usize>,
+    ring: VecDeque<Kept>,
+    /// The bytes of the lines of `ring`.
     ring_bytes: usize,
     photos: HashMap<String, Instant>,
+}
+
+/// An event as kept in memory: its line. A parsed one takes several times as much, so it is parsed
+/// only to be served.
+#[derive(Debug)]
+struct Kept {
+    seq: u64,
+    stamp: u64,
+    line: Box<str>,
+}
+
+impl Kept {
+    /// `event`, brought within [`MAX_EVENT_BYTES`].
+    fn new(mut event: Value) -> Kept {
+        bound(&mut event);
+        Kept {
+            seq: event["seq"].as_u64().unwrap_or(0),
+            stamp: stamp_of(&event),
+            line: event.to_string().into_boxed_str(),
+        }
+    }
+}
+
+fn parse(line: &str) -> Value {
+    serde_json::from_str(line).unwrap_or_default()
 }
 
 /// What a read answers.
@@ -244,10 +268,9 @@ impl EventLog {
         load_into(&rotated(&path), &mut ring);
         let damaged = load_into(&path, &mut ring);
         if let Some(newest) = ring.back() {
-            LAST_STAMP.fetch_max(stamp_of(newest), Ordering::SeqCst);
+            LAST_STAMP.fetch_max(newest.stamp, Ordering::SeqCst);
         }
-        let next_seq = ring.back().and_then(|e| e["seq"].as_u64()).unwrap_or(0) + 1;
-        let sizes: VecDeque<usize> = ring.iter_mut().map(bound).collect();
+        let next_seq = ring.back().map_or(0, |e| e.seq) + 1;
         let lines_in_file = count_lines(&path);
         let handed_path = dir.join("handed");
         // A mark that cannot be read says nothing: taken as one the diary does not reach.
@@ -276,9 +299,8 @@ impl EventLog {
             lines_in_file,
             bytes_in_file,
             next_seq,
-            ring_bytes: sizes.iter().sum(),
+            ring_bytes: ring.iter().map(|e| e.line.len()).sum(),
             ring,
-            sizes,
             photos: HashMap::new(),
         };
         inner.trim(retain.max(1));
@@ -315,8 +337,8 @@ impl EventLog {
         }
         // Inside the lock: whoever takes a stamp and then this lock sees every event before it.
         event["stamp"] = json!(stamp());
-        let size = bound(&mut event);
-        let mut line = event.to_string().into_bytes();
+        let kept = Kept::new(event);
+        let mut line = kept.line.as_bytes().to_vec();
         line.push(b'\n');
         if inner.lines_in_file >= self.retain || inner.bytes_in_file + line.len() > MAX_FILE_BYTES {
             self.rotate(&mut inner);
@@ -328,9 +350,8 @@ impl EventLog {
                 inner.bytes_in_file += line.len();
             }
         }
-        inner.ring.push_back(event);
-        inner.sizes.push_back(size);
-        inner.ring_bytes += size;
+        inner.ring_bytes += kept.line.len();
+        inner.ring.push_back(kept);
         inner.trim(self.retain);
         drop(inner);
         self.news.notify_all();
@@ -382,33 +403,34 @@ impl EventLog {
     pub fn since(&self, after: u64, below: u64, limit: usize) -> Since {
         let inner = lock(&self.inner);
         let head = inner.next_seq - 1;
-        let start = inner.ring.partition_point(|e| stamp_of(e) <= after);
+        let start = inner.ring.partition_point(|e| e.stamp <= after);
         let mut waiting = inner
             .ring
             .iter()
             .skip(start)
-            .take_while(|e| stamp_of(e) < below)
+            .take_while(|e| e.stamp < below)
             .peekable();
-        let mut events: Vec<(u64, Value)> = Vec::new();
+        let mut lines: Vec<(u64, u64, Box<str>)> = Vec::new();
         let mut bytes = 0;
         // A page does not end inside a stamp: events written before there were stamps share the
         // one of their millisecond, and the cursor could not tell them apart.
         while let Some(e) = waiting.next_if(|e| {
-            (events.len() < limit && bytes < MAX_PAGE_BYTES)
-                || events.last().is_some_and(|(at, _)| *at == stamp_of(e))
+            (lines.len() < limit && bytes < MAX_PAGE_BYTES)
+                || lines.last().is_some_and(|(at, ..)| *at == e.stamp)
         }) {
-            bytes += e.to_string().len();
-            events.push((stamp_of(e), e.clone()));
+            bytes += e.line.len();
+            lines.push((e.stamp, e.seq, e.line.clone()));
         }
         let more = waiting.peek().is_some();
         let oldest = inner.ring.front();
         let dropped_before = oldest
-            .filter(|e| e["seq"].as_u64().is_some_and(|seq| seq > 1))
-            .map(stamp_of);
+            .filter(|e| e.seq > 1)
+            .map(|e| e.stamp);
         drop(inner);
-        if let Some(seq) = events.last().and_then(|(_, e)| e["seq"].as_u64()) {
-            self.hand_out(seq);
+        if let Some((_, seq, _)) = lines.last() {
+            self.hand_out(*seq);
         }
+        let events = lines.iter().map(|(at, _, l)| (*at, parse(l))).collect();
         Since {
             events,
             more,
@@ -454,8 +476,7 @@ impl EventLog {
             let oldest = inner
                 .ring
                 .front()
-                .and_then(|e| e["seq"].as_u64())
-                .unwrap_or(head + 1);
+                .map_or(head + 1, |e| e.seq);
             if after > head || after + 1 < oldest {
                 return Err(JigError::new(
                     ErrorCode::Gone,
@@ -472,24 +493,16 @@ impl EventLog {
             // `ring` is ordered by seq: skip to the first one past `after`.
             let skip = (after + 1).saturating_sub(oldest) as usize;
             let mut bytes = 0;
-            let fits = inner
-                .sizes
-                .iter()
-                .skip(skip)
-                .take(limit)
-                .take_while(|size| {
-                    bytes += **size;
-                    bytes <= MAX_PAGE_BYTES || bytes == **size
-                })
-                .count();
-            let events: Vec<Value> = inner.ring.iter().skip(skip).take(fits).cloned().collect();
+            let fits = inner.ring.iter().skip(skip).take(limit).take_while(|e| {
+                bytes += e.line.len();
+                bytes <= MAX_PAGE_BYTES || bytes == e.line.len()
+            });
+            let lines: Vec<(u64, Box<str>)> = fits.map(|e| (e.seq, e.line.clone())).collect();
             let now = Instant::now();
-            if !events.is_empty() || now >= deadline {
-                let cursor = events
-                    .last()
-                    .and_then(|e| e["seq"].as_u64())
-                    .unwrap_or(after);
+            if !lines.is_empty() || now >= deadline {
+                let cursor = lines.last().map_or(after, |(seq, _)| *seq);
                 drop(inner);
+                let events = lines.iter().map(|(_, l)| parse(l)).collect();
                 self.hand_out(cursor);
                 return Ok(Page {
                     more: cursor < head,
@@ -502,7 +515,7 @@ impl EventLog {
             if left() {
                 return Ok(Page {
                     more: false,
-                    events,
+                    events: Vec::new(),
                     cursor: after,
                     head,
                     oldest,
@@ -525,8 +538,9 @@ impl Inner {
     /// Keeps at most two generations in memory, by number and by bytes.
     fn trim(&mut self, retain: usize) {
         while self.ring.len() > retain * 2 || self.ring_bytes > 2 * MAX_FILE_BYTES {
-            self.ring.pop_front();
-            self.ring_bytes -= self.sizes.pop_front().unwrap_or(0);
+            if let Some(old) = self.ring.pop_front() {
+                self.ring_bytes -= old.line.len();
+            }
         }
     }
 }
@@ -553,16 +567,14 @@ fn shorten(value: &mut Value) {
     }
 }
 
-/// Brings an event within [`MAX_EVENT_BYTES`], marking it `truncated`; answers the bytes it takes.
-fn bound(event: &mut Value) -> usize {
-    let mut size = event.to_string().len();
-    if size <= MAX_EVENT_BYTES {
-        return size;
+/// Brings an event within [`MAX_EVENT_BYTES`], marking it `truncated`.
+fn bound(event: &mut Value) {
+    if event.to_string().len() <= MAX_EVENT_BYTES {
+        return;
     }
     shorten(event);
     event["truncated"] = json!(true);
-    size = event.to_string().len();
-    if size > MAX_EVENT_BYTES {
+    if event.to_string().len() > MAX_EVENT_BYTES {
         if let Value::Object(map) = event {
             const HEAD: [&str; 7] = [
                 "seq",
@@ -585,9 +597,7 @@ fn bound(event: &mut Value) -> usize {
                 map.retain(|k, _| HEAD.contains(&k.as_str()));
             }
         }
-        size = event.to_string().len();
     }
-    size
 }
 
 impl crate::project::Project {
@@ -693,7 +703,7 @@ fn write_handed(dir: &Path, seq: u64) {
 
 /// Reads `path` into `ring`, trimming a last line a crash cut short. `true` when the end of the file
 /// was damaged: a line cut short, or a last line that is not an event.
-fn load_into(path: &Path, ring: &mut VecDeque<Value>) -> bool {
+fn load_into(path: &Path, ring: &mut VecDeque<Kept>) -> bool {
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
@@ -714,7 +724,7 @@ fn load_into(path: &Path, ring: &mut VecDeque<Value>) -> bool {
         if let Ok(v) = serde_json::from_slice::<Value>(line)
             && v["seq"].is_u64()
         {
-            ring.push_back(v);
+            ring.push_back(Kept::new(v));
             last_is_event = true;
         }
     }

@@ -62,7 +62,7 @@ impl Project {
             keep: false,
         };
         let mut cache = self.build_tree(&dir.path, tree, cfg, env)?;
-        cache.set_lets_secrets(!self.stops_secret_names());
+        self.set_secret_brakes(&mut cache, &[tree])?;
         let built = scan(&dir.path, &self.store, &mut cache)?.manifest;
         if let Some(change) = diff(tree, &built).first() {
             return Err(JigError::internal(format!(

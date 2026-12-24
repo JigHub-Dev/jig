@@ -260,7 +260,10 @@ impl Server {
     fn refused(&self, case: &str, project: &str, push: &Push, reasons: &[&str]) {
         let before = self.state(project);
         let reply = self.send(project, push);
-        assert_eq!(reply["ok"], false, "accepted or changed, {case}: accepted: {reply}");
+        assert_eq!(
+            reply["ok"], false,
+            "accepted or changed, {case}: accepted: {reply}"
+        );
         let reason = reply["error"]["details"]["reason"].as_str().unwrap_or("");
         assert!(
             reasons.is_empty() || reasons.contains(&reason),
@@ -468,7 +471,10 @@ fn a_linked_project_only_receives() {
             json!({"project": "p", "tx": 2, "agent": "a", "motive": "no"}),
         ),
         ("trunk_create", json!({"project": "p", "name": "otro"})),
-        ("project_server_exec", json!({"project": "p", "allow": true})),
+        (
+            "project_server_exec",
+            json!({"project": "p", "allow": true}),
+        ),
         (
             "graft",
             json!({"project": "p", "source": "p@1", "motive": "no", "agent": "a"}),
@@ -476,10 +482,7 @@ fn a_linked_project_only_receives() {
         ("git_push", json!({"project": "p", "agent": "a"})),
     ] {
         let reply = s.d.call(op, args);
-        assert_eq!(
-            reply["ok"], false,
-            "{op} on a linked project: {reply}"
-        );
+        assert_eq!(reply["ok"], false, "{op} on a linked project: {reply}");
         assert_eq!(
             reply["error"]["details"]["reason"], "linked_receive_only",
             "{op}: {reply}"

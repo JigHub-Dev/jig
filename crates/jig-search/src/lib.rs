@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Search by meaning (contract F10): text chunks and change cards become vectors, kept in an index on
-//! disk that is updated by content hash, and queries are answered by brute force over one contiguous
-//! matrix.
+//! disk that is updated by content hash, and queries are answered by brute force over the stored
+//! vectors, read a piece at a time.
 //!
 //! The vectors come from an [`Embedder`]. Two exist: [`HashEmbedder`] (deterministic, no model: hashed
 //! words, sub-words and character trigrams; it is also the lexical fallback) and [`ProcessEmbedder`]

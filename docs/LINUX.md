@@ -53,7 +53,75 @@ una vez con `clonefile`; en Linux se recorre el árbol y se hace reflink por arc
 
 Recomendación para servidores: un volumen XFS (`mkfs.xfs -m reflink=1`) o btrfs montado en `/srv/jig`, con `--home` y
 `--work` dentro (son opciones de `jigd`; para que `jig` use ese hogar, `JIG_HOME=/srv/jig/…`: su `--home` solo admite
-los hogares conocidos). ext4 sirve para probar o para proyectos pequeños.
+los hogares conocidos). En un equipo con ext4, `jig disco` (abajo) da reflink sin repartir de nuevo el disco.
+
+## Volumen propio en ext4: `jig disco`
+
+Crea un archivo de disco disperso, lo formatea XFS con `reflink=1` (o btrfs), lo monta y pone dentro el almacén y las
+carpetas de trabajo. Las rutas no cambian: `~/.jig` y `~/jig-work` pasan a ser montajes de dos carpetas del volumen.
+Nada se hace solo. La primera vez que un `jig start` sale con copia normal, jig lo sugiere en una línea y no vuelve.
+
+```
+sudo apt install xfsprogs          # o btrfs-progs
+jig disco                          # estado; no cambia nada
+jig disco crear --gb 40 --plan     # qué haría, sin hacerlo
+jig disco crear --gb 40            # [--fs xfs|btrfs] [--reservar] [--work <carpeta>]
+jig disco ampliar --gb 80          # sin desmontar
+jig disco deshacer                 # vuelve al disco normal
+```
+
+- Ejecútalo como tu usuario, sin `sudo`: lo pide solo para montar, dar la raíz del volumen a tu usuario, crecer el
+  sistema de archivos y escribir `/etc/fstab` (la anterior queda en `/etc/fstab.jig-antes`).
+- Para `jigd` mientras trabaja (si es la unidad de usuario `jigd`, la vuelve a arrancar). Con otro `jigd` en marcha, o
+  con una terminal o un proceso dentro de las carpetas que se van a mover, se niega y lo dice.
+- Junto al hogar quedan `~/.jig.img` (el disco), `~/.jig.disco/` (donde se monta) y `~/.jig.volumen` (el registro).
+
+**Qué se gana.** Medido en una VM con Ubuntu 24.04 arm64 (4 CPU) y ext4, antes y después de `jig disco crear`:
+
+| Proyecto | `jig start` en ext4 | en el volumen | Cada carpeta en ext4 | en el volumen |
+| --- | --- | --- | --- | --- |
+| 6000 archivos, 529 MB | 3,1 s | 3,3 s | 530 MiB | 4,7 MiB |
+| 40 archivos de 8 MiB | 1,0 s | 0,8 s | 320 MiB | 0,1 MiB |
+
+Lo que se gana es sobre todo espacio. Con miles de archivos pequeños el tiempo lo pone el trabajo por archivo y no
+cambia. `crear` tardó 10 s con 2,1 GiB en 24 000 archivos.
+
+**Sin pérdidas.** Copia al volumen, compara todos los archivos (nombres, permisos, enlaces y huella del contenido) y solo
+entonces cambia. Lo anterior queda en `~/.jig.antes-disco` y `~/jig-work.antes-disco` hasta que lo borres
+(`rm -rf`); hasta entonces el disco guarda las dos copias. `deshacer` copia de vuelta **lo que hay ahora** en el volumen,
+lo compara y quita los montajes; el archivo del disco se conserva hasta que lo borres.
+
+**Arranque.** Son tres líneas de `/etc/fstab` (el disco y los dos montajes) con `nofail`: systemd crea de ellas sus
+unidades de montaje con las dependencias, y WSL2 sin systemd monta `/etc/fstab` al arrancar (salvo `mountFsTab=false` en
+`/etc/wsl.conf`).
+
+**Si el volumen no está montado, `jigd` no arranca**: hay un registro junto al hogar y el volumen no muestra su marca.
+Nunca abre un almacén vacío en su lugar. El error dice qué montar.
+
+**Qué se ha probado y qué no.** En VMs con Ubuntu 24.04 arm64 y ext4, con `jigd` como servicio de usuario y linger:
+
+- Reinicio normal: el volumen se monta solo y `jigd` arranca sin reintentos.
+- Seis apagados forzados de la VM durante un `land` de 3000 archivos (y justo después de su respuesta): el volumen
+  monta solo, lo que se confirmó está en el tronco, lo que no entró sigue en la carpeta y entra al repetir, y
+  `jig gc --verify-blobs` no encuentra problemas.
+- Arranque sin el archivo del disco: el sistema arranca, `jigd` se niega y reintenta sin crear un almacén vacío, y
+  responde solo al montar.
+- `--fs btrfs` y `--reservar` (con XFS y btrfs): crear, ampliar y deshacer.
+
+**Sin probar:** WSL2 (ni con systemd ni sin él), x86_64, un corte de luz en una máquina física, y el reinicio o corte
+con btrfs.
+
+**Disco de debajo lleno.** El archivo es disperso: solo ocupa lo escrito (lo que se borra dentro vuelve al disco, por
+`discard`). Si el disco de debajo se llena antes que el volumen, las escrituras dentro fallan con «Input/output error»
+aunque el volumen diga que le queda sitio (probado: lo ya escrito sigue íntegro y vuelve a montar). `jig disco` lo avisa; con
+`--reservar` se asigna el tamaño entero al crear y no puede pasar. `jig health` mide el volumen, no el disco de debajo.
+
+**Contenedores.** Montar un archivo de disco pide `CAP_SYS_ADMIN` y `/dev/loop-control`. Sin ellos `crear` lo dice y no
+cambia nada: crea el volumen en la máquina anfitriona o trabaja con copia normal.
+
+**Límites.** Las carpetas ya creadas se copian enteras al volumen; comparten bloques las que se creen después. Solo se
+mueven el hogar y una carpeta de trabajo (la de `--work`, `JIG_WORK` o `~/jig-work`), que tienen que ser carpetas de
+verdad y no puntos de montaje. Entre el hogar y la carpeta de trabajo `mv` copia en vez de renombrar (son dos montajes).
 
 ## Qué reemplaza a qué
 

@@ -29,6 +29,9 @@ use crate::util::{Args, Result};
 use jig_core::review::{Finder, effective_scan};
 use jig_types::ScanDefault;
 
+/// What screening the offered files answers.
+type Screened = (Vec<Value>, Vec<Value>, Vec<Value>, bool);
+
 #[path = "history_pack.rs"]
 mod pack;
 #[path = "history_push.rs"]
@@ -796,12 +799,7 @@ impl Server {
 
     /// Which of `files` (`{path, size, commit, head, link, deleted}`) an upload would leave out,
     /// and of which jig would keep its version, by the rules `history_apply` goes by.
-    fn preview(
-        &self,
-        project: Option<&Project>,
-        files: &[Value],
-        takes: bool,
-    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, bool)> {
+    fn preview(&self, project: Option<&Project>, files: &[Value], takes: bool) -> Result<Screened> {
         let mut offered = Vec::new();
         for f in files {
             let text = |key: &str| f[key].as_str().unwrap_or("");
@@ -817,12 +815,11 @@ impl Server {
             });
         }
         // `None`: a `jig.toml` that cannot be read, which keeps every secret out.
-        let sent = match (offered.iter().rev())
-            .find(|f| f.path.as_str() == crate::config::CONFIG_FILE)
-        {
-            Some(f) => toml::from_str::<ProjectConfig>(&String::from_utf8_lossy(&f.head)).ok(),
-            None => Some(ProjectConfig::default()),
-        };
+        let sent =
+            match (offered.iter().rev()).find(|f| f.path.as_str() == crate::config::CONFIG_FILE) {
+                Some(f) => toml::from_str::<ProjectConfig>(&String::from_utf8_lossy(&f.head)).ok(),
+                None => Some(ProjectConfig::default()),
+            };
         let own_rules = match project {
             Some(p) => {
                 let file = RelPath::new(crate::config::CONFIG_FILE)?;

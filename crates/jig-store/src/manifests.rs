@@ -121,7 +121,7 @@ impl Source<'_> {
     /// [`Source::rebuild`] as a check, keeping the tree in `parsed` for the records on top of it.
     pub(crate) fn check_into(&self, hash: &Hash, parsed: &Parsed) -> Result<()> {
         let (tree, _) = self
-            .rebuild(hash, parsed)?
+            .rebuild(hash, &[parsed])?
             .ok_or_else(|| JigError::corrupt(format!("manifest {hash} is not stored")))?;
         let weight = crate::manifest_weight(&tree);
         let project = self.root.parent().unwrap_or(self.root);
@@ -130,11 +130,11 @@ impl Source<'_> {
     }
 
     /// The tree and the canonical JSON of the record `hash`, checked against its name; `None` when
-    /// no record keeps it. `parsed` spares the links below one it already holds.
+    /// no record keeps it. `held` spares the links below a tree it already holds.
     pub(crate) fn rebuild(
         &self,
         hash: &Hash,
-        parsed: &Parsed,
+        held: &[&Parsed],
     ) -> Result<Option<(Manifest, Vec<u8>)>> {
         let Some(top) = self.record(hash)? else {
             return Ok(None);
@@ -147,8 +147,9 @@ impl Source<'_> {
             let Some(base) = next else {
                 break Default::default();
             };
-            if let Some(held) = parsed.get(&(project.to_path_buf(), base)) {
-                break held.entries.clone();
+            let key = (project.to_path_buf(), base);
+            if let Some(tree) = held.iter().find_map(|cache| cache.get(&key)) {
+                break tree.entries.clone();
             }
             let Some(record) = self.record(&base)? else {
                 break self.whole(&base)?.entries;
@@ -237,21 +238,23 @@ impl BlobStore {
         self.root.parent().unwrap_or(&self.root)
     }
 
-    /// The tree of a manifest kept as records, its logical hash checked and the parsed tree left in
-    /// the process cache; `None` when it is kept whole or not at all.
+    /// The tree of a manifest kept as records, its logical hash checked; `None` when it is kept
+    /// whole or not at all. It is left only among the passing ones, so that whoever walks a history
+    /// builds each version on the one before without filling the cache of those in use.
     pub(crate) fn rebuild_manifest(&self, hash: &Hash) -> Result<Option<(Arc<Manifest>, Vec<u8>)>> {
         let set = self.packs_snapshot();
         let source = Source {
             root: &self.root,
             sets: &[&set],
-            cache: &self.cache,
+            cache: self.cache,
         };
-        let Some((tree, bytes)) = source.rebuild(hash, &crate::MANIFESTS)? else {
+        let held = [&*crate::MANIFESTS, &*crate::PASSING];
+        let Some((tree, bytes)) = source.rebuild(hash, &held)? else {
             return Ok(None);
         };
         let tree = Arc::new(tree);
         let key = (self.project_dir().to_path_buf(), *hash);
-        crate::MANIFESTS.insert(key, Arc::clone(&tree), crate::manifest_weight(&tree));
+        crate::PASSING.insert(key, Arc::clone(&tree), crate::manifest_weight(&tree));
         Ok(Some((tree, bytes)))
     }
 
@@ -261,7 +264,7 @@ impl BlobStore {
         Source {
             root: &self.root,
             sets: &[&set],
-            cache: &self.cache,
+            cache: self.cache,
         }
         .record(hash)
     }
@@ -273,7 +276,10 @@ impl BlobStore {
             None => 0,
         };
         let key = (self.project_dir().to_path_buf(), *base);
-        let tree = match crate::MANIFESTS.get(&key) {
+        let tree = match crate::MANIFESTS
+            .get(&key)
+            .or_else(|| crate::PASSING.get(&key))
+        {
             Some(tree) if self.contains(base) => tree,
             _ if depth > 0 || self.manifest_record(base).ok()?.is_some() => {
                 self.rebuild_manifest(base).ok()??.0

@@ -719,7 +719,9 @@ impl FolderCtx<'_> {
             &people,
         )?);
         let words = crate::landfilter::private_words(&self.p.home);
-        warnings.extend(crate::landfilter::private_gate(self.p, &words, &mine, &texts)?);
+        warnings.extend(crate::landfilter::private_gate(
+            self.p, &words, &mine, &texts,
+        )?);
         self.p.check_land_size(&base, &mine)?;
         self.p.store.check_new_entries(&mine)?;
         if mine.iter().any(|c| !matches!(c.op, ChangeOp::Delete(_))) {

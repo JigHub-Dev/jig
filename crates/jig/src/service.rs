@@ -10,6 +10,7 @@
 //! start and the client's auto-start already use. The unit text is built by pure functions
 //! ([`render_plist`], [`render_unit`]) so it can be checked without touching the machine.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +26,17 @@ pub const DEFAULT_MAC_LABEL: &str = "dev.jig.jigd";
 pub const DEFAULT_LINUX_UNIT: &str = "jigd";
 /// How long `install` waits for the service to answer.
 const START_WAIT: Duration = Duration::from_secs(20);
+/// How long to wait for the job booted out to be gone (the plist gives `jigd` 45 s to end).
+const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How many times `launchctl bootstrap` is tried while launchd answers error 5.
+const BOOTSTRAP_TRIES: u32 = 6;
+/// How long a command waits for the `jigd` of an installed service before giving up
+/// (`JIG_SERVICE_WAIT_S` changes it).
+const SERVICE_WAIT: Duration = Duration::from_secs(30);
+/// The longest a command waits while `jig service` (or another command starting `jigd`) works.
+const BUSY_WAIT: Duration = Duration::from_secs(180);
+/// The file of the home locked while the service is changed or a `jigd` is started on demand.
+const LOCK_FILE: &str = "service.lock";
 
 /// The options of `jig service`.
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
@@ -332,6 +344,255 @@ fn err_tail(home: &Path) -> String {
     lines[lines.len().saturating_sub(5)..].join("\n")
 }
 
+/// The lock of `home`, taken now; `Ok(None)` when somebody else holds it.
+fn try_home_lock(home: &Path) -> std::io::Result<Option<File>> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(LOCK_FILE))?;
+    Ok(jig_fs::try_lock_exclusive(&file)?.then_some(file))
+}
+
+/// Held by `jig service` while it changes the service of `home`: meanwhile no command starts a
+/// `jigd` of its own.
+fn service_lock(home: &Path) -> Result<File, String> {
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    loop {
+        let taken = try_home_lock(home)
+            .map_err(|e| format!("no pude tomar {}: {e}", home.join(LOCK_FILE).display()))?;
+        if let Some(lock) = taken {
+            return Ok(lock);
+        }
+        if started.elapsed() >= STOP_WAIT {
+            return Err(format!(
+                "otra orden de jig service (o un jigd arrancando) sigue en marcha en {}. Siguiente paso: espera unos segundos y repite",
+                home.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The name of the service file among `dirs` that runs a `jigd` for `home`.
+fn unit_serving(home: &Path, dirs: &[PathBuf], mac: bool) -> Option<String> {
+    let mut homes = vec![std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf())];
+    if let Ok(real) = home.canonicalize() {
+        homes.push(real);
+    }
+    let needles: Vec<String> = homes
+        .iter()
+        .map(|h| {
+            let h = h.to_string_lossy();
+            if mac {
+                format!(
+                    "<string>--home</string>\n        <string>{}</string>",
+                    xml(&h)
+                )
+            } else {
+                format!(" --home {} ", sd_word(&h))
+            }
+        })
+        .collect();
+    let extension = if mac { "plist" } else { "service" };
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != extension) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if text.contains("jigd") && needles.iter().any(|n| text.contains(n.as_str())) {
+                return path.file_stem().map(|s| s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Where the service files of this machine are.
+fn unit_dirs() -> Vec<PathBuf> {
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        user.map(|h| h.join("Library/LaunchAgents"))
+            .into_iter()
+            .collect()
+    } else {
+        let mut dirs: Vec<PathBuf> = user
+            .map(|h| h.join(".config/systemd/user"))
+            .into_iter()
+            .collect();
+        dirs.push("/etc/systemd/system".into());
+        dirs
+    }
+}
+
+/// What a command that found nobody listening may do.
+pub(crate) enum Turn<T> {
+    /// Somebody listens now.
+    Reached(T),
+    /// Start `jigd`, keeping the lock (when it could be opened) until it answers.
+    Start(Option<File>),
+    /// Do not start one; why.
+    Refused(String),
+}
+
+/// Waits while `jig service` works on `home`, and for the `jigd` of an installed service, so that
+/// no command starts a loose one that would take the home from the service.
+pub(crate) fn turn_to_start<T>(
+    home: &Path,
+    socket: &Path,
+    reach: impl FnMut() -> Option<T>,
+) -> Turn<T> {
+    let limit = std::env::var("JIG_SERVICE_WAIT_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(SERVICE_WAIT, Duration::from_secs);
+    let dirs = unit_dirs();
+    let _ = std::fs::create_dir_all(home);
+    let waited = wait_turn(
+        reach,
+        || try_home_lock(home),
+        || unit_serving(home, &dirs, cfg!(target_os = "macos")),
+        limit,
+        BUSY_WAIT,
+    );
+    match waited {
+        Ok(TurnOf::Reached(s)) => Turn::Reached(s),
+        Ok(TurnOf::Start(lock)) => Turn::Start(lock),
+        Err(Some(label)) => Turn::Refused(format!(
+            "el jigd de {home} lo lleva el servicio {label} y no responde en {socket}; no se arranca otro suelto. Siguiente paso: jig service status; para volver a cargarlo, jig service install{with} (si ya no quieres el servicio, jig service uninstall{with})",
+            home = home.display(),
+            socket = socket.display(),
+            with = if label == DEFAULT_MAC_LABEL || label == DEFAULT_LINUX_UNIT {
+                String::new()
+            } else {
+                format!(" --label {label}")
+            },
+        )),
+        Err(None) => Turn::Refused(format!(
+            "otra orden de jig service (o un jigd arrancando) no termina en {}. Siguiente paso: espera y repite; detalle en jig service status",
+            home.display()
+        )),
+    }
+}
+
+/// The waiting of [`turn_to_start`]. `lock` answers `None` while it is held elsewhere; `served`
+/// names the installed service. `Err` carries that name when the service is what did not answer.
+fn wait_turn<T, L>(
+    mut reach: impl FnMut() -> Option<T>,
+    mut lock: impl FnMut() -> std::io::Result<Option<L>>,
+    mut served: impl FnMut() -> Option<String>,
+    limit: Duration,
+    busy: Duration,
+) -> Result<TurnOf<T, L>, Option<String>> {
+    let started = Instant::now();
+    // The last time `jig service` was seen working: the service has `limit` from then.
+    let mut quiet = Instant::now();
+    loop {
+        if let Some(s) = reach() {
+            return Ok(TurnOf::Reached(s));
+        }
+        // A home that cannot be written (no lock to open) is not held by anybody.
+        let (free, guard) = match lock() {
+            Ok(Some(guard)) => (true, Some(guard)),
+            Ok(None) => (false, None),
+            Err(_) => (true, None),
+        };
+        if !free {
+            quiet = Instant::now();
+            if started.elapsed() >= busy {
+                return Err(None);
+            }
+        } else {
+            match served() {
+                None => {
+                    // Whoever held the lock may have left a server listening.
+                    return Ok(match reach() {
+                        Some(s) => TurnOf::Reached(s),
+                        None => TurnOf::Start(guard),
+                    });
+                }
+                Some(label) => {
+                    // Not held while sleeping: `jig service` must be able to take it.
+                    drop(guard);
+                    if quiet.elapsed() >= limit || started.elapsed() >= busy {
+                        return Err(Some(label));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Polls `done` until it holds or `limit` passes.
+fn wait_until(mut done: impl FnMut() -> bool, limit: Duration, pause: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// Runs `bootstrap` again while launchd answers error 5 (the previous job is not gone yet);
+/// `settle` is given the number of the failed attempt.
+fn bootstrap_retrying(
+    mut bootstrap: impl FnMut() -> Result<(), String>,
+    mut settle: impl FnMut(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let Err(said) = bootstrap() else {
+            return Ok(());
+        };
+        let transient = said.contains("Bootstrap failed: 5") || said.contains("Input/output error");
+        if !transient || attempt == BOOTSTRAP_TRIES {
+            return Err(format!("{said} (intentos: {attempt})"));
+        }
+        settle(attempt)?;
+        attempt += 1;
+    }
+}
+
+/// Boots the loaded job out and waits until launchd no longer has it and its process has ended:
+/// `bootout` answers before that, and a `bootstrap` in between fails with error 5.
+fn stop_job(uid: &str, label: &str, socket: &Path) -> Result<(), String> {
+    let Some(before) = launchctl_state(uid, label) else {
+        return Ok(());
+    };
+    let domain = launchd_domain(uid, label);
+    let asked = run_ctl("launchctl", &["bootout", &format!("{domain}/{label}")]);
+    let gone = wait_until(
+        || {
+            launchctl_state(uid, label).is_none()
+                && !before.pid.is_some_and(jig_fs::process_alive)
+                && ping(socket).is_none()
+        },
+        STOP_WAIT,
+        Duration::from_millis(200),
+    );
+    if gone {
+        return Ok(());
+    }
+    Err(format!(
+        "el servicio anterior {label} no terminó de parar en {} s{}{}. Siguiente paso: espera a que termine (launchctl print {domain}/{label}) y repite",
+        STOP_WAIT.as_secs(),
+        before
+            .pid
+            .map_or(String::new(), |p| format!(" (jigd pid {p})")),
+        asked.err().map_or(String::new(), |e| format!(": {e}")),
+    ))
+}
+
 fn uid() -> Option<String> {
     cmd_out("id", &["-u"])
 }
@@ -510,6 +771,7 @@ impl App {
         if !names(&spec.bin) || !names(&spec.home) {
             return Ok(None);
         }
+        let _lock = service_lock(&spec.home)?;
         if cfg!(target_os = "macos") {
             let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
             if launchctl_state(&uid, &spec.label).is_none() {
@@ -584,6 +846,7 @@ impl App {
 
     fn install_mac(&self, spec: &Spec, path: &Path, opts: &ServiceOpts) -> Result<String, String> {
         let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
+        let _lock = service_lock(&spec.home)?;
         let managed = launchctl_state(&uid, &spec.label).and_then(|s| s.pid);
         let mut notes = Vec::new();
         if !opts.no_start
@@ -614,23 +877,30 @@ impl App {
             return Ok(notes.join("\n"));
         }
         let domain = launchd_domain(&uid, &spec.label);
-        if launchctl_state(&uid, &spec.label).is_some() {
-            let _ = run_ctl(
-                "launchctl",
-                &["bootout", &format!("{domain}/{}", spec.label)],
-            );
-            // Booting out a loaded service stops it; wait until its socket is gone before reloading.
-            wait_for_silence(&jig_fs::socket_path(&spec.home), Duration::from_secs(30));
-        }
-        run_ctl(
-            "launchctl",
-            &["bootstrap", &domain, &path.to_string_lossy()],
+        let socket = jig_fs::socket_path(&spec.home);
+        let target = format!("{domain}/{}", spec.label);
+        stop_job(&uid, &spec.label, &socket)?;
+        // Before loading: a disabled job makes `bootstrap` fail with error 5 too.
+        let _ = run_ctl("launchctl", &["enable", &target]);
+        bootstrap_retrying(
+            || {
+                run_ctl(
+                    "launchctl",
+                    &["bootstrap", &domain, &path.to_string_lossy()],
+                )
+                .map(drop)
+            },
+            |attempt| {
+                std::thread::sleep(Duration::from_secs(attempt.into()));
+                stop_job(&uid, &spec.label, &socket)
+            },
         )
-        .map_err(|m| format!("launchctl bootstrap falló: {m}"))?;
-        let _ = run_ctl(
-            "launchctl",
-            &["enable", &format!("{domain}/{}", spec.label)],
-        );
+        .map_err(|m| {
+            format!(
+                "launchctl bootstrap falló: {m}. El servicio quedó sin cargar y jig no arrancará un jigd suelto en su lugar. Siguiente paso: repite jig service install en unos segundos; si sigue igual, mira launchctl print {target} y {}/jigd.err",
+                spec.home.display()
+            )
+        })?;
         match wait_for_ping(&jig_fs::socket_path(&spec.home), START_WAIT) {
             Some(pid) => notes.push(format!(
                 "Servicio {} en marcha: jigd pid {pid} (launchd lo reinicia si cae y lo arranca al iniciar sesión). Logs: {}/jigd.out y jigd.err",
@@ -651,14 +921,13 @@ impl App {
     fn uninstall_mac(&self, spec: &Spec, path: &Path) -> Result<String, String> {
         let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
         let mut notes = Vec::new();
+        let _lock = spec
+            .home
+            .is_dir()
+            .then(|| service_lock(&spec.home))
+            .transpose()?;
         if launchctl_state(&uid, &spec.label).is_some() {
-            let domain = launchd_domain(&uid, &spec.label);
-            run_ctl(
-                "launchctl",
-                &["bootout", &format!("{domain}/{}", spec.label)],
-            )
-            .map_err(|m| format!("launchctl bootout falló: {m}"))?;
-            wait_for_silence(&jig_fs::socket_path(&spec.home), Duration::from_secs(30));
+            stop_job(&uid, &spec.label, &jig_fs::socket_path(&spec.home))?;
             notes.push(format!(
                 "Servicio {} descargado (jigd detenido)",
                 spec.label
@@ -704,6 +973,8 @@ impl App {
                 std::env::current_exe().map_or("jig".into(), |e| e.display().to_string())
             ));
         }
+        let home_existed = spec.home.exists();
+        let _lock = service_lock(&spec.home)?;
         let managed = self
             .systemctl(spec, &["show", &unit, "-p", "MainPID", "--value"])
             .ok()
@@ -715,7 +986,6 @@ impl App {
         {
             notes.push(n);
         }
-        let home_existed = spec.home.exists();
         std::fs::create_dir_all(&spec.home).map_err(|e| e.to_string())?;
         if spec.system
             && !home_existed
@@ -723,6 +993,8 @@ impl App {
         {
             // Created by root for a server that runs as `user`: it must be able to write there.
             run_ctl("chown", &[user, &spec.home.to_string_lossy()])?;
+            let lock = spec.home.join(LOCK_FILE);
+            run_ctl("chown", &[user, &lock.to_string_lossy()])?;
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -797,6 +1069,11 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut notes = Vec::new();
+        let _lock = spec
+            .home
+            .is_dir()
+            .then(|| service_lock(&spec.home))
+            .transpose()?;
         if opts.unit_dir.is_none() {
             let _ = self.systemctl(spec, &["disable", "--now", &unit]);
             notes.push(format!("Unidad {unit} detenida y deshabilitada"));
@@ -909,6 +1186,12 @@ fn launchd_domain(uid: &str, label: &str) -> String {
     }
 }
 
+/// [`Turn`] with the lock of whatever type `wait_turn` was given.
+enum TurnOf<T, L> {
+    Reached(T),
+    Start(Option<L>),
+}
+
 /// What `launchctl print` says of a loaded service.
 #[derive(Debug)]
 struct LaunchState {
@@ -1012,6 +1295,120 @@ mod tests {
             u.contains("User=a\n") && u.contains("WantedBy=multi-user.target"),
             "{u}"
         );
+    }
+
+    #[test]
+    fn bootstrap_is_tried_again_only_while_launchd_says_5() {
+        let io = || Err("Bootstrap failed: 5: Input/output error".to_string());
+        let mut tried = 0;
+        let mut settled = Vec::new();
+        let done = bootstrap_retrying(
+            || {
+                tried += 1;
+                if tried < 3 { io() } else { Ok(()) }
+            },
+            |n| {
+                settled.push(n);
+                Ok(())
+            },
+        );
+        assert!(done.is_ok() && settled == [1, 2], "{done:?} {settled:?}");
+        let mut tried = 0;
+        let done = bootstrap_retrying(
+            || {
+                tried += 1;
+                io()
+            },
+            |_| Ok(()),
+        );
+        assert!(done.is_err() && tried == BOOTSTRAP_TRIES, "{tried}");
+        let mut tried = 0;
+        let done = bootstrap_retrying(
+            || {
+                tried += 1;
+                Err("Bootstrap failed: 125: Domain does not support it".to_string())
+            },
+            |_| Ok(()),
+        );
+        assert!(done.is_err() && tried == 1, "{tried}");
+    }
+
+    #[test]
+    fn waiting_ends_when_done_or_at_the_limit() {
+        let ms = Duration::from_millis(1);
+        let mut looks = 0;
+        assert!(wait_until(
+            || {
+                looks += 1;
+                looks == 3
+            },
+            Duration::from_secs(5),
+            ms
+        ));
+        assert!(!wait_until(|| false, 5 * ms, ms));
+    }
+
+    #[test]
+    fn a_command_waits_for_jig_service_and_does_not_start_over_an_installed_one() {
+        let ms = Duration::from_millis(1);
+        let long = Duration::from_secs(30);
+        // Nothing installed and nobody working: start.
+        let turn = wait_turn(|| None::<()>, || Ok(Some(())), || None, long, long);
+        assert!(matches!(turn, Ok(TurnOf::Start(Some(())))));
+        // Held for two looks, then free with no service: start only then.
+        let mut looks = 0;
+        let turn = wait_turn(
+            || None::<()>,
+            || {
+                looks += 1;
+                Ok((looks > 2).then_some(()))
+            },
+            || None,
+            long,
+            long,
+        );
+        assert!(
+            matches!(turn, Ok(TurnOf::Start(_))) && looks == 3,
+            "{looks}"
+        );
+        // Installed and silent: never start.
+        let named = || Some("dev.jig.jigd".to_string());
+        let turn = wait_turn(|| None::<()>, || Ok(Some(())), named, ms, long);
+        assert!(matches!(turn, Err(Some(l)) if l == "dev.jig.jigd"));
+        // Installed and it comes up.
+        let mut looks = 0;
+        let turn = wait_turn(
+            || {
+                looks += 1;
+                (looks == 3).then_some(())
+            },
+            || Ok(Some(())),
+            named,
+            long,
+            long,
+        );
+        assert!(matches!(turn, Ok(TurnOf::Reached(()))));
+    }
+
+    #[test]
+    fn a_home_with_a_service_is_told_from_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = [dir.path().to_path_buf()];
+        std::fs::write(
+            dir.path().join("dev.jig.test.plist"),
+            render_plist(&spec(false)),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("jigd.service"), render_unit(&spec(false))).unwrap();
+        for (mac, label) in [(true, "dev.jig.test"), (false, "jigd")] {
+            let found = unit_serving(Path::new("/Users/a/.jig"), &dirs, mac);
+            assert_eq!(found.as_deref(), Some(label));
+            assert_eq!(unit_serving(Path::new("/Users/a/.ji"), &dirs, mac), None);
+            assert_eq!(
+                unit_serving(Path::new("/Users/a/jig-work"), &dirs, mac),
+                None
+            );
+        }
     }
 
     #[test]

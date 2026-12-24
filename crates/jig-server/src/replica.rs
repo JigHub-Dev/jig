@@ -1033,10 +1033,10 @@ impl FolderCtx<'_> {
                     ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Io | ErrorCode::Internal
                 ) || not_offered(&e)
                     || matches!(
-                    // An upload that lost its place starts over the next time.
-                    e.details["reason"].as_str(),
-                    Some("offset" | "hash_mismatch" | "token_expired")
-                ) =>
+                        // An upload that lost its place starts over the next time.
+                        e.details["reason"].as_str(),
+                        Some("offset" | "hash_mismatch" | "token_expired")
+                    ) =>
             {
                 let next = "repite jig land: se envía la misma petición y no entra dos veces";
                 let mut details = e.details.clone();

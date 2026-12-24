@@ -1782,7 +1782,10 @@ mod tests {
             "Texto bloqueado por [scan]: motivo, línea 1: keys.",
             json!({"path": null, "field": "motivo", "type": "keys", "line": 1}),
         );
-        assert!(text.starts_with("Texto bloqueado por [scan]: motivo"), "{text}");
+        assert!(
+            text.starts_with("Texto bloqueado por [scan]: motivo"),
+            "{text}"
+        );
         assert!(text.contains("quítalo del motivo"), "{text}");
         assert!(!text.contains("no ignoradas"), "{text}");
     }
@@ -1799,7 +1802,8 @@ mod tests {
 
     #[test]
     fn a_refused_push_says_what_the_server_said() {
-        let said = "[scan] keys = \"block\": hay claves escritas en a.txt; para que vayan: [[scan.allow]]";
+        let said =
+            "[scan] keys = \"block\": hay claves escritas en a.txt; para que vayan: [[scan.allow]]";
         let text = scan_refusal(
             said,
             json!({"path": "a.txt", "field": null, "type": "key", "line": 1}),

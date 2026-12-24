@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use jig_core::review::{Action, Effective, Finder, effective_scan};
 use jig_store::Store;
 use jig_types::{
-    Author, Change, ChangeOp, Dossier, EntryKind, ErrorCode, Hash, JigError, Manifest, ScanDefault,
-    RelPath, TxId, TxRecord,
+    Author, Change, ChangeOp, Dossier, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath,
+    ScanDefault, TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -117,8 +117,10 @@ impl Upload<'_> {
                 continue;
             };
             let found = finders.iter().find_map(|finder| {
-                (finder.find(Action::Block, Some(path.as_str()), &bytes).into_iter())
-                    .find(|found| found.class == "keys")
+                (finder
+                    .find(Action::Block, Some(path.as_str()), &bytes)
+                    .into_iter())
+                .find(|found| found.class == "keys")
             });
             if let Some(found) = found {
                 paths.push(path.as_str());

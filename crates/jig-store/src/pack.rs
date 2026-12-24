@@ -27,7 +27,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use jig_types::{Hash, JigError};
@@ -37,6 +37,7 @@ use crate::blobs::BlobStore;
 use crate::delta;
 use crate::manifests::{Parsed, Source, loose_header};
 use crate::mlist;
+use crate::packidx::{IDX_ENTRY, IDX_HEADER, IDX_MAGIC, Index};
 use crate::record::{self, MAX_DELTA_BLOB, MIN_DELTA_BLOB, Record};
 use crate::zframe;
 
@@ -50,12 +51,14 @@ const KIND_ZSTD: u8 = 2;
 /// The payload is a manifest record ([`crate::mlist`]), which names its own base and is compressed
 /// inside; the index holds it as a whole content of the manifest's logical length.
 const KIND_MANIFEST: u8 = 4;
-const IDX_MAGIC: &[u8; 8] = b"JIGPIDX1";
 const HDR_FULL: usize = 17;
 const HDR_DELTA: usize = 49;
-const IDX_ENTRY: usize = 32 + 8 + 8 + 8 + 8 + 1 + 32;
 /// Reconstructed contents kept in memory (bases of recent chains).
-const CACHE_BYTES: usize = 192 << 20;
+const CACHE_BYTES: usize = 48 << 20;
+/// What the server keeps between reads, for all its projects together. A content is looked for in
+/// the packs of the project that asks before it is taken from here.
+pub(crate) static SHARED_CACHE: std::sync::LazyLock<Mutex<Cache>> =
+    std::sync::LazyLock::new(|| Mutex::new(Cache::new(32 << 20)));
 /// Each blob of a series is read right after its base, so checking one needs little.
 const SERIES_CACHE: usize = 16 << 20;
 /// A series under both of these is written loose: many tiny uploads must not leave a pack each.
@@ -81,7 +84,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn rec_len(&self) -> u64 {
+    pub(crate) fn rec_len(&self) -> u64 {
         (if self.depth > 0 { HDR_DELTA } else { HDR_FULL }) as u64 + self.stored
     }
 }
@@ -95,9 +98,31 @@ pub(crate) struct Pack {
     pub path: PathBuf,
     /// Written as `JIGPACK1`.
     v1: bool,
+    index: Index,
 }
 
 impl Pack {
+    /// The pack at `path`, checked against its index.
+    fn open(name: &str, path: PathBuf, index: Index) -> Result<Pack> {
+        let file = File::open(&path)?;
+        let mut magic = [0u8; 8];
+        file.read_exact_at(&mut magic, 0)
+            .map_err(|_| JigError::corrupt("pack too short"))?;
+        let v1 = &magic == PACK_MAGIC_V1;
+        if !(v1 || &magic == PACK_MAGIC) || file.metadata()?.len() != index.pack_len {
+            return Err(JigError::corrupt("pack file does not match its index"));
+        }
+        Ok(Pack {
+            name: name.to_string(),
+            file,
+            pack_len: index.pack_len,
+            pack_hash: index.pack_hash,
+            path,
+            v1,
+            index,
+        })
+    }
+
     fn read_raw(&self, e: &Entry) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; e.rec_len() as usize];
         self.file
@@ -192,63 +217,22 @@ impl Pack {
 #[derive(Debug, Default)]
 pub(crate) struct PackSet {
     pub packs: Vec<Pack>,
-    pub map: HashMap<Hash, (usize, Entry)>,
+    totals: OnceLock<(u64, u64)>,
     /// Packs that were skipped because their index or file is damaged.
     pub problems: Vec<String>,
     /// The `blobs/` folder, where the loose records under a packed one are.
     root: PathBuf,
+    /// Which loading this is: what was read from it is kept under this number, so that opening the
+    /// files again reads them again.
+    id: u64,
 }
 
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default())
-}
-
-/// Pack length, pack hash and entries.
-type Parts = (u64, Hash, Vec<(Hash, Entry)>);
-
-fn parse_idx(bytes: &[u8]) -> Result<Parts> {
-    let bad = |m: &str| JigError::corrupt(format!("pack index: {m}"));
-    if bytes.len() < 8 + 8 + 32 + 8 + 32 || &bytes[..8] != IDX_MAGIC {
-        return Err(bad("wrong header"));
-    }
-    let body = &bytes[..bytes.len() - 32];
-    if blake3::hash(body).as_bytes() != &bytes[bytes.len() - 32..] {
-        return Err(bad("checksum does not match"));
-    }
-    let pack_len = u64_at(bytes, 8);
-    let mut ph = [0u8; 32];
-    ph.copy_from_slice(&bytes[16..48]);
-    let count = u64_at(bytes, 48) as usize;
-    if body.len() != 56 + count * IDX_ENTRY {
-        return Err(bad("wrong length"));
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = 56 + i * IDX_ENTRY;
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&bytes[at..at + 32]);
-        let mut b = [0u8; 32];
-        b.copy_from_slice(&bytes[at + 65..at + 97]);
-        let e = Entry {
-            offset: u64_at(bytes, at + 32),
-            size: u64_at(bytes, at + 40),
-            stored: u64_at(bytes, at + 48),
-            mtime_ns: u64_at(bytes, at + 56) as i64,
-            depth: bytes[at + 64],
-            base: Hash(b),
-        };
-        if e.offset < 8 || e.offset.saturating_add(e.rec_len()) > pack_len {
-            return Err(bad("an entry points outside the pack"));
-        }
-        out.push((Hash(h), e));
-    }
-    Ok((pack_len, Hash(ph), out))
-}
+static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn encode_idx(pack_len: u64, pack_hash: &Hash, entries: &[(Hash, Entry)]) -> Vec<u8> {
     let mut sorted: Vec<&(Hash, Entry)> = entries.iter().collect();
     sorted.sort_by_key(|(h, _)| *h);
-    let mut out = Vec::with_capacity(56 + sorted.len() * IDX_ENTRY + 32);
+    let mut out = Vec::with_capacity(IDX_HEADER + sorted.len() * IDX_ENTRY + 32);
     out.extend_from_slice(IDX_MAGIC);
     out.extend_from_slice(&pack_len.to_le_bytes());
     out.extend_from_slice(&pack_hash.0);
@@ -272,6 +256,7 @@ impl PackSet {
     pub(crate) fn load(dir: &Path, only: Option<&[String]>) -> PackSet {
         let mut set = PackSet {
             root: dir.parent().unwrap_or(dir).to_path_buf(),
+            id: LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ..PackSet::default()
         };
         let Ok(rd) = fs::read_dir(dir) else {
@@ -296,7 +281,7 @@ impl PackSet {
 
     /// The manifest record a pack holds for `hash`.
     pub(crate) fn manifest_record(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
-        let Some(&(pi, e)) = self.map.get(hash) else {
+        let Some((pi, e)) = self.find(hash)? else {
             return Ok(None);
         };
         let pack = &self.packs[pi];
@@ -309,38 +294,94 @@ impl PackSet {
     }
 
     fn add(&mut self, dir: &Path, name: &str) -> Result<()> {
-        let idx = fs::read(dir.join(format!("{name}.idx")))?;
-        let (pack_len, pack_hash, entries) = parse_idx(&idx)?;
-        let path = dir.join(format!("{name}.pack"));
-        let file = File::open(&path)?;
-        let mut magic = [0u8; 8];
-        file.read_exact_at(&mut magic, 0)
-            .map_err(|_| JigError::corrupt("pack too short"))?;
-        let v1 = &magic == PACK_MAGIC_V1;
-        if !(v1 || &magic == PACK_MAGIC) || file.metadata()?.len() != pack_len {
-            return Err(JigError::corrupt("pack file does not match its index"));
-        }
-        let pi = self.packs.len();
-        self.packs.push(Pack {
-            name: name.to_string(),
-            file,
-            pack_len,
-            pack_hash,
-            path,
-            v1,
-        });
-        for (h, e) in entries {
-            self.map.insert(h, (pi, e));
-        }
+        let index = Index::open(&dir.join(format!("{name}.idx")))?;
+        let pack = Pack::open(name, dir.join(format!("{name}.pack")), index)?;
+        self.packs.push(pack);
         Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.packs.iter().all(|p| p.index.is_empty())
+    }
+
+    /// The pack that holds `hash` and its entry there. A content in several packs is read from the
+    /// last of them.
+    pub(crate) fn find(&self, hash: &Hash) -> Result<Option<(usize, Entry)>> {
+        for (pi, pack) in self.packs.iter().enumerate().rev() {
+            if let Some(e) = pack.index.find(hash)? {
+                return Ok(Some((pi, e)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every content of the packs once, in hash order, from the pack [`PackSet::find`] would give.
+    /// The indexes are streamed: nothing but a chunk of each is in memory.
+    pub(crate) fn walk(&self) -> impl Iterator<Item = Result<(Hash, usize, Entry)>> + '_ {
+        let mut walks: Vec<_> = self
+            .packs
+            .iter()
+            .map(|p| p.index.walk().peekable())
+            .collect();
+        std::iter::from_fn(move || {
+            let mut least: Option<(Hash, usize)> = None;
+            for (pi, walk) in walks.iter_mut().enumerate() {
+                match walk.peek() {
+                    Some(Ok((h, _))) if least.is_none_or(|(l, _)| *h <= l) => {
+                        least = Some((*h, pi));
+                    }
+                    Some(Err(_)) => return walk.next()?.err().map(Err),
+                    _ => {}
+                }
+            }
+            let (hash, pi) = least?;
+            let mut found = None;
+            for (i, walk) in walks.iter_mut().enumerate() {
+                let same = walk.next_if(|r| r.as_ref().is_ok_and(|(h, _)| *h == hash));
+                if i == pi {
+                    found = same;
+                }
+            }
+            found.map(|r| r.map(|(_, e)| (hash, pi, e)))
+        })
+    }
+
+    /// The contents [`PackSet::find`] reads from pack `pi`, in the order they are in its file.
+    pub(crate) fn in_file_order(&self, pi: usize) -> Result<Vec<(Hash, Entry)>> {
+        let mut out = Vec::new();
+        'entries: for found in self.packs[pi].index.walk() {
+            let (hash, e) = found?;
+            for later in &self.packs[pi + 1..] {
+                if later.index.find(&hash)?.is_some() {
+                    continue 'entries;
+                }
+            }
+            out.push((hash, e));
+        }
+        out.sort_by_key(|(_, e)| e.offset);
+        Ok(out)
+    }
+
+    /// The bytes of the pack files.
+    pub(crate) fn pack_bytes(&self) -> u64 {
+        self.packs.iter().map(|p| p.pack_len).sum()
+    }
+
+    /// How many contents the packs hold and what they weigh, counted once per loading.
+    fn totals(&self) -> (u64, u64) {
+        *self.totals.get_or_init(|| {
+            self.walk()
+                .map_while(Result::ok)
+                .fold((0, 0), |(n, bytes), (_, _, e)| (n + 1, bytes + e.size))
+        })
     }
 }
 
 /// Reconstructed contents kept in memory, oldest out first.
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
-    map: HashMap<Hash, Arc<Vec<u8>>>,
-    order: VecDeque<Hash>,
+    map: HashMap<(u64, Hash), Arc<Vec<u8>>>,
+    order: VecDeque<(u64, Hash)>,
     bytes: usize,
     cap: usize,
 }
@@ -353,12 +394,17 @@ impl Cache {
         }
     }
 
-    fn get(&self, h: &Hash) -> Option<Arc<Vec<u8>>> {
-        self.map.get(h).cloned()
+    /// Lets go of everything it holds.
+    pub(crate) fn clear(&mut self) {
+        *self = Cache::new(self.cap);
     }
 
-    fn insert(&mut self, h: Hash, data: Arc<Vec<u8>>) {
-        if data.len() > self.cap / 4 || self.map.contains_key(&h) {
+    fn get(&self, key: (u64, Hash)) -> Option<Arc<Vec<u8>>> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: (u64, Hash), data: Arc<Vec<u8>>) {
+        if data.len() > self.cap / 4 || self.map.contains_key(&key) {
             return;
         }
         while self.bytes + data.len() > self.cap {
@@ -370,8 +416,8 @@ impl Cache {
             }
         }
         self.bytes += data.len();
-        self.order.push_back(h);
-        self.map.insert(h, data);
+        self.order.push_back(key);
+        self.map.insert(key, data);
     }
 }
 
@@ -382,10 +428,10 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Reads `hash` from `set`, rebuilding it from its chain of deltas and checking its hash.
 /// `Ok(None)` when no pack holds it.
 pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Result<Option<Vec<u8>>> {
-    let Some(&(pi, entry)) = set.map.get(hash) else {
+    let Some((pi, entry)) = set.find(hash)? else {
         return Ok(None);
     };
-    if let Some(hit) = locked(cache).get(hash) {
+    if let Some(hit) = locked(cache).get((set.id, *hash)) {
         return Ok(Some((*hit).clone()));
     }
     let mut chain: Vec<(Hash, Entry, Vec<u8>)> = Vec::new();
@@ -405,7 +451,7 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
                 cache,
             };
             let (_, bytes) = source
-                .rebuild(&cur, &crate::MANIFESTS)?
+                .rebuild(&cur, &[&crate::MANIFESTS, &crate::PASSING])?
                 .ok_or_else(|| JigError::corrupt(format!("manifest {cur} is not stored")))?;
             data = Arc::new(bytes);
             break;
@@ -422,11 +468,11 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
             break;
         };
         chain.push((cur, cur_e, payload));
-        if let Some(hit) = locked(cache).get(&base) {
+        if let Some(hit) = locked(cache).get((set.id, base)) {
             data = hit;
             break;
         }
-        let Some(&(bpi, be)) = set.map.get(&base) else {
+        let Some((bpi, be)) = set.find(&base)? else {
             return Err(JigError::corrupt(format!(
                 "blob {cur} is a delta against {base}, which is not stored"
             )));
@@ -452,10 +498,10 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
     {
         let mut c = locked(cache);
         if let Some((h, d)) = fresh_base {
-            c.insert(h, d);
+            c.insert((set.id, h), d);
         }
         for (h, d) in done {
-            c.insert(h, d);
+            c.insert((set.id, h), d);
         }
     }
     drop(chain);
@@ -480,7 +526,7 @@ fn read_range_depth(
     len: usize,
     depth: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(&(pi, e)) = set.map.get(hash) else {
+    let Some((pi, e)) = set.find(hash)? else {
         return Ok(None);
     };
     if depth > 300 {
@@ -541,6 +587,9 @@ fn read_range_depth(
     }
     Ok(Some(out))
 }
+
+/// Pack length, pack hash and entries.
+type Parts = (u64, Hash, Vec<(Hash, Entry)>);
 
 /// Writes a pack record by record.
 struct Writer {
@@ -971,10 +1020,10 @@ impl BlobStore {
             return Ok(Some(bytes));
         }
         let set = self.packs_snapshot();
-        if set.map.is_empty() {
+        if set.is_empty() {
             return Ok(None);
         }
-        read_in(&set, &self.cache, hash)
+        read_in(&set, self.cache, hash)
     }
 
     /// Up to `len` bytes of the blob from `off` (loose or packed), cheaply: a packed blob is not rebuilt.
@@ -1011,26 +1060,21 @@ impl BlobStore {
     /// Content length of a blob that is in a pack.
     pub(crate) fn packed_size(&self, hash: &Hash) -> Option<u64> {
         let set = self.packs_snapshot();
-        set.map
-            .get(hash)
+        set.find(hash)
+            .ok()
+            .flatten()
             .map(|(_, e)| e.size)
             .or_else(|| loose_header(&self.root, hash).map(|h| h.size))
     }
 
     pub(crate) fn packed_mtime(&self, hash: &Hash) -> Option<i64> {
         let set = self.packs_snapshot();
-        set.map.get(hash).map(|(_, e)| e.mtime_ns)
+        set.find(hash).ok().flatten().map(|(_, e)| e.mtime_ns)
     }
 
     pub(crate) fn packed_contains(&self, hash: &Hash) -> bool {
         let set = self.packs_snapshot();
-        set.map.contains_key(hash) || loose_header(&self.root, hash).is_some()
-    }
-
-    /// Every blob that is in a pack, with its content length.
-    pub fn packed_hashes(&self) -> Vec<(Hash, u64)> {
-        let set = self.packs_snapshot();
-        set.map.iter().map(|(h, (_, e))| (*h, e.size)).collect()
+        matches!(set.find(hash), Ok(Some(_))) || loose_header(&self.root, hash).is_some()
     }
 
     /// Packs that could not be loaded when the store was opened (damaged index or file).
@@ -1043,9 +1087,9 @@ impl BlobStore {
         let set = self.packs_snapshot();
         PackStats {
             packs: set.packs.len() as u64,
-            objects: set.map.len() as u64,
-            content_bytes: set.map.values().map(|(_, e)| e.size).sum(),
-            pack_bytes: set.packs.iter().map(|p| p.pack_len).sum(),
+            objects: set.totals().0,
+            content_bytes: set.totals().1,
+            pack_bytes: set.pack_bytes(),
         }
     }
 
@@ -1116,24 +1160,28 @@ impl BlobStore {
                 Err(e) => r.problems.push(format!("{}: {e}", pack.name)),
             }
         }
-        let mut hashes: Vec<(&Hash, &(usize, Entry))> = set.map.iter().collect();
-        hashes.sort_by_key(|(_, (pi, e))| (*pi, e.offset));
         let parsed = Parsed::new(64 << 20);
         let source = Source {
             root: &self.root,
             sets: &[&set],
             cache: &cache,
         };
-        for (h, (pi, e)) in hashes {
-            r.objects += 1;
-            r.bytes += e.size;
-            let read = match set.packs[*pi].is_manifest(e) {
-                Ok(true) => source.check_into(h, &parsed),
-                Ok(false) => read_in(&set, &cache, h).map(|_| ()),
-                Err(err) => Err(err),
-            };
-            if let Err(err) = read {
-                r.problems.push(format!("{h}: {}", err.message));
+        for (pi, pack) in set.packs.iter().enumerate() {
+            let held = set.in_file_order(pi).unwrap_or_else(|e| {
+                r.problems.push(format!("{}: {}", pack.name, e.message));
+                Vec::new()
+            });
+            for (h, e) in &held {
+                r.objects += 1;
+                r.bytes += e.size;
+                let read = match pack.is_manifest(e) {
+                    Ok(true) => source.check_into(h, &parsed),
+                    Ok(false) => read_in(&set, &cache, h).map(|_| ()),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = read {
+                    r.problems.push(format!("{h}: {}", err.message));
+                }
             }
         }
         r
@@ -1276,7 +1324,7 @@ impl BlobStore {
             if (o.keep_loose)(&h) {
                 continue;
             }
-            if old.map.contains_key(&h) {
+            if old.find(&h)?.is_some() {
                 loose_dups.push((h, path));
             } else if (o.is_live)(&h) {
                 loose.insert(h, (path, size, mtime));
@@ -1286,7 +1334,7 @@ impl BlobStore {
         // Manifest records are packed as they are.
         let mut records: HashSet<Hash> = HashSet::new();
         for (h, path, size, mtime) in self.list_records(o.grace) {
-            if old.map.contains_key(&h) {
+            if old.find(&h)?.is_some() {
                 loose_dups.push((h, path));
             } else if (o.is_live)(&h) && !loose.contains_key(&h) {
                 loose.insert(h, (path, size, mtime));
@@ -1313,19 +1361,22 @@ impl BlobStore {
         }
 
         // 2. What of the old packs stays: what is referenced, and the bases those need.
-        let mut keep: HashSet<Hash> = old
-            .map
-            .keys()
-            .filter(|h| !o.keep_old_packs && (o.is_live)(h))
-            .copied()
-            .collect();
+        let mut keep: HashSet<Hash> = HashSet::new();
+        if !o.keep_old_packs {
+            for found in old.walk() {
+                let (h, ..) = found?;
+                if (o.is_live)(&h) {
+                    keep.insert(h);
+                }
+            }
+        }
         let mut stack: Vec<Hash> = keep.iter().copied().collect();
         while let Some(h) = stack.pop() {
-            let Some((_, e)) = old.map.get(&h) else {
+            let Some((_, e)) = old.find(&h)? else {
                 continue;
             };
             if e.depth > 0 {
-                if !old.map.contains_key(&e.base) {
+                if old.find(&e.base)?.is_none() {
                     return Err(JigError::corrupt(format!(
                         "blob {h} is a delta against {}, which is not stored",
                         e.base
@@ -1336,15 +1387,15 @@ impl BlobStore {
                 }
             }
         }
-        let dropped: Vec<Hash> = if o.keep_old_packs {
-            Vec::new()
-        } else {
-            old.map
-                .keys()
-                .filter(|h| !keep.contains(h))
-                .copied()
-                .collect()
-        };
+        let mut dropped: Vec<Hash> = Vec::new();
+        if !o.keep_old_packs {
+            for found in old.walk() {
+                let (h, ..) = found?;
+                if !keep.contains(&h) {
+                    dropped.push(h);
+                }
+            }
+        }
         rep.dropped_unreferenced = dropped.len() as u64;
         // Loose copies of blobs a pack that stays already holds.
         let dups: Vec<PathBuf> = loose_dups
@@ -1445,17 +1496,9 @@ impl BlobStore {
                 root: self.root.clone(),
                 ..PackSet::default()
             };
-            set.packs.push(Pack {
-                name: name.clone(),
-                file: File::open(tmp_pack)?,
-                pack_len,
-                pack_hash,
-                path: tmp_pack.to_path_buf(),
-                v1: false,
-            });
-            for (h, e) in entries {
-                set.map.insert(*h, (0, *e));
-            }
+            let index = Index::from_bytes(encode_idx(pack_len, &pack_hash, entries))?;
+            set.packs
+                .push(Pack::open(&name, tmp_pack.to_path_buf(), index)?);
             let cache = Mutex::new(Cache::new(cache_bytes.min(CACHE_BYTES)));
             let parsed = Parsed::new(64 << 20);
             let old = self.packs_snapshot();
@@ -1506,17 +1549,9 @@ impl BlobStore {
         entries: &[(Hash, Entry)],
     ) -> Result<()> {
         let mut set = PackSet::default();
-        set.packs.push(Pack {
-            name: "series".to_string(),
-            file: File::open(tmp_pack)?,
-            pack_len,
-            pack_hash,
-            path: tmp_pack.to_path_buf(),
-            v1: false,
-        });
-        for (h, e) in entries {
-            set.map.insert(*h, (0, *e));
-        }
+        let index = Index::from_bytes(encode_idx(pack_len, &pack_hash, entries))?;
+        set.packs
+            .push(Pack::open("series", tmp_pack.to_path_buf(), index)?);
         let cache = Mutex::new(Cache::new(SERIES_CACHE));
         for (h, _) in entries {
             let bytes = read_in(&set, &cache, h)?
@@ -1659,7 +1694,19 @@ impl BlobStore {
     /// The stored bytes of every blob that is in a pack.
     pub fn packed_stored(&self) -> Vec<(Hash, u64)> {
         let set = self.packs_snapshot();
-        set.map.iter().map(|(h, (_, e))| (*h, e.stored)).collect()
+        set.walk()
+            .map_while(Result::ok)
+            .map(|(h, _, e)| (h, e.stored))
+            .collect()
+    }
+
+    /// How many of the packed contents `wanted` picks, and the bytes the packs keep for them.
+    pub fn packed_stored_total(&self, wanted: impl Fn(&Hash) -> bool) -> (u64, u64) {
+        let set = self.packs_snapshot();
+        set.walk()
+            .map_while(Result::ok)
+            .filter(|(h, ..)| wanted(h))
+            .fold((0, 0), |(n, bytes), (_, _, e)| (n + 1, bytes + e.stored))
     }
 
     /// Writes the carried records, then the old loose blobs; returns the loose paths that were packed.
@@ -1677,10 +1724,12 @@ impl BlobStore {
         // placed: depth of every blob already in the new pack; by_size: the same, to find look-alikes.
         let mut placed: HashMap<Hash, u8> = HashMap::new();
         let mut by_size: BTreeSet<(u64, Hash)> = BTreeSet::new();
-        let mut carried: Vec<(Hash, usize, Entry)> = keep
-            .iter()
-            .filter_map(|h| old.map.get(h).map(|(pi, e)| (*h, *pi, *e)))
-            .collect();
+        let mut carried: Vec<(Hash, usize, Entry)> = Vec::with_capacity(keep.len());
+        for h in keep {
+            if let Some((pi, e)) = old.find(h)? {
+                carried.push((*h, pi, e));
+            }
+        }
         carried.sort_by_key(|(_, pi, e)| (*pi, e.offset));
         for (h, pi, e) in &carried {
             let pack = &old.packs[*pi];

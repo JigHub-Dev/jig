@@ -16,6 +16,8 @@ struct State<K, V: ?Sized> {
     map: HashMap<K, (Arc<V>, u64, u64)>,
     held: u64,
     cap: u64,
+    /// The most recently used that stay even when they are bigger than the ceiling.
+    least: usize,
     clock: u64,
 }
 
@@ -26,9 +28,18 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
                 map: HashMap::new(),
                 held: 0,
                 cap,
+                least: 0,
                 clock: 0,
             }),
         }
+    }
+
+    /// As [`ByteLru::new`], but the `least` most recently used are kept whatever they weigh: for
+    /// values where reading one again for every request costs more than holding it.
+    pub fn keeping(cap: u64, least: usize) -> ByteLru<K, V> {
+        let lru = ByteLru::new(cap);
+        lru.state().least = least;
+        lru
     }
 
     fn state(&self) -> MutexGuard<'_, State<K, V>> {
@@ -38,7 +49,8 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
     pub fn set_cap(&self, cap: u64) {
         let mut state = self.state();
         state.cap = cap;
-        state.trim(0);
+        let least = state.least;
+        state.trim(0, least);
     }
 
     /// Bytes held now, by the sizes the values were inserted with.
@@ -49,7 +61,7 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
     /// Drops the least recently used until `bytes` more would fit (all of them, if they never will):
     /// before something that takes that much for a while.
     pub fn make_room(&self, bytes: u64) {
-        self.state().trim(bytes);
+        self.state().trim(bytes, 0);
     }
 
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
@@ -63,16 +75,17 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
     }
 
     /// Keeps `value`, dropping the least recently used until it fits. One that is bigger than the
-    /// whole ceiling is not kept: its caller still has it.
+    /// whole ceiling is not kept (its caller still has it), unless this one keeps some regardless.
     pub fn insert(&self, key: K, value: Arc<V>, bytes: u64) {
         let mut state = self.state();
         if let Some((_, old, _)) = state.map.remove(&key) {
             state.held -= old;
         }
-        if bytes > state.cap {
+        if bytes > state.cap && state.least == 0 {
             return;
         }
-        state.trim(bytes);
+        let others = state.least.saturating_sub(1);
+        state.trim(bytes, others);
         state.clock += 1;
         let clock = state.clock;
         state.held += bytes;
@@ -95,8 +108,8 @@ impl<K: Hash + Eq + Clone, V: ?Sized> ByteLru<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V: ?Sized> State<K, V> {
-    fn trim(&mut self, incoming: u64) {
-        while self.held.saturating_add(incoming) > self.cap {
+    fn trim(&mut self, incoming: u64, least: usize) {
+        while self.map.len() > least && self.held.saturating_add(incoming) > self.cap {
             let Some(oldest) = (self.map.iter())
                 .min_by_key(|(_, slot)| slot.2)
                 .map(|(k, _)| k.clone())
@@ -130,6 +143,20 @@ mod tests {
         lru.set_cap(40);
         assert_eq!(lru.held(), 40);
         lru.make_room(1000);
+        assert_eq!(lru.held(), 0);
+    }
+
+    #[test]
+    fn the_last_ones_stay_even_over_the_ceiling() {
+        let lru: ByteLru<u8, u8> = ByteLru::keeping(100, 2);
+        for key in 1..=3 {
+            lru.insert(key, Arc::new(key), 150);
+        }
+        assert!(lru.get(&1).is_none() && lru.get(&2).is_some() && lru.get(&3).is_some());
+        assert_eq!(lru.held(), 300);
+        lru.set_cap(10);
+        assert_eq!(lru.held(), 300);
+        lru.retain(|_| false);
         assert_eq!(lru.held(), 0);
     }
 }

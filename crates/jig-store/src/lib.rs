@@ -16,6 +16,7 @@ mod manifests;
 mod mlist;
 mod origin;
 mod pack;
+mod packidx;
 mod record;
 mod runners;
 mod scan_default;
@@ -278,23 +279,48 @@ pub struct Store {
 }
 
 /// Default ceiling of the parsed manifests kept in memory, for all projects together.
-pub const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 128 << 20;
+pub const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 8 << 20;
+/// The tip, the base of a folder and one more stay however big the tree is: parsing one of a
+/// hundred thousand files again for every request costs several times the request.
+const MANIFESTS_KEPT: usize = 3;
 
 /// Parsed manifests by project directory and hash: a content never changes under its name.
 static MANIFESTS: std::sync::LazyLock<ByteLru<(PathBuf, Hash), Manifest>> =
-    std::sync::LazyLock::new(|| ByteLru::new(DEFAULT_MANIFEST_CACHE_BYTES));
+    std::sync::LazyLock::new(|| ByteLru::keeping(DEFAULT_MANIFEST_CACHE_BYTES, MANIFESTS_KEPT));
+
+/// The last trees rebuilt from their records: what a walk over versions builds the next one on.
+static PASSING: std::sync::LazyLock<ByteLru<(PathBuf, Hash), Manifest>> =
+    std::sync::LazyLock::new(|| ByteLru::keeping(PASSING_BYTES, 1));
+const PASSING_BYTES: u64 = 6 << 20;
+
+/// Lets go of the parsed manifests and of the contents read from packs, of all the projects: all of
+/// it is read again from disk when asked for.
+pub fn release_caches() {
+    MANIFESTS.retain(|_| false);
+    PASSING.retain(|_| false);
+    pack::SHARED_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// What the manifests in use take now, by [`set_manifest_cache_bytes`]'s count.
+pub fn manifest_cache_held() -> u64 {
+    MANIFESTS.held()
+}
 
 /// Changes that ceiling.
 pub fn set_manifest_cache_bytes(bytes: u64) {
     MANIFESTS.set_cap(bytes);
 }
 
-/// What a parsed manifest takes in memory, roughly.
+/// What a parsed manifest takes in memory: for each entry its path, rounded as the allocator
+/// hands memory out, and its share of the nodes of the tree (measured: 187 bytes for 34 of path).
 fn manifest_weight(manifest: &Manifest) -> u64 {
     manifest
         .entries
         .keys()
-        .map(|path| path.as_str().len() as u64 + 112)
+        .map(|path| (path.as_str().len().max(1) as u64).next_multiple_of(16) + 140)
         .sum()
 }
 
@@ -725,7 +751,12 @@ impl Store {
             }
             MANIFESTS.remove(&key);
         }
-        let read = std::sync::Arc::new(self.read_manifest(hash)?);
+        self.manifest_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read = match self.blobs.rebuild_manifest(hash)? {
+            Some((tree, _)) => tree,
+            None => std::sync::Arc::new(Manifest::from_bytes(&self.blobs.read_verified(hash)?)?),
+        };
         MANIFESTS.insert(key, std::sync::Arc::clone(&read), manifest_weight(&read));
         Ok(read)
     }

@@ -73,7 +73,10 @@ fn a_slow_download_of_a_piece_finishes() {
         let mut got = 0;
         while let Some(frame) = body.frame().await {
             let frame = frame.unwrap_or_else(|e| {
-                panic!("cut while moving at {got} after {:?}: {e}", started.elapsed())
+                panic!(
+                    "cut while moving at {got} after {:?}: {e}",
+                    started.elapsed()
+                )
             });
             got += frame.data_ref().map_or(0, |d| d.len());
             let due = Duration::from_micros(got as u64 * 10);
@@ -86,7 +89,9 @@ fn a_slow_download_of_a_piece_finishes() {
 
 #[test]
 fn a_piece_nobody_takes_costs_the_connection_and_frees_its_place() {
-    let fx = fixture(5 << 20, 2_000);
+    // The window has to outlast asking for every piece and one more, also on a loaded machine:
+    // that is why this takes over 5 s.
+    let fx = fixture(5 << 20, 10_000);
     let me = Client::new("all:read");
     runtime().block_on(async {
         // As many as there are places, each one left with its answer unread.
@@ -102,7 +107,11 @@ fn a_piece_nobody_takes_costs_the_connection_and_frees_its_place() {
             "{}",
             refused.status
         );
-        tokio::time::sleep(Duration::from_secs(7)).await;
+        let started = Instant::now();
+        while fx.server.pieces.held() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "never cut");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         for response in held {
             assert!(response.into_body().collect().await.is_err());
         }

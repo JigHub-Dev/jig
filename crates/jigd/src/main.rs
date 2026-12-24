@@ -132,7 +132,8 @@ fn parse_args() -> Result<Settings, String> {
 }
 
 fn main() -> ExitCode {
-    // Before any thread: what glibc keeps of freed memory grows with its arenas.
+    // Before any thread: what the allocator keeps of freed memory is set now or never.
+    jig_fs::return_freed_memory();
     jig_fs::limit_heap_arenas();
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         let built = option_env!("JIG_BUILD_TX")

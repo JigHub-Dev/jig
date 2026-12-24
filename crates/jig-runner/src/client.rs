@@ -215,14 +215,26 @@ mod not_offered_tests {
 
     #[test]
     fn only_a_health_of_jig_turns_a_404_into_an_operation_not_offered() {
-        assert!(health_of_jig(200, br#"{"ok":true,"result":{"status":"ok"}}"#));
+        assert!(health_of_jig(
+            200,
+            br#"{"ok":true,"result":{"status":"ok"}}"#
+        ));
         assert!(!health_of_jig(200, b"<html>hola</html>"));
-        assert!(!health_of_jig(404, br#"{"ok":true,"result":{"status":"ok"}}"#));
+        assert!(!health_of_jig(
+            404,
+            br#"{"ok":true,"result":{"status":"ok"}}"#
+        ));
         let said = not_offered("projects");
         let message = said["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains("no ofrece esta orden") && message.contains("web"), "{said}");
+        assert!(
+            message.contains("no ofrece esta orden") && message.contains("web"),
+            "{said}"
+        );
         let other = not_offered("log").to_string();
-        assert!(!other.contains("web") && !other.contains("conexión"), "{other}");
+        assert!(
+            !other.contains("web") && !other.contains("conexión"),
+            "{other}"
+        );
     }
 }
 
@@ -244,7 +256,10 @@ mod tls_tests {
     #[test]
     fn an_unknown_issuer_names_both_ways_to_give_the_ca() {
         let said = super::tls_refused("h.test", "invalid peer certificate: UnknownIssuer");
-        assert!(said.contains("--ca") && said.contains("JIG_CA_FILE"), "{said}");
+        assert!(
+            said.contains("--ca") && said.contains("JIG_CA_FILE"),
+            "{said}"
+        );
         let other = super::tls_refused("h.test", "invalid peer certificate: Expired");
         assert!(!other.contains("JIG_CA_FILE"), "{other}");
     }
@@ -261,9 +276,10 @@ async fn connect(
     let tcp = TcpStream::connect(address)
         .await
         .map_err(|e| fail(unreachable(host, address, &e)))?;
-    let stream = tls.connect(name, tcp).await.map_err(|e| {
-        fail(tls_refused(host, &e.to_string()))
-    })?;
+    let stream = tls
+        .connect(name, tcp)
+        .await
+        .map_err(|e| fail(tls_refused(host, &e.to_string())))?;
     let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| fail(cut(host)))?;

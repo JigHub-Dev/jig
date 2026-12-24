@@ -65,6 +65,11 @@ impl Flags {
     pub(crate) fn wants_check(&self) -> bool {
         self.check
     }
+
+    /// `--work`, which `jig disco crear` takes too.
+    pub(crate) fn work(&self) -> Option<String> {
+        self.service.work.clone()
+    }
 }
 
 /// `36h`, `90m`, `2d`, `45s` or a plain number of seconds.

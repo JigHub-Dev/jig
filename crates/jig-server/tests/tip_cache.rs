@@ -13,6 +13,16 @@ fn start(d: &Daemon, agent: &str) -> Value {
     )
 }
 
+/// The `clone_mode` jigd reports where its home is: `copy` on a filesystem without reflinks (ext4).
+fn mode(d: &Daemon) -> &'static str {
+    let (from, to) = (d.home.path().join("probe"), d.home.path().join("probe-2"));
+    std::fs::write(&from, "x").unwrap();
+    let clones = jig_fs::clone_file(&from, &to).is_ok();
+    let _ = std::fs::remove_file(&to);
+    std::fs::remove_file(&from).unwrap();
+    if clones { "clone" } else { "copy" }
+}
+
 #[test]
 fn folders_without_a_template_clone_before_and_after_a_repack() {
     let d = Daemon::launch();
@@ -33,7 +43,7 @@ fn folders_without_a_template_clone_before_and_after_a_repack() {
     // The released folder is reused, so each start below takes another agent and so another folder.
     start(&d, "uno");
     let second = start(&d, "dos");
-    assert_eq!(second["clone_mode"], "clone", "{second}");
+    assert_eq!(second["clone_mode"], mode(&d), "{second}");
 
     let done = d.ok(
         "gc",
@@ -41,7 +51,7 @@ fn folders_without_a_template_clone_before_and_after_a_repack() {
     );
     assert_eq!(done["pack_check"]["problems"], json!([]), "{done}");
     let third = start(&d, "tres");
-    assert_eq!(third["clone_mode"], "clone", "{third}");
+    assert_eq!(third["clone_mode"], mode(&d), "{third}");
     let folder = std::path::PathBuf::from(third["path"].as_str().unwrap());
     assert_eq!(read(&folder, "src/big.txt"), text);
 }
@@ -65,8 +75,9 @@ fn loose(d: &Daemon, content: &str) -> bool {
     walk(d.home.path(), &tail)
 }
 
-/// A project whose contents are all in packs before its first folder (an uploaded history): the first
-/// folder writes the loose copies and the next ones clone them, until the content leaves the tip.
+/// A project whose contents are all in packs before its first folder (an uploaded history): where
+/// folders share blocks, the first one writes the loose copies and the next ones clone them, until the
+/// content leaves the tip; elsewhere the store stays packed.
 #[test]
 fn a_packed_project_gets_its_cache_with_the_first_folder_and_loses_it_with_the_tip() {
     let d = Daemon::launch();
@@ -77,13 +88,15 @@ fn a_packed_project_gets_its_cache_with_the_first_folder_and_loses_it_with_the_t
     d.ok("gc", repack.clone());
     assert!(!loose(&d, readme), "with no folder everything is packed");
 
-    assert_eq!(start(&d, "uno")["clone_mode"], "clone");
-    assert!(loose(&d, readme));
+    let cached = mode(&d) == "clone";
+    assert_eq!(start(&d, "uno")["clone_mode"], mode(&d));
+    assert_eq!(loose(&d, readme), cached);
     let second = start(&d, "dos");
-    assert_eq!(second["clone_mode"], "clone", "{second}");
+    assert_eq!(second["clone_mode"], mode(&d), "{second}");
 
     let folder = second["folder"].as_str().unwrap();
     let path = std::path::PathBuf::from(second["path"].as_str().unwrap());
+    assert_eq!(read(&path, "README.md"), readme);
     write(&path, "README.md", "# Changed\n");
     let landed = d.ok(
         "land",
@@ -92,10 +105,11 @@ fn a_packed_project_gets_its_cache_with_the_first_folder_and_loses_it_with_the_t
     assert_eq!(landed["landed"], true, "{landed}");
     let done = d.ok("gc", repack);
     assert_eq!(done["pack_check"]["problems"], json!([]), "{done}");
-    assert!(done["tip_cache"]["files"].as_u64().unwrap() > 0, "{done}");
+    let files = done["tip_cache"]["files"].as_u64().unwrap();
+    assert_eq!(files > 0, cached, "{done}");
     assert!(
         !loose(&d, readme),
         "it left the tip: only the pack keeps it"
     );
-    assert!(loose(&d, "# Changed\n"));
+    assert_eq!(loose(&d, "# Changed\n"), cached);
 }

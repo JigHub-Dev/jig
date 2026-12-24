@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Daemon, synthetic_project, wait_until, write};
 use serde_json::{Value, json};
@@ -191,28 +191,40 @@ fn a_damaged_index_is_rebuilt_and_reindex_starts_from_zero() {
     assert_eq!(search(&d, "client ip", "code")["code"], before["code"]);
 }
 
+/// Name and bytes of every file of the index of `p`.
+fn index_files(d: &Daemon) -> Vec<(String, Vec<u8>)> {
+    let dir = d.home.path().join("search/p/hash-v1-256");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 #[test]
-fn land_does_not_wait_for_the_index() {
-    // The background indexer is held back for 6 s; a land must come back long before.
-    let (d, _p) = setup(&[("JIG_SEARCH_TEST_DELAY_MS", "6000")]);
-    let started = Instant::now();
+fn a_searched_trunk_takes_each_land_in_the_background_appending_only() {
+    let (d, _p) = setup(&[]);
+    land(&d, &[("src/a.rs", "fn first() {}\n")], "First", None);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        !d.home.path().join("search/p").exists(),
+        "nobody searched: there is no index"
+    );
+    search(&d, "client ip", "both");
+    let before = index_files(&d);
+
     let tx = land(
         &d,
-        &[("src/new.rs", "fn brand_new() {}\n")],
-        "A change",
+        &[("src/new.rs", "fn brand_new_feature() {}\n")],
+        "Add the brand new feature",
         None,
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(4500),
-        "land took {:?}",
-        started.elapsed()
-    );
-    let status = d.ok("search", json!({"project": "p"}));
-    assert_ne!(
-        status["index"]["state"], "fresh",
-        "the index cannot be ready yet: {status}"
-    );
-    // The background indexer gets there by itself.
     assert!(
         wait_until(Duration::from_secs(40), || {
             let s = d.ok("search", json!({"project": "p"}));
@@ -220,6 +232,17 @@ fn land_does_not_wait_for_the_index() {
         }),
         "the index did not catch up"
     );
+    // What was there stays as it was; the new rows are added after it.
+    for ((name, old), (same, new)) in before.iter().zip(index_files(&d)) {
+        assert_eq!(*name, same);
+        if name != "meta.json" {
+            assert!(new.len() > old.len() && new.starts_with(old), "{name}");
+        }
+    }
+    let r = search(&d, "brand new feature", "both");
+    assert_eq!(r["index"]["update"], Value::Null, "found ready: {r}");
+    assert_eq!(r["code"][0]["path"], "src/new.rs", "{r}");
+    assert_eq!(r["changes"][0]["tx"], json!(tx), "{r}");
 }
 
 #[test]
@@ -246,4 +269,46 @@ fn an_index_that_does_not_fit_the_ceiling_is_refused_and_the_rest_works() {
     let r = d.call("search", json!({"project": "p", "query": "client ip"}));
     assert_eq!(r["error"]["details"]["reason"], "search_too_large", "{r}");
     d.ok("tree", json!({"project": "p"}));
+}
+
+#[test]
+fn a_trunk_has_no_index_until_searched_and_gc_drops_that_of_a_closed_one() {
+    let (d, _p) = setup(&[]);
+    d.ok(
+        "trunk_create",
+        json!({"project": "p", "name": "v1", "origin": "principal@1", "purpose": "mantenimiento"}),
+    );
+    let started = d.ok(
+        "start",
+        json!({"project": "p", "trunk": "v1", "task": "arreglo", "agent": "ana"}),
+    );
+    let folder = started["folder"].as_str().unwrap();
+    let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+    write(&path, "src/fix.rs", "fn only_on_the_old_trunk() {}\n");
+    d.ok(
+        "land",
+        json!({"folder": folder, "agent": "ana", "motive": "Fix"}),
+    );
+    d.ok("release", json!({"folder": folder, "agent": "ana"}));
+    d.ok(
+        "trunk_close",
+        json!({"project": "p", "name": "v1", "reason": "done"}),
+    );
+    let index = d.home.path().join("search/p~v1");
+    assert!(!index.exists());
+
+    search(&d, "client ip", "both");
+    let ask = json!({"project": "p", "trunk": "v1", "query": "only on the old trunk"});
+    let found = d.ok("search", ask.clone());
+    assert_eq!(found["code"][0]["path"], "src/fix.rs", "{found}");
+    assert!(index.exists());
+
+    let dry = d.ok("gc", json!({"project": "p", "dry_run": true}));
+    assert_eq!(dry["search_indexes_removed"], json!(["v1"]), "{dry}");
+    assert!(index.exists());
+    let done = d.ok("gc", json!({"project": "p"}));
+    assert_eq!(done["search_indexes_removed"], json!(["v1"]), "{done}");
+    assert!(!index.exists());
+    assert!(d.home.path().join("search/p").exists());
+    assert_eq!(d.ok("search", ask)["code"], found["code"]);
 }

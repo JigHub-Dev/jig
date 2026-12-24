@@ -39,6 +39,9 @@ use crate::sources::GitSource;
 use crate::uploads::Part;
 use crate::util::{Args, Result};
 
+/// The steps of an upload, what they pin, what was left out and the warnings.
+type Walked = (Vec<Step>, Vec<Pinned>, Vec<Value>, Warned);
+
 // For the tests of `gitcaps`.
 #[cfg(test)]
 pub(crate) use tests::{Fixture, apply_new, fixture, put_new};
@@ -423,7 +426,10 @@ impl Source for Bundled<'_> {
 
     fn config_of(&mut self, head: &Header) -> Result<Option<ProjectConfig>> {
         let repo = self.repo;
-        Ok(crate::gitbridge::config_at(&|| sealed(Some(repo)), &head.sha))
+        Ok(crate::gitbridge::config_at(
+            &|| sealed(Some(repo)),
+            &head.sha,
+        ))
     }
 }
 
@@ -821,7 +827,7 @@ impl Server {
         leave_out: bool,
         deadline: Instant,
         source: &mut dyn Source,
-    ) -> Result<(Vec<Step>, Vec<Pinned>, Vec<Value>, Warned)> {
+    ) -> Result<Walked> {
         let _gate = project.ext.gate.enter();
         let (_, mut tree, cfg) = project.tip_state()?;
         let store = &project.store;
@@ -887,9 +893,8 @@ impl Server {
                 if jig_scan::is_blocked_path(&path)
                     && ((secret_scan.as_ref())
                         .is_none_or(|scan| crate::landfilter::keeps_name(scan, path.as_str()))
-                        || (arriving.as_ref()).is_some_and(|scan| {
-                            crate::landfilter::keeps_name(scan, path.as_str())
-                        }))
+                        || (arriving.as_ref())
+                            .is_some_and(|scan| crate::landfilter::keeps_name(scan, path.as_str())))
                 {
                     // A version jig already has stays as it is.
                     let kept = tree.get(&path).is_some();
@@ -1726,7 +1731,11 @@ mod tests {
         let fx = fixture();
         // Split so that this file carries no token shape.
         let key = concat!("ghp", "_0123456789abcdefghijABCDEFGHIJ012345");
-        write(&fx, "jig.toml", "[scan]\nenv = \"block\"\nkeys = \"block\"\n");
+        write(
+            &fx,
+            "jig.toml",
+            "[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+        );
         write(&fx, ".env", ENV);
         write(&fx, "id.pem", PEM);
         write(&fx, "k.txt", &format!("{key}\n"));

@@ -354,7 +354,10 @@ pub(crate) fn left_out_text(result: &Value) -> String {
             "Para que un .env o archivo de clave entre: [scan] env o keys en jig.toml (\"warn\" u \"off\").\n",
         );
     }
-    if listed.iter().all(|l| l["link"] == true || l["secret"] == true) {
+    if listed
+        .iter()
+        .all(|l| l["link"] == true || l["secret"] == true)
+    {
         return out;
     }
     out.push_str(

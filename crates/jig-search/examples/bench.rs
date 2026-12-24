@@ -92,7 +92,7 @@ fn main() {
     let reps = 200;
     for _ in 0..reps {
         for v in &vs {
-            std::hint::black_box(index.search(v, Some(ItemKind::Code), 8, 2));
+            let _ = std::hint::black_box(index.search(v, Some(ItemKind::Code), 8, 2));
         }
     }
     let per = t.elapsed() / (reps * vs.len() as u32);
@@ -108,7 +108,9 @@ fn main() {
     }
     println!("embed a query: {:?}", t.elapsed() / queries.len() as u32);
     for q in &queries[..2] {
-        let hits = index.search(&e.vector(q), Some(ItemKind::Code), 3, 1);
+        let hits = index
+            .search(&e.vector(q), Some(ItemKind::Code), 3, 1)
+            .unwrap();
         println!(
             "{q:?} -> {:?}",
             hits.iter()

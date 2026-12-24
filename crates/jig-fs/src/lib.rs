@@ -20,6 +20,7 @@ mod peer;
 mod procs;
 mod socket;
 mod sys;
+mod volume;
 
 pub use atomic::{WriteOptions, write_atomic};
 pub use childcaps::{ChildCaps, ChildScope};
@@ -28,7 +29,7 @@ pub use clone::{
 };
 #[cfg(target_os = "linux")]
 pub use confine::{Confine, confine_command, landlock_abi};
-pub use heap::{limit_heap_arenas, trim_heap};
+pub use heap::{limit_heap_arenas, return_freed_memory, trim_heap};
 pub use limits::{NofileLimit, nofile_soft, open_files, raise_nofile_limit};
 pub use load::{load_average, load_averages, lower_thread_priority};
 pub use meta::{FileKind, Stat, lstat, set_mtime_ns};
@@ -49,3 +50,4 @@ pub use sys::{
     kill_process_group, lock_exclusive_within, process_alive, submitted_syncs, swap, sync_dir,
     terminate, thread_cpu_time, try_lock_exclusive, unreadable,
 };
+pub use volume::{VOLUME_MARKER, Volume, beside, check_volume, record_path};

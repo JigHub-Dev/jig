@@ -491,7 +491,10 @@ fn a_blocked_path_that_is_not_ignored_is_rejected() {
     write(bad.path(), "jig.toml", "[scan]\nenv = \"block\"\n");
     let r = d.import("kept", bad.path(), false);
     assert_eq!(r["excluded"][0]["path"], ".env", "{r}");
-    assert!(r["excluded"][0]["why"].as_str().unwrap().contains("[scan]"), "{r}");
+    assert!(
+        r["excluded"][0]["why"].as_str().unwrap().contains("[scan]"),
+        "{r}"
+    );
     assert!(!r.to_string().contains("hunter2-value"), "{r}");
     std::fs::remove_file(bad.path().join("jig.toml")).unwrap();
 

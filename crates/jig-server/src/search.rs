@@ -1,5 +1,6 @@
-//! Search by meaning (contract F10): the index of the trunk's files and of the change cards, kept up to
-//! date in the background after each `land`, and the `search` operation that answers questions.
+//! Search by meaning (contract F10): the index of the trunk's files and of the change cards, and the
+//! `search` operation that answers questions. A trunk gets an index when somebody searches it; from
+//! then on each `land` is folded into it in the background, appending only what is new.
 //!
 //! The index lives under `<home>/search/<project>/<embedder id>/`, outside the project directory (the
 //! `gc` scans that one for hashes), and can be deleted at any time: the next update rebuilds it.
@@ -38,14 +39,17 @@ const MODEL_RETRY: Duration = Duration::from_secs(60);
 const DEFAULT_N: usize = 8;
 /// Most chunks of one file in a result.
 const PER_FILE: usize = 2;
-/// Default ceiling of the indexes kept in memory, for all projects together.
+/// Default ceiling of what one index may take, and so of how big a project can be searched.
 pub(crate) const DEFAULT_INDEX_CACHE_BYTES: u64 = 384 << 20;
-/// What a row of an index takes, roughly: its vector, its item and its file.
+/// Ceiling of the indexes kept between searches, for all projects together. A quiet server lets
+/// them all go ([`release_indexes`]).
+const KEPT_INDEX_BYTES: u64 = 128 << 20;
+/// What a row of an index takes while it is built, roughly: its item, its file and its vector.
 const ROW_BYTES: u64 = 1400;
 
 /// The indexes in memory, by project instance and embedder; the least recently asked leaves first.
 static INDEXES: LazyLock<ByteLru<(u64, String), Index>> =
-    LazyLock::new(|| ByteLru::new(DEFAULT_INDEX_CACHE_BYTES));
+    LazyLock::new(|| ByteLru::new(KEPT_INDEX_BYTES));
 static INDEX_CAP: AtomicU64 = AtomicU64::new(DEFAULT_INDEX_CACHE_BYTES);
 /// One index is built at a time on the whole server: two big ones would add up.
 static BUILD: Mutex<()> = Mutex::new(());
@@ -55,8 +59,18 @@ static BUILD: Mutex<()> = Mutex::new(());
 pub fn set_memory_limits(manifest_bytes: u64, index_bytes: u64) {
     jig_store::set_manifest_cache_bytes(manifest_bytes);
     INDEX_CAP.store(index_bytes, Ordering::Relaxed);
-    INDEXES.set_cap(index_bytes);
+    INDEXES.set_cap(index_bytes.min(KEPT_INDEX_BYTES));
     crate::dossier::set_path_cache_bytes(index_bytes / 4);
+}
+
+/// Lets every index in memory go: the next search reads it from disk.
+pub(crate) fn release_indexes() {
+    INDEXES.retain(|_| false);
+}
+
+/// Bytes of the indexes kept in memory.
+pub fn search_cache_held() -> u64 {
+    INDEXES.held()
 }
 
 enum Model {
@@ -68,6 +82,8 @@ enum Model {
 /// Per-project state of the search.
 pub(crate) struct SearchState {
     started: AtomicBool,
+    /// A search asked the background to build the model's index.
+    wanted: AtomicBool,
     dirty: Mutex<bool>,
     wake: Condvar,
     /// One update at a time.
@@ -102,6 +118,7 @@ impl Default for SearchState {
     fn default() -> Self {
         SearchState {
             started: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
             // Nothing is built or loaded until a change enters or somebody searches.
             dirty: Mutex::new(false),
             wake: Condvar::new(),
@@ -114,11 +131,20 @@ impl Default for SearchState {
 }
 
 impl Project {
+    fn search_root(&self) -> PathBuf {
+        self.home.join("search").join(&self.name)
+    }
+
+    /// Whether this trunk has an index on disk.
+    pub(crate) fn has_search_index(&self) -> bool {
+        self.search_root().exists()
+    }
+
     /// Drops the index, built from records that are no longer the trunk's.
     pub(crate) fn forget_search(&self) -> Result<()> {
         let _update = lock(&self.search.update);
         INDEXES.retain(|(id, _)| *id != self.search.id.0);
-        match std::fs::remove_dir_all(self.home.join("search").join(&self.name)) {
+        match std::fs::remove_dir_all(self.search_root()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -149,9 +175,10 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
                 if let Some(wait) = MIN_GAP.checked_sub(last.elapsed()) {
                     std::thread::sleep(wait);
                 }
-                p.search_background();
-                jig_fs::trim_heap();
-                last = Instant::now();
+                if p.search_background() {
+                    jig_fs::trim_heap();
+                    last = Instant::now();
+                }
             }
         });
 }
@@ -181,7 +208,8 @@ fn round4(x: f32) -> f64 {
 }
 
 impl Project {
-    /// Asks the background indexer to bring the index up to date (called after each `land`; never waits).
+    /// Wakes the background indexer (after each `land`; never waits). What it has to catch up with is
+    /// what the trunk already records.
     pub(crate) fn search_notify(&self) {
         *lock(&self.search.dirty) = true;
         self.search.wake.notify_one();
@@ -202,24 +230,32 @@ impl Project {
         *lock(&self.search.dirty) = false;
     }
 
-    fn search_background(&self) {
-        if let Some(ms) = std::env::var("JIG_SEARCH_TEST_DELAY_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            std::thread::sleep(Duration::from_millis(ms));
+    /// Folds what entered into the index of a trunk somebody has searched, or builds the model's index
+    /// a search asked for. Says whether it did anything.
+    fn search_background(&self) -> bool {
+        if self.is_retired() {
+            return false;
         }
         let (embedder, _) = self.search_embedder();
+        if !(self.search.wanted.swap(false, Ordering::SeqCst)
+            || self.search_dir(&embedder.id()).exists())
+        {
+            return false;
+        }
         if let Err(e) = self.search_update(embedder.as_ref(), false) {
             lock(&self.search.status).last_error = Some(e.message.clone());
         }
+        true
+    }
+
+    /// Asks the background for the model's index, which takes too long to build in a search.
+    fn search_want(&self) {
+        self.search.wanted.store(true, Ordering::SeqCst);
+        self.search_notify();
     }
 
     fn search_dir(&self, embedder_id: &str) -> PathBuf {
-        self.home
-            .join("search")
-            .join(&self.name)
-            .join(sanitize(embedder_id))
+        self.search_root().join(sanitize(embedder_id))
     }
 
     /// The embedder to use now and, when it is the lexical fallback, why.
@@ -405,9 +441,8 @@ impl Project {
             }
         }
 
-        // The indexes of others leave before this one is built: a build takes several times what it
-        // keeps, on top of them.
-        INDEXES.make_room(rows.saturating_mul(ROW_BYTES * 3));
+        // The indexes of others leave before this one is built.
+        INDEXES.make_room(rows.saturating_mul(ROW_BYTES));
         jig_fs::trim_heap();
 
         let read = |p: &str| hashes.get(p).and_then(|h| self.store.read(h).ok());
@@ -476,7 +511,7 @@ impl Project {
                 // The model takes minutes: rebuild in the background and answer from the lexical index.
                 INDEXES.remove(&(self.search.id.0, embedder.id()));
                 let _ = jig_search::remove(&self.search_dir(&embedder.id()));
-                self.search_notify();
+                self.search_want();
                 let (e, _) = lexical_pair();
                 embedder = e;
                 note = Some("reconstruyendo el índice del modelo en segundo plano; mientras tanto respondo con búsqueda léxica".into());
@@ -491,7 +526,7 @@ impl Project {
         if embedder.is_semantic()
             && (index.is_none() || index.as_ref().is_some_and(|i| i.tip() < trunk_tip))
         {
-            self.search_notify();
+            self.search_want();
         }
         if embedder.is_semantic() && index.is_none() {
             // No model index yet: the lexical one answers meanwhile.
@@ -550,7 +585,10 @@ impl Project {
         let manifest = self.store.manifest_at(self.store.tip())?;
         if mode != "changes" {
             let mut list = Vec::new();
-            for hit in index.search(&q, Some(ItemKind::Code), n, PER_FILE) {
+            for hit in index
+                .search(&q, Some(ItemKind::Code), n, PER_FILE)
+                .map_err(core_err)?
+            {
                 let item = &index.items()[hit.row];
                 let lines = self.snippet(&manifest, &item.p, item.s, item.e);
                 list.push(json!({
@@ -562,7 +600,10 @@ impl Project {
         }
         if mode != "code" {
             let mut list = Vec::new();
-            for hit in index.search(&q, Some(ItemKind::Change), n, 1) {
+            for hit in index
+                .search(&q, Some(ItemKind::Change), n, 1)
+                .map_err(core_err)?
+            {
                 let item = &index.items()[hit.row];
                 let Ok(r) = self.store.record(TxId(item.t)) else {
                     continue;

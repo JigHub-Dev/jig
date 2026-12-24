@@ -150,12 +150,13 @@ pub(crate) fn clip_notes(text: &str) -> String {
 
 /// The path indexes in memory, by project instance: rebuilt from the log when one was dropped.
 static PATHS: std::sync::LazyLock<jig_store::ByteLru<u64, Mutex<Index>>> =
-    std::sync::LazyLock::new(|| {
-        jig_store::ByteLru::new(crate::search::DEFAULT_INDEX_CACHE_BYTES / 4)
-    });
+    std::sync::LazyLock::new(|| jig_store::ByteLru::new(PATHS_MOST));
+
+/// The most the path indexes take, however big the search indexes are allowed to be.
+const PATHS_MOST: u64 = 16 << 20;
 
 pub(crate) fn set_path_cache_bytes(bytes: u64) {
-    PATHS.set_cap(bytes);
+    PATHS.set_cap(bytes.min(PATHS_MOST));
 }
 
 fn kind_name(k: LinkKind) -> &'static str {

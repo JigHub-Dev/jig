@@ -169,7 +169,8 @@ impl Project {
             )
         })?;
         let mut cache = StatCache::default();
-        cache.set_lets_secrets(!self.stops_secret_names());
+        let redone = self.store.manifest(TxId(of))?;
+        self.set_secret_brakes(&mut cache, &[&package_tip_manifest, &redone])?;
         let tree = scan(&dir, &self.store, &mut cache)
             .map_err(|e| {
                 refuse(

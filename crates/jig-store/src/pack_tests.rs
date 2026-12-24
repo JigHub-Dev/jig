@@ -754,3 +754,46 @@ fn a_record_whose_frame_asks_for_a_large_window_is_refused() {
     let twice = [narrow, narrow].concat();
     assert!(record(&twice).rebuild(None).is_err());
 }
+
+/// A content in several packs is read from the last one, found or walked, and counted once.
+#[test]
+fn a_content_in_two_packs_is_the_last_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let packs = dir.path().join("packs");
+    let files = versions(20, 4000);
+    let hashes: Vec<Hash> = files
+        .iter()
+        .map(|f| store.put_bytes(f).expect("put"))
+        .collect();
+    store.sync().unwrap();
+    let hints = chain_hints(&hashes);
+    store.repack(&opts(&hints, &|_| true, 50)).unwrap();
+    let name = |ext: &str| {
+        std::fs::read_dir(&packs)
+            .expect("packs")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == ext))
+            .expect("one file")
+    };
+    let (pack, idx) = (name("pack"), name("idx"));
+    for ext in ["pack", "idx"] {
+        let from = if ext == "pack" { &pack } else { &idx };
+        std::fs::copy(from, packs.join(format!("ffffffffffffffff.{ext}"))).expect("copy");
+    }
+    let set = crate::pack::PackSet::load(&packs, None);
+    assert!(set.problems.is_empty(), "{:?}", set.problems);
+    for h in &hashes {
+        assert_eq!(set.find(h).expect("read").expect("present").0, 1);
+    }
+    let walked: Vec<(Hash, usize)> = set
+        .walk()
+        .map(|r| r.map(|(h, pi, _)| (h, pi)).expect("read"))
+        .collect();
+    let mut want: Vec<(Hash, usize)> = hashes.iter().map(|h| (*h, 1)).collect();
+    want.sort();
+    assert_eq!(walked, want);
+    assert_eq!(set.in_file_order(0).expect("read").len(), 0);
+    assert_eq!(set.in_file_order(1).expect("read").len(), 20);
+}

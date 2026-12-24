@@ -452,7 +452,9 @@ impl Project {
 
     /// Says whether the project is public without opening anonymous reading; durable.
     pub(crate) fn set_public_project(&self, public: bool) -> Result<()> {
-        update_settings(self.store.root_dir(), |settings| settings.public_project = public)
+        update_settings(self.store.root_dir(), |settings| {
+            settings.public_project = public
+        })
     }
 
     /// Sets `server_exec` in its own file, under the store's settings lock; durable before it
@@ -630,6 +632,25 @@ impl Project {
         })
     }
 
+    /// Tells `cache` whether to stop `.env` and key files by name and, where it does, to take the
+    /// ones the tip or one of `trees` already holds: the brakes are for what enters the trunk, never
+    /// for a folder made or brought up to date from it.
+    pub(crate) fn set_secret_brakes(
+        &self,
+        cache: &mut StatCache,
+        trees: &[&Manifest],
+    ) -> Result<()> {
+        let stops = self.stops_secret_names();
+        cache.set_lets_secrets(!stops);
+        if stops {
+            let (_, tip) = self.store.tip_manifest_shared()?;
+            let mut held = vec![&*tip];
+            held.extend_from_slice(trees);
+            cache.set_held_secrets(&held);
+        }
+        Ok(())
+    }
+
     /// The tip, its manifest and the configuration it holds.
     pub fn tip_state(&self) -> Result<TipState> {
         let (tip, manifest) = self.store.tip_manifest_shared()?;
@@ -696,6 +717,36 @@ impl Project {
             + reap_leftovers(&self.batch_dir())
             + reap_leftovers(&self.verify_dir())
             + self.reap_resolver_packages())
+    }
+
+    /// Writes out and lets go of what is remembered of the folders nobody is using; the next command
+    /// of each reads it from disk.
+    pub(crate) fn release_folder_caches(&self) {
+        let slots: Vec<_> = lock(&self.runtimes)
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
+        for (id, slot) in slots {
+            let Ok(mut rt) = slot.try_lock() else {
+                continue;
+            };
+            let path = self.cache_dir().join(format!("{id}.json"));
+            // One that cannot be written stays: it says what the disk does not.
+            if rt
+                .cache
+                .as_mut()
+                .is_some_and(|c| c.save_if_changed(&path).is_ok())
+            {
+                rt.cache = None;
+                rt.last_cache_save = None;
+            }
+        }
+    }
+
+    /// How many folders are remembered (tests).
+    pub(crate) fn folder_caches_held(&self) -> usize {
+        let slots: Vec<_> = lock(&self.runtimes).values().cloned().collect();
+        slots.iter().filter(|s| lock(s).cache.is_some()).count()
     }
 
     fn runtime_slot(&self, id: &str) -> Arc<Mutex<FolderRuntime>> {
@@ -879,12 +930,18 @@ impl FolderCtx<'_> {
             let base = self.base().unwrap_or_default();
             jig_scan::finish_renames(&folder, &record, &base, self.holds_nobodys_work())?;
         }
+        // The folder's base is the trunk it was made from, which the tip may have left behind.
+        let held_base = match self.p.stops_secret_names() {
+            true => self.p.store.manifest_shared(&self.card.base).ok(),
+            false => None,
+        };
         let rt = &mut *self.rt;
         let cache = rt
             .cache
             .get_or_insert_with(|| StatCache::load(&cache_path).unwrap_or_default());
         cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
-        cache.set_lets_secrets(!self.p.stops_secret_names());
+        let held: Vec<&Manifest> = held_base.iter().map(|base| &**base).collect();
+        self.p.set_secret_brakes(cache, &held)?;
         let out = scan(&folder, &self.p.store, cache)?;
         // Nothing changed since a scan whose manifest is already stored: no need to store it again.
         let hash = match out.manifest_hash {

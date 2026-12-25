@@ -1,5 +1,4 @@
-//! `[scan]` and the per-project default (jig 309): who is born without brakes, who keeps them, and
-//! what `project_info` says.
+//! `[scan]`: off until the `jig.toml` of a project writes it, and what `project_info` says.
 
 mod common;
 
@@ -25,30 +24,25 @@ fn new_projects_are_born_without_brakes() {
     d.import("imported", source.path(), false);
     d.ok("project_create", json!({"project": "created"}));
     for project in ["imported", "created"] {
-        assert!(default_file(&d, project).is_file(), "{project}");
         let info = info(&d, project);
-        assert_eq!(info["scan_default"], "none", "{info}");
         assert_eq!(info["scan"]["source"], "none", "{info}");
+        assert_eq!(info["scan"]["public_warning"], false, "{info}");
         assert_eq!(info["scan"]["env"], "off", "{info}");
         assert_eq!(info["scan"]["keys"], "off", "{info}");
     }
 }
 
 #[test]
-fn a_project_without_the_file_or_with_a_broken_one_keeps_todays_brakes() {
+fn a_leftover_default_file_is_ignored() {
     let d = Daemon::launch();
     d.ok("project_create", json!({"project": "old"}));
-    for broken in [None, Some("{"), Some(r#"{"default":"other"}"#)] {
-        match broken {
-            None => std::fs::remove_file(default_file(&d, "old")).unwrap(),
-            Some(text) => std::fs::write(default_file(&d, "old"), text).unwrap(),
-        }
+    for left in [r#"{"default":"today"}"#, "{"] {
+        std::fs::write(default_file(&d, "old"), left).unwrap();
         let info = info(&d, "old");
-        assert_eq!(info["scan_default"], "today", "{broken:?}: {info}");
-        assert_eq!(info["scan"]["source"], "today", "{info}");
-        assert_eq!(info["scan"]["env"], "block", "{info}");
-        assert_eq!(info["scan"]["keys"], "block", "{info}");
-        assert_eq!(info["scan"]["keys_content"], "off", "{info}");
+        assert_eq!(info["scan"]["source"], "none", "{left}: {info}");
+        assert_eq!(info["scan"]["env"], "off", "{info}");
+        assert_eq!(info["scan"]["keys"], "off", "{info}");
+        assert_eq!(info["scan"]["public_warning"], false, "{info}");
     }
 }
 
@@ -58,13 +52,11 @@ fn a_copy_inherits_the_default_of_its_source() {
     let source = synthetic_project(&[]);
     d.import("demo", source.path(), false);
     d.ok("project_copy", json!({"project": "demo", "as": "of-new"}));
-    assert_eq!(info(&d, "of-new")["scan_default"], "none");
-    std::fs::remove_file(default_file(&d, "demo")).unwrap();
-    d.ok("project_copy", json!({"project": "demo", "as": "of-old"}));
-    assert_eq!(info(&d, "of-old")["scan_default"], "today");
+    assert_eq!(info(&d, "of-new")["scan"]["source"], "none");
 }
 
 #[test]
+#[ignore = "there is no default file to back up any more"]
 fn the_backup_keeps_the_default() {
     let d = Daemon::launch();
     d.ok("project_create", json!({"project": "gone"}));
@@ -84,13 +76,11 @@ fn the_section_of_the_trunk_wins_whole_and_a_bad_one_never_enters() {
     let d = Daemon::launch();
     let source = synthetic_project(&[]);
     d.import("demo", source.path(), false);
-    std::fs::remove_file(default_file(&d, "demo")).unwrap();
 
     let (folder, dir) = d.start("demo", "rules", "ana");
     write(&dir, "jig.toml", "[scan]\nenv = \"warn\"\n");
     d.ok("land", json!({"folder": folder, "motive": "rules"}));
     let found = info(&d, "demo");
-    assert_eq!(found["scan_default"], "today", "{found}");
     assert_eq!(found["scan"]["source"], "jig.toml", "{found}");
     assert_eq!(found["scan"]["env"], "warn", "{found}");
     assert_eq!(found["scan"]["keys"], "off", "{found}");
@@ -112,17 +102,27 @@ fn the_section_of_the_trunk_wins_whole_and_a_bad_one_never_enters() {
 }
 
 #[test]
-fn only_an_old_project_stops_a_dot_env_on_its_own_and_a_public_one_is_warned() {
+fn a_dot_env_is_stopped_and_warned_only_when_scan_says_so() {
     let d = Daemon::launch();
     d.ok("project_create", json!({"project": "demo"}));
     d.ok("project_access", json!({"project": "demo", "public": true}));
     let (folder, dir) = d.start("demo", "env", "ana");
     write(&dir, ".env", "A=1\n");
     let landed = d.ok("land", json!({"folder": folder, "motive": "env"}));
+    assert_eq!(landed["warnings"], Value::Null, "{landed}");
+
+    write(&dir, "jig.toml", "[scan]\nenv = \"warn\"\n");
+    d.ok("land", json!({"folder": folder, "motive": "warn"}));
+    write(&dir, "app/.env", "A=1\n");
+    let landed = d.ok("land", json!({"folder": folder, "motive": "warned"}));
     assert_eq!(landed["warnings"][0]["code"], "public_secret", "{landed}");
     assert_eq!(landed["warnings"][0]["type"], "env", "{landed}");
 
-    write(&dir, "jig.toml", "[scan]\npublic_warning = false\n");
+    write(
+        &dir,
+        "jig.toml",
+        "[scan]\nenv = \"off\"\npublic_warning = false\n",
+    );
     d.ok("land", json!({"folder": folder, "motive": "no warning"}));
     write(&dir, "web/.env", "A=1\n");
     let landed = d.ok("land", json!({"folder": folder, "motive": "quiet"}));
@@ -134,18 +134,10 @@ fn only_an_old_project_stops_a_dot_env_on_its_own_and_a_public_one_is_warned() {
     let e = d.err("land", json!({"folder": folder, "motive": "blocked"}));
     assert_eq!(e["code"], "BlockedPath", "{e}");
     assert_eq!(e["details"]["reason"], "scan", "{e}");
-
-    std::fs::remove_file(default_file(&d, "demo")).unwrap();
-    d.ok("project_create", json!({"project": "old"}));
-    std::fs::remove_file(default_file(&d, "old")).unwrap();
-    let (folder, dir) = d.start("old", "env", "ana");
-    write(&dir, ".env", "A=1\n");
-    let e = d.err("land", json!({"folder": folder, "motive": "env"}));
-    assert_eq!(e["code"], "BlockedPath", "{e}");
 }
 
 #[test]
-fn a_key_inside_a_file_warns_in_public_and_blocks_when_the_project_says_so() {
+fn a_key_inside_a_file_is_looked_for_only_when_scan_says_so() {
     let d = Daemon::launch();
     d.ok("project_create", json!({"project": "demo"}));
     d.ok("project_access", json!({"project": "demo", "public": true}));
@@ -154,6 +146,12 @@ fn a_key_inside_a_file_warns_in_public_and_blocks_when_the_project_says_so() {
     let (folder, dir) = d.start("demo", "key", "ana");
     write(&dir, "a.txt", &format!("one\n{key}\n"));
     let landed = d.ok("land", json!({"folder": folder, "motive": "key"}));
+    assert_eq!(landed["warnings"], Value::Null, "{landed}");
+
+    write(&dir, "jig.toml", "[scan]\nkeys = \"warn\"\n");
+    d.ok("land", json!({"folder": folder, "motive": "warn"}));
+    write(&dir, "c.txt", &format!("one\n{key}\n"));
+    let landed = d.ok("land", json!({"folder": folder, "motive": "warned"}));
     let warning = &landed["warnings"][0];
     assert_eq!(warning["code"], "public_secret", "{landed}");
     assert_eq!(
@@ -189,6 +187,8 @@ fn a_project_said_public_warns_without_opening_anonymous_reading() {
         (&json!(false), &json!(true))
     );
     let (folder, dir) = d.start("demo", "env", "ana");
+    write(&dir, "jig.toml", "[scan]\npublic_warning = true\n");
+    d.ok("land", json!({"folder": folder, "motive": "rules"}));
     write(&dir, ".env", "A=1\n");
     let landed = d.ok("land", json!({"folder": folder, "motive": "env"}));
     assert_eq!(landed["warnings"][0]["code"], "public_secret", "{landed}");
@@ -197,18 +197,14 @@ fn a_project_said_public_warns_without_opening_anonymous_reading() {
 #[test]
 fn a_refusal_names_the_rule_and_how_to_allow_it() {
     let d = Daemon::launch();
-    d.ok("project_create", json!({"project": "old"}));
-    std::fs::remove_file(default_file(&d, "old")).unwrap();
-    let (folder, dir) = d.start("old", "env", "ana");
+    d.ok("project_create", json!({"project": "demo"}));
+    let (folder, dir) = d.start("demo", "env", "ana");
+    write(&dir, "jig.toml", "[scan]\nenv = \"block\"\n");
+    d.ok("land", json!({"folder": folder, "motive": "rules"}));
     write(&dir, "web/.env", "A=secreto-largo\n");
     let e = d.err("land", json!({"folder": folder, "motive": "env"}));
     let said = e["message"].as_str().unwrap();
-    for part in [
-        "scan_default",
-        "[[scan.allow]]",
-        "class = \"env\"",
-        "web/.env",
-    ] {
+    for part in ["[scan]", "[[scan.allow]]", "class = \"env\"", "web/.env"] {
         assert!(said.contains(part), "{part}: {e}");
     }
     assert!(!said.contains("secreto-largo"), "{e}");
@@ -473,8 +469,13 @@ fn what_the_trunk_already_holds_never_stops_a_folder() {
     let (first, first_dir) = d.start("demo", "more", "ana");
     write(&first_dir, "web/.env", "B=2\n");
     d.ok("land", json!({"folder": first, "motive": "more"}));
-    // The project is now one from before `[scan]`, which stops these names.
-    std::fs::remove_file(default_file(&d, "demo")).unwrap();
+    // The project now writes `[scan]`, which stops these names.
+    write(
+        &first_dir,
+        "jig.toml",
+        "[scan]\nenv = \"block\"\nkeys = \"block\"\n",
+    );
+    d.ok("land", json!({"folder": first, "motive": "rules"}));
 
     d.ok("sync", json!({"folder": behind}));
     assert_eq!(read(&behind_dir, "web/.env"), "B=2\n");

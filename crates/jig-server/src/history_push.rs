@@ -7,11 +7,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use jig_core::review::{Action, Effective, Finder, effective_scan};
+use jig_core::review::{Action, Effective, Finder, effective_scan, unreadable_scan};
 use jig_store::Store;
 use jig_types::{
     Author, Change, ChangeOp, Dossier, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath,
-    ScanDefault, TxId, TxRecord,
+    TxId, TxRecord,
 };
 use serde_json::{Value, json};
 
@@ -157,11 +157,8 @@ impl Upload<'_> {
         let caps = server.intake.tree_caps();
         // What `[scan]` here keeps out by name; a `jig.toml` that cannot be read keeps it all.
         let scan = match crate::config::ProjectConfig::from_manifest(self.store, &tip) {
-            Ok(cfg) => effective_scan(
-                cfg.scan.as_ref(),
-                jig_store::read_scan_default(self.store.root_dir()),
-            ),
-            Err(_) => effective_scan(None, ScanDefault::Today),
+            Ok(cfg) => effective_scan(cfg.scan.as_ref()),
+            Err(_) => unreadable_scan(),
         };
         let own_rules = tip.get(&RelPath::new(CONFIG_FILE)?).is_some();
         let mut files = Vec::new();

@@ -19,7 +19,6 @@ mod pack;
 mod packidx;
 mod record;
 mod runners;
-mod scan_default;
 mod server_exec;
 mod trunks;
 mod zframe;
@@ -55,7 +54,6 @@ pub use pack::{
 };
 pub use record::{Record, RecordEncoder};
 pub use runners::{read_revoked, revoked_file, seen_file, write_revoked};
-pub use scan_default::{SCAN_DEFAULT_FILE, read_scan_default, write_scan_default};
 pub use server_exec::{
     SERVER_EXEC_FILE, ServerExecMigration, allow_server_exec_where_unset,
     mark_server_exec_migrated, migrate_server_exec, read_server_exec, server_exec_needs_review,

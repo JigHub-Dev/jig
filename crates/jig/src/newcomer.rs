@@ -317,7 +317,7 @@ fn secrets_text(result: &Value) -> String {
         n => format!(" y {n} más"),
     };
     format!(
-        "Aviso: ENTRARON en el proyecto, con su contenido: {}{more}. Un proyecto nuevo no frena .env ni claves. Para que no entren: añádelos a .gitignore (o pon en jig.toml [scan] env = \"block\", keys = \"block\") antes de jig init. Si ya entraron, quedan en la historia: cambia esas claves.\n",
+        "Aviso: ENTRARON en el proyecto, con su contenido: {}{more}. Sin [scan] en jig.toml no se frenan .env ni claves. Para que no entren: añádelos a .gitignore (o pon en jig.toml [scan] env = \"block\", keys = \"block\") antes de jig init. Si ya entraron, quedan en la historia: cambia esas claves.\n",
         names[..names.len().min(20)].join(", ")
     )
 }

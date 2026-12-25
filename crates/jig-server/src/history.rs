@@ -27,7 +27,6 @@ use crate::server::Server;
 use crate::uploads::Part;
 use crate::util::{Args, Result};
 use jig_core::review::{Finder, effective_scan};
-use jig_types::ScanDefault;
 
 /// What screening the offered files answers.
 type Screened = (Vec<Value>, Vec<Value>, Vec<Value>, bool);
@@ -835,18 +834,15 @@ impl Server {
             None => sent,
         };
         let settings = config.as_ref().map(|c| c.land.clone()).unwrap_or_default();
-        let default = project.map_or(ScanDefault::None, |p| {
-            jig_store::read_scan_default(p.store.root_dir())
-        });
         let widens = project.map_or_else(|| self.widens_filter(), Project::widens_filter);
         let mut screen = ImportScreen::new(&settings, widens);
         screen.secrets = true;
         screen.arriving = arriving;
         screen.refusing = (config.as_ref().filter(|_| own_rules))
-            .map(|c| effective_scan(c.scan.as_ref(), default));
+            .map(|c| effective_scan(c.scan.as_ref()));
         let looks = ([&screen.refusing, &screen.arriving].into_iter().flatten())
             .any(|scan| Finder::new(scan).looks());
-        screen.scan = (config.filter(|_| takes)).map(|c| effective_scan(c.scan.as_ref(), default));
+        screen.scan = (config.filter(|_| takes)).map(|c| effective_scan(c.scan.as_ref()));
         screen.listed = usize::MAX;
         let has = match project {
             Some(p) => p.tip_state()?.1,
@@ -1238,7 +1234,7 @@ impl Server {
             screen.secrets = true;
             screen.arriving = Some(arriving_scan(config.as_ref()));
             screen.scan = (config.filter(|_| args.flag("takes_secrets")))
-                .map(|c| effective_scan(c.scan.as_ref(), ScanDefault::None));
+                .map(|c| effective_scan(c.scan.as_ref()));
             screen.listed = usize::MAX;
             let author = Author {
                 agent: declared(args, "agent")?.unwrap_or_else(|| "agent".into()),

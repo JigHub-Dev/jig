@@ -213,20 +213,13 @@ pub fn is_blocked_name(name: &str) -> bool {
         .contains(&n.as_str())
 }
 
-/// What a refusal by the protection of a project without `[scan]` says: the rule and how to let the
-/// files in, never their content.
+/// What a refusal by name says while the project's `[scan]` cannot be read: the files and what to
+/// do, never their content.
 pub fn blocked_message(paths: &[&str]) -> String {
-    let first = paths.first().copied().unwrap_or_default();
-    let class = match first.rsplit('/').next() {
-        Some(name) if name.to_ascii_lowercase().starts_with(".env") => "env",
-        _ => "keys",
-    };
     format!(
-        "Rutas bloqueadas por seguridad y no ignoradas: {}. La regla es scan_default = \"today\" (el \
-         jig.toml del proyecto no tiene [scan]). Ignóralas en .gitignore, .ignore o .jigignore, o, \
-         para que entren, pon en jig.toml (entra primero, con esos archivos apartados):\n[scan]\n\
-         env = \"block\"\nkeys = \"block\"\n[[scan.allow]]\nclass = \"{class}\"\npath = \"{first}\"\n\
-         reason = \"por qué pueden entrar\"",
+        "Rutas bloqueadas por seguridad y no ignoradas: {}. El jig.toml del proyecto no se puede leer, \
+         así que no se sabe qué admite su [scan]. Corrige jig.toml (entra primero, con esos archivos \
+         apartados) o ignóralas en .gitignore, .ignore o .jigignore.",
         paths.join(", ")
     )
 }

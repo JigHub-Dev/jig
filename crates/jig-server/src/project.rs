@@ -636,24 +636,16 @@ impl Project {
     /// What is in force of `[scan]` at the tip, as `project_info` says it; `{"error"}` when the
     /// tip's `jig.toml` cannot be read.
     pub(crate) fn effective_scan(&self) -> serde_json::Value {
-        let default = jig_store::read_scan_default(self.store.root_dir());
         match self.tip_config() {
-            Ok(cfg) => {
-                serde_json::json!(jig_core::review::effective_scan(cfg.scan.as_ref(), default))
-            }
+            Ok(cfg) => serde_json::json!(jig_core::review::effective_scan(cfg.scan.as_ref())),
             Err(e) => serde_json::json!({"error": e.message}),
         }
     }
 
-    /// Whether `.env` and key files are stopped by name before anything looks at the change: the
-    /// brakes of a project that existed before `[scan]` and writes none. A `jig.toml` that cannot be
-    /// read stops them too.
+    /// Whether `.env` and key files are stopped by name before anything looks at the change: only
+    /// while the `jig.toml` of the tip cannot be read. Else `[scan]` judges the change.
     pub(crate) fn stops_secret_names(&self) -> bool {
-        let default = jig_store::read_scan_default(self.store.root_dir());
-        self.tip_config().map_or(true, |cfg| {
-            jig_core::review::effective_scan(cfg.scan.as_ref(), default).source
-                == jig_core::review::Source::Today
-        })
+        self.tip_config().is_err()
     }
 
     /// Tells `cache` whether to stop `.env` and key files by name and, where it does, to take the

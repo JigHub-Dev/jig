@@ -507,10 +507,12 @@ impl Project {
         for (before, after) in &merged.steps {
             // The `[scan]` of the destination; an undo is never refused.
             if !undo {
-                warnings.extend(crate::landfilter::brought_gate(
+                warnings.extend(crate::landfilter::secret_gate(
                     self,
                     &cfg,
                     &diff(before, after),
+                    &[],
+                    &[],
                 )?);
             }
             warnings.extend(crate::landfilter::screen(
@@ -703,10 +705,12 @@ impl Project {
     ) -> Result<Value> {
         let motive = Self::graft_motive(source, req.motive, step.0, step.1);
         let mut dossier = self.graft_dossier(source, step, req)?;
-        let seen = crate::landfilter::brought_gate(
+        let seen = crate::landfilter::secret_gate(
             self,
             &self.tip_config()?,
             &diff(&merged.tip_manifest, &merged.result),
+            &[],
+            &[],
         )?;
         crate::landfilter::note_warnings(&mut dossier, &seen);
         crate::landfilter::note_warnings(&mut dossier, said);
@@ -754,7 +758,7 @@ impl Project {
         let mut jobs = Vec::with_capacity(steps.len());
         for (&(from, to), (before, after)) in steps.iter().zip(&merged.steps) {
             let (reply, inbox) = channel();
-            let seen = crate::landfilter::brought_gate(self, &cfg, &diff(before, after))?;
+            let seen = crate::landfilter::secret_gate(self, &cfg, &diff(before, after), &[], &[])?;
             let mut dossier = self.graft_dossier(source, (from, to), req)?;
             crate::landfilter::note_warnings(&mut dossier, &seen);
             crate::landfilter::note_warnings(&mut dossier, said);

@@ -245,7 +245,15 @@ fn an_edited_cursor_rule_and_a_hooks_file_of_the_person_are_not_overwritten() {
         r["refused"][0].as_str().unwrap().contains(CURSOR_RULE),
         "{r}"
     );
-    assert_eq!(read(&path, CURSOR_RULE), mine);
+    // What the person wrote is all there, now theirs: without the kit's marks, and in the draft.
+    let kept = read(&path, CURSOR_RULE);
+    let unmarked: String = mine
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("<!-- jig:"))
+        .collect();
+    assert_eq!(kept, unmarked);
+    assert!(kept.ends_with("mi regla\n") && !kept.contains("<!-- jig:"), "{kept}");
+    assert_eq!(draft_total(&d, &folder, "ana"), 1);
     let (d, _p) = setup(&[]);
     let (folder, path) = d.start("p", "otra", "ana");
     write(&path, ".cursor/hooks.json", "{\"version\":1,\"hooks\":{}}");

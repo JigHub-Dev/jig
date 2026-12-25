@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use jig_core::Glob;
-use jig_core::review::{Action, Effective, Finder, Source, Words, effective_scan, named};
+use jig_core::review::{Action, Effective, Finder, Words, effective_scan, named, unreadable_scan};
 use jig_scan::{RULE_FILES, TreeRules, is_blocked_path, link_stays_inside};
 use jig_store::Store;
 use jig_types::{
@@ -260,29 +260,6 @@ fn check_stored_link(store: &Store, path: &RelPath, entry: &Entry) -> Result<()>
     check_link(path, &target)
 }
 
-/// What the `[scan]` in force says of the `.env` and key files a change adds or modifies, by name,
-/// and of the keys written inside its files: the `BlockedPath` of a `jig.toml` that blocks them, else the warnings. The brakes of a project
-/// without `[scan]` rules act earlier (see [`Project::stops_secret_names`]).
-pub(crate) fn secret_gate(
-    project: &Project,
-    cfg: &ProjectConfig,
-    mine: &[Change],
-    texts: &[(&str, &str)],
-    people: &[&str],
-) -> Result<Vec<Value>> {
-    gate(project, cfg, mine, texts, people, false)
-}
-
-/// [`secret_gate`] for content that comes from another trunk or from the history, which no photo
-/// and no sent file went through: the brakes of a project without `[scan]` rules act here too.
-pub(crate) fn brought_gate(
-    project: &Project,
-    cfg: &ProjectConfig,
-    mine: &[Change],
-) -> Result<Vec<Value>> {
-    gate(project, cfg, mine, &[], &[], true)
-}
-
 /// Writes in the ficha the warnings a change entered with: their code and path or field.
 pub(crate) fn note_warnings(dossier: &mut jig_types::Dossier, warnings: &[Value]) {
     if warnings.is_empty() {
@@ -307,16 +284,17 @@ pub(crate) fn ficha_line(warning: &Value) -> Option<String> {
     )
 }
 
-fn gate(
+/// What the `[scan]` in force says of the `.env` and key files a change adds or modifies, by name,
+/// and of the keys written inside its files: the `BlockedPath` of a `jig.toml` that blocks them, else
+/// the warnings.
+pub(crate) fn secret_gate(
     project: &Project,
     cfg: &ProjectConfig,
     mine: &[Change],
     texts: &[(&str, &str)],
     people: &[&str],
-    brought: bool,
 ) -> Result<Vec<Value>> {
-    let default = jig_store::read_scan_default(project.store.root_dir());
-    let scan = effective_scan(cfg.scan.as_ref(), default);
+    let scan = effective_scan(cfg.scan.as_ref());
     let public = scan.public_warning && project.is_public_project()?;
     let listed = |patterns: &[String], path: &str| {
         patterns
@@ -381,9 +359,7 @@ fn gate(
             continue;
         }
         if action == Action::Block {
-            if brought || scan.source == Source::Project {
-                blocked.push((path, kind.to_string(), None));
-            }
+            blocked.push((path, kind.to_string(), None));
         } else if public && !listed(&scan.public_warning_off, path) {
             warnings.push(public_secret(path, kind, None));
         } else if action == Action::Warn {
@@ -431,12 +407,6 @@ fn gate(
     }
     if !blocked.is_empty() {
         let paths: Vec<&str> = blocked.iter().map(|(path, ..)| *path).collect();
-        if scan.source == Source::Today {
-            return Err(
-                JigError::new(ErrorCode::BlockedPath, jig_scan::blocked_message(&paths))
-                    .with_details(json!({"paths": paths})),
-            );
-        }
         let findings: Vec<Value> = blocked
             .iter()
             .map(|(path, kind, line)| {
@@ -636,10 +606,10 @@ pub(crate) fn keeps_name(scan: &Effective, path: &str) -> bool {
 pub(crate) fn arriving_scan(config: Option<&ProjectConfig>) -> Effective {
     let valid = |c: &&ProjectConfig| c.scan.as_ref().is_none_or(|s| s.validate().is_ok());
     match config.filter(valid) {
-        Some(c) => effective_scan(c.scan.as_ref(), jig_types::ScanDefault::None),
+        Some(c) => effective_scan(c.scan.as_ref()),
         None => Effective {
             keys_content: Action::Block,
-            ..effective_scan(None, jig_types::ScanDefault::Today)
+            ..unreadable_scan()
         },
     }
 }
@@ -1026,10 +996,10 @@ mod tests {
 
     #[test]
     fn a_secret_name_is_kept_out_only_by_a_class_that_blocks() {
-        let born = effective_scan(None, jig_types::ScanDefault::None);
-        let before = effective_scan(None, jig_types::ScanDefault::Today);
+        let born = effective_scan(None);
+        let unread = unreadable_scan();
         for path in [".env", "a/.env.local", "k/id_rsa", "x/.aws/credentials"] {
-            assert!(keeps_name(&before, path), "{path}");
+            assert!(keeps_name(&unread, path), "{path}");
             assert!(!keeps_name(&born, path), "{path}");
         }
     }

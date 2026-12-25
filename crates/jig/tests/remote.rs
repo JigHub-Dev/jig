@@ -491,9 +491,9 @@ fn a_clone_of_a_trunk_with_an_env_file_gets_its_whole_folder() {
     let hers = ana.start(&cloud, "entorno");
     write(&hers, ".env", "A=1\n");
     ana.must(&cloud, &hers, &["land", "entorno"]);
-    // A project from before `[scan]`: it stops these names when they enter.
-    let default = cloud._home.path().join("projects/demo/scan_default.json");
-    let _ = std::fs::remove_file(default);
+    // Rules written afterwards stop what enters, never what the folder of a clone gets.
+    write(&hers, "jig.toml", "[scan]\nenv = \"block\"\n");
+    ana.must(&cloud, &hers, &["land", "reglas"]);
     let target = format!("{}/demo", cloud.url);
     let cloned = beto.must(&cloud, beto.scratch.path(), &["clone", &target, "copia"]);
     let folder = beto.scratch.path().join("copia");
@@ -2068,8 +2068,21 @@ fn a_project_of_this_machine_runs_its_commands_as_before() {
 /// once it may.
 #[cfg(target_os = "linux")]
 fn let_jigd_run(m: &Machine, cloud: &Cloud, project: &str) {
-    let o = person(m, cloud, &["project", "server-exec", project, "on"]);
-    assert!(o.ok, "{}", o.text);
+    // Of this machine's copy: `--server` would ask it of the server instead.
+    let o = Command::new(env!("CARGO_BIN_EXE_jig"))
+        .args(["project", "server-exec", project, "on"])
+        .current_dir(m.scratch.path())
+        .env("JIG_HOME", m.replica_dir(cloud))
+        .env("JIG_JIGD", jigd_path())
+        .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+        .env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"))
+        .env_remove("JIG_AGENT")
+        .env_remove("JIG_REMOTE")
+        .env_remove("JIG_FOLDER_PATH")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
 /// The person approves the set `hash` at a terminal.
@@ -3896,7 +3909,7 @@ fn a_copy_of_a_left_out_secret_is_named_and_still_goes() {
     );
 }
 
-/// A new project has no brakes: the secrets of a history go in with it; a public one says so.
+/// Without `[scan]` the secrets of a history go in, and a public project is not warned.
 #[test]
 fn git_upload_to_a_new_project_without_scan_takes_its_secrets() {
     let cloud = cloud();
@@ -3918,12 +3931,7 @@ fn git_upload_to_a_new_project_without_scan_takes_its_secrets() {
     let mut args = vec!["--server", &cloud.url, "--project", "libre"];
     args.extend(["git", "upload", source]);
     let said = ana.must(&cloud, ana.scratch.path(), &args);
-    for path in [".env: env", "id.pem: key"] {
-        assert!(
-            said.contains(&format!("{path} en un proyecto público")),
-            "{said}"
-        );
-    }
+    assert!(!said.contains("en un proyecto público"), "{said}");
     assert!(!said.contains("cámbiala"), "{said}");
     let file = cloud.server.handle_value(
         json!({"id": "c", "op": "cat", "args": {"project": "libre", "path": ".env"}}),
@@ -4723,7 +4731,7 @@ fn a_push_without_new_fills_a_project_just_created() {
     assert_eq!(state["result"]["pushed_up_to"], 2, "{state}");
 }
 
-/// What the destination does not take by name is counted by the rehearsal as the push counts it.
+/// A destination without `[scan]` keeps nothing out, and the rehearsal counts as the push does.
 #[test]
 fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
     let cloud = cloud();
@@ -4732,14 +4740,6 @@ fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
         .server
         .handle_value(json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}));
     assert_eq!(made["ok"], true, "{made}");
-    // A destination from before `[scan]`.
-    std::fs::remove_file(
-        cloud
-            ._home
-            .path()
-            .join("projects/destino/scan_default.json"),
-    )
-    .unwrap();
     let source = temp("o");
     write(source.path(), "a.txt", "uno\n");
     let cwd = ana.scratch.path();
@@ -4772,13 +4772,13 @@ fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
         (said["ok"].clone(), said["result"].clone())
     };
     let held = |result: &Value| {
-        let held = result["held"].as_array().expect("held");
+        let held = result["held"].as_array().cloned().unwrap_or_default();
         let paths: Vec<String> = (held.iter())
             .map(|h| h["path"].as_str().unwrap().to_string())
             .collect();
         paths
     };
-    // Held by name: it stays here and the tip is not blocked for it.
+    // Nothing is held.
     let mut id = String::new();
     for rehearsal in ["--dry-run", "--check-tip"] {
         let out = push(&[rehearsal, "--json"]);
@@ -4786,14 +4786,14 @@ fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
         let (ok, said) = result(&out);
         assert_eq!(ok, true, "{said}");
         assert_eq!(said["tip_blocked"], false, "{said}");
-        assert_eq!(held(&said), [".env"], "{said}");
+        assert!(held(&said).is_empty(), "{said}");
         id = said["report_id"].as_str().unwrap().to_string();
     }
     let real = push(&["--confirm", &id, "--json"]);
     assert!(real.ok, "{}", real.text);
     let (ok, said) = result(&real);
     assert_eq!(ok, true, "{said}");
-    assert_eq!(held(&said), [".env"], "{said}");
+    assert!(held(&said).is_empty(), "{said}");
     let there = |path: &str| {
         let args = json!({"project": "destino", "path": path});
         cloud
@@ -4801,7 +4801,7 @@ fn a_rehearsal_counts_what_the_destination_keeps_out_as_the_push_does() {
             .handle_value(json!({"id": path, "op": "cat", "args": args}))
     };
     assert_eq!(there("a.txt")["ok"], true, "{}", there("a.txt"));
-    assert_eq!(there(".env")["ok"], false, "{}", there(".env"));
+    assert_eq!(there(".env")["ok"], true, "{}", there(".env"));
 }
 
 /// A history with a `revert` of one of the changes sent with it: the tree goes back to one already
@@ -5209,10 +5209,20 @@ fn a_copy_regenerates_for_a_server_that_runs_nothing() {
         "{}",
         refused.text
     );
-    let synced = bo.must(&cloud, &b, &["sync"]);
-    assert!(synced.contains("Por regenerar: lock.txt"), "{synced}");
+    // Its own version stays, as a conflict it closes and then makes again.
+    let synced = bo.jig(&cloud, &b, &["sync"]);
+    assert!(
+        !synced.ok && synced.text.contains("lock.txt"),
+        "{}",
+        synced.text
+    );
+    assert_eq!(read(&b, "lock.txt"), "a\nm\nz\nzz\n");
+    bo.must(&cloud, &b, &["resolve", "lock.txt", "--mine"]);
     write(&b, "lock.txt", "a\nb\nm\ny\nz\nzz\n");
+    let before = tip(&cloud.server);
     bo.must(&cloud, &b, &["land", "tercero"]);
+    assert_eq!(tip(&cloud.server), before + 1);
+    assert_eq!(read(&b, "lock.txt"), "a\nb\nm\ny\nz\nzz\n");
 
     // Undoing the first change needs the file regenerated: said, and nothing enters.
     let before = tip(&cloud.server);

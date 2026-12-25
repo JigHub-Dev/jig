@@ -314,7 +314,7 @@ impl Project {
         if self.store.reverting_undoes(req.of)? {
             return Ok(Vec::new());
         }
-        crate::landfilter::brought_gate(self, &self.tip_config()?, &diff(before, after))
+        crate::landfilter::secret_gate(self, &self.tip_config()?, &diff(before, after), &[], &[])
     }
 
     fn revert_dossier(&self, req: &RevertRequest<'_>) -> Result<Dossier> {

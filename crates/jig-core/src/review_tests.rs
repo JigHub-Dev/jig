@@ -1,5 +1,3 @@
-use jig_types::ScanDefault;
-
 use crate::review::{Action, ScanSection, Source, effective_scan, parse_scan};
 
 fn section(toml: &str) -> ScanSection {
@@ -41,7 +39,7 @@ fn every_field_is_read() {
         reason = "made up"
         "#,
     );
-    let e = effective_scan(Some(&s), ScanDefault::Today);
+    let e = effective_scan(Some(&s));
     assert_eq!(e.source, Source::Project);
     assert_eq!(
         (e.env, e.keys, e.keys_content),
@@ -59,43 +57,39 @@ fn every_field_is_read() {
 }
 
 #[test]
-fn the_default_applies_without_rules() {
-    let today = effective_scan(None, ScanDefault::Today);
-    assert_eq!(today.source, Source::Today);
-    assert_eq!(
-        (today.env, today.keys, today.keys_content),
-        (Action::Block, Action::Block, Action::Off)
-    );
-    assert_eq!(today.email, Action::Off);
-    assert!(today.public_warning);
-
-    let none = effective_scan(None, ScanDefault::None);
+fn without_rules_nothing_is_stopped_nor_warned() {
+    let none = effective_scan(None);
     assert_eq!(none.source, Source::None);
-    assert_eq!((none.env, none.keys), (Action::Off, Action::Off));
+    assert_eq!(
+        (none.env, none.keys, none.keys_content),
+        (Action::Off, Action::Off, Action::Off)
+    );
+    assert!(!none.public_warning);
 }
 
 #[test]
 fn the_section_wins_whole() {
     let s = section("[scan]\nenv = \"off\"\n");
-    let e = effective_scan(Some(&s), ScanDefault::Today);
+    let e = effective_scan(Some(&s));
     assert_eq!(e.source, Source::Project);
     assert_eq!((e.env, e.keys), (Action::Off, Action::Off));
+    assert!(!e.public_warning);
 }
 
 #[test]
-fn turning_off_the_public_warning_removes_no_brake() {
-    for toml in [
-        "[scan]\npublic_warning = false\n",
-        "[scan]\npublic_warning_off = [\".env\"]\n",
-        "[scan]\n",
+fn the_public_warning_is_on_only_when_the_section_asks() {
+    for (toml, warns) in [
+        ("[scan]\n", false),
+        ("[scan]\nemail = \"block\"\n", false),
+        ("[scan]\nenv = \"warn\"\n", true),
+        ("[scan]\nkeys = \"block\"\n", true),
+        ("[scan]\nkeys = \"block\"\npublic_warning = false\n", false),
+        ("[scan]\npublic_warning = true\n", true),
+        ("[scan]\npublic_warning_off = [\".env\"]\n", false),
     ] {
         let s = section(toml);
-        let e = effective_scan(Some(&s), ScanDefault::Today);
-        assert_eq!(e.source, Source::Today, "{toml}");
-        assert_eq!(e.env, Action::Block, "{toml}");
+        assert_eq!(effective_scan(Some(&s)).public_warning, warns, "{toml}");
     }
-    let s = section("[scan]\npublic_warning = false\n");
-    assert!(!effective_scan(Some(&s), ScanDefault::Today).public_warning);
 }
 
 #[test]

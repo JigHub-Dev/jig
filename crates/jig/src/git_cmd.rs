@@ -316,7 +316,7 @@ fn left_out(r: &Value, said: &str) -> String {
         ));
     }
     if !exposed.is_empty() {
-        text.push_str("Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\", por ser un proyecto anterior a [scan] o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n");
+        text.push_str("Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\" o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n");
     }
     text
 }

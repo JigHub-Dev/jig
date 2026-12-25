@@ -302,6 +302,8 @@ impl Project {
             None => std::fs::create_dir_all(dir)?,
         }
         let mut cache = StatCache::new();
+        // A working copy of the trunk: what enters it is judged by `[scan]`, not here.
+        cache.set_lets_secrets(true);
         let now = scan(dir, &self.store, &mut cache)?.manifest;
         apply_with(dir, &now, target, &self.store, ApplyOptions::default())?;
         self.store.sync_blobs()?;

@@ -976,14 +976,6 @@ mod tests {
         _src: tempfile::TempDir,
     }
 
-    impl Fixture {
-        /// As a project that existed before `[scan]`: `.env` is stopped by name.
-        fn as_before_scan(&self) {
-            std::fs::remove_file(self._home.path().join("projects/demo/scan_default.json"))
-                .unwrap();
-        }
-    }
-
     fn fixture(config: Option<&str>) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -1067,8 +1059,7 @@ mod tests {
 
     #[test]
     fn a_refused_blocked_file_does_not_stay_for_the_next_land() {
-        let fx = fixture(None);
-        fx.as_before_scan();
+        let fx = fixture(Some("[scan]\nenv = \"block\"\n"));
         let file = |path: &str| json!([{"path": path, "content": "x\n"}]);
         let refused = fx.land("l1", file(".env"), json!({}));
         assert_eq!(refused["error"]["code"], "BlockedPath", "{refused}");
@@ -1482,7 +1473,7 @@ mod tests {
     #[test]
     fn a_host_only_server_lands_files_without_any_folder() {
         let mut fx = fixture(Some(
-            "[[approval.zones]]\nname = \"z\"\npaths = [\"z/**\"]\n",
+            "[[approval.zones]]\nname = \"z\"\npaths = [\"z/**\"]\n\n[scan]\nenv = \"block\"\n",
         ));
         drop(fx.server);
         fx.server = Server::open_with(
@@ -1504,7 +1495,6 @@ mod tests {
         assert_eq!(same["result"]["landed"], false, "{same}");
         let clash = fx.land("l3", file("a.txt", "mío\n"), json!({"base": "@1"}));
         assert_eq!(clash["error"]["details"]["reason"], "merge", "{clash}");
-        fx.as_before_scan();
         let blocked = fx.land("l4", file(".env", "X=1\n"), json!({}));
         assert_eq!(blocked["error"]["code"], "BlockedPath", "{blocked}");
         let held = fx.land("l5", file("z/a.txt", "x\n"), json!({}));

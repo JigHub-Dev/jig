@@ -98,9 +98,9 @@ impl Origin for Here<'_> {
 }
 
 /// What the `[scan]` in force says of secrets, from a `project_info`. What cannot be read stops
-/// them, as in a project without `[scan]`.
+/// them.
 pub(crate) struct Scan {
-    /// `jig.toml`, `today` or `none`.
+    /// `jig.toml` or `none`; empty when it cannot be read.
     source: String,
     /// Keys written inside files leave: `off` or `warn`.
     pass: bool,
@@ -129,7 +129,7 @@ fn matches(pattern: &str, path: &str) -> bool {
 
 impl Scan {
     pub(crate) fn of(scan: &Value) -> Scan {
-        let source = scan["source"].as_str().unwrap_or("today");
+        let source = scan["source"].as_str().unwrap_or("");
         let keys = scan["keys_content"].as_str().unwrap_or("block");
         let written = matches!(source, "none" | "jig.toml");
         let lets = |k: &str| written && matches!(scan[k].as_str(), Some("off" | "warn"));
@@ -230,10 +230,8 @@ impl Scan {
                     )
                 } else {
                     (
-                        format!("[scan] {class} = \"block\" (proyecto anterior a [scan])"),
-                        format!(
-                            "en jig.toml, [scan] env = \"block\", keys = \"block\" y {allow} (lo que [scan] no diga queda apagado)"
-                        ),
+                        "no se pudo leer el [scan] del proyecto".to_string(),
+                        format!("corrige su jig.toml; para dejarlo salir, {allow}"),
                     )
                 };
                 json!({"path": path, "class": class, "rule": rule, "next": next})
@@ -450,11 +448,16 @@ struct Destination<'a> {
     rules: Option<String>,
     lot_max: usize,
     links: bool,
-    /// It exists and keeps the brakes of a project without `[scan]`, or does not say.
-    keeps_today: bool,
+    /// It exists and does not say what its `[scan]` is.
+    unsaid: bool,
     /// Whether it takes `.env` files, and key files, by their name.
     takes: (bool, bool),
     public: Option<bool>,
+}
+
+/// Whether a `project_info` says what the `[scan]` of the project is.
+fn says_scan(info: &Value) -> bool {
+    matches!(info["scan"]["source"].as_str(), Some("none" | "jig.toml"))
 }
 
 /// Whether a `project_info` is of a public project: listed as one, or read without a token. `None`
@@ -580,12 +583,12 @@ impl App {
             }
             _ => None,
         };
-        // What the destination takes by name, and whether it keeps the brakes of a project without
-        // `[scan]`: a rehearsal that names it asks it too, so that it says what the push will.
+        // What the destination takes by name, and whether it says its `[scan]`: a rehearsal that
+        // names it asks it too, so that it says what the push will.
         let takes_there = match (&destination, push.target) {
-            (Some(to), _) => Some((to.takes, to.keeps_today, to.public)),
+            (Some(to), _) => Some((to.takes, to.unsaid, to.public)),
             (None, Some((url, name))) if !sending => match self.destination(url, name, push.new) {
-                Ok(to) => Some((to.takes, to.keeps_today, to.public)),
+                Ok(to) => Some((to.takes, to.unsaid, to.public)),
                 Err(e) => {
                     err(&format!(
                         "jig push: sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite\n"
@@ -611,7 +614,7 @@ impl App {
             return Ok(0);
         }
         // Where no rule is written here, a destination that exists keeps its own.
-        if scan.pass && scan.source == "none" && takes_there.is_some_and(|(_, today, _)| today) {
+        if scan.pass && scan.source == "none" && takes_there.is_some_and(|(_, unsaid, _)| unsaid) {
             rules.content.keys_pass = false;
         }
         // A destination that does not take a name refuses the whole push: it stays here.
@@ -925,8 +928,7 @@ impl App {
             rules: state["rules"].as_str().map(str::to_string),
             lot_max: lot_max.min(3 * 1024 * 1024),
             links: able("push_links"),
-            keeps_today: info
-                .is_some_and(|i| i["scan"]["source"].as_str().is_none_or(|s| s == "today")),
+            unsaid: info.is_some_and(|i| !says_scan(&i)),
         })
     }
 
@@ -1183,7 +1185,7 @@ mod tests {
         for stops in [
             Value::Null,
             json!({"error": "jig.toml inválido"}),
-            json!({"source": "today", "keys_content": "off"}),
+            json!({"keys_content": "off"}),
             json!({"source": "jig.toml", "keys_content": "block"}),
         ] {
             assert!(!Scan::of(&stops).pass, "{stops}");
@@ -1197,9 +1199,9 @@ mod tests {
         assert_eq!(public[0]["code"], "public_secret");
         assert_eq!(public[0]["type"], "env");
         assert_eq!(public[1]["type"], "key");
-        let today = Scan::of(&json!({"source": "today", "env": "block", "keys": "block"}));
-        assert!(!today.env && !today.key_files);
-        let held = today.held(paths, []);
+        let unread = Scan::of(&json!({"error": "jig.toml inválido"}));
+        assert!(!unread.env && !unread.key_files);
+        let held = unread.held(paths, []);
         assert_eq!(held[0]["class"], "env");
         assert!(held[1]["next"].as_str().unwrap().contains("scan.allow"));
         let warns = Scan::of(&json!({"source": "jig.toml", "keys_content": "warn",

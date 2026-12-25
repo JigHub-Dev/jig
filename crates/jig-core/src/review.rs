@@ -1,7 +1,6 @@
 //! `[scan]` of `jig.toml` (jig 309): what a change may not carry, and the one rule that says what is in
 //! force in a project. Client and server both ask [`effective_scan`].
 
-use jig_types::ScanDefault;
 use serde::{Deserialize, Serialize};
 
 use crate::Glob;
@@ -74,7 +73,8 @@ pub struct ScanSection {
     pub pattern: Option<Vec<PatternSetting>>,
     /// Exceptions.
     pub allow: Option<Vec<AllowSetting>>,
-    /// The warning of a `.env` or a key in a public project (default `true`).
+    /// The warning of a `.env` or a key in a public project. Not written, it is on only where `env`
+    /// or `keys` is `warn` or `block`.
     pub public_warning: Option<bool>,
     /// Paths without that warning.
     pub public_warning_off: Vec<String>,
@@ -215,10 +215,7 @@ pub enum Source {
     /// The `[scan]` of the trunk.
     #[serde(rename = "jig.toml")]
     Project,
-    /// The default of a project that existed before `[scan]`.
-    #[serde(rename = "today")]
-    Today,
-    /// The default of a new project.
+    /// No rule is written: nothing is stopped.
     #[serde(rename = "none")]
     None,
 }
@@ -232,8 +229,7 @@ pub struct Effective {
     pub env: Action,
     /// Key files, by name.
     pub keys: Action,
-    /// Keys written inside files and texts, at `land`. Under [`Source::Today`] a `land` does not look
-    /// (`push` still leaves such versions out, as it always did).
+    /// Keys written inside files and texts.
     pub keys_content: Action,
     /// E-mail addresses.
     pub email: Action,
@@ -255,9 +251,9 @@ pub struct Effective {
     pub public_warning_off: Vec<String>,
 }
 
-/// The `[scan]` of the trunk when it states any rule, whole (what it does not say is off); else the
-/// project's default. The public warning keys apply either way.
-pub fn effective_scan(section: Option<&ScanSection>, default: ScanDefault) -> Effective {
+/// The `[scan]` of the trunk when it states any rule, whole (what it does not say is off); else
+/// nothing is stopped. The public warning keys apply either way.
+pub fn effective_scan(section: Option<&ScanSection>) -> Effective {
     let written = section.cloned().unwrap_or_default();
     let mut found = Effective {
         source: Source::None,
@@ -271,7 +267,11 @@ pub fn effective_scan(section: Option<&ScanSection>, default: ScanDefault) -> Ef
         out: Vec::new(),
         pattern: Vec::new(),
         allow: Vec::new(),
-        public_warning: written.public_warning.unwrap_or(true),
+        public_warning: written.public_warning.unwrap_or_else(|| {
+            [written.env, written.keys]
+                .iter()
+                .any(|rule| rule.is_some_and(|a| a != Action::Off))
+        }),
         public_warning_off: written.public_warning_off.clone(),
     };
     if written.has_rules() {
@@ -286,10 +286,16 @@ pub fn effective_scan(section: Option<&ScanSection>, default: ScanDefault) -> Ef
         found.out = written.out.unwrap_or_default();
         found.pattern = written.pattern.unwrap_or_default();
         found.allow = written.allow.unwrap_or_default();
-    } else if default == ScanDefault::Today {
-        found.source = Source::Today;
-        found.env = Action::Block;
-        found.keys = Action::Block;
     }
     found
+}
+
+/// What applies while a `[scan]` cannot be read: `.env` and key files are stopped by name.
+pub fn unreadable_scan() -> Effective {
+    Effective {
+        env: Action::Block,
+        keys: Action::Block,
+        public_warning: true,
+        ..effective_scan(None)
+    }
 }

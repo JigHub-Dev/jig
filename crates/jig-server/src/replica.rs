@@ -1439,12 +1439,6 @@ impl Server {
         first_copy(&self.home, &replica, &staged)?;
         // Its content comes from another server: born off.
         jig_store::write_server_exec(staged.dir(), false, false)?;
-        // The brakes are the server's: without its answer (an older one) the copy keeps them all.
-        if bulk(&self.home, &replica, "project_info", &asked)
-            .is_ok_and(|info| info["scan_default"] == "none")
-        {
-            jig_store::write_scan_default(staged.dir(), jig_types::ScanDefault::None)?;
-        }
         let tx = staged.tip().0;
         let store = staged.publish()?;
         self.serve_new_project(&replica.project, store);

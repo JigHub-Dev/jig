@@ -178,8 +178,6 @@ impl Server {
                     let review =
                         allow && jig_store::server_exec_needs_review(source.store.root_dir());
                     jig_store::write_server_exec(staged.dir(), allow, review)?;
-                    let brakes = jig_store::read_scan_default(source.store.root_dir());
-                    jig_store::write_scan_default(staged.dir(), brakes)?;
                     // Never the source's, nor the caller's: a copy of a public project must not run on
                     // anyone's runners until an administrator says whose it is.
                     if let Some(group) = self.named_for_new(args, name)? {
@@ -263,7 +261,6 @@ impl Server {
             "public": project.is_public(),
             "public_project": project.is_public_project()?,
             "server_exec": project.runs_allowed(),
-            "scan_default": jig_store::read_scan_default(project.store.root_dir()).as_str(),
             "scan": project.effective_scan(),
             "owner": crate::project::owner_of(project.store.root_dir())?.map(|o| o.sub),
             "origin": origin,

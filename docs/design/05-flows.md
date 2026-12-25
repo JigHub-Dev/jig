@@ -1,0 +1,228 @@
+# 05. Flows
+
+The main operations, step by step, with their errors. Error messages are in Spanish in the code; each is quoted as
+written, with an English gloss. `{…}` marks a value filled in at run time. Error codes and exit codes are listed in
+[PROTOCOLO.md](../PROTOCOLO.md), «Códigos de error». Terms: [03-concepts](03-concepts.md). Storage:
+[04-storage](04-storage.md).
+
+## Common to all requests
+
+- The CLI sends one JSON request to `jigd` and starts `jigd` if nothing listens (`crates/jig/src/client.rs`).
+- A lost connection or a restarting server is retried with the **same request id**. `start`, `sync`, `release` and others
+  replay a remembered answer; `land` also checks the trunk (`ledger.rs`).
+- A folder belongs to one agent. Another caller gets «la carpeta {id} ya no es tuya: es de {owner} (tarea: {task}) y tú
+  eres {agent}. Usa jig start para tener la tuya» (*the folder is no longer yours*; `details.reason = not_owner`).
+
+## start
+
+`jig start "task"` gives the caller a working folder (`folder_ops.rs`, `Project::start_as`).
+
+1. A copy of a server project first pulls the server's tip. Offline, it starts from what it has and adds a warning.
+2. Validate the agent name and apply the project's policy for an agent that already holds another task.
+3. Reserve under the allocation lock (`Project::reserve`), in this order:
+   - the busy folder with the same explicit agent and task: returned as `existing` (recreated if it was deleted);
+   - else a free folder, reset to the tip: `reused`;
+   - else a new folder `<project>-NN` with the next slot (and port range): `created`.
+4. Fill the folder. A clone from a template uses copy-on-write where possible; `relocate` or `setup` commands run if
+   configured and allowed.
+5. Answer with path, `base_tx`, tip, how far behind, ports, and which paths other folders are changing.
+
+The slow part runs outside the allocation lock, so starts run in parallel.
+
+Errors: «la tarea no puede estar vacía» (*empty task*); «nombre de agente no válido: …» (*invalid agent name*); «ya tienes
+la carpeta {id} ocupada con otra tarea: …» (*you already hold a folder*, only if the policy refuses); «el proyecto ya
+tiene {N} carpetas y todas están ocupadas» (*all folders busy*, `Busy`); «{path} ya existe y no es una carpeta de jig»
+(*the path exists and is not a jig folder*). A failed creation removes the folder and its card.
+
+## sync
+
+`jig sync` brings the trunk into the folder (`Project::sync`, `FolderCtx::sync_at`).
+
+1. In a replica, pull from the server first; without it `sync` fails rather than call a stale folder current.
+2. Take a photo (scan) of the folder.
+3. Plan a three-way merge: base = what the folder started from, one side = the folder, other = the tip
+   (`jig_core::sync_plan`, merge rules of `[merge]`).
+4. Write incoming changes into the folder, run `regenerate` commands, and move the base forward. With conflicts, the base
+   `@N` stays.
+5. Mark conflicts in the files (`conflict_marks.rs`): `<<<<<<< mine`, `||||||| base`, `=======`, `>>>>>>> theirs`.
+
+The answer lists what entered, conflicts, joined and renumbered files, what stays as draft, and files skipped because they
+changed while writing. With `--resolve`, a configured resolver tries the conflicts.
+
+Errors: «la carpeta {id} no tiene una tarea activa; usa jig start» (*no active task*).
+
+To close a conflict: edit the marked stretches, then `jig resolve <path>`; or take a whole side with `--mine` or
+`--theirs`. Errors: «{path} no tiene un conflicto abierto en la carpeta {id}» (*no open conflict*); «{path} todavía tiene
+marcas de choque …» (*marks still there*, `marks_left`); «el tronco volvió a cambiar en {path}, después de marcarlo, …:
+jig sync lo marca de nuevo contra lo último …» (*trunk moved again*, `stale_marks`).
+
+## land
+
+`jig land "why"` puts the folder's change on the trunk (`land.rs`, `batch.rs`).
+
+### The order, in one list
+
+For a folder on the server that owns the trunk. Steps 1 to 9 are `FolderCtx::land_once` in `land.rs`; 10 to 14
+are the batch in `batch.rs`.
+
+1. The CLI saves the request in `.jig/land-request.json`. If an earlier one got no answer, it asks about that
+   one first.
+2. Under the folder's lock: check the owner. If this request id already entered, answer as before. Refuse a
+   closed trunk.
+3. Take a photo of the folder. **The folder card is saved** with it. Refuse if jig's conflict marks remain.
+4. Compute the draft (photo against base). `--mine` or `--paths` selects part of it; the rest stays as draft.
+5. Gates, before anything is queued (table below). `--dry-run` stops among them and says what would enter.
+6. Content that brings back a reverted change is tested now, if this server runs commands.
+7. In a clone, the change goes to the server from here (see «land from a clone»).
+8. If a zone or a review request needs a person, store it as a **pending approval** and release the folder. The
+   answer has `pending: true` and the CLI exits with 6 ([07-security](07-security.md)).
+9. Otherwise queue a job and wait.
+10. The batch joins each change onto the tip, in queue order (`jig_core::plan_batch`). A change that clashes only
+    with an earlier member waits one more pass, because that member might be rejected.
+11. It runs `[commands] check` and the commands of touched zones once over the joined tree. If that fails, it
+    bisects to find the culprits (`settle`, at most `bisect_max_checks`, default 12) and lets the rest in.
+12. Store the manifests, flush the blobs, write the answers to the ledger durably.
+13. Take the commit lock. If the tip moved, forget those ledger entries and plan again (up to 50 passes).
+    Otherwise **append to the log**: one record per change, consecutive `@N`. The verifier is notified.
+14. Each waiting request then updates its own folder: **the card is saved** with a pending write, the files are
+    written, and the card gets the new base (`rebase_apply`). The folder stays busy until `release`.
+
+So the card changes before the append only to record the photo (or an approval). Its base moves after the append.
+If the server dies between 13 and 14, `finish_interrupted_land` completes the folder.
+
+There is no worker thread. The first waiting `land` leads the batch: it waits `window_ms` (default 50) for
+company, takes up to `max_size` (default 32) jobs, runs the batch, and hands the lead to the next waiter.
+
+| Gate | Message (gloss) |
+|---|---|
+| Empty motive | «el motivo del land no puede estar vacío» (*empty motive*) |
+| Marks left | «{paths} todavía tiene marcas de choque de jig sin resolver: …» (*unresolved marks*) |
+| Secrets and private content | `screen`, `secret_gate`, `private_gate` in `landfilter.rs`; see [07-security](07-security.md) |
+| Size and quota | `QuotaExceeded`: «no cabe: quedan {N} bytes …» (*does not fit*) |
+| Overwrite brake | `Clobber`: the change removes most of a file and `replace` does not name it |
+| Mass delete | «el borrador pierde {N} archivos … repite con jig land --allow-mass-delete …» (*too many deletions*) |
+
+Where the server runs no project commands (`exec_off`), changes enter without `check` and the answer says `checked:
+false` and why.
+
+### Errors
+
+| Code | Message (gloss) |
+|---|---|
+| `Conflict` | «{N} archivo(s) chocan con el tronco» / «… o con otro cambio del mismo lote» (*files clash with the trunk or with another change of the batch*). `details.conflicts` lists them. |
+| `CheckFailed` | «el comando check falló con código {N}» (*check failed*) or «… superó el límite de {N} s y se detuvo» (*timed out*). The folder is synced, so it holds the trunk plus your change. |
+| `CheckFailed` | «el comando de la zona «{zone}» falló con código {N}» (*zone command failed*) |
+| `Busy` | «lote demasiado roto: se agotaron las corridas de check sin dar un veredicto; vuelve a intentar jig land» (*too many failures in the batch; retry*) |
+| `Busy` | «el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentar jig land» (*trunk moved too fast*) |
+| `InvalidArgument` | «el cambio a jig.toml no se acepta: …» (*invalid jig.toml*) |
+
+If the change entered but the folder could not be updated, the answer is still success, with a warning. After a restart,
+`finish_interrupted_land` completes the folder. Nothing to enter is not an error: `landed: false`, exit 7, and if the
+content is already in the trunk, its `@N`.
+
+On a conflict in a local project the folder is not touched: run `jig sync`, fix, land again. With a resolver configured,
+`land` tries it first (`resolve.rs`, `land_with_resolver`).
+
+### land from a clone
+
+The copy sends the change with its base to the server (`replica.rs`, `land_replica`): upload missing blobs
+(`blob_missing`, `blob_put`), then `land`. The request is saved in the folder (`.jig/pending.json`) before sending, so a
+lost answer is asked again with the same id («repite jig land: se envía la misma petición y no entra dos veces», *retry:
+it cannot enter twice*). A conflict found by the server is marked in the folder.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | Any other error (not found, blocked path, I/O, corrupt, internal). |
+| 2 | Invalid argument. |
+| 3 | Conflict. |
+| 4 | Refused by `check` or a zone command. |
+| 5 | Retry: busy, shutting down, or too many requests. |
+| 6 | `land` is waiting for approval. |
+| 7 | Nothing to land. |
+| 8 | Unsupported here (also `jig test` where `agents_test = false`). |
+| 9 | The events cursor is gone. |
+| 10 | Forbidden: a permission is missing. |
+| 11 | The trunk is closed. |
+| 12 | Too many open trunks. |
+| 13 | Over the project's quota. |
+| 14 | A cloned project's commands wait for `jig trust`. |
+| 15 | `Clobber`: a file would be mostly replaced. |
+| 16 | `release` refused: work has not landed. |
+
+## verify and revert
+
+The server can run the project's tests after changes enter (`[verify]` in `jig.toml`, `verify/runner.rs`). `land` does
+not wait for this.
+
+Modes: `continuous` (after every change), `idle` (when the machine is quiet), `manual` (`jig verify --now`). The battery
+can also run on a registered runner (`jig runner`); `runs_on` names the labels it needs.
+
+One round:
+
+1. Nothing to do if the tip is already green.
+2. Run the battery, or the selection given by `affected`, in the `.verify` folder. A change to `jig.toml` cannot weaken
+   the rules of its own round.
+3. Pass: `@verde` moves to the tip (`mark_green`).
+4. Fail: repeat. A pass on repeat marks the test flaky and blames nobody. A timeout or a missing command is
+   *no signal*: nobody is blamed.
+5. Otherwise search for the culprit among the changes since the last green (`jig-heal`, `investigate`; at most
+   `max_search_runs`, default 12). It tries the tip without the suspect.
+6. A single reliable culprit is **reverted**: a new record of kind `Revert { of }`, by `jigd`, that undoes only that
+   change (`fn revert`). The log is never rewritten.
+
+The search gives up and opens an incident instead when: two or more changes are to blame, two changes only fail together,
+the revert would clash with later changes, the failure does not reproduce, the run budget ends, or `auto_revert` is off.
+A reversion that cannot be confirmed (for example from a runner's word alone) is **held** for a person.
+
+The author is notified, and the change can be redone on top. `jig revert` does the same by hand, through the `land` queue,
+so zones, approvals and `check` apply (`revert.rs`). Errors: «el motivo de la reversión no puede estar vacío» (*empty
+reason*); «'tx' es el @N del cambio que se revierte» (*`tx` is the change to revert*).
+
+## clone
+
+`jig clone https://server/project [folder]` makes a replica on this machine (`clone_cmd.rs`, `replica.rs`).
+
+1. If the path has more than one segment, ask the server which project it is (`/.well-known/jig-project`). Another origin
+   is refused.
+2. Refuse if the target folder name already exists.
+3. Record the server URL in `~/.jig/remotes/<server>/` and start a `jigd` for that home.
+4. That `jigd` fetches the tree of the tip and its content (`remote_clone`). **History is not copied**; `log`, `diff` and
+   `blame` ask the server.
+5. Link a working folder, unless `--no-link`.
+
+A public project can be cloned without a session; the copy reads and syncs, and `land` is refused until `jig login`. The
+copy follows the server on `start`, `status`, `land` and a tick every minute.
+
+Errors: «sin sesión, {server} no deja leer {project}: no existe, no es público o …» (*cannot read without a session*);
+«la sesión de esta máquina en {server} caducó o se revocó: …» (*session expired or revoked*); «{server} no tiene un
+proyecto {project}: …» (*no such project*); «{url} va por @{N} y esta copia por @{M}: el servidor volvió atrás; clona de
+nuevo en otro hogar» (*the server went back in history*).
+
+## push
+
+`jig push <url> <dest> [--dry-run]` publishes a project's history on another jig server, keeping each `@N`
+(`push_cmd.rs`, `history_push.rs`). It sends the principal trunk. What goes out cannot be taken back.
+
+1. Walk every `@N`, apply export rules (`<home>/export-scan/<project>.*`, `[scan]`, private paths) on this machine.
+2. `--dry-run` sends nothing and writes a report with an id. The first push, and any change of rules, need
+   `--confirm <id>` from such a dry run.
+3. Ask the destination what it has (`push_state`, `history_missing`), upload missing content, then `push_apply` in
+   batches.
+4. The destination checks everything again. Nothing runs there; the author of each record is whoever uploads.
+
+A destination linked this way only receives until `push_unlink`, which is permanent. An interrupted push is resumed by
+repeating the command («la subida se interrumpió; repite la orden y seguirá donde iba»).
+
+| Message (gloss) | Meaning |
+|---|---|
+| «el destino llega a @{N} y este proyecto a @{M}: no es su continuación» | The destination is ahead. |
+| «lo subido no sigue a lo que hay aquí (llega a @{N})» | `non_fast_forward`. |
+| «enlazado a otro origen» | Linked to another source. |
+| «el destino no está enlazado ni es un proyecto recién creado» | Not linked, and not empty. |
+| «apaga antes server_exec» | Turn off server-side execution first. |
+| «la punta tiene omisiones (tip_blocked): …» | The tip would be incomplete; fix it or use `--allow-tip-omissions`. |
+| «la primera subida, y todo cambio de reglas, pide haber leído el ensayo: …» | Dry run and confirm first. |
+| «{url} no admite subidas de este tipo: actualízalo» | The server is too old. |

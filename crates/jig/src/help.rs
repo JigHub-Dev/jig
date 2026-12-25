@@ -3,7 +3,7 @@
 use crate::cli::USAGE;
 
 /// The topics `jig help <tema>` knows.
-pub const TOPICS: [&str; 15] = [
+pub const TOPICS: [&str; 16] = [
     "ciclo",
     "choques",
     "conflictos",
@@ -19,6 +19,7 @@ pub const TOPICS: [&str; 15] = [
     "git",
     "troncos",
     "operacion",
+    "claves",
 ];
 
 /// Every command: its name, how it is written, what it does, and the topic that says more.
@@ -474,6 +475,24 @@ Aprueba las órdenes que el jig.toml de un proyecto clonado quiere correr en est
   jig trust --revoke        quitar las aprobaciones
 Alcance: impide que un SERVIDOR haga que tu máquina ejecute órdenes. NO impide nada a un agente que corre con tu usuario:
 puede aprobar por ti.\n"
+            .to_string(),
+        Some("claves") => "El filtro de claves viene apagado: sin [scan] en jig.toml, jig land, push, git upload, import y clone no frenan .env, archivos de clave ni claves escritas, y un proyecto público no avisa.
+Para encenderlo, copia esto en el jig.toml del proyecto y entra ese cambio con jig land \"encender el filtro de claves\":
+
+[scan]
+env = \"block\"
+keys = \"block\"
+
+Cada clase es \"off\", \"warn\" (entra y avisa) o \"block\" (no entra): env, keys, email, ip, home, people. Lo que [scan] no diga queda apagado.
+Para dejar pasar un archivo, con su razón:
+
+[[scan.allow]]
+class = \"keys\"
+path = \"tests/**\"
+reason = \"claves inventadas de las pruebas\"
+
+El aviso de proyecto público va con env o keys en \"warn\" o \"block\"; public_warning = true o false lo fija.
+Encenderlo no saca lo que ya entró: una clave que entró queda en la historia y hay que cambiarla.\n"
             .to_string(),
         Some("choques" | "conflictos") => "Si jig land dice Conflict (código 3) otro cambió lo mismo:
   1. jig sync        trae el tronco y separa «llegó del tronco», «tuyo» y «en conflicto». En cada archivo de texto que choca

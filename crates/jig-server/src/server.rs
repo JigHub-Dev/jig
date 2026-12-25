@@ -2620,8 +2620,6 @@ impl Server {
         // administrator allows it (D79).
         let allow = !self.hosting && !args.flag("over_network");
         jig_store::write_server_exec(staged.dir(), allow, false)?;
-        // New projects are born without brakes; those without the file keep them.
-        jig_store::write_scan_default(staged.dir(), jig_types::ScanDefault::None)?;
         Ok(slot)
     }
 
@@ -2865,8 +2863,8 @@ pub(crate) fn import_tree(
     screen.arriving = Some(crate::landfilter::arriving_scan(Some(&cfg)));
     let paths: Vec<_> = manifest.entries.keys().cloned().collect();
     screen.sweep(store, &mut manifest, &paths)?;
-    // A new project is born without brakes; its own `[scan]` may set them.
-    let scan = jig_core::review::effective_scan(cfg.scan.as_ref(), jig_types::ScanDefault::None);
+    // Nothing is stopped by name unless its own `[scan]` says so.
+    let scan = jig_core::review::effective_scan(cfg.scan.as_ref());
     let secrets = screen.sweep_names(&scan, &mut manifest);
     let manifest_hash = store.put_manifest_charged(&manifest)?;
     store.sync_blobs()?;

@@ -501,19 +501,16 @@ fn a_blocked_path_that_is_not_ignored_is_rejected() {
     // Ignored, the same file is fine; and inside a folder a new blocked file is refused.
     write(bad.path(), ".gitignore", ".env\n");
     d.import("good", bad.path(), false);
-    // As a project that existed before `[scan]`: new ones stop nothing.
-    std::fs::remove_file(d.home.path().join("projects/good/scan_default.json")).unwrap();
+    // Without `[scan]` a key file enters.
     let (f, p) = d.start("good", "secretos", "a1");
     assert!(
         !p.join(".env").exists(),
         "a folder materialized from the trunk has no ignored files"
     );
     write(&p, "keys/server.pem", "-----BEGIN-----");
-    let e = d.err("photo", json!({"folder": f}));
-    assert_eq!(e["code"], "BlockedPath");
-    let e = d.err("land", json!({"folder": f, "motive": "con llave"}));
-    assert_eq!(e["code"], "BlockedPath");
-    assert_eq!(d.tip("good"), 1);
+    d.ok("photo", json!({"folder": f}));
+    d.ok("land", json!({"folder": f, "motive": "con llave"}));
+    assert_eq!(d.tip("good"), 2);
 }
 
 #[test]

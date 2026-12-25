@@ -746,9 +746,8 @@ impl Server {
         let mut secrets = secrets_of(repo, &range)?;
         // Those `[scan]` takes from this client are not left out.
         if args.flag("takes_secrets") {
-            let default = jig_store::read_scan_default(project.store.root_dir());
             let cfg = project.tip_state()?.2;
-            let scan = jig_core::review::effective_scan(cfg.scan.as_ref(), default);
+            let scan = jig_core::review::effective_scan(cfg.scan.as_ref());
             secrets.retain(|(path, _)| crate::landfilter::keeps_name(&scan, path));
         }
         let commits = headers_in(sealed(Some(repo)), &range, false)?;
@@ -844,10 +843,9 @@ impl Server {
         let mut excluded = Vec::new();
         let mut listed = std::collections::HashSet::new();
         // Secret names enter only from a client that says it sends what `[scan]` does not block.
-        let secret_scan = args.flag("takes_secrets").then(|| {
-            let default = jig_store::read_scan_default(store.root_dir());
-            jig_core::review::effective_scan(cfg.scan.as_ref(), default)
-        });
+        let secret_scan = args
+            .flag("takes_secrets")
+            .then(|| jig_core::review::effective_scan(cfg.scan.as_ref()));
         let mut watched = Watched::of(&tree);
         // A destination without a `jig.toml` also takes the brakes of the one that arrives.
         let own_rules = tree.get(&jig_types::RelPath::new(CONFIG_FILE)?).is_some();

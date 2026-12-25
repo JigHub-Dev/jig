@@ -305,12 +305,20 @@ pub(crate) fn scan_readonly(path: &Path) -> Result<Scan> {
     })
 }
 
+/// The newest records whose manifest is opened and looked into when the log is opened; of the older
+/// ones only its presence is asked, so that opening does not read the whole history.
+pub(crate) const CHECKED_TAIL: usize = 64;
+
 impl TrunkLog {
     /// Opens the log, runs recovery and takes an exclusive lock on the file.
     ///
     /// An incomplete or damaged tail is truncated. Damage followed by a valid record, a record that
-    /// breaks the id chain, or one whose manifest blob is missing is `Corrupt`.
-    pub(crate) fn open(path: &Path, manifest_exists: impl Fn(&Hash) -> bool) -> Result<TrunkLog> {
+    /// breaks the id chain, or one whose manifest blob is missing is `Corrupt`. `manifest_exists`
+    /// is told whether the record is one of the last [`CHECKED_TAIL`], where a torn write could be.
+    pub(crate) fn open(
+        path: &Path,
+        manifest_exists: impl Fn(&Hash, bool) -> bool,
+    ) -> Result<TrunkLog> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         if !jig_fs::lock_exclusive_within(&file, LOCK_WAIT)? {
             return Err(JigError::new(
@@ -361,6 +369,7 @@ impl TrunkLog {
         let mut pos = HEADER_LEN;
         let mut offsets: Vec<u64> = Vec::new();
         let mut truncated = 0;
+        let mut manifests: Vec<Hash> = Vec::new();
         while pos < len {
             match read_frame(&mut reader, pos, len)? {
                 Frame::Ok { payload, next } => {
@@ -376,12 +385,7 @@ impl TrunkLog {
                             record.id, record.parent
                         )));
                     }
-                    if !manifest_exists(&record.manifest) {
-                        return Err(JigError::corrupt(format!(
-                            "manifest {} of {} is missing",
-                            record.manifest, record.id
-                        )));
-                    }
+                    manifests.push(record.manifest);
                     offsets.push(pos);
                     pos = next;
                 }
@@ -400,6 +404,15 @@ impl TrunkLog {
             }
         }
         drop(reader);
+        let older = manifests.len().saturating_sub(CHECKED_TAIL);
+        for (i, manifest) in manifests.iter().enumerate() {
+            if !manifest_exists(manifest, i >= older) {
+                return Err(JigError::corrupt(format!(
+                    "manifest {manifest} of {} is missing",
+                    TxId(i as u64 + 1)
+                )));
+            }
+        }
         if truncated > 0 {
             file.set_len(pos)?;
             jig_fs::full_fsync(&file)?;

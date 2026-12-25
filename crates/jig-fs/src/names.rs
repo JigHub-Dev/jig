@@ -13,9 +13,20 @@ use unicode_normalization::UnicodeNormalization;
 #[derive(Default)]
 pub struct Names {
     listed: HashMap<PathBuf, HashSet<String>>,
+    /// Directories already found under their own name, when this value remembers them.
+    dirs: Option<HashSet<PathBuf>>,
 }
 
 impl Names {
+    /// For one pass that neither removes nor replaces a directory it has looked at (writing files):
+    /// each directory is looked at once, and a name already listed is not asked of the disk again.
+    pub fn once_per_dir() -> Names {
+        Names {
+            dirs: Some(HashSet::new()),
+            ..Names::default()
+        }
+    }
+
     /// The first prefix of the `/`-separated `rel` under `root` that resolves to an entry listed
     /// under another name (NFC and NFD of one name count as the same). Missing entries are fine.
     pub fn aliased(&mut self, root: &Path, rel: &str) -> io::Result<Option<String>> {
@@ -24,6 +35,17 @@ impl Names {
         for part in rel.split('/') {
             end += part.len() + usize::from(end > 0);
             let at = dir.join(part);
+            let last = end == rel.len();
+            if let Some(dirs) = &self.dirs {
+                if !last && dirs.contains(&at) {
+                    dir = at;
+                    continue;
+                }
+                let wanted: String = part.nfc().collect();
+                if last && self.listed.get(&dir).is_some_and(|l| l.contains(&wanted)) {
+                    return Ok(None);
+                }
+            }
             let meta = match std::fs::symlink_metadata(&at) {
                 Ok(meta) => meta,
                 Err(e)
@@ -42,6 +64,9 @@ impl Names {
             // Nothing is looked for through a link or a file (a link to itself would loop).
             if !meta.is_dir() {
                 return Ok(None);
+            }
+            if let Some(dirs) = &mut self.dirs {
+                dirs.insert(at.clone());
             }
             dir = at;
         }
@@ -134,7 +159,7 @@ pub fn folds_names(dir: &Path) -> io::Result<bool> {
 /// The check after writing: every path of `written` is listed under its own name, so none went into
 /// an entry that was there, another of `written` included.
 pub fn verify_names<'a>(root: &Path, written: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
-    let mut names = Names::default();
+    let mut names = Names::once_per_dir();
     for rel in written {
         names.check(root, rel)?;
     }

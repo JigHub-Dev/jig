@@ -45,7 +45,7 @@ pub struct BlobStore {
     synced: Condvar,
     pub(crate) counter: AtomicU64,
     /// The copies handed out by `readable_path`.
-    pub(crate) copies: Mutex<crate::pack::Copies>,
+    pub(crate) copies: Arc<Mutex<crate::pack::Copies>>,
     /// Count and bytes of the loose blobs; `None` until somebody asks (one walk), then kept by writes.
     loose_usage: Mutex<Option<(u64, u64)>>,
     /// The write barrier of a collection: the contents somebody stored or found present while it ran.
@@ -175,7 +175,7 @@ impl BlobStore {
             sync_state: Mutex::new(SyncState::default()),
             synced: Condvar::new(),
             counter: AtomicU64::new(0),
-            copies: Mutex::default(),
+            copies: Arc::default(),
             loose_usage: Mutex::new(None),
             barrier_on: AtomicBool::new(false),
             barrier: Mutex::new(HashSet::new()),
@@ -768,7 +768,11 @@ impl BlobStore {
         })();
         let _ = fs::remove_file(&tmp);
         written?;
-        self.forget_usage();
+        // Counted in, not forgotten: forgetting makes the next look walk the whole store.
+        if let Some((count, total)) = locked(&self.loose_usage).as_mut() {
+            *count += 1;
+            *total += bytes.len() as u64;
+        }
         self.touched(hash);
         Ok(())
     }

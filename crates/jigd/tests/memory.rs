@@ -36,6 +36,7 @@ fn the_server_runs_with_the_allocator_returning_memory_under_the_same_pid() {
         .arg("--work")
         .arg(dir.join("work"))
         .env_remove("MallocLargeCache")
+        .env_remove("MallocSpaceEfficient")
         .env_remove("JIG_MALLOC_SET")
         .env("JIG_DIE_WITH_PID", std::process::id().to_string())
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
@@ -63,8 +64,11 @@ fn the_server_runs_with_the_allocator_returning_memory_under_the_same_pid() {
     drop(child);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(shown.contains("MallocLargeCache=0"), "{shown:.200}");
+    // Without it a quiet server keeps the pages of every small block it once freed.
+    assert!(shown.contains("MallocSpaceEfficient=1"), "{shown:.200}");
     assert!(inherited.contains("PATH="), "no child ran");
     assert!(!inherited.contains("MallocLargeCache"), "a child got it");
+    assert!(!inherited.contains("MallocSpaceEfficient"), "a child got it");
     assert!(
         !inherited.contains("JIG_MALLOC_SET"),
         "a child got the mark"

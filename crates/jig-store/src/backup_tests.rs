@@ -616,3 +616,78 @@ fn a_zeroed_blob_of_the_right_size_is_corruption_and_not_content() {
         report.problems
     );
 }
+
+#[test]
+fn a_manifest_rebuilt_while_copying_is_not_rebuilt_to_verify_the_new_backup() {
+    let (home, store) = make_home(2);
+    // Trees kept as records, each against the one before.
+    let mut previous = store.manifest(TxId(2)).unwrap();
+    for id in 3..=8 {
+        let before = store.put_manifest(&previous).unwrap();
+        let hash = store.put_bytes(format!("{id}").as_bytes()).unwrap();
+        let entry = Entry {
+            kind: EntryKind::File { executable: false },
+            hash,
+            size: 1,
+            mode: None,
+        };
+        previous.insert(rel(&format!("n{id}")), entry);
+        let manifest = store.put_manifest_after(&before, &previous).unwrap();
+        store.sync_blobs().unwrap();
+        let mut record = store.record(TxId(2)).unwrap();
+        (record.id, record.parent, record.manifest) = (TxId(id), TxId(id - 1), manifest);
+        record.changes = vec![Change {
+            path: rel(&format!("n{id}")),
+            op: ChangeOp::Add(entry),
+        }];
+        store.append(&record).unwrap();
+    }
+    let kept = manifests::list_records_in(&project_dir(home.path(), "demo").join("blobs")).len();
+    assert!(kept >= 5, "{kept} records");
+    let dest = tempfile::tempdir().unwrap();
+    REBUILT.with(|n| n.set(0));
+    let report = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap();
+    assert_eq!(REBUILT.with(|n| n.get()), kept as u64);
+    // A check of its own reads all of it again, and counts the same.
+    let again = verify_backup(&report.dir, false, &[]).unwrap();
+    assert!(again.ok());
+    assert_eq!(again.hashed, report.hashed);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_folders_of_blobs_are_cloned_whole_without_what_a_copy_leaves_out() {
+    let (home, _store) = make_home(3);
+    let src = project_dir(home.path(), "demo").join("blobs");
+    let files = blob_files(&project_dir(home.path(), "demo"));
+    let shard = src.join(&files[0].0[..2]);
+    fs::write(shard.join(".tmp.half"), b"half").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let mut counts = Counts::default();
+    copy_blobs(&src, &dest.path().join("blobs"), false, &mut counts).unwrap();
+    assert_eq!(blob_files(dest.path()), files);
+    assert!(
+        !dest
+            .path()
+            .join("blobs")
+            .join(&files[0].0[..2])
+            .join(".tmp.half")
+            .exists()
+    );
+    // One call for each folder of blobs, and one for each folder of records.
+    let inside = |dir: &Path| {
+        (fs::read_dir(dir).into_iter().flatten().flatten())
+            .filter(|e| e.path().is_dir())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let top = inside(&src);
+    let folders = top
+        .iter()
+        .filter(|n| *n != "packs" && *n != manifests::DIR)
+        .count()
+        + inside(&src.join(manifests::DIR)).len();
+    assert_eq!(counts.whole_dirs, folders as u64);
+    assert_eq!(counts.cloned, files.len() as u64);
+}

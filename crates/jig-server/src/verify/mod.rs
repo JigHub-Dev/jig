@@ -103,6 +103,8 @@ pub(crate) struct Runtime {
     wake: Mutex<Wake>,
     /// The task that looks at the tip, once the trunk is served.
     pub task: OnceLock<crate::background::Handle>,
+    /// The one that retries approved changes that have not entered.
+    pub approvals: OnceLock<crate::background::Handle>,
 }
 
 impl Runtime {

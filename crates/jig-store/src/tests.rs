@@ -938,3 +938,32 @@ fn a_whole_history_replaces_the_one_record_of_an_empty_project() {
     assert_eq!(store.record(TxId(2)).unwrap(), records[1]);
     assert_eq!(store.recovery(), Recovery::default());
 }
+
+#[test]
+fn opening_the_log_looks_into_the_newest_manifests_only() {
+    let (_home, store) = setup();
+    append_n(&store, crate::log::CHECKED_TAIL as u64 + 6);
+    let dir = store.dir().join("log").join("trunk.log");
+    let old = store.record(TxId(1)).unwrap().manifest;
+    drop(store);
+    let looked = std::cell::Cell::new(0);
+    let asked = std::cell::Cell::new(0);
+    crate::log::TrunkLog::open(&dir, |_, look| {
+        asked.set(asked.get() + 1);
+        looked.set(looked.get() + usize::from(look));
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        (asked.get(), looked.get()),
+        (crate::log::CHECKED_TAIL + 6, crate::log::CHECKED_TAIL)
+    );
+    let unopened = tempfile::tempdir().unwrap();
+    let blobs = crate::BlobStore::open(unopened.path()).unwrap();
+    let record = crate::manifests::record_path(unopened.path(), &old);
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, b"not a record").unwrap();
+    assert!(blobs.logged(&old, false) && !blobs.logged(&old, true));
+    std::fs::remove_file(&record).unwrap();
+    assert!(!blobs.logged(&old, false));
+}

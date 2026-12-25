@@ -44,23 +44,31 @@ impl Hash {
             )));
         }
         let mut out = [0u8; 32];
+        // Every entry of every tree read passes here: no `Result` for each digit.
+        let mut bad = 0u8;
         for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            let hi = nibble(pair[0])?;
-            let lo = nibble(pair[1])?;
+            let (hi, lo) = (NIBBLES[pair[0] as usize], NIBBLES[pair[1] as usize]);
+            bad |= hi | lo;
             out[i] = (hi << 4) | lo;
         }
-        Ok(Hash(out))
+        match bad < 16 {
+            true => Ok(Hash(out)),
+            false => Err(JigError::invalid("hash contains a non-hex character")),
+        }
     }
 }
 
-fn nibble(c: u8) -> Result<u8, JigError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(JigError::invalid("hash contains a non-hex character")),
+/// The value of each hex digit; `0xff` for what is none.
+const NIBBLES: [u8; 256] = {
+    let mut table = [0xff; 256];
+    let mut i = 0;
+    while i < 16 {
+        table[b"0123456789abcdef"[i] as usize] = i as u8;
+        table[b"0123456789ABCDEF"[i] as usize] = i as u8;
+        i += 1;
     }
-}
+    table
+};
 
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -89,8 +97,17 @@ impl Serialize for Hash {
 
 impl<'de> Deserialize<'de> for Hash {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Hash, D::Error> {
-        let s = String::deserialize(d)?;
-        Hash::from_hex(&s).map_err(|e| de::Error::custom(e.message))
+        struct Hex;
+        impl de::Visitor<'_> for Hex {
+            type Value = Hash;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Hash, E> {
+                Hash::from_hex(s).map_err(|e| E::custom(e.message))
+            }
+        }
+        d.deserialize_str(Hex)
     }
 }
 

@@ -701,7 +701,7 @@ fn a_path_that_changes_right_before_the_rename_is_skipped_as_dirty() {
         ApplyOptions::default(),
     )
     .unwrap();
-    assert!(!wrote);
+    assert!(wrote.is_none());
     assert_eq!(
         std::fs::read_to_string(b.join("f.txt")).unwrap(),
         "the agent was faster"
@@ -1753,5 +1753,57 @@ fn what_an_apply_writes_and_removes_is_flushed_before_it_returns() {
         crate::apply::FLUSHED.with_borrow(Vec::clone),
         [(written, dirs.clone()), (Vec::new(), dirs)],
         "once per apply that changed something"
+    );
+}
+
+/// The scan after `apply` must not open, clone and hash again what `apply` just wrote.
+#[test]
+fn what_apply_wrote_is_not_read_again_by_the_next_scan() {
+    let fx = fx();
+    let (a, b) = (fx.dir("a"), fx.dir("b"));
+    for i in 0..40 {
+        put(&a, &format!("d{}/e/f{i}.txt", i % 4), &format!("content {i}"));
+    }
+    let tree = fx.scan(&a);
+    let done = apply(&b, &Manifest::new(), &tree, &fx.store).unwrap();
+    settle();
+    let mut cache = StatCache::new();
+    cache.seed(&done);
+    let out = scan(&b, &fx.store, &mut cache).unwrap();
+    assert_eq!((out.stats.reread, out.stats.cached), (0, 40));
+    assert_eq!(out.manifest, tree);
+    // A warm folder brought up to date does not read them again either.
+    for i in 0..10 {
+        put(&a, &format!("d0/e/n{i}.txt"), &format!("new {i}"));
+        put(&a, &format!("d{}/e/f{i}.txt", i % 4), &format!("changed {i}"));
+    }
+    let next = fx.scan(&a);
+    let done = apply(&b, &tree, &next, &fx.store).unwrap();
+    settle();
+    cache.seed(&done);
+    let out = scan(&b, &fx.store, &mut cache).unwrap();
+    assert_eq!(out.stats.reread, 0);
+    assert_eq!(out.manifest, next);
+}
+
+#[test]
+fn a_write_too_recent_or_written_over_is_read_again() {
+    let fx = fx();
+    let (a, b) = (fx.dir("a"), fx.dir("b"));
+    put(&a, "f.txt", "from the trunk");
+    let tree = fx.scan(&a);
+    let done = apply(&b, &Manifest::new(), &tree, &fx.store).unwrap();
+    // Seeded in the same instant as the write: nothing proves it unchanged.
+    let mut cache = StatCache::new();
+    cache.seed(&done);
+    assert!(cache.is_empty());
+    settle();
+    cache.seed(&done);
+    put(&b, "f.txt", "from the agent");
+    let out = scan(&b, &fx.store, &mut cache).unwrap();
+    assert_eq!(out.stats.reread, 1);
+    assert_eq!(
+        out.manifest.get(&rel("f.txt")).unwrap().hash,
+        Hash::of(b"from the agent")
     );
 }

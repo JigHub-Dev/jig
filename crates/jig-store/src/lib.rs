@@ -271,9 +271,17 @@ pub struct Store {
     blobs: std::sync::Arc<BlobStore>,
     log: log::TrunkLog,
     guard: Option<AppendGuard>,
-    /// The tree a trunk other than `principal` was born with (its `@1`), read once.
-    origin: std::sync::OnceLock<std::sync::Arc<Manifest>>,
+    /// The paths a trunk other than `principal` was born with (its `@1`), read once: 16 bytes of
+    /// BLAKE3 each, sorted. The tree itself is not kept: a server holds this for every trunk it
+    /// serves, for as long as it lives.
+    origin: std::sync::OnceLock<Box<[u128]>>,
     manifest_reads: std::sync::atomic::AtomicU64,
+}
+
+fn path_key(path: &RelPath) -> u128 {
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&blake3::hash(path.as_str().as_bytes()).as_bytes()[..16]);
+    u128::from_le_bytes(key)
 }
 
 /// Default ceiling of the parsed manifests kept in memory, for all projects together.
@@ -293,8 +301,9 @@ const PASSING_BYTES: u64 = 6 << 20;
 
 /// Lets go of the parsed manifests and of the contents read from packs that nobody asked for in the
 /// last `after`, of any project: all of it is read again from disk when asked for. Whether anything
-/// left.
+/// left. It also trims the copies of `cat` whose time has come.
 pub fn release_unused(after: std::time::Duration) -> bool {
+    pack::trim_copies();
     let manifests = MANIFESTS.release_unused(after);
     let passing = PASSING.release_unused(after);
     let contents = pack::SHARED_CACHE
@@ -469,7 +478,9 @@ impl Store {
             )));
         }
         let blobs = BlobStore::open(&dir.join("blobs"))?;
-        let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h| blobs.contains(h))?;
+        let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h, recent| {
+            blobs.logged(h, recent)
+        })?;
         blobs.reset_tmp()?;
         let store = Store {
             root: dir.clone(),
@@ -838,12 +849,14 @@ impl Store {
         }
     }
 
-    fn origin(&self) -> Result<&Manifest> {
+    fn origin(&self) -> Result<&[u128]> {
         if let Some(origin) = self.origin.get() {
             return Ok(origin);
         }
         let read = self.manifest_at(TxId(1))?;
-        Ok(self.origin.get_or_init(|| read))
+        let mut paths: Vec<u128> = read.entries.keys().map(path_key).collect();
+        paths.sort_unstable();
+        Ok(self.origin.get_or_init(|| paths.into_boxed_slice()))
     }
 
     /// What `tree` as the tip of this trunk counts against `[quota]`: all of it for `principal`, the
@@ -856,7 +869,7 @@ impl Store {
         Ok(tree
             .entries
             .keys()
-            .filter(|path| !origin.entries.contains_key(*path))
+            .filter(|path| origin.binary_search(&path_key(path)).is_err())
             .count() as u64)
     }
 
@@ -869,7 +882,7 @@ impl Store {
         let origin = self.origin()?;
         let new: Vec<_> = changes
             .iter()
-            .filter(|c| !origin.entries.contains_key(&c.path))
+            .filter(|c| origin.binary_search(&path_key(&c.path)).is_err())
             .cloned()
             .collect();
         Ok(entries_after(held, &new))

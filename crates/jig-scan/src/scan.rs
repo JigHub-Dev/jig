@@ -949,11 +949,24 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
     let mut seen_blobs: HashSet<Hash> = new_blobs.iter().copied().collect();
     let mut changed = false;
     // The files to read again are read together; the loop below applies them in the same order.
+    // Not those the cache already knows as they are now (`apply` just wrote them).
+    let known: HashMap<usize, Hash> = checked
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Verdict::Changed(st) if !warm.files[i].symlink => cache
+                .lookup(warm.files[i].rel.as_str(), st)
+                .filter(|h| store.has_content(h, st.size))
+                .map(|h| (i, h)),
+            _ => None,
+        })
+        .collect();
     let todo: Vec<(PathBuf, Stat)> = checked
         .files
         .iter()
         .enumerate()
-        .filter(|(i, _)| !plan.as_ref().is_some_and(|p| p.drop[*i]))
+        .filter(|(i, _)| !plan.as_ref().is_some_and(|p| p.drop[*i]) && !known.contains_key(i))
         .filter_map(|(i, v)| match v {
             Verdict::Changed(st) if !warm.files[i].symlink => {
                 Some((folder.join(warm.files[i].rel.as_str()), *st))
@@ -982,10 +995,22 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
             continue;
         }
         stats.files += 1;
-        let Verdict::Changed(_) = verdict else {
+        let Verdict::Changed(st) = verdict else {
             stats.cached += 1;
             continue;
         };
+        if let Some(&hash) = known.get(&i) {
+            stats.cached += 1;
+            let entry = Entry::file_with_mode(st.mode, hash, st.size);
+            if entry != f.entry {
+                changed = true;
+                warm.manifest.entries.insert(f.rel.clone(), entry);
+            }
+            f.sig = FileSig::of(&st);
+            f.racy = false;
+            f.entry = entry;
+            continue;
+        }
         let Some(read) = reads.next() else {
             return Err(JigError::internal("a file to read again has no result"));
         };

@@ -24,7 +24,7 @@ use crate::client::Client;
 use crate::push_content::{ContentRules, Outcome, Stats};
 use crate::push_fichas::Report;
 use crate::push_paths::PathRules;
-use crate::push_walk::{self, Ask, Cache, Fate, Origin, Record, Rules, State, Walked};
+use crate::push_walk::{self, Ask, Cache, Fate, Origin, Record, Records, Rules, State, Walked};
 use crate::term::{self, err, out};
 use crate::upload_pack::{Base, Item, Progress};
 use crate::{App, EXIT_OTHER};
@@ -68,6 +68,26 @@ struct Here<'a> {
 }
 
 impl Origin for Here<'_> {
+    fn records(&self, from: u64) -> Result<Records, String> {
+        let mut from = from.max(1);
+        let mut list = self.app.origin_records(self.project, from)?;
+        if list.is_empty() && from > 1 {
+            // The project does not reach it: this is another history.
+            from = 1;
+            list = self.app.origin_records(self.project, from)?;
+        }
+        let list = (list.into_iter())
+            .map(|record| {
+                let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+                Ok(Record {
+                    stamp: Hash::of(&bytes),
+                    changes: record.changes,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Records { first: from, list })
+    }
+
     fn content(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
         let args = json!({"project": self.project, "tx": n, "path": path});
         let file = self.app.asked("cat", args)?;
@@ -532,10 +552,10 @@ impl App {
         }
     }
 
-    /// The records of the principal trunk, `@1` on.
-    fn origin_records(&self, project: &str) -> Result<Vec<TxRecord>, String> {
+    /// The records of the principal trunk from `@from` on.
+    fn origin_records(&self, project: &str, from: u64) -> Result<Vec<TxRecord>, String> {
         let mut bytes = Vec::new();
-        let mut next = json!({"from": 1, "offset": 0});
+        let mut next = json!({"from": from, "offset": 0});
         while !next.is_null() {
             let args = json!({"project": project, "from": next["from"], "offset": next["offset"]});
             let page = self.asked("trunk_records", args)?;
@@ -558,8 +578,18 @@ impl App {
         let info = self.asked("project_info", json!({"project": project}))?;
         let scan = Scan::of(&info["scan"]);
         let mut rules = rules_of(home, project, &scan)?;
-        let records = self.origin_records(project)?;
-        let tip = records.len() as u64;
+        // One cache for each destination, so that two of them do not undo each other's. What it
+        // already walked is not asked for again.
+        let at = Hash::of(format!("{:?}", push.target).as_bytes()).to_hex();
+        let dir = home.join("push").join(project).join(&at[..16]);
+        let mut cache = match dir.join("state").exists() {
+            true => Some(Cache::open(&dir)?),
+            false => None,
+        };
+        let kept = cache.as_ref().and_then(Cache::load);
+        let here = Here { app: self, project };
+        let records = here.records(kept.as_ref().map_or(1, |(state, _)| state.tip))?;
+        let tip = records.tip();
         let id = Hash::of(
             format!(
                 "{}\n{tip}\n{:?}\n{}",
@@ -633,10 +663,10 @@ impl App {
             .as_str()
             .ok_or("el proyecto no tiene identificador")?
             .to_string();
-        // One cache for each destination, so that two of them do not undo each other's.
-        let at = Hash::of(format!("{:?}", push.target).as_bytes()).to_hex();
-        let cache = Cache::open(&home.join("push").join(project).join(&at[..16]))?;
-        let here = Here { app: self, project };
+        let cache = match cache.take() {
+            Some(cache) => cache,
+            None => Cache::open(&dir)?,
+        };
         let ask = Ask {
             rules: &rules,
             project,
@@ -649,28 +679,19 @@ impl App {
             fichas: !push.check_tip || self.cli.dry_run,
             links: destination.as_ref().is_none_or(|d| d.links),
         };
-        let stamped: Vec<Record<'_>> = (records.iter())
-            .map(|record| {
-                let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-                Ok(Record {
-                    stamp: Hash::of(&bytes),
-                    changes: &record.changes,
-                })
-            })
-            .collect::<Result<_, String>>()?;
         let progress = |n: u64| {
             if n.is_multiple_of(500) {
                 err(&format!("Revisando: @{n} de @{tip}\n"));
             }
         };
         let Walked { mut state, lines } =
-            push_walk::walk(&here, &stamped, &ask, &cache, &progress)?;
+            push_walk::walk(&here, records, kept, &ask, &cache, &progress)?;
 
         let held = scan.held(state.held.iter().map(String::as_str), keyed_out(&state));
         // The tip: what of its paths would not go out as it is.
-        let origin_tip = match records.last() {
-            Some(last) => self.tip_paths(project, last.id.0)?,
-            None => BTreeSet::new(),
+        let origin_tip = match tip {
+            0 => BTreeSet::new(),
+            tip => self.tip_paths(project, tip)?,
         };
         let tip_fates: Vec<(&String, String)> = (state.fates.iter())
             .filter(|(path, _)| origin_tip.contains(*path))

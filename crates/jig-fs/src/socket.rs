@@ -5,12 +5,13 @@
 //! under `/tmp`, named after a hash of the home, so server and client agree without talking.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
@@ -178,17 +179,31 @@ extern "C" fn remove_and_die(signal: libc::c_int) {
 
 static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 
+/// What the handler writes a byte to, and where [`wait_for_termination`] waits for it.
+static BELL: AtomicI32 = AtomicI32::new(-1);
+static HEARD: OnceLock<UnixStream> = OnceLock::new();
+
 extern "C" fn note_termination(signal: libc::c_int) {
     // Asked twice: at once.
     if ASKED_TO_STOP.swap(true, Ordering::SeqCst) {
         remove_and_die(signal);
     }
+    // SAFETY: `write` is async-signal-safe; the descriptor is never closed.
+    unsafe {
+        libc::write(BELL.load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1);
+    }
 }
 
 /// Turns the first `SIGTERM`, `SIGINT` or `SIGHUP` into a request that [`termination_requested`]
-/// tells, for the program to finish what it is doing; a second one ends the process. A signal that
+/// waits for, for the program to finish what it is doing; a second one ends the process. A signal that
 /// is ignored or handled by somebody else is left as it is.
 pub fn catch_termination() -> io::Result<()> {
+    if HEARD.get().is_none() {
+        let (bell, heard) = UnixStream::pair()?;
+        if HEARD.set(heard).is_ok() {
+            BELL.store(bell.into_raw_fd(), Ordering::SeqCst);
+        }
+    }
     let note: extern "C" fn(libc::c_int) = note_termination;
     let die: extern "C" fn(libc::c_int) = remove_and_die;
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -215,9 +230,18 @@ pub fn catch_termination() -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a signal caught by [`catch_termination`] arrived.
-pub fn termination_requested() -> bool {
-    ASKED_TO_STOP.load(Ordering::SeqCst)
+/// Returns when a signal caught by [`catch_termination`] arrived, which must have been called.
+/// It sleeps until then: nothing wakes the process to ask.
+pub fn wait_for_termination() {
+    while !ASKED_TO_STOP.load(Ordering::SeqCst) {
+        let mut byte = [0u8];
+        let heard = HEARD.get().map(|mut heard| heard.read(&mut byte));
+        match heard {
+            Some(Ok(_)) => {}
+            Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            _ => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
 }
 
 /// Removes `socket` when the process gets `SIGTERM`, `SIGINT` or `SIGHUP`, which then ends it as it

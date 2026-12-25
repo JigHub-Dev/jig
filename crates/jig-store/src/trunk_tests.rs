@@ -246,3 +246,18 @@ fn a_backup_keeps_every_trunk_and_a_restore_gives_them_back() {
         crate::FORMAT_VERSION_ZSTD
     );
 }
+
+/// A server holds every trunk it serves: what each one keeps of the tree it was born with must not
+/// be the tree.
+#[test]
+fn an_open_trunk_does_not_hold_the_tree_it_was_born_with() {
+    let (_home, store) = setup();
+    append_n(&store, 4);
+    store
+        .create_trunk(&meta("v1", 3), &origin_of(&store, 3))
+        .unwrap();
+    let v1 = store.open_trunk("v1").unwrap();
+    let tree = v1.manifest_at(TxId(1)).unwrap();
+    // This one and, at most, the shared cache.
+    assert!(std::sync::Arc::strong_count(&tree) <= 2);
+}

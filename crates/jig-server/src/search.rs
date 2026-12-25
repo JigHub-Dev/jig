@@ -9,10 +9,10 @@
 //! is built in the background and queries use the lexical one until it is ready.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
 use jig_search::{
     Ask, Card, Embedder, HashEmbedder, Index, ItemKind, Loaded, ProcessEmbedder, Role, SearchError,
@@ -45,6 +45,12 @@ pub(crate) const DEFAULT_INDEX_CACHE_BYTES: u64 = 384 << 20;
 /// Ceiling of the indexes kept between searches, for all projects together. One that
 /// is not searched for a while goes ([`release_unused`]).
 const KEPT_INDEX_BYTES: u64 = 128 << 20;
+/// An index nobody searched for this long leaves the disk: the next search builds it again.
+const DISK_UNUSED: Duration = Duration::from_secs(14 * 24 * 3600);
+/// The most the indexes of all projects take on disk; the least recently searched leave first.
+pub(crate) const DISK_CAP: u64 = 512 << 20;
+/// Its date says when the index beside it was last searched.
+const USED_FILE: &str = "used";
 /// What a row of an index takes while it is built, roughly: its item, its file and its vector.
 const ROW_BYTES: u64 = 1400;
 
@@ -132,7 +138,119 @@ impl Default for SearchState {
     }
 }
 
+/// Keeps `<home>/search` to what is worth its space. It is all built again from the trunks, so what
+/// leaves is: the indexes of projects that are gone, those of an older format, those nobody has
+/// searched in [`DISK_UNUSED`] and, over [`DISK_CAP`], the least recently searched. The index of a
+/// trunk that is being written stays until the next pass.
+pub(crate) fn sweep_disk(home: &Path, open: &[(String, Arc<Project>)], now: SystemTime, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(home.join("search")) else {
+        return;
+    };
+    let mut kept: Vec<(SystemTime, u64, PathBuf, Option<&Arc<Project>>)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let key = entry.file_name().to_string_lossy().into_owned();
+        let project = open.iter().find(|(k, _)| *k == key).map(|(_, p)| p);
+        // One that could not be opened keeps its index.
+        let base = key.split('~').next().unwrap_or(&key);
+        if project.is_none() && !home.join("projects").join(base).exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        let Some(_writing) = try_writing(project) else {
+            continue;
+        };
+        for engine in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if jig_search::is_outdated(&engine.path()) {
+                let _ = jig_search::remove(&engine.path());
+            }
+        }
+        let (bytes, written) = weigh(&dir);
+        if bytes == 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        let used = std::fs::metadata(dir.join(USED_FILE)).and_then(|m| m.modified());
+        // Never searched since this is kept: the date of what was last written starts the count.
+        let used = used.unwrap_or_else(|_| {
+            mark_used(&dir, written);
+            written
+        });
+        kept.push((used, bytes, dir, project));
+    }
+    kept.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+    let mut held = 0;
+    for (place, (used, bytes, dir, project)) in kept.into_iter().enumerate() {
+        let old = now.duration_since(used).is_ok_and(|age| age > DISK_UNUSED);
+        // The one searched last stays whatever it weighs.
+        if !old && (place == 0 || held + bytes <= cap) {
+            held += bytes;
+            continue;
+        }
+        let Some(_writing) = try_writing(project) else {
+            continue;
+        };
+        if let Some(p) = project {
+            INDEXES.retain(|(id, _)| *id != p.search.id.0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The turn to write the index of `project` if nobody has it; none is needed without a project.
+fn try_writing(project: Option<&Arc<Project>>) -> Option<Option<MutexGuard<'_, ()>>> {
+    match project.map(|p| p.search.update.try_lock()) {
+        None => Some(None),
+        Some(Ok(turn)) => Some(Some(turn)),
+        Some(Err(TryLockError::Poisoned(turn))) => Some(Some(turn.into_inner())),
+        Some(Err(TryLockError::WouldBlock)) => None,
+    }
+}
+
+/// The bytes of the files of the indexes under `dir`, and when one was last written.
+fn weigh(dir: &Path) -> (u64, SystemTime) {
+    let (mut bytes, mut written) = (0, SystemTime::UNIX_EPOCH);
+    for engine in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for file in std::fs::read_dir(engine.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(meta) = file.metadata() {
+                bytes += meta.len();
+                written = written.max(meta.modified().unwrap_or(written));
+            }
+        }
+    }
+    (bytes, written)
+}
+
+fn mark_used(dir: &Path, when: SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(USED_FILE));
+    if let Ok(file) = file {
+        let _ = file.set_modified(when);
+    }
+}
+
 impl Project {
+    /// Notes that the index of this trunk was searched; a date from the last hour is left alone.
+    fn search_used(&self) {
+        let root = self.search_root();
+        let fresh = std::fs::metadata(root.join(USED_FILE))
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| {
+                at.elapsed()
+                    .is_ok_and(|age| age < Duration::from_secs(3600))
+            });
+        if !fresh && root.exists() {
+            mark_used(&root, SystemTime::now());
+        }
+    }
+
     fn search_root(&self) -> PathBuf {
         self.home.join("search").join(&self.name)
     }
@@ -571,6 +689,7 @@ impl Project {
         let Some(index) = index else {
             return Ok(out);
         };
+        self.search_used();
         let q = embedder
             .embed(&[query.to_string()], Role::Query)
             .map_err(core_err)?
@@ -650,4 +769,43 @@ impl Project {
 
 fn lexical_pair() -> (Arc<dyn Embedder>, Option<String>) {
     (Arc::new(HashEmbedder::default()), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(home: &Path, key: &str, bytes: usize, version: u32, searched: SystemTime) -> PathBuf {
+        let dir = home.join("search").join(key);
+        let engine = dir.join("hash-v1-256");
+        std::fs::create_dir_all(&engine).unwrap();
+        let meta = format!("{{\"version\":{version}}}");
+        std::fs::write(engine.join("meta.json"), meta).unwrap();
+        std::fs::write(engine.join("vectors.1.bin"), vec![0u8; bytes]).unwrap();
+        mark_used(&dir, searched);
+        dir
+    }
+
+    #[test]
+    fn the_indexes_on_disk_have_a_ceiling_and_a_date() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        for name in ["a", "b", "c", "d", "e"] {
+            std::fs::create_dir_all(home.join("projects").join(name)).unwrap();
+        }
+        let now = SystemTime::now();
+        let ago = |days: u64| now - Duration::from_secs(days * 24 * 3600);
+        let newest = index(home, "a", 600, 2, ago(0));
+        let fits = index(home, "b~v1", 300, 2, ago(1));
+        let over = index(home, "c", 300, 2, ago(2));
+        let old = index(home, "d", 10, 2, ago(15));
+        let outdated = index(home, "e", 300, 1, ago(0));
+        let gone = index(home, "zz~v1", 10, 2, ago(0));
+        sweep_disk(home, &[], now, 1000);
+        assert!(newest.exists() && fits.exists(), "what is in use left");
+        assert!(!over.exists(), "over the ceiling");
+        assert!(!old.exists(), "not searched in two weeks");
+        assert!(!outdated.join("hash-v1-256").exists(), "an older format");
+        assert!(!gone.exists(), "of a project that is gone");
+    }
 }

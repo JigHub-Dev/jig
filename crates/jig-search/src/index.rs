@@ -654,6 +654,14 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
     })
 }
 
+/// Whether `dir` holds an index of an older format, which nothing reads again.
+pub fn is_outdated(dir: &Path) -> bool {
+    std::fs::read(dir.join(META_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Version>(&b).ok())
+        .is_some_and(|v| v.version < FORMAT_VERSION)
+}
+
 /// Whether `index` still is what `dir` holds.
 fn is_current(index: &Index, dir: &Path) -> bool {
     let head = std::fs::read(dir.join(META_FILE))

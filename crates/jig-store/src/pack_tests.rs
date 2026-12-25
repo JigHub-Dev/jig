@@ -101,6 +101,36 @@ fn a_copy_just_handed_out_is_never_deleted_and_the_old_ones_go_past_the_ceiling(
 }
 
 #[test]
+fn copies_of_a_burst_are_trimmed_once_their_time_passes_with_nothing_more_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let vs = versions(8, 64 * 1024);
+    let hashes: Vec<Hash> = vs.iter().map(|v| store.put_bytes(v).unwrap()).collect();
+    store.sync().unwrap();
+    let hints = chain_hints(&hashes);
+    store.repack(&opts(&hints, &|_| true, 50)).unwrap();
+    let ceiling = 2 * 64 * 1024;
+    let kept = Duration::from_secs(2);
+    store.set_copies_limit(ceiling, kept);
+    let copies: Vec<_> = (hashes.iter())
+        .map(|h| store.readable_path(h).unwrap())
+        .collect();
+    let held = || -> u64 {
+        (copies.iter())
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum()
+    };
+    let burst = held();
+    assert!(burst > ceiling, "{burst}");
+    crate::release_unused(Duration::from_secs(3600));
+    assert_eq!(held(), burst, "a young copy was deleted");
+    std::thread::sleep(kept);
+    crate::release_unused(Duration::from_secs(3600));
+    assert!(held() <= ceiling, "{} over {ceiling}", held());
+}
+
+#[test]
 fn repack_reads_back_identically_and_saves_space() {
     let dir = tempfile::tempdir().unwrap();
     let store = BlobStore::open(dir.path()).unwrap();
@@ -821,4 +851,22 @@ fn a_content_in_two_packs_is_the_last_ones() {
     assert_eq!(walked, want);
     assert_eq!(set.in_file_order(0).expect("read").len(), 0);
     assert_eq!(set.in_file_order(1).expect("read").len(), 20);
+}
+
+#[test]
+fn caching_a_packed_blob_counts_it_without_walking_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let hash = store.put_bytes(&[7; 4000]).unwrap();
+    let live = |_: &Hash| true;
+    let hints = HashMap::new();
+    store.repack(&opts(&hints, &live, 50)).unwrap();
+    assert_eq!(store.usage().loose_count, 0);
+    // A file the counters never heard of: only a walk would find it.
+    let stray = store.get_path(&Hash::of(b"stray"));
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"stray").unwrap();
+    store.cache_loose(&hash, &[7; 4000], 0).unwrap();
+    let usage = store.usage();
+    assert_eq!((usage.loose_count, usage.loose_bytes), (1, 4000));
 }

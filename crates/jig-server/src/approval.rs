@@ -935,6 +935,7 @@ impl Project {
             a.report = None;
             a.push(event, &by, None);
             self.save_approval(&a)?;
+            self.approvals_retry_later();
             self.emit(
                 "approval_decided",
                 json!({"id": a.id, "by": by, "decision": "approved", "folder": a.folder, "agent": a.agent}),
@@ -1190,6 +1191,12 @@ impl Project {
             .map(|a| a.summary())
     }
 
+    /// Whether some approved change is still to enter.
+    pub(crate) fn has_approved_waiting(&self) -> bool {
+        let approvals = self.list_approvals();
+        approvals.iter().any(|a| a.state == ApprovalState::Approved)
+    }
+
     /// Re-sends the approved changes a crash left half-way (each one enters once: same request id).
     pub(crate) fn redrive_approved(&self) -> usize {
         let mut redriven = 0;
@@ -1442,4 +1449,31 @@ fn change_rows(a: &Approval) -> Vec<Value> {
         .take(LIST_CAP)
         .map(|f| json!({"path": f.path, "op": f.op}))
         .collect()
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use crate::server::Server;
+
+    /// A thousand trunks with nothing approved must not wake the process.
+    #[test]
+    fn a_trunk_with_nothing_approved_sets_no_timer_to_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.txt"), "a\n").unwrap();
+        let home = dir.path().join("home");
+        let server = Arc::new(Server::open(&home, &dir.path().join("work")).unwrap());
+        server.start();
+        let request = json!({"id": "1", "op": "import", "args": {"project": "p", "dir": source}});
+        assert_eq!(server.handle_value(request)["ok"], true);
+        let trunks = server.all_instances();
+        let task = *trunks[0].ext.verify.approvals.get().expect("served");
+        assert!(!crate::background::scheduled(task));
+        server.shutdown();
+    }
 }

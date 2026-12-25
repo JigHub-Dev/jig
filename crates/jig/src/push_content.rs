@@ -17,6 +17,8 @@ use jig_core::Glob;
 #[cfg(test)]
 use jig_core::review::{ASSIGNED, PRIVATE_KEY, TOKEN};
 use jig_core::review::{entropy, homes, mails, public_ips, secrets, utf16};
+use jig_scan::is_blocked_path;
+use jig_types::RelPath;
 use regex::bytes::{Regex, RegexBuilder};
 
 const EMAIL: &str = "correo";
@@ -91,6 +93,11 @@ pub struct ContentRules {
     pub lets_env: bool,
     pub lets_keys: bool,
     pub admitted_names: Vec<(bool, Glob)>,
+}
+
+/// Whether the security rules block `path`, as they would in a `land`.
+pub(crate) fn is_secret(path: &str) -> bool {
+    RelPath::new(path).is_ok_and(|p| is_blocked_path(&p))
 }
 
 /// The rule lines of a file with their numbers.
@@ -187,7 +194,7 @@ impl ContentRules {
         let seen = decoded.as_deref().unwrap_or(bytes);
         let mut blocked = Vec::new();
         // A file that leaves by its name is not looked into, and is named.
-        let named = crate::git_history::is_secret(path) && self.takes(path);
+        let named = is_secret(path) && self.takes(path);
         let mut keyed = named;
         for (class, value) in secrets(seen) {
             if self.admits(path, value) {

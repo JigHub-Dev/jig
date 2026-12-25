@@ -46,6 +46,9 @@ pub(crate) enum Next {
     Sleep,
     /// Run again after this long, or when woken.
     After(Duration),
+    /// Run again within this long, at a moment shared with every task that asks for the same
+    /// period: however many there are, the process wakes once for all of them.
+    Within(Duration),
     /// Never again.
     Done,
 }
@@ -227,6 +230,23 @@ fn timer() {
     }
 }
 
+/// The first multiple of `period`, counted from one origin for the whole process, after `now`.
+fn boundary(now: Instant, period: Duration) -> Instant {
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let now = now.max(*ORIGIN);
+    let step = period.as_nanos().max(1);
+    let into = now.duration_since(*ORIGIN).as_nanos() % step;
+    now + Duration::from_nanos((step - into) as u64)
+}
+
+/// Whether the task has a run coming: due later, ready or asked for again.
+#[cfg(test)]
+pub(crate) fn scheduled(task: Handle) -> bool {
+    let st = lock(&STATE);
+    let e = st.tasks.get(&task.0);
+    e.is_some_and(|e| e.due.is_some() || e.queued.is_some() || e.again.is_some())
+}
+
 /// Runs the ready tasks of `lane` and ends when there are none left.
 fn worker(lane: usize) {
     let mut st = lock(&STATE);
@@ -262,6 +282,7 @@ fn worker(lane: usize) {
             let again = e.again.take();
             let then = match next {
                 Next::After(wait) => Some(Instant::now() + wait),
+                Next::Within(period) => Some(boundary(Instant::now(), period)),
                 _ => None,
             };
             if let Some(at) = again.into_iter().chain(then).min() {
@@ -280,6 +301,19 @@ mod tests {
     use std::sync::mpsc;
 
     const LIMIT: Duration = Duration::from_secs(4);
+
+    #[test]
+    fn tasks_of_one_period_share_the_moment_and_none_waits_longer() {
+        let period = Duration::from_secs(120);
+        // The first call fixes the origin.
+        boundary(Instant::now(), period);
+        let now = Instant::now();
+        let first = boundary(now, period);
+        assert!(first > now && first <= now + period);
+        // Asked a moment later, the same wake-up serves it.
+        assert_eq!(boundary(now + (first - now) / 2, period), first);
+        assert_eq!(boundary(first, period), first + period);
+    }
 
     #[test]
     fn a_long_run_delays_no_other_lane_and_no_wake_is_lost() {

@@ -42,8 +42,8 @@ pub use procs::{Sweeper, pid_record, pid_record_matches, process_identity};
 pub use socket::{
     BIND_DIR, SOCKET_PATH_MAX, catch_termination, check_socket_len, connect_socket,
     create_short_socket_dir, hung_up, is_short_socket, keep_little_unsent, prepare_short_dir,
-    remove_on_termination, short_socket_dir, socket_path, termination_requested, trusted_socket,
-    write_paced,
+    remove_on_termination, short_socket_dir, socket_path, trusted_socket,
+    wait_for_termination, write_paced,
 };
 pub use sys::{
     barrier_fsync, drive_flushes, flush_batch, fsync_submit, full_fsync, full_fsync_path,

@@ -1,8 +1,9 @@
 //! The walk of `jig push` over the origin's history, filtering each content once, and what this
 //! machine keeps of it (`push/<project>/<destination>` in the jig home) so that new work costs what
 //! is new: the state of the filter up to `@T`, the lines and filtered contents not yet sent. It is
-//! used again only for the same rules, the same client and the same history, and, to send, only
-//! when the destination holds what the walk computed; anything else walks everything again.
+//! used again only for the same rules, the same filtering code and the same history, and, to send,
+//! only when the destination holds what the walk computed; anything else walks everything again.
+//! The history is read from `@T` on, which says whether it is still the same one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -22,8 +23,9 @@ use crate::push_limits;
 use crate::push_manifests::{Filter, Filtered, Version};
 use crate::push_paths::{Decision, PathRules};
 
-/// Raised with every change to what the filters answer: what was kept under another is not used.
-const FILTER_VERSION: u32 = 2;
+/// The code that decides what the filters answer (`build.rs`): what was kept under another is not
+/// used.
+const FILTER: &str = env!("JIG_PUSH_FILTER");
 
 /// How every reason why a symlink stays here begins.
 const LINK: &str = "enlace simbólico";
@@ -37,6 +39,8 @@ pub(crate) struct Rules {
 
 /// What the walk asks the project being pushed.
 pub(crate) trait Origin {
+    /// The records from `@from` on, or from `@1` when the project does not reach `@from`.
+    fn records(&self, from: u64) -> Result<Records, String>;
     /// The content of a path as `@n` holds it.
     fn content(&self, n: u64, path: &str) -> Result<Vec<u8>, String>;
     /// `[export] private` of the `jig.toml` of `@n`.
@@ -44,11 +48,28 @@ pub(crate) trait Origin {
     fn show(&self, n: u64) -> Result<Value, String>;
 }
 
-/// One change of the origin; the first is `@1`.
-pub(crate) struct Record<'a> {
+/// One change of the origin.
+pub(crate) struct Record {
     /// The hash of the whole record: another history has another one.
     pub(crate) stamp: Hash,
-    pub(crate) changes: &'a [Change],
+    pub(crate) changes: Vec<Change>,
+}
+
+/// The end of the history of the origin: `list[0]` is `@first`, the last one the tip.
+pub(crate) struct Records {
+    pub(crate) first: u64,
+    pub(crate) list: Vec<Record>,
+}
+
+impl Records {
+    pub(crate) fn tip(&self) -> u64 {
+        self.first + self.list.len() as u64 - 1
+    }
+
+    fn at(&self, n: u64) -> Option<&Record> {
+        self.list
+            .get(usize::try_from(n.checked_sub(self.first)?).ok()?)
+    }
 }
 
 /// What happened to the last version of one path of the origin.
@@ -94,8 +115,9 @@ mod pairs {
 pub(crate) struct State {
     key: String,
     pub(crate) tip: u64,
-    /// The stamps of `@1..@tip`, chained.
-    chain: String,
+    /// The stamp of the record of `@tip`: it names the time and the whole tree of that change, so
+    /// another history has another.
+    last: String,
     /// Lines and contents are kept for the `@N` after this one.
     floor: u64,
     /// The last `@N` that changed `jig.toml`; 0 when none did.
@@ -134,6 +156,9 @@ pub(crate) struct State {
 
 /// The directory of one destination: the state, the lines and the pack of filtered contents. One
 /// push of it at a time.
+/// What was kept of the last walk: its state and the lines not yet sent.
+pub(crate) type Kept = (State, Vec<String>);
+
 pub(crate) struct Cache {
     dir: PathBuf,
     pack: File,
@@ -163,7 +188,7 @@ impl Cache {
     }
 
     /// What was saved, if all of it is there and whole.
-    fn load(&self) -> Option<(State, Vec<String>)> {
+    pub(crate) fn load(&self) -> Option<Kept> {
         let saved = std::fs::read(self.dir.join("state")).ok()?;
         let at = saved.iter().position(|b| *b == b'\n')?;
         let (sum, body) = (&saved[..at], &saved[at + 1..]);
@@ -283,7 +308,7 @@ impl Filter for Walk<'_> {
             None => Decision::Publish(path.to_string()),
         };
         // What jig holds back by name or by `[export] private` stays, whatever the list says.
-        let named = crate::git_history::is_secret(path) && !self.rules.content.takes(path);
+        let named = crate::push_content::is_secret(path) && !self.rules.content.takes(path);
         let private = self.private.iter().any(|g| g.matches(path));
         let held = named || private;
         if named && !private && matches!(decision, Decision::Publish(_)) {
@@ -401,20 +426,15 @@ pub(crate) fn is_link(class: &str) -> bool {
     class.starts_with(LINK)
 }
 
-fn chained(chain: &str, stamp: Hash) -> String {
-    let mut bytes = chain.as_bytes().to_vec();
-    bytes.extend_from_slice(&stamp.0);
-    Hash::of(&bytes).to_hex()
-}
-
 /// Whether what was kept answers `ask`.
-fn answers(state: &State, key: &str, records: &[Record<'_>], ask: &Ask<'_>) -> bool {
+fn answers(state: &State, key: &str, records: &Records, ask: &Ask<'_>) -> bool {
     let same = state.key == key
-        && state.tip <= records.len() as u64
-        && records[..state.tip as usize]
-            .iter()
-            .fold(String::new(), |chain, r| chained(&chain, r.stamp))
-            == state.chain;
+        && match state.tip {
+            0 => records.tip() == 0,
+            tip => records
+                .at(tip)
+                .is_some_and(|r| r.stamp.to_hex() == state.last),
+        };
     if !same || !ask.sending {
         return same;
     }
@@ -430,13 +450,14 @@ fn answers(state: &State, key: &str, records: &[Record<'_>], ask: &Ask<'_>) -> b
 /// Walks what of `records` the cache does not already answer, and keeps the result in it.
 pub(crate) fn walk(
     origin: &dyn Origin,
-    records: &[Record<'_>],
+    mut records: Records,
+    kept: Option<Kept>,
     ask: &Ask<'_>,
     cache: &Cache,
     progress: &dyn Fn(u64),
 ) -> Result<Walked, String> {
     let rules = ask.rules;
-    let tip = records.len() as u64;
+    let tip = records.tip();
     // `[export] private` of the tip holds for the whole history, and that of each `@N` too.
     let tip_private = if tip == 0 {
         Vec::new()
@@ -445,15 +466,16 @@ pub(crate) fn walk(
     };
     let key = Hash::of(
         format!(
-            "{FILTER_VERSION}\n{}\n{}\n{:?}\n{:?}\n{}\n{}\n{}\n{tip_private:?}",
+            "{FILTER}\n{}\n{}\n{:?}\n{}\n{}\n{}\n{tip_private:?}",
             ask.links,
-            env!("CARGO_PKG_VERSION"),
-            crate::newcomer::built_from(),
+            crate::dossier_cmd::NOTES_MAX,
             (
                 rules.content.keys_pass,
                 rules.content.lets_env,
                 rules.content.lets_keys,
-                rules.content.admitted_names.len(),
+                (rules.content.admitted_names.iter())
+                    .map(|(env, path)| (*env, path.as_str()))
+                    .collect::<Vec<_>>(),
             ),
             rules.fingerprint,
             ask.project,
@@ -462,7 +484,10 @@ pub(crate) fn walk(
         .as_bytes(),
     )
     .to_hex();
-    let kept = (cache.load()).filter(|(state, _)| answers(state, &key, records, ask));
+    let kept = kept.filter(|(state, _)| answers(state, &key, &records, ask));
+    if kept.is_none() && records.first > 1 {
+        records = origin.records(1)?;
+    }
     let resumed = kept.is_some();
     let (state, mut lines) = match kept {
         Some(kept) => kept,
@@ -508,9 +533,10 @@ pub(crate) fn walk(
     let mut refused: Vec<String> = Vec::new();
     // The destination holds another tree than these rules make of its last `@N`.
     let mut differs = false;
-    let done = walk.state.tip as usize;
+    // `records` reaches at least as far back as what is already walked.
+    let done = (walk.state.tip + 1).saturating_sub(records.first) as usize;
     let mut filtered = std::mem::take(&mut walk.state.filtered);
-    for (n, record) in (1..).zip(records).skip(done) {
+    for (n, record) in (records.first..).zip(&records.list).skip(done) {
         walk.n = n;
         if record.changes.iter().any(|c| c.path.as_str() == "jig.toml") {
             walk.state.private_at = n;
@@ -518,7 +544,7 @@ pub(crate) fn walk(
             walk.private.extend(origin.private(n)?);
         }
         let step = filtered
-            .step(record.changes, &mut walk)
+            .step(&record.changes, &mut walk)
             .map_err(|e| format!("@{n}: {}", e.message))?;
         let files_omitted = !step.omitted.is_empty();
         walk.state.omitted_at += u64::from(files_omitted);
@@ -544,7 +570,7 @@ pub(crate) fn walk(
             progress(n);
         }
         walk.state.manifests.push(step.manifest);
-        walk.state.chain = chained(&walk.state.chain, record.stamp);
+        walk.state.last = record.stamp.to_hex();
         walk.state.tip = n;
         if ask.sending && n == ask.after && ask.there.is_some_and(|m| m != step.manifest.to_hex()) {
             // What differs enters with the next change, its list written whole.
@@ -580,18 +606,116 @@ pub(crate) fn walk(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use jig_types::ChangeOp;
     use serde_json::json;
 
     use super::*;
 
+    mod filter_print {
+        include!("../filter_print.rs");
+
+        fn root() -> &'static Path {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+        }
+
+        fn lock() -> String {
+            std::fs::read_to_string(root().join(LOCK)).unwrap()
+        }
+
+        /// `lock` with another version for the package `name`.
+        fn bumped(lock: &str, name: &str) -> String {
+            let at = lock.find(&format!("name = \"{name}\"\n")).expect(name);
+            let at = at + lock[at..].find("version = \"").unwrap() + "version = \"".len();
+            format!("{}9{}", &lock[..at], &lock[at..])
+        }
+
+        #[test]
+        fn the_name_in_this_binary_is_the_one_of_these_sources() {
+            let name = print(&sources(root()), &dependencies(&lock()));
+            assert_eq!(super::super::FILTER, name);
+        }
+
+        #[test]
+        fn another_version_of_jig_names_the_same_filter() {
+            let (sources, lock) = (sources(root()), lock());
+            let name = print(&sources, &dependencies(&lock));
+            for own in ["jig", "jig-core", "jig-scan", "jig-types", "jig-store"] {
+                assert_eq!(
+                    print(&sources, &dependencies(&bumped(&lock, own))),
+                    name,
+                    "{own}"
+                );
+            }
+        }
+
+        /// The other way for a version to come back: the key or the filter naming it.
+        #[test]
+        fn nothing_of_the_push_names_the_version_of_the_binary() {
+            for (path, text) in sources(root()) {
+                if path.starts_with("src/") {
+                    let code = text.split("#[cfg(test)]").next().unwrap();
+                    for name in ["CARGO_PKG_VERSION", "built_from", "JIG_BUILD_TX"] {
+                        assert!(!code.contains(name), "{path}: {name}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_change_to_a_rule_of_another_crate_or_to_what_matches_is_another_filter() {
+            let (sources, lock) = (sources(root()), lock());
+            let name = print(&sources, &dependencies(&lock));
+            for file in [
+                "../jig-scan/src/rules.rs",
+                "../jig-core/src/review.rs",
+                "../jig-core/src/secrets.rs",
+                "../jig-types/src/name.rs",
+                "src/push_content.rs",
+            ] {
+                let mut changed = sources.clone();
+                let of = changed.iter_mut().find(|(path, _)| path == file);
+                of.expect(file).1.push_str("// otra regla\n");
+                assert_ne!(print(&changed, &dependencies(&lock)), name, "{file}");
+            }
+            for package in ["regex", "regex-syntax", "unicode-normalization", "caseless"] {
+                let other = dependencies(&bumped(&lock, package));
+                assert_ne!(print(&sources, &other), name, "{package}");
+            }
+        }
+
+        /// What the filter takes from elsewhere in this program is not among the sources, so it
+        /// may only be what the key carries by value.
+        #[test]
+        fn the_filter_takes_no_rule_from_outside_what_names_it() {
+            for (path, text) in sources(root()) {
+                if !path.starts_with("src/") || path == "src/push_cmd.rs" {
+                    continue;
+                }
+                let code = text.split("#[cfg(test)]").next().unwrap();
+                for used in code.split("crate::").skip(1) {
+                    assert!(
+                        used.starts_with("push_") || used.starts_with("dossier_cmd::NOTES_MAX"),
+                        "{path}: crate::{}",
+                        used.lines().next().unwrap_or_default()
+                    );
+                }
+                for used in ["jig_runner::", "jig_git::", "jig_fs::"] {
+                    assert!(!code.contains(used), "{path}: {used}");
+                }
+            }
+        }
+    }
+
     /// Contents by their text; counts what is read.
     struct Fake {
         contents: HashMap<(u64, String), Vec<u8>>,
         changes: Vec<Vec<Change>>,
         read: RefCell<Vec<(u64, String)>>,
+        /// How far the history reaches for the walk at hand, and what `@N` it was asked from.
+        upto: Cell<usize>,
+        asked: RefCell<Vec<u64>>,
     }
 
     impl Fake {
@@ -625,16 +749,9 @@ mod tests {
                 contents,
                 changes,
                 read: RefCell::default(),
+                upto: Cell::new(0),
+                asked: RefCell::default(),
             }
-        }
-
-        fn records(&self) -> Vec<Record<'_>> {
-            (self.changes.iter())
-                .map(|changes| Record {
-                    stamp: Hash::of(format!("{changes:?}").as_bytes()),
-                    changes,
-                })
-                .collect()
         }
 
         fn reads(&self) -> usize {
@@ -643,6 +760,26 @@ mod tests {
     }
 
     impl Origin for Fake {
+        fn records(&self, from: u64) -> Result<Records, String> {
+            let upto = self.upto.get();
+            let first = match usize::try_from(from) {
+                Ok(from) if (1..=upto).contains(&from) => from,
+                _ => 1,
+            };
+            self.asked.borrow_mut().push(first as u64);
+            // A real record names its time and whole tree: here, everything before it.
+            let list = (first..=upto)
+                .map(|n| Record {
+                    stamp: Hash::of(format!("{:?}", &self.changes[..n]).as_bytes()),
+                    changes: self.changes[n - 1].clone(),
+                })
+                .collect();
+            Ok(Records {
+                first: first as u64,
+                list,
+            })
+        }
+
         fn content(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
             self.read.borrow_mut().push((n, path.to_string()));
             Ok(self.contents[&(n, path.to_string())].clone())
@@ -680,7 +817,11 @@ mod tests {
     }
 
     fn go(fake: &Fake, records: usize, ask: &Ask<'_>, cache: &Cache) -> Walked {
-        walk(fake, &fake.records()[..records], ask, cache, &|_| {}).unwrap()
+        fake.upto.set(records);
+        let kept = cache.load();
+        let from = kept.as_ref().map_or(1, |(state, _)| state.tip);
+        let records = fake.records(from).unwrap();
+        walk(fake, records, kept, ask, cache, &|_| {}).unwrap()
     }
 
     const HISTORY: [&[(&str, &str)]; 4] = [
@@ -784,7 +925,10 @@ mod tests {
         let there = first.state.manifests[1].to_hex();
         cache.sent(&mut first.state).unwrap();
         fake.reads();
+        fake.asked.take();
         let next = go(&fake, 4, &ask(&rules, true, 2, Some(&there)), &cache);
+        // The history before `@2` is not read again.
+        assert_eq!(fake.asked.take(), [2]);
         // `uno` was read at `@1`: only `tres` and `cuatro` are new.
         assert_eq!(fake.reads(), 2);
         let whole = Cache::open(fresh.path()).unwrap();
@@ -846,5 +990,25 @@ mod tests {
         let changed = Fake::new(&history);
         go(&changed, 4, &ask(&rules, false, 0, None), &cache);
         assert_eq!(changed.reads(), 5);
+        assert_eq!(changed.asked.take(), [4, 1]);
+    }
+
+    #[test]
+    fn nothing_new_asks_for_the_tip_alone_and_reads_nothing() {
+        let (fake, rules, dir) = (
+            Fake::new(&HISTORY),
+            rules(REPLACE),
+            tempfile::tempdir().unwrap(),
+        );
+        let cache = Cache::open(dir.path()).unwrap();
+        let dry = ask(&rules, false, 0, None);
+        go(&fake, 4, &dry, &cache);
+        fake.reads();
+        fake.asked.take();
+        go(&fake, 4, &dry, &cache);
+        assert_eq!((fake.asked.take(), fake.reads()), (vec![4], 0));
+        // A history cut shorter than what was walked is walked from its start.
+        go(&fake, 3, &dry, &cache);
+        assert_eq!(fake.asked.take(), [1]);
     }
 }

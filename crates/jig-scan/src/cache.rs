@@ -4,6 +4,9 @@ use std::path::Path;
 use jig_fs::WriteOptions;
 use jig_types::{EntryKind, Hash, Manifest, Result};
 
+use crate::apply::ApplyOutcome;
+use crate::warm::{is_racy, now_ns};
+
 use crate::rules::is_blocked_path;
 use crate::warm::Warm;
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,9 @@ pub struct StatCache {
     /// The file on disk already says what `files` says (not part of the cache's identity).
     #[serde(skip)]
     clean: Clean,
+    /// Entries put or removed since the file on disk was read or written.
+    #[serde(skip)]
+    unsaved: Unsaved,
     /// What the last scan saw, kept in memory only (never part of the cache's identity).
     #[serde(skip)]
     pub(crate) warm: WarmSlot,
@@ -116,6 +122,18 @@ impl PartialEq for WarmSlot {
 
 impl Eq for WarmSlot {}
 
+/// A count that never makes two caches differ.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unsaved(usize);
+
+impl PartialEq for Unsaved {
+    fn eq(&self, _: &Unsaved) -> bool {
+        true
+    }
+}
+
+impl Eq for Unsaved {}
+
 /// A flag that never makes two caches differ.
 #[derive(Debug, Clone, Copy, Default)]
 struct Clean(bool);
@@ -141,6 +159,7 @@ impl StatCache {
             version: CACHE_VERSION,
             files: BTreeMap::new(),
             clean: Clean(false),
+            unsaved: Unsaved(0),
             warm: WarmSlot::default(),
             walks: Walks::default(),
             intake: Limit::default(),
@@ -225,12 +244,19 @@ impl StatCache {
         }
         self.save(path)?;
         self.clean = Clean(true);
+        self.unsaved = Unsaved(0);
         Ok(())
     }
 
     /// Whether the cache holds something the file on disk does not.
     pub fn is_dirty(&self) -> bool {
         !self.clean.0
+    }
+
+    /// How many entries changed since the file on disk was read or written: what a scan that loads
+    /// that file would have to read again.
+    pub fn unsaved(&self) -> usize {
+        self.unsaved.0
     }
 
     /// Number of cached files.
@@ -254,6 +280,27 @@ impl StatCache {
                     && !e.racy
             })
             .map(|e| e.hash)
+    }
+
+    /// Takes what [`crate::apply_with`] just wrote, so that the next scan does not read it again. A
+    /// file whose times are still too recent to prove it unchanged is left to be read.
+    pub fn seed(&mut self, done: &ApplyOutcome) {
+        let now = now_ns();
+        for (path, hash, st) in &done.stamps {
+            if !is_racy(now, st) {
+                self.put_entry(
+                    path.as_str().to_string(),
+                    CacheEntry {
+                        mtime_ns: st.mtime_ns,
+                        ctime_ns: st.ctime_ns,
+                        ino: st.ino,
+                        size: st.size,
+                        hash: *hash,
+                        racy: false,
+                    },
+                );
+            }
+        }
     }
 
     /// Forgets what the last scan saw (the folder was released); the per-file cache stays.
@@ -281,18 +328,23 @@ impl StatCache {
     pub(crate) fn remove_entry(&mut self, rel: &str) {
         if self.files.remove(rel).is_some() {
             self.clean = Clean(false);
+            self.unsaved.0 += 1;
         }
     }
 
     pub(crate) fn put_entry(&mut self, rel: String, entry: CacheEntry) {
         if self.files.insert(rel, entry) != Some(entry) {
             self.clean = Clean(false);
+            self.unsaved.0 += 1;
         }
     }
 
     pub(crate) fn replace(&mut self, files: BTreeMap<String, CacheEntry>) {
         if self.files != files {
             self.clean = Clean(false);
+            let changed = files.iter().filter(|(p, e)| self.files.get(*p) != Some(e)).count();
+            let gone = self.files.keys().filter(|p| !files.contains_key(*p)).count();
+            self.unsaved.0 += changed + gone;
         }
         self.files = files;
     }

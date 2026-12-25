@@ -357,6 +357,7 @@ fn main() -> ExitCode {
                 if watched.idle_for() >= limit {
                     // Whoever comes next finds no socket and starts another.
                     let _ = std::fs::remove_file(watched.socket_path());
+                    watched.flush_activity();
                     std::process::exit(0);
                 }
             }

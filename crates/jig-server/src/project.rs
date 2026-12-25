@@ -225,13 +225,23 @@ pub(crate) fn write_template(store_dir: &Path, dir: &Path) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct FolderRuntime {
     cache: Option<StatCache>,
-    /// When the stat cache was last written to disk.
-    last_cache_save: Option<std::time::Instant>,
 }
 
-/// The stat cache on disk only helps after a restart (the server keeps it in memory), so a changed
-/// cache is written at most this often, and always when the folder is released.
-const CACHE_SAVE_EVERY: Duration = Duration::from_secs(5);
+#[cfg(test)]
+thread_local! {
+    /// How many times [`FolderCtx::scan`] ran in this thread: each one stats every file of a folder.
+    static SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The stat cache on disk only spares reading again what did not change since it was written, once
+/// it is out of memory (a restart, an idle release). So it is written when that many of its entries
+/// changed, when it has no file yet, when the folder is released and when the server stops.
+const CACHE_REWRITE_AFTER: usize = 64;
+
+/// Whether `cache` differs enough from its file to be written now (see [`CACHE_REWRITE_AFTER`]).
+fn worth_writing(cache: &StatCache, path: &Path) -> bool {
+    cache.is_dirty() && (cache.unsaved() >= CACHE_REWRITE_AFTER || !path.exists())
+}
 
 /// One photo of the trunk: its tip, the tip's manifest and the configuration it holds.
 pub type TipState = (TxId, Arc<Manifest>, ProjectConfig);
@@ -749,8 +759,25 @@ impl Project {
         (std::fs::canonicalize(&self.home).ok()? != theirs).then_some(theirs)
     }
 
-    /// Writes out and lets go of what is remembered of the folders nobody is using; the next command
-    /// of each reads it from disk.
+    /// Writes what the stat caches hold and their files do not: for a server that stops.
+    pub(crate) fn save_folder_caches(&self) {
+        let slots: Vec<_> = lock(&self.runtimes)
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
+        for (id, slot) in slots {
+            let Ok(mut rt) = slot.try_lock() else {
+                continue;
+            };
+            let path = self.cache_dir().join(format!("{id}.json"));
+            if let Some(cache) = rt.cache.as_mut() {
+                let _ = cache.save_if_changed(&path);
+            }
+        }
+    }
+
+    /// Lets go of what is remembered of the folders nobody is using, writing what is worth it; the
+    /// next command of each reads it from disk.
     pub(crate) fn release_folder_caches(&self) {
         let slots: Vec<_> = lock(&self.runtimes)
             .iter()
@@ -762,13 +789,10 @@ impl Project {
             };
             let path = self.cache_dir().join(format!("{id}.json"));
             // One that cannot be written stays: it says what the disk does not.
-            if rt
-                .cache
-                .as_mut()
-                .is_some_and(|c| c.save_if_changed(&path).is_ok())
-            {
+            if rt.cache.as_mut().is_some_and(|c| {
+                !worth_writing(c, &path) || c.save_if_changed(&path).is_ok()
+            }) {
                 rt.cache = None;
-                rt.last_cache_save = None;
             }
         }
     }
@@ -957,12 +981,13 @@ impl FolderCtx<'_> {
     /// Drops what the last scans remember, on disk too: they name contents by hash.
     pub(crate) fn forget_scan(&mut self) {
         self.rt.cache = None;
-        self.rt.last_cache_save = None;
         let _ = std::fs::remove_file(self.p.cache_dir().join(format!("{}.json", self.card.id)));
     }
 
     /// Scans the folder and stores its manifest, without recording a photo.
     pub fn scan(&mut self) -> Result<Photo> {
+        #[cfg(test)]
+        SCANS.with(|n| n.set(n.get() + 1));
         let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
         let folder = self.path();
         self.release_changed_kit_files()?;
@@ -996,13 +1021,8 @@ impl FolderCtx<'_> {
         };
         // The cache names contents by hash: they must be durable before it can be.
         self.p.store.sync_blobs()?;
-        if cache.is_dirty()
-            && rt
-                .last_cache_save
-                .is_none_or(|t| t.elapsed() >= CACHE_SAVE_EVERY)
-        {
+        if worth_writing(cache, &cache_path) {
             cache.save_if_changed(&cache_path)?;
-            rt.last_cache_save = Some(std::time::Instant::now());
         }
         Ok(Photo {
             manifest: out.manifest,
@@ -1043,7 +1063,13 @@ impl FolderCtx<'_> {
             let _ = cache.save_if_changed(&cache_path);
             cache.drop_warm();
         }
-        self.rt.last_cache_save = None;
+    }
+
+    /// Takes into the folder's stat cache what was just written into it.
+    fn seed_scan(&mut self, done: &ApplyOutcome) {
+        let path = self.p.cache_dir().join(format!("{}.json", self.card.id));
+        let cache = self.rt.cache.get_or_insert_with(|| StatCache::load(&path).unwrap_or_default());
+        cache.seed(done);
     }
 
     /// Makes `manifest` the folder's base, recorded as brought to trunk transaction `tx`.
@@ -1163,8 +1189,13 @@ impl FolderCtx<'_> {
         let out = self.finish_pending(&pending)?;
         // The latest photo must describe the folder as it is now: `folders` computes the draft
         // from it against the new base, and a photo older than this write would count what the
-        // trunk just brought in as the agent's own work. An unchanged folder reuses the last photo.
-        self.photo("rebase")?;
+        // trunk just brought in as the agent's own work. An unchanged folder reuses the last photo,
+        // and one that had nothing to write is not looked at again.
+        let nothing_to_write = pending.from == pending.to
+            && self.card.photos.last().is_some_and(|p| p.manifest == pending.from);
+        if !nothing_to_write {
+            self.photo("rebase")?;
+        }
         Ok(out)
     }
 
@@ -1176,6 +1207,7 @@ impl FolderCtx<'_> {
         let old_base = self.base()?;
         self.make_way_for_trunk(&to)?;
         let mut out = self.apply(&from, &to)?;
+        self.seed_scan(&out);
         crate::util::crash_point("apply_written");
         for path in &out.skipped_dirty {
             match old_base.get(path) {
@@ -1402,6 +1434,58 @@ mod tests {
         project.store.sync_blobs().unwrap();
         card.save(&project.cards_dir()).unwrap();
         (home, work, project, "p-01".into())
+    }
+
+    #[test]
+    fn the_stat_cache_is_rewritten_only_when_much_of_it_changed() {
+        let (_h, _w, project, id) = project_with_folder();
+        let file = project.cache_dir().join(format!("{id}.json"));
+        let written = || std::fs::read(&file).unwrap();
+        let edit = |ctx: &mut FolderCtx<'_>, from: usize, to: usize, text: &str| -> Result<()> {
+            for i in from..to {
+                std::fs::write(ctx.path().join(format!("f{i}.txt")), format!("{text} {i}"))?;
+            }
+            ctx.scan().map(drop)
+        };
+        project
+            .with_folder(&id, |ctx| edit(ctx, 0, 100, "first"))
+            .unwrap();
+        let first = written();
+        project
+            .with_folder(&id, |ctx| edit(ctx, 0, 3, "second"))
+            .unwrap();
+        project.release_folder_caches();
+        assert_eq!(project.folder_caches_held(), 0);
+        assert!(written() == first, "a few changes do not rewrite it");
+        project
+            .with_folder(&id, |ctx| edit(ctx, 0, 90, "third"))
+            .unwrap();
+        let third = written();
+        assert!(third != first, "many do");
+        project
+            .with_folder(&id, |ctx| edit(ctx, 0, 1, "fourth"))
+            .unwrap();
+        assert!(written() == third);
+        project.save_folder_caches();
+        assert!(written() != third, "a server that stops writes what is left");
+    }
+
+    #[test]
+    fn a_sync_with_nothing_new_looks_at_the_folder_once() {
+        let (_h, _w, project, id) = project_with_folder();
+        project
+            .with_folder(&id, |ctx| {
+                std::fs::write(ctx.path().join("a.txt"), "mine")?;
+                ctx.card.state = FolderState::Busy;
+                ctx.card.task = Some("t".into());
+                ctx.save()
+            })
+            .unwrap();
+        project.sync(&id, None, false).unwrap();
+        SCANS.with(|n| n.set(0));
+        let answer = project.sync(&id, None, false).unwrap();
+        assert_eq!(answer["draft"], 1);
+        assert_eq!(SCANS.with(std::cell::Cell::get), 1);
     }
 
     #[test]

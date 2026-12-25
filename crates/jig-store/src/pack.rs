@@ -1027,6 +1027,25 @@ pub(crate) struct Copies {
     /// Bytes written since the last sweep.
     written: u64,
     swept: bool,
+    /// When [`trim_copies`] has to look again: set while copies may be over the ceiling.
+    due: Option<Instant>,
+}
+
+/// The `.cat` directories with a `due` of their own.
+static DUE: Mutex<Vec<(PathBuf, Arc<Mutex<Copies>>)>> = Mutex::new(Vec::new());
+
+/// Sweeps the copies whose time has come. A burst leaves them all too young to go, and nothing may
+/// ever write another: whoever lets go of idle caches calls this. It touches no disk before then.
+pub(crate) fn trim_copies() {
+    let mut due = DUE.lock().unwrap_or_else(|e| e.into_inner());
+    due.retain(|(dir, copies)| {
+        let mut copies = copies.lock().unwrap_or_else(|e| e.into_inner());
+        if copies.due.is_some_and(|at| at <= Instant::now()) {
+            let wait = sweep_copies(dir, Path::new(""), copies.ceiling, copies.kept);
+            copies.due = wait.map(|wait| Instant::now() + wait);
+        }
+        copies.due.is_some()
+    });
 }
 
 impl Default for Copies {
@@ -1036,15 +1055,16 @@ impl Default for Copies {
             kept: Duration::from_secs(600),
             written: 0,
             swept: false,
+            due: None,
         }
     }
 }
 
 /// Removes the oldest copies of `dir` until they take `ceiling` bytes, except `handed` and those
-/// younger than `kept`.
-fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) {
+/// younger than `kept`. When it stays over because of those, how long until the oldest can go.
+fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) -> Option<Duration> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return None;
     };
     let mut held: Vec<(SystemTime, u64, PathBuf)> = entries
         .flatten()
@@ -1056,13 +1076,19 @@ fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) {
     held.sort();
     let mut total: u64 = held.iter().map(|(_, len, _)| len).sum();
     for (at, len, path) in held {
-        if total <= ceiling || at.elapsed().is_ok_and(|age| age < kept) {
+        if total <= ceiling {
             break;
+        }
+        if let Ok(age) = at.elapsed()
+            && age < kept
+        {
+            return Some(kept - age);
         }
         if path != handed && fs::remove_file(&path).is_ok() {
             total -= len;
         }
     }
+    None
 }
 
 impl BlobStore {
@@ -1130,6 +1156,19 @@ impl BlobStore {
     pub(crate) fn packed_mtime(&self, hash: &Hash) -> Option<i64> {
         let set = self.packs_snapshot();
         set.find(hash).ok().flatten().map(|(_, e)| e.mtime_ns)
+    }
+
+    /// Whether the manifest a log record names is stored. With `look` it is [`BlobStore::contains`];
+    /// without it, a loose record is taken as there when its file is, unopened (it is read, and
+    /// checked, when somebody asks for that manifest).
+    pub(crate) fn logged(&self, hash: &Hash, look: bool) -> bool {
+        if look {
+            return self.contains(hash);
+        }
+        let record = crate::manifests::record_path(&self.root, hash);
+        fs::symlink_metadata(self.get_path(hash)).is_ok()
+            || matches!(self.packs_snapshot().find(hash), Ok(Some(_)))
+            || fs::symlink_metadata(record).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
     pub(crate) fn packed_contains(&self, hash: &Hash) -> bool {
@@ -1314,12 +1353,22 @@ impl BlobStore {
         f.write_all(&bytes)?;
         drop(f);
         fs::rename(&tmp, &path)?;
+        let first_owed = copies.due.is_none();
+        if first_owed {
+            copies.due = Some(Instant::now() + copies.kept);
+        }
         copies.written += bytes.len() as u64;
         // The first one of a process looks at what earlier ones left.
         if copies.written >= copies.ceiling / 4 || !copies.swept {
             sweep_copies(&dir, &path, copies.ceiling, copies.kept);
             copies.written = 0;
             copies.swept = true;
+        }
+        // Not held while taking `DUE`, which `trim_copies` holds while taking this one.
+        drop(copies);
+        if first_owed {
+            let mut due = DUE.lock().unwrap_or_else(|e| e.into_inner());
+            due.push((dir, Arc::clone(&self.copies)));
         }
         Ok(path)
     }

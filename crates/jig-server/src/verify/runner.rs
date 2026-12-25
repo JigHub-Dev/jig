@@ -184,16 +184,14 @@ pub(crate) fn start_if_serving(project: &Arc<Project>) {
     task.wake();
     project.ext.hooks.verify.started(project);
     // Approved changes that could not enter (a trunk that moved too fast) are tried again now and
-    // then, not only when the server starts (review RB17).
+    // then, not only when the server starts (review RB17). With none waiting it sleeps: `approve`
+    // wakes it.
     let p = Arc::clone(project);
-    background::spawn(Lane::Approvals, 0, Some(APPROVALS_RETRY), move || {
-        if !p.is_retired() {
-            p.redrive_approved();
-        } else if !p.store.dir().exists() {
-            return Next::Done;
-        }
-        Next::After(APPROVALS_RETRY)
-    });
+    let task = background::spawn(Lane::Approvals, 0, None, move || p.approvals_step());
+    let _ = project.ext.verify.approvals.set(task);
+    if project.has_approved_waiting() {
+        task.wake_in(APPROVALS_RETRY);
+    }
 }
 
 pub(crate) fn changed_lines(from: &Manifest, to: &Manifest) -> Vec<String> {
@@ -1518,6 +1516,31 @@ impl Project {
 
     // ---- the task ----
 
+    /// A change was approved and may not have entered: look again in a while.
+    pub(crate) fn approvals_retry_later(&self) {
+        if let Some(task) = self.ext.verify.approvals.get() {
+            task.wake_in(APPROVALS_RETRY);
+        }
+    }
+
+    /// One retry of the approved changes, and whether another is needed.
+    fn approvals_step(&self) -> Next {
+        if self.is_retired() {
+            // Its folder may still be being moved or removed.
+            return if self.store.dir().exists() {
+                Next::After(APPROVALS_RETRY)
+            } else {
+                Next::Done
+            };
+        }
+        self.redrive_approved();
+        if self.has_approved_waiting() {
+            Next::After(APPROVALS_RETRY)
+        } else {
+            Next::Sleep
+        }
+    }
+
     /// One look of the verifier, and when it wants the next.
     fn verifier_step(&self) -> Next {
         let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1560,7 +1583,12 @@ impl Project {
             // Its folder is still being moved or removed: the only worker is not held on it.
             return Next::After(wait.max(Duration::from_millis(100)));
         }
-        Next::After(wait)
+        // The sweeps of all trunks happen together: one wake-up for any number of them.
+        if wait == SWEEP {
+            Next::Within(SWEEP)
+        } else {
+            Next::After(wait)
+        }
     }
 
     /// Drops a green that the log does not support (never happens unless the log is damaged).

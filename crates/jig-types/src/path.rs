@@ -67,7 +67,11 @@ impl RelPath {
         if raw.starts_with('/') {
             return Err(JigError::invalid(format!("path is absolute: {raw:?}")));
         }
-        let normalized: String = raw.nfc().collect();
+        // ASCII is already NFC, and nearly every path read from a tree is ASCII.
+        let normalized: String = match raw.is_ascii() {
+            true => raw.to_string(),
+            false => raw.nfc().collect(),
+        };
         for component in normalized.split('/') {
             match component {
                 "" => {

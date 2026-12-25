@@ -6,8 +6,7 @@ use std::path::Path;
 use std::process::Command as Process;
 
 use jig_git::CatFile;
-use jig_scan::is_blocked_path;
-use jig_types::{Hash, RelPath};
+use jig_types::Hash;
 use serde_json::{Value, json};
 
 use crate::git_cmd::git;
@@ -38,10 +37,8 @@ fn note_before(before: &mut HashMap<String, Before>, new: &str, path: &str) {
     });
 }
 
-/// Whether the security rules block `path`, as they would in a `land`.
-pub(crate) fn is_secret(path: &str) -> bool {
-    RelPath::new(path).is_ok_and(|p| is_blocked_path(&p))
-}
+/// Kept with the filter of `jig push`, which decides by it too.
+pub(crate) use crate::push_content::is_secret;
 
 /// The paths of an upload that carry exactly what a secret one does (`files` of [`History`]), with
 /// that one's path. They are not left out: `.env.example` may well be a copy of `.env`.

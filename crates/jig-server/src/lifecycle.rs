@@ -609,6 +609,7 @@ impl Server {
             // Wakes the background threads so that they see the project is gone and end.
             p.search_notify();
             p.verify_notify();
+            p.approvals_retry_later();
         }
         let kept = (!over_cap).then_some(backup.as_str());
         let skipped = over_cap.then_some("over_cap");

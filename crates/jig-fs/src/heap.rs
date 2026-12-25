@@ -11,30 +11,44 @@ pub fn trim_heap() {
     }
 }
 
-/// The setting of the macOS allocator that returns freed memory at once. It is read when the
-/// process starts, and `malloc_zone_pressure_relief` does not do the same.
+/// The settings of the macOS allocator that give freed memory back: large blocks at once, and the
+/// pages of small ones as they empty. They are read when the process starts, and
+/// `malloc_zone_pressure_relief` does not do the same.
 #[cfg(target_os = "macos")]
-const RETURN_AT_ONCE: &str = "MallocLargeCache";
-/// Says that this process was started again with [`RETURN_AT_ONCE`] by us.
+const RETURN_AT_ONCE: [(&str, &str); 2] =
+    [("MallocLargeCache", "0"), ("MallocSpaceEfficient", "1")];
+/// The names among [`RETURN_AT_ONCE`] this process was started again with by us.
 #[cfg(target_os = "macos")]
 const STARTED_AGAIN: &str = "JIG_MALLOC_SET";
 
 /// On macOS, starts the program again (same process id, same arguments) with the allocator set to
-/// give freed memory back; the variable is then removed, so what the server runs does not get it.
-/// A value the caller set stays as it is. Call it first thing in `main`, before any thread.
+/// give freed memory back; the variables are then removed, so what the server runs does not get
+/// them. A value the caller set stays as it is. Call it first thing in `main`, before any thread.
 pub fn return_freed_memory() {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::process::CommandExt;
-        if std::env::var_os(STARTED_AGAIN).is_some() {
-            // SAFETY: the names are NUL-terminated and no other thread exists yet.
+        if let Some(ours) = std::env::var_os(STARTED_AGAIN) {
+            let ours = ours.to_string_lossy().into_owned();
+            for (name, _) in RETURN_AT_ONCE {
+                if ours.split(',').any(|n| n == name) {
+                    // SAFETY: no other thread exists yet.
+                    unsafe {
+                        std::env::remove_var(name);
+                    }
+                }
+            }
+            // SAFETY: no other thread exists yet.
             unsafe {
-                libc::unsetenv(c"MallocLargeCache".as_ptr());
-                libc::unsetenv(c"JIG_MALLOC_SET".as_ptr());
+                std::env::remove_var(STARTED_AGAIN);
             }
             return;
         }
-        if std::env::var_os(RETURN_AT_ONCE).is_some() {
+        let missing: Vec<_> = RETURN_AT_ONCE
+            .into_iter()
+            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .collect();
+        if missing.is_empty() {
             return;
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -45,11 +59,12 @@ pub fn return_freed_memory() {
         if let Some(name) = args.next() {
             again.arg0(name);
         }
+        let names: Vec<_> = missing.iter().map(|(name, _)| *name).collect();
         // `exec` only returns when it failed: the server then runs as it was started.
         let error = again
             .args(args)
-            .env(RETURN_AT_ONCE, "0")
-            .env(STARTED_AGAIN, "1")
+            .envs(missing)
+            .env(STARTED_AGAIN, names.join(","))
             .exec();
         eprintln!("jigd: no se pudo ajustar el uso de memoria: {error}");
     }

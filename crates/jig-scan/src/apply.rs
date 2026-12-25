@@ -73,6 +73,9 @@ pub struct ApplyOutcome {
     /// Paths of the project that the folder's rules ignore and that stay in its base anyway (see
     /// [`write_ignored`]).
     pub ignored_tracked: Vec<RelPath>,
+    /// Each file written, with its content and how the disk showed it right after (see
+    /// [`crate::StatCache::seed`]).
+    pub(crate) stamps: Vec<(RelPath, Hash, Stat)>,
 }
 
 /// State of an ancestor chain on disk.
@@ -311,7 +314,7 @@ pub fn apply_with(
     }
     out.removed_dirs.sort();
     out.removed_dirs.dedup();
-    let mut names = Names::default();
+    let mut names = Names::once_per_dir();
 
     for (path, entry) in writes {
         if ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)? {
@@ -326,12 +329,20 @@ pub fn apply_with(
             }
             Chain::Missing | Chain::Dirs => {}
         }
-        if names.aliased(folder, path.as_str())?.is_some() {
+        // The parents first (each is looked at once); the name itself only if something is there.
+        let aliased_parent = match &parent {
+            Some(p) => names.aliased(folder, p.as_str())?.is_some(),
+            None => false,
+        };
+        let target = path.to_fs_path(folder);
+        let seen = match aliased_parent {
+            true => None,
+            false => inspect(&target)?,
+        };
+        if aliased_parent || (seen.is_some() && names.aliased(folder, path.as_str())?.is_some()) {
             out.skipped_dirty.push(path.clone());
             continue;
         }
-        let target = path.to_fs_path(folder);
-        let seen = inspect(&target)?;
         if entry.kind == EntryKind::Dir {
             match &seen {
                 None => {
@@ -358,12 +369,17 @@ pub fn apply_with(
             out.skipped_dirty.push(path.clone());
             continue;
         }
-        if let Some(p) = &parent {
+        if let Some(p) = &parent
+            && ctx.chains.get(p.as_str()) != Some(&Chain::Dirs)
+        {
             std::fs::create_dir_all(p.to_fs_path(folder))?;
             ctx.chains.insert(p.as_str().to_string(), Chain::Dirs);
         }
-        if write_entry(&target, entry, store, &seen, options)? {
+        if let Some(stamp) = write_entry(&target, entry, store, &seen, options)? {
             out.written.push(path.clone());
+            if let Some(st) = stamp {
+                out.stamps.push((path.clone(), entry.hash, st));
+            }
         } else {
             out.skipped_dirty.push(path.clone());
         }
@@ -480,15 +496,16 @@ fn hash_file(path: &Path) -> Result<Hash> {
 
 /// Writes `entry` at `target` through a temporary file in the same directory and a rename.
 ///
-/// Returns `false` (and writes nothing) when `target` is no longer as it was `seen` right before the
-/// rename.
+/// Returns `None` (and writes nothing) when `target` is no longer as it was `seen` right before the
+/// rename. For a file it wrote it also returns how the disk showed it after the rename, when that is
+/// what was written.
 pub(crate) fn write_entry(
     target: &Path,
     entry: &Entry,
     store: &Store,
     seen: &Option<Identity>,
     options: ApplyOptions,
-) -> Result<bool> {
+) -> Result<Option<Option<Stat>>> {
     let dir = target.parent().unwrap_or(Path::new("."));
     let name = target.file_name().unwrap_or(OsStr::new("file"));
     let mut tmp_name = std::ffi::OsString::from(".");
@@ -504,7 +521,8 @@ pub(crate) fn write_entry(
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp: PathBuf = dir.join(tmp_name);
-    let result = (|| -> Result<bool> {
+    let result = (|| -> Result<Option<Option<Stat>>> {
+        let mut written_at = None;
         match entry.kind {
             EntryKind::File { .. } => {
                 let blob_mtime = (store.copy_blob_to(&entry.hash, &tmp))
@@ -512,29 +530,34 @@ pub(crate) fn write_entry(
                 // Never set-user-ID or set-group-ID from a manifest.
                 let mode = entry.file_mode().unwrap_or(0o644) & 0o1777;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-                set_mtime_ns(
-                    &tmp,
-                    if options.preserve_mtime {
-                        blob_mtime
-                    } else {
-                        now_ns()
-                    },
-                )?;
+                let when = if options.preserve_mtime {
+                    blob_mtime
+                } else {
+                    now_ns()
+                };
+                set_mtime_ns(&tmp, when)?;
+                written_at = Some(when);
             }
             EntryKind::Symlink => {
                 let bytes = store.read(&entry.hash)?;
                 std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &tmp)?;
             }
             // Empty directories are created by `apply_with` itself, never through a temporary file.
-            EntryKind::Dir => return Ok(false),
+            EntryKind::Dir => return Ok(None),
         }
         if inspect(target)? != *seen {
-            return Ok(false);
+            return Ok(None);
         }
         std::fs::rename(&tmp, target)?;
-        Ok(true)
+        // Anything that wrote over it since would show another time or size.
+        let stamp = written_at.and_then(|when| {
+            lstat(target).ok().filter(|st| {
+                st.kind == FileKind::File && st.size == entry.size && st.mtime_ns == when
+            })
+        });
+        Ok(Some(stamp))
     })();
-    if !matches!(result, Ok(true)) {
+    if !matches!(result, Ok(Some(_))) {
         let _ = std::fs::remove_file(&tmp);
     }
     result

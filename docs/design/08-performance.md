@@ -39,8 +39,10 @@ A thread (`jig-idle`, `start_idle_release` in `crates/jig-server/src/server.rs`)
 - Freed pages are returned to the system (`jig_fs::trim_heap`): after a release, after slow requests, after
   opening the projects, and every 30 s while requests keep coming.
 - On Linux with glibc, `jigd` limits the allocator to two arenas and fixes its thresholds.
-- On macOS, `jigd` starts itself again with the allocator set to return freed memory at once
-  (`jig_fs::return_freed_memory`). Commands it runs do not get that setting.
+- On macOS, `jigd` starts itself again with the allocator set to return freed memory: large blocks at once
+  and the pages of small ones as they empty (`jig_fs::return_freed_memory`). Commands it runs do not get those
+  settings.
+- A trunk other than the first keeps of the tree it was born with only a digest of each path, not the tree.
 
 The price is a slower first request after a pause (figures below).
 

@@ -168,8 +168,8 @@ impl Store {
                 meta.name
             )));
         }
-        let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h| {
-            self.blobs.contains(h)
+        let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h, recent| {
+            self.blobs.logged(h, recent)
         })?;
         let info: ProjectInfo = self.info.clone();
         let store = Store {
@@ -227,8 +227,8 @@ impl Store {
         log::create(&staging.join("log").join("trunk.log"))?;
         write_meta(&staging, meta)?;
         {
-            let log = log::TrunkLog::open(&staging.join("log").join("trunk.log"), |h| {
-                self.blobs.contains(h)
+            let log = log::TrunkLog::open(&staging.join("log").join("trunk.log"), |h, recent| {
+                self.blobs.logged(h, recent)
             })?;
             if !self.blobs.contains(&first.manifest) {
                 return Err(JigError::not_found(format!(

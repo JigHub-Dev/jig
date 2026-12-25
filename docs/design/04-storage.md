@@ -148,7 +148,9 @@ one by one, so a power cut can lose the latest ones. The diary notices this and 
 | Git mirror | `projects/<p>/git-mirror/` | the trunk log |
 | Parsed manifests | memory only | blobs |
 
-A damaged search index is thrown away and built again.
+A damaged search index is thrown away and built again. Once an hour the server also drops the indexes of projects
+that are gone, those of an older format, those nobody has searched in 14 days and, above 512 MiB in all, the least
+recently searched; the next search builds what it needs.
 
 ## Backups
 

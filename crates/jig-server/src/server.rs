@@ -23,7 +23,7 @@ use crate::caller::Caller;
 use crate::card::FolderCard;
 use crate::config::ProjectConfig;
 use crate::hooks::Hooks;
-use crate::ledger::{self, LEDGER_TTL, LedgerEntry};
+use crate::ledger::{self, LEDGER_MAX_BYTES, LEDGER_TTL, LedgerEntry};
 use crate::owner_caps::OwnerSlot;
 use crate::policy::ServerPolicy;
 use crate::project::{Project, write_template};
@@ -648,7 +648,7 @@ impl Server {
         server.load_revoked_runners()?;
         let staged = clean_staging(home)?;
         crate::gitcaps::clean_leftovers(home);
-        let pruned = ledger::prune(home, LEDGER_TTL);
+        let pruned = ledger::prune(home, LEDGER_TTL, LEDGER_MAX_BYTES, None);
         server.log_event(
             json!({"event": "start", "staging_removed": staged, "ledger_pruned": pruned}),
         );
@@ -1038,6 +1038,7 @@ impl Server {
     /// Ends [`Server::serve`] and the periodic work. Requests being answered finish; verifier
     /// threads end with the process.
     pub fn shutdown(&self) {
+        self.flush_activity();
         self.stopping.store(true, Ordering::SeqCst);
         // Wakes the `accept` that is waiting.
         let _ = UnixStream::connect(self.socket_path());
@@ -1080,9 +1081,7 @@ impl Server {
         std::thread::Builder::new()
             .name("jig-stop".into())
             .spawn(move || {
-                while !jig_fs::termination_requested() {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+                jig_fs::wait_for_termination();
                 let Some(server) = weak.upgrade() else { return };
                 server.log_event(json!({"event": "stopping", "grace_s": grace.as_secs()}));
                 if !server.drain(grace) {
@@ -1139,6 +1138,9 @@ impl Server {
             if spawned.is_err() {
                 self.connections.fetch_sub(1, Ordering::SeqCst);
             }
+        }
+        for project in self.all_instances() {
+            project.save_folder_caches();
         }
         // Whoever comes next finds no socket and starts another server.
         if self.draining() {
@@ -1217,11 +1219,15 @@ impl Server {
         let _ = std::thread::Builder::new()
             .name("jig-markers".into())
             .spawn(move || {
-                loop {
+                for minute in 0u64.. {
                     std::thread::sleep(Duration::from_secs(60));
                     let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
                         return;
                     };
+                    // Once an hour, what the search indexes take on disk.
+                    if minute % 60 == 0 {
+                        server.sweep_search_indexes();
+                    }
                     server.cuts.flush();
                     for project in server.all_instances() {
                         project.markers_tick();
@@ -1495,14 +1501,16 @@ impl Server {
 
     /// Deletes the ledger entries past their time to live, at most once per [`PRUNE_EVERY`].
     fn prune_ledger_if_due(&self) {
-        {
+        let since = {
             let mut last = lock(&self.last_prune);
-            if last.elapsed() < PRUNE_EVERY {
+            let since = last.elapsed();
+            if since < PRUNE_EVERY {
                 return;
             }
             *last = Instant::now();
-        }
-        let pruned = ledger::prune(&self.home, LEDGER_TTL);
+            since
+        };
+        let pruned = ledger::prune(&self.home, LEDGER_TTL, LEDGER_MAX_BYTES, Some(since));
         self.log_event(json!({"event": "ledger_pruned", "removed": pruned}));
     }
 
@@ -2782,6 +2790,16 @@ impl Server {
             });
     }
 
+    /// Drops the search indexes on disk that are not worth their space.
+    fn sweep_search_indexes(&self) {
+        let open: Vec<_> = (self.projects.read().unwrap_or_else(|e| e.into_inner()))
+            .iter()
+            .map(|(key, p)| (key.clone(), Arc::clone(p)))
+            .collect();
+        let now = std::time::SystemTime::now();
+        crate::search::sweep_disk(&self.home, &open, now, crate::search::DISK_CAP);
+    }
+
     /// Whether anything left.
     fn release_unused(&self, after: Duration) -> bool {
         let mut freed = jig_store::release_unused(after);
@@ -2798,6 +2816,11 @@ impl Server {
     pub fn folder_caches_held(&self) -> usize {
         let all = self.all_instances();
         all.iter().map(|p| p.folder_caches_held()).sum()
+    }
+
+    /// Writes to `activity.log` what it only counted, for a process about to exit.
+    pub fn flush_activity(&self) {
+        self.activity.flush_repeats();
     }
 
     /// Sets the size at which `activity.log` rotates.

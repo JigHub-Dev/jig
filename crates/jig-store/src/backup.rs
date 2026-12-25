@@ -412,20 +412,33 @@ impl BlobView {
 
     /// The tree and JSON of a manifest kept as a record, checked against its hash, and kept for
     /// the ones that rest on it.
-    fn manifest(&self, hash: &Hash) -> Result<Option<(Manifest, Vec<u8>)>> {
+    fn manifest(&self, hash: &Hash) -> Result<Option<(Arc<Manifest>, Vec<u8>)>> {
         let Some((tree, bytes)) = self.source(&[&self.packs]).rebuild(hash, &[&self.parsed])?
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        REBUILT.with(|n| n.set(n.get() + 1));
         let project = self.root.parent().unwrap_or(&self.root);
+        let tree = Arc::new(tree);
         self.parsed.insert(
             (project.to_path_buf(), *hash),
-            Arc::new(tree.clone()),
+            Arc::clone(&tree),
             crate::manifest_weight(&tree),
         );
         Ok(Some((tree, bytes)))
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Manifests rebuilt from their records on this thread.
+    static REBUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The manifests rebuilt from their records, or read from a pack, and found to be what their name
+/// says, with the length of each: the verification of a backup just built does not do it again.
+type Proven = HashMap<Hash, u64>;
 
 // ------------------------------------------------------------------------------------------------
 // Copying files.
@@ -443,6 +456,8 @@ struct Counts {
     progress: Option<Arc<BackupProgress>>,
     /// Whether the files copied through this are the ones `progress` counts (the blobs).
     counted: bool,
+    /// Directories cloned by one call each.
+    whole_dirs: u64,
 }
 
 fn is_not_found(e: &std::io::Error) -> bool {
@@ -493,6 +508,43 @@ fn copy_tree(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Resu
     Ok(())
 }
 
+/// Clones `src` into `dst` with one call, where the system and the volume can: the blobs of a long
+/// history are tens of thousands of files and a few hundred directories. `false` when nothing was
+/// made, so the files go one by one.
+fn clone_whole(src: &Path, dst: &Path, c: &mut Counts) -> Result<bool> {
+    // Elsewhere there is no such call, and a copy made that way would not be flushed.
+    if !cfg!(target_os = "macos") || jig_fs::clone_dir(src, dst).is_err() {
+        return Ok(false);
+    }
+    c.whole_dirs += 1;
+    account(dst, c)?;
+    Ok(true)
+}
+
+/// Counts what a cloned directory holds, leaving out of it what [`copy_tree`] leaves out.
+fn account(dir: &Path, c: &mut Counts) -> Result<()> {
+    c.dirs.push(dir.to_path_buf());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let (path, kind) = (entry.path(), entry.file_type()?);
+        let hidden = entry.file_name().to_string_lossy().starts_with('.');
+        if kind.is_dir() && !hidden {
+            account(&path, c)?;
+        } else if kind.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else if hidden || !kind.is_file() {
+            fs::remove_file(&path)?;
+        } else {
+            c.bytes += entry.metadata()?.len();
+            c.cloned += 1;
+            if let Some(p) = c.progress.as_ref().filter(|_| c.counted) {
+                p.files.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copies one regular file (cloning when it can); one that vanished is counted, not an error.
 fn copy_one(from: &Path, to: &Path, only_missing: bool, c: &mut Counts) -> Result<()> {
     if only_missing && fs::symlink_metadata(to).is_ok() {
@@ -533,7 +585,36 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
         if name.starts_with('.') || name == "packs" || !entry.path().is_dir() {
             continue;
         }
-        copy_tree(&entry.path(), &dst.join(&name), only_missing, c)?;
+        let (from, to) = (entry.path(), dst.join(&name));
+        if !only_missing {
+            if !dst.exists() {
+                fs::create_dir_all(dst)?;
+                c.dirs.push(dst.to_path_buf());
+            }
+            // The records are a folder of folders: one call for each of those, so that none
+            // holds the folder of the live store for long.
+            if name == manifests::DIR {
+                for shard in fs::read_dir(&from)?.flatten() {
+                    let inner = shard.file_name();
+                    if inner.to_string_lossy().starts_with('.') || !shard.path().is_dir() {
+                        continue;
+                    }
+                    if !to.exists() {
+                        fs::create_dir_all(&to)?;
+                        c.dirs.push(to.clone());
+                    }
+                    let (from, to) = (shard.path(), to.join(&inner));
+                    if !clone_whole(&from, &to, c)? {
+                        copy_tree(&from, &to, false, c)?;
+                    }
+                }
+                continue;
+            }
+            if clone_whole(&from, &to, c)? {
+                continue;
+            }
+        }
+        copy_tree(&from, &to, only_missing, c)?;
     }
     let (src_packs, dst_packs) = (src.join("packs"), dst.join("packs"));
     let names: Vec<String> = fs::read_dir(&src_packs)
@@ -838,6 +919,7 @@ fn check_closure(
     blobs: &BlobView,
     records: &[TxRecord],
     progress: Option<&BackupProgress>,
+    proven: &mut Proven,
 ) -> (Vec<String>, u64) {
     if let Some(p) = progress {
         let all: HashSet<Hash> = records.iter().map(|r| r.manifest).collect();
@@ -871,8 +953,18 @@ fn check_closure(
         let manifest = match blobs
             .manifest(&record.manifest)
             .and_then(|found| match found {
-                Some((tree, _)) => Ok(tree),
-                None => Manifest::from_bytes(&blobs.read_verified(&record.manifest)?),
+                Some((tree, bytes)) => {
+                    proven.insert(record.manifest, bytes.len() as u64);
+                    Ok(tree)
+                }
+                None => {
+                    let bytes = blobs.read_verified(&record.manifest)?;
+                    // A loose file says nothing of a copy of it that a pack also holds.
+                    if fs::symlink_metadata(blobs.path(&record.manifest)).is_err() {
+                        proven.insert(record.manifest, bytes.len() as u64);
+                    }
+                    Manifest::from_bytes(&bytes).map(Arc::new)
+                }
             }) {
             Ok(m) => m,
             Err(e) => {
@@ -989,7 +1081,13 @@ fn hash_blobs(files: &[(PathBuf, String)], threads: usize) -> (u64, Vec<String>)
 /// Checks the packs of a project (the same checks as `BlobStore::verify_packs`): every pack that did
 /// not load is a problem; with `deep`, each pack file against the hash its index recorded and every
 /// object rebuilt (deltas applied) and compared with its own hash.
-fn verify_packs(view: &BlobView, deep: bool, report: &mut VerifyReport, name: &str) {
+fn verify_packs(
+    view: &BlobView,
+    deep: bool,
+    report: &mut VerifyReport,
+    name: &str,
+    proven: &Proven,
+) {
     for p in &view.packs.problems {
         report.problem(format!("{name}: paquete dañado: {p}"));
     }
@@ -1015,6 +1113,7 @@ fn verify_packs(view: &BlobView, deep: bool, report: &mut VerifyReport, name: &s
         });
         for (hash, entry) in &objects {
             let read = match view.packs.manifest_record(hash) {
+                Ok(_) if proven.contains_key(hash) => Ok(Some(())),
                 Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
                 Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
                 Err(e) => Err(e),
@@ -1099,7 +1198,7 @@ fn verify_project(
     project_root: &Path,
     expected: &ProjectBackup,
     deep: bool,
-    closure: bool,
+    built: Option<&Proven>,
     report: &mut VerifyReport,
 ) {
     let name = &expected.name;
@@ -1203,15 +1302,18 @@ fn verify_project(
     }
     let blobs_root = project_root.join("blobs");
     let view = BlobView::open(&blobs_root);
-    let (problems, contents) = if closure {
-        check_closure(&view, &all_records, None)
-    } else {
-        (Vec::new(), 0)
-    };
-    for p in problems {
-        report.problem(format!("{name}: {p}"));
+    // A check of a backup on its own reads everything again: it may be long after it was made.
+    let none = Proven::new();
+    let proven = built.unwrap_or(&none);
+    let mut contents = 0;
+    if built.is_none() {
+        let (problems, found) = check_closure(&view, &all_records, None, &mut Proven::new());
+        for p in problems {
+            report.problem(format!("{name}: {p}"));
+        }
+        contents = found;
     }
-    verify_packs(&view, deep, report, name);
+    verify_packs(&view, deep, report, name, proven);
     if deep {
         let files = list_loose_blobs(&blobs_root, report, name);
         let (bytes, bad) = hash_blobs(&files, threads());
@@ -1223,6 +1325,11 @@ fn verify_project(
         let mut records = manifests::list_records_in(&blobs_root);
         records.sort_by_key(|(hash, ..)| order.get(hash).copied().unwrap_or(usize::MAX));
         for (hash, _, _, _) in records {
+            if let Some(len) = proven.get(&hash) {
+                report.hashed += 1;
+                report.hashed_bytes += len;
+                continue;
+            }
             match view.manifest(&hash) {
                 Ok(Some((_, bytes))) => {
                     report.hashed += 1;
@@ -1255,12 +1362,17 @@ fn verify_project(
 /// `only` limits the check to those projects (empty: all). Problems are collected in the report, not
 /// returned as an error; use [`VerifyReport::into_result`] when any problem should fail.
 pub fn verify_backup(dir: &Path, quick: bool, only: &[String]) -> Result<VerifyReport> {
-    verify_dir(dir, quick, only, true)
+    verify_dir(dir, quick, only, None)
 }
 
-/// [`verify_backup`]; without `closure` for the backup just built, whose closure was checked as its
-/// blobs were copied and need not be walked a second time.
-fn verify_dir(dir: &Path, quick: bool, only: &[String], closure: bool) -> Result<VerifyReport> {
+/// [`verify_backup`]; with `built`, one for each project of the manifest, for the backup just
+/// built: its closure was checked as its blobs were copied and is not walked a second time.
+fn verify_dir(
+    dir: &Path,
+    quick: bool,
+    only: &[String],
+    built: Option<&[Proven]>,
+) -> Result<VerifyReport> {
     let manifest = read_manifest_file(dir)?;
     let mut report = VerifyReport::default();
     for name in only {
@@ -1270,7 +1382,7 @@ fn verify_dir(dir: &Path, quick: bool, only: &[String], closure: bool) -> Result
             )));
         }
     }
-    for expected in &manifest.projects {
+    for (at, expected) in manifest.projects.iter().enumerate() {
         if !only.is_empty() && !only.contains(&expected.name) {
             continue;
         }
@@ -1282,7 +1394,8 @@ fn verify_dir(dir: &Path, quick: bool, only: &[String], closure: bool) -> Result
             ));
             continue;
         }
-        verify_project(&root, expected, !quick, closure, &mut report);
+        let proven = built.and_then(|all| all.get(at));
+        verify_project(&root, expected, !quick, proven, &mut report);
     }
     Ok(report)
 }
@@ -1314,7 +1427,13 @@ fn utc_stamp(ms: u64) -> String {
     )
 }
 
-fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<ProjectBackup> {
+fn backup_project(
+    src: &Path,
+    dst: &Path,
+    name: &str,
+    c: &mut Counts,
+    proven: &mut Proven,
+) -> Result<ProjectBackup> {
     fs::create_dir_all(dst.join("log"))?;
     // 1. Small state first: it can only describe a trunk at or before the pin taken next.
     for file in STATE_FILES {
@@ -1393,7 +1512,7 @@ fn backup_project(src: &Path, dst: &Path, name: &str, c: &mut Counts) -> Result<
         c.to_sync.extend(blob_counts.to_sync);
         c.dirs.extend(blob_counts.dirs);
         let view = BlobView::open(&blobs_dst);
-        missing = check_closure(&view, &all_records, c.progress.as_deref()).0;
+        missing = check_closure(&view, &all_records, c.progress.as_deref(), proven).0;
         packed = (
             view.packs.walk().map_while(Result::ok).count() as u64,
             view.packs.packs.iter().map(|p| p.pack_len).sum(),
@@ -1627,13 +1746,17 @@ fn build_backup(
         ..Counts::default()
     };
     let mut projects = Vec::new();
+    let mut proven = Vec::new();
     for name in names {
+        let mut of_project = Proven::new();
         projects.push(backup_project(
             &project_dir(home, name),
             &staging.join("projects").join(name),
             name,
             &mut counts,
+            &mut of_project,
         )?);
+        proven.push(of_project);
     }
     let mut home_dirs = Vec::new();
     for dir in HOME_DIRS {
@@ -1667,7 +1790,7 @@ fn build_backup(
     )?;
     let copy_ms = copy_started.elapsed().as_millis() as u64;
     let verify_started = Instant::now();
-    let report = verify_dir(staging, options.quick, &[], false)?.into_result()?;
+    let report = verify_dir(staging, options.quick, &[], Some(&proven))?.into_result()?;
     let verify = (verify_started.elapsed().as_millis() as u64, report.hashed);
     Ok((manifest, counts, copy_ms, verify))
 }

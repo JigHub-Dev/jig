@@ -285,6 +285,10 @@ impl FolderCtx<'_> {
     /// `snap` is the trunk photo `sync` joined against: the marks are computed from that same `@N`
     /// (never a newer read), and only paths the answer lists as conflicts get marks.
     pub(crate) fn mark_conflicts(&mut self, result: &mut Value, snap: &TipState) -> Result<()> {
+        // Nothing clashes and nothing was marked: there is nothing to write or to forget.
+        if self.card.marked.is_empty() && result["conflicts"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(());
+        }
         let photo = self.photo("sync")?;
         let base = self.base()?;
         let (tip_manifest, cfg) = (&snap.1, &snap.2);

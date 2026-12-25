@@ -55,29 +55,38 @@ impl HashEmbedder {
             let e = features.entry(hash).or_insert((weight, 0));
             e.1 += 1;
         };
+        // Reused by every word: building an index goes through millions of them, and an allocator
+        // that gives memory back at once makes each allocation dearer.
+        let (mut whole, mut piece) = (String::new(), String::new());
+        let (mut chars, mut parts) = (Vec::new(), Vec::new());
         for run in words(text) {
-            let parts = split_camel(&run);
-            let whole = fold(&run);
-            if whole.chars().count() >= 2 && !is_stopword(&whole) {
-                add(fnv(0, &whole), 1.0);
+            split_camel(run, &mut parts);
+            fold_into(run, &mut whole);
+            let length = whole.chars().count();
+            let stop = is_stopword(&whole);
+            if length >= 2 && !stop {
+                add(fnv(0, whole.as_bytes()), 1.0);
             }
             if parts.len() > 1 {
                 for part in &parts {
-                    let part = fold(part);
-                    if part.chars().count() >= 2 && !is_stopword(&part) {
-                        add(fnv(0, &part), 0.6);
+                    fold_into(part, &mut piece);
+                    if piece.chars().count() >= 2 && !is_stopword(&piece) {
+                        add(fnv(0, piece.as_bytes()), 0.6);
                     }
                 }
             }
-            let chars: Vec<char> = whole.chars().collect();
-            if (4..=24).contains(&chars.len()) && !is_stopword(&whole) {
-                let padded: Vec<char> = std::iter::once('^')
-                    .chain(chars.iter().copied())
-                    .chain(std::iter::once('$'))
-                    .collect();
-                for tri in padded.windows(3) {
-                    let s: String = tri.iter().collect();
-                    add(fnv(1, &s), 0.25);
+            if (4..=24).contains(&length) && !stop {
+                chars.clear();
+                chars.push('^');
+                chars.extend(whole.chars());
+                chars.push('$');
+                for tri in chars.windows(3) {
+                    let mut bytes = [0u8; 12];
+                    let mut len = 0;
+                    for c in tri {
+                        len += c.encode_utf8(&mut bytes[len..]).len();
+                    }
+                    add(fnv(1, &bytes[..len]), 0.25);
                 }
             }
         }
@@ -120,11 +129,11 @@ pub(crate) fn normalize(v: &mut [f32]) {
     }
 }
 
-/// FNV-1a over `s`, seeded by a namespace byte so a word and a trigram never share a feature.
-fn fnv(space: u8, s: &str) -> u64 {
+/// FNV-1a over `bytes`, seeded by a namespace byte so a word and a trigram never share a feature.
+fn fnv(space: u8, bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(space);
     h = h.wrapping_mul(0x0100_0000_01b3);
-    for b in s.as_bytes() {
+    for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -135,50 +144,51 @@ fn fnv(space: u8, s: &str) -> u64 {
 }
 
 /// Runs of letters and digits.
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_string)
 }
 
 /// `parseHttpRequest` -> `parse`, `Http`, `Request`; `HTTPServer` -> `HTTP`, `Server`.
-fn split_camel(word: &str) -> Vec<String> {
-    let chars: Vec<char> = word.chars().collect();
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        let boundary = i > 0
-            && ((c.is_uppercase() && chars[i - 1].is_lowercase())
-                || (c.is_uppercase()
-                    && chars[i - 1].is_uppercase()
-                    && chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
-                || (c.is_ascii_digit() != chars[i - 1].is_ascii_digit()));
-        if boundary && !cur.is_empty() {
-            parts.push(std::mem::take(&mut cur));
+fn split_camel<'a>(word: &'a str, parts: &mut Vec<&'a str>) {
+    parts.clear();
+    let (mut from, mut before) = (0, None::<char>);
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let boundary = before.is_some_and(|b| {
+            (c.is_uppercase() && b.is_lowercase())
+                || (c.is_uppercase() && b.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+                || (c.is_ascii_digit() != b.is_ascii_digit())
+        });
+        if boundary {
+            parts.push(&word[from..at]);
+            from = at;
         }
-        cur.push(c);
+        before = Some(c);
     }
-    if !cur.is_empty() {
-        parts.push(cur);
+    if from < word.len() {
+        parts.push(&word[from..]);
     }
-    parts
 }
 
 /// Lowercase with the Spanish accents removed, so `calcúlo` and `calculo` meet.
-fn fold(word: &str) -> String {
-    word.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            'ç' => 'c',
-            other => other,
-        })
-        .collect()
+fn fold_into(word: &str, out: &mut String) {
+    out.clear();
+    out.extend(
+        word.chars()
+            .flat_map(char::to_lowercase)
+            .map(|c| match c {
+                'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+                'é' | 'è' | 'ë' | 'ê' => 'e',
+                'í' | 'ì' | 'ï' | 'î' => 'i',
+                'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+                'ú' | 'ù' | 'ü' | 'û' => 'u',
+                'ñ' => 'n',
+                'ç' => 'c',
+                other => other,
+            }),
+    );
 }
 
 fn is_stopword(w: &str) -> bool {
@@ -229,6 +239,37 @@ mod tests {
         let c = e.vector("calculó");
         let d = e.vector("calculo");
         assert!(dot(&c, &d) > 0.99);
+    }
+
+    /// The vectors are stored: the same text must keep getting the same one under this id.
+    #[test]
+    fn the_features_of_a_text_are_those_the_stored_vectors_were_made_from() {
+        let e = HashEmbedder::default();
+        // Words, camel case, digits, accents, a stop word and characters of several bytes.
+        let got = e.vector("parseHTTPServer2 calculó de ñandú x ÉTÉ");
+        let mut want = vec![0f32; HASH_DIM];
+        let mut add = |space: u8, feature: &str, weight: f32| {
+            let hash = fnv(space, feature.as_bytes());
+            let sign = if (hash >> 40) & 1 == 0 { 1.0 } else { -1.0 };
+            want[(hash % HASH_DIM as u64) as usize] += sign * weight;
+        };
+        for word in ["parsehttpserver2", "calculo", "nandu", "ete"] {
+            add(0, word, 1.0);
+            if word.chars().count() < 4 {
+                continue;
+            }
+            let padded: Vec<char> = format!("^{word}$").chars().collect();
+            for tri in padded.windows(3) {
+                add(1, &tri.iter().collect::<String>(), 0.25);
+            }
+        }
+        for part in ["parse", "http", "server"] {
+            add(0, part, 0.6);
+        }
+        normalize(&mut want);
+        for (got, want) in got.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-6, "{got} {want}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Responses of completed requests, so a retried `request_id` returns the same result.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use jig_fs::{WriteOptions, write_atomic};
 use jig_types::{Hash, JigError};
@@ -12,6 +13,14 @@ use crate::util::Result;
 
 /// How long a remembered response is kept: a client retries within seconds, not days.
 pub const LEDGER_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// How long the answer of a `start` or a `sync` is kept: they are two thirds of the bytes, and their
+/// client gives up retrying after minutes (`land` and the rest may be asked for days later).
+const SHORT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// What `requests/` may take before the oldest answers of those two go early.
+pub const LEDGER_MAX_BYTES: u64 = 64 << 20;
+/// No answer younger than this goes to make room.
+const KEPT_AT_LEAST: Duration = Duration::from_secs(3600);
 
 /// A remembered response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,25 +86,59 @@ pub fn forget(home: &Path, request_id: &str) {
     let _ = std::fs::remove_file(entry_path(home, request_id));
 }
 
-/// Deletes the entries older than `ttl`; returns how many.
-pub fn prune(home: &Path, ttl: Duration) -> usize {
-    let Some(limit) = SystemTime::now().checked_sub(ttl) else {
-        return 0;
-    };
+/// Whether the answer at `path` is one that goes early. `op` is the first field written.
+fn short_lived(path: &Path) -> bool {
+    let mut head = [0u8; 16];
+    let read = std::fs::File::open(path).and_then(|mut f| f.read(&mut head));
+    let head = &head[..read.unwrap_or(0)];
+    head.starts_with(br#"{"op":"sync","#) || head.starts_with(br#"{"op":"start","#)
+}
+
+/// Deletes the entries older than `ttl`, those of `start` and `sync` older than a day, and the oldest
+/// of those two while everything takes more than `max_bytes`; returns how many.
+///
+/// `since_last` is the time since the previous call of this process: only the entries that turned a
+/// day old meanwhile are opened. `None` looks at all of them.
+pub fn prune(home: &Path, ttl: Duration, max_bytes: u64, since_last: Option<Duration>) -> usize {
     let Ok(shards) = std::fs::read_dir(home.join("requests")) else {
         return 0;
     };
     let mut removed = 0;
+    let mut total = 0;
+    let mut kept: Vec<(Duration, u64, PathBuf)> = Vec::new();
     for shard in shards.flatten() {
         let Ok(files) = std::fs::read_dir(shard.path()) else {
             continue;
         };
         for file in files.flatten() {
-            let old = file
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t < limit);
-            if old && std::fs::remove_file(file.path()).is_ok() {
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let age = modified.elapsed().unwrap_or_default();
+            let path = file.path();
+            let turned = since_last.is_none_or(|since| age <= SHORT_TTL + since);
+            let gone = age > ttl || (age > SHORT_TTL && turned && short_lived(&path));
+            if gone && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            } else {
+                total += meta.len();
+                if age > KEPT_AT_LEAST {
+                    kept.push((age, meta.len(), path));
+                }
+            }
+        }
+    }
+    if total > max_bytes {
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, len, path) in kept {
+            if total <= max_bytes {
+                break;
+            }
+            if short_lived(&path) && std::fs::remove_file(&path).is_ok() {
+                total -= len;
                 removed += 1;
             }
         }
@@ -140,10 +183,61 @@ mod tests {
         for id in ["old-1", "old-2"] {
             jig_fs::set_mtime_ns(&entry_path(home.path(), id), now_ns - eight_days_ns).unwrap();
         }
-        assert_eq!(prune(home.path(), LEDGER_TTL), 2);
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, None), 2);
         assert!(lookup(home.path(), "old-1").unwrap().is_none());
         assert!(lookup(home.path(), "old-2").unwrap().is_none());
         assert!(lookup(home.path(), "fresh").unwrap().is_some());
-        assert_eq!(prune(home.path(), LEDGER_TTL), 0);
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, None), 0);
+    }
+
+    fn aged(home: &Path, id: &str, op: &str, hours: i64) {
+        let entry = LedgerEntry {
+            op: op.into(),
+            response: json!({"pad": "x".repeat(1000)}),
+            check: None,
+        };
+        store(home, id, &entry, false).unwrap();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        jig_fs::set_mtime_ns(&entry_path(home, id), now_ns - hours * 3600 * 1_000_000_000).unwrap();
+    }
+
+    #[test]
+    fn start_and_sync_answers_go_after_a_day_and_the_others_stay() {
+        let home = tempfile::tempdir().unwrap();
+        for op in ["start", "sync", "land", "resolve", "release"] {
+            aged(home.path(), op, op, 25);
+        }
+        aged(home.path(), "new-sync", "sync", 23);
+        // A later pass opens only what turned a day old since the one before.
+        let hour = Some(Duration::from_secs(2 * 3600));
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, hour), 2);
+        for id in ["land", "resolve", "release", "new-sync"] {
+            assert!(lookup(home.path(), id).unwrap().is_some(), "{id}");
+        }
+        aged(home.path(), "older", "sync", 90);
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, hour), 0);
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, None), 1);
+    }
+
+    #[test]
+    fn past_the_ceiling_the_oldest_start_and_sync_answers_go() {
+        let home = tempfile::tempdir().unwrap();
+        aged(home.path(), "land", "land", 20);
+        for hours in [2, 3, 4, 5] {
+            aged(home.path(), &format!("sync-{hours}"), "sync", hours);
+        }
+        aged(home.path(), "young", "sync", 0);
+        let one = std::fs::metadata(entry_path(home.path(), "young")).unwrap().len();
+        assert_eq!(prune(home.path(), LEDGER_TTL, 4 * one, None), 2);
+        for id in ["land", "sync-2", "sync-3", "young"] {
+            assert!(lookup(home.path(), id).unwrap().is_some(), "{id}");
+        }
+        // Nothing of the last hour goes, whatever the ceiling.
+        assert_eq!(prune(home.path(), LEDGER_TTL, 0, None), 2);
+        assert!(lookup(home.path(), "young").unwrap().is_some());
+        assert!(lookup(home.path(), "land").unwrap().is_some());
     }
 }

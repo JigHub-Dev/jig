@@ -6,6 +6,9 @@
 //! list of `problems` that made it so. A project that failed to open is critical: the server is up but
 //! cannot serve it.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -109,8 +112,7 @@ impl Server {
         if self.hosts_only() && limits.exempt.is_empty() {
             problems.push((
                 "warn",
-                format!(
-                    "este servidor solo aloja y no tiene ningún [[net.limits.identity]]: la identidad de la web contará como una persona ({} proyectos, {} GiB, un solo presupuesto de lecturas); añade su entrada en jigd.toml",
+                tr!(es: "este servidor solo aloja y no tiene ningún [[net.limits.identity]]: la identidad de la web contará como una persona ({} proyectos, {} GiB, un solo presupuesto de lecturas); añade su entrada en jigd.toml", en: "this server only hosts and has no [[net.limits.identity]]: the web identity will count as one person ({} projects, {} GiB, a single read budget); add its entry in jigd.toml",
                     limits.projects_per_identity, limits.projects_quota_gb
                 ),
             ));
@@ -158,14 +160,13 @@ impl Server {
                     .first()
                     .map_or_else(String::new, |l| format!(", {l}"));
                 let unchecked = if unchecked {
-                    "; hay una entrada para este sub: entrada sin comprobar (sus proyectos no guardan el client_id)"
+                    msg!(es: "; hay una entrada para este sub: entrada sin comprobar (sus proyectos no guardan el client_id)", en: "; there is an entry for this sub: unchecked entry (its projects do not keep the client_id)").get()
                 } else {
                     ""
                 };
                 problems.push((
                     "warn",
-                    format!(
-                        "la identidad {owner} (emisor {issuer}{label}) se acerca a su tope: {projects} proyectos de {} y {} GiB de cuota de {}; si no tiene all:admin, sube el tope en jigd.toml con [[net.limits.identity]] issuer = \"{issuer}\", client_id = \"<client_id>\", sub = \"{owner}\", projects_per_identity = <n>, projects_quota_gb = <n>{unchecked}",
+                    tr!(es: "la identidad {owner} (emisor {issuer}{label}) se acerca a su tope: {projects} proyectos de {} y {} GiB de cuota de {}; si no tiene all:admin, sube el tope en jigd.toml con [[net.limits.identity]] issuer = \"{issuer}\", client_id = \"<client_id>\", sub = \"{owner}\", projects_per_identity = <n>, projects_quota_gb = <n>{unchecked}", en: "identity {owner} (issuer {issuer}{label}) is close to its limit: {projects} projects of {} and {} GiB of quota of {}; if it lacks all:admin, raise the limit in jigd.toml with [[net.limits.identity]] issuer = \"{issuer}\", client_id = \"<client_id>\", sub = \"{owner}\", projects_per_identity = <n>, projects_quota_gb = <n>{unchecked}",
                         most,
                         bytes >> 30,
                         gb
@@ -191,12 +192,11 @@ impl Server {
                 .find(|(label, _)| e.issuers.contains(label))
                 .map_or("", |(_, iss)| iss);
             let near: Vec<String> = (seen.near.iter())
-                .map(|(field, value)| format!("{field} distinto (visto {value:?})"))
+                .map(|(field, value)| tr!(es: "{field} distinto (visto {value:?})", en: "different {field} (seen {value:?})"))
                 .collect();
             problems.push((
                 "warn",
-                format!(
-                    "[[net.limits.identity]] issuer = {issuer:?}, client_id = {:?}, sub = {:?} no ha coincidido con ninguna petición desde el arranque, y llegaron con {}",
+                tr!(es: "[[net.limits.identity]] issuer = {issuer:?}, client_id = {:?}, sub = {:?} no ha coincidido con ninguna petición desde el arranque, y llegaron con {}", en: "[[net.limits.identity]] issuer = {issuer:?}, client_id = {:?}, sub = {:?} has matched no request since startup, and requests arrived with {}",
                     e.client_id,
                     e.sub,
                     near.join(", ")
@@ -231,13 +231,13 @@ impl Server {
         {
             problems.push((
                 "warn",
-                format!("jigd tiene {open} de {soft} descriptores de archivo abiertos"),
+                tr!(es: "jigd tiene {open} de {soft} descriptores de archivo abiertos", en: "jigd has {open} of {soft} file descriptors open"),
             ));
         }
         if jig_fs::is_root() {
             problems.push((
                 "warn",
-                "jigd corre como root: el aislamiento del resolutor y del reparador supone que no"
+                msg!(es: "jigd corre como root: el aislamiento del resolutor y del reparador supone que no", en: "jigd runs as root: the isolation of the resolver and the repairer assumes it does not").get()
                     .to_string(),
             ));
         }
@@ -268,7 +268,7 @@ impl Server {
                     crate::settings::isolation_warning(sandbox, mark, network, &ports)
                         .filter(|_| enabled)
                 {
-                    problems.push(("warn", format!("{name} de {}: {lost}", project.base_name())));
+                    problems.push(("warn", tr!(es: "{name} de {}: {lost}", en: "{name} of {}: {lost}", project.base_name())));
                 }
             }
             // `jig repair @N --once` runs the repairer of a project that has it turned off.
@@ -294,7 +294,7 @@ impl Server {
                 {
                     problems.push((
                         "warn",
-                        format!("{name} de {}: {warning}", project.base_name()),
+                        tr!(es: "{name} de {}: {warning}", en: "{name} of {}: {warning}", project.base_name()),
                     ));
                 }
             }
@@ -325,13 +325,12 @@ impl Server {
             if used >= DISK_CRIT_PCT || free < FREE_CRIT_BYTES {
                 problems.push((
                     "crit",
-                    format!(
-                        "el disco del hogar está al {used} % (quedan {} MiB)",
+                    tr!(es: "el disco del hogar está al {used} % (quedan {} MiB)", en: "the home disk is {used} % full ({} MiB left)",
                         free >> 20
                     ),
                 ));
             } else if used >= DISK_WARN_PCT {
-                problems.push(("warn", format!("el disco del hogar está al {used} %")));
+                problems.push(("warn", tr!(es: "el disco del hogar está al {used} %", en: "the home disk is {used} % full")));
             }
         }
 
@@ -350,15 +349,14 @@ impl Server {
             let tip = project.store.tip().0;
             let tip_time = project
                 .store
-                .record(jig_types::TxId(tip))
+                .record_head(jig_types::TxId(tip))
                 .map(|r| r.time_unix_ms)
                 .ok();
             let (waiting, running, oldest_ms) = project.batcher.depth();
             if oldest_ms / 1000 >= QUEUE_WARN_S {
                 problems.push((
                     "warn",
-                    format!(
-                        "{}: un land lleva {} s esperando en la cola",
+                    tr!(es: "{}: un land lleva {} s esperando en la cola", en: "{}: a land has been waiting in the queue for {} s",
                         label,
                         oldest_ms / 1000
                     ),
@@ -388,14 +386,13 @@ impl Server {
             if let Some(b) = project.vstate(|s| s.blocked.clone()) {
                 problems.push((
                     "warn",
-                    format!("{label}: sin verde en @{}: {}", b.tip, b.why),
+                    tr!(es: "{label}: sin verde en @{}: {}", en: "{label}: no green at @{}: {}", b.tip, b.why),
                 ));
             }
             for a in project.unverified_acceptances() {
                 problems.push((
                     "warn",
-                    format!(
-                        "{label}: las reglas de @{} se aceptaron sin persona verificada: {}",
+                    tr!(es: "{label}: las reglas de @{} se aceptaron sin persona verificada: {}", en: "{label}: the rules of @{} were accepted without a verified person: {}",
                         a.tx, a.reason
                     ),
                 ));
@@ -415,22 +412,20 @@ impl Server {
             for held in project.held_view(&project.vstate(Clone::clone)) {
                 let of = &held["tx"];
                 let what = if held["still_red"] == true {
-                    format!(
-                        "@{of} retenido: las pruebas siguen rojas por @{of}; una rotura nueva quedaría tapada"
+                    tr!(es: "@{of} retenido: las pruebas siguen rojas por @{of}; una rotura nueva quedaría tapada", en: "@{of} held: the tests are still red because of @{of}; a new break would be hidden"
                     )
                 } else {
-                    format!("@{of} bajo sospecha sin confirmar: decide una persona")
+                    tr!(es: "@{of} bajo sospecha sin confirmar: decide una persona", en: "@{of} under unconfirmed suspicion: a person decides")
                 };
                 problems.push((
                     "warn",
-                    format!("{label}: {what} (jig revert @{of}, o entra un arreglo)"),
+                    tr!(es: "{label}: {what} (jig revert @{of}, o entra un arreglo)", en: "{label}: {what} (jig revert @{of}, or land a fix)"),
                 ));
             }
             if let Some(i) = &incident {
                 problems.push((
                     "warn",
-                    format!(
-                        "{}: incidente abierto del verificador desde {} s ({})",
+                    tr!(es: "{}: incidente abierto del verificador desde {} s ({})", en: "{}: verifier incident open for {} s ({})",
                         label,
                         age_s(i.opened_ms, now),
                         i.summary
@@ -444,8 +439,7 @@ impl Server {
             {
                 problems.push((
                     "warn",
-                    format!(
-                        "{}: {unverified} cambio(s) sin verificar y el verificador no corre",
+                    tr!(es: "{}: {unverified} cambio(s) sin verificar y el verificador no corre", en: "{}: {unverified} unverified change(s) and the verifier is not running",
                         label
                     ),
                 ));
@@ -491,8 +485,7 @@ impl Server {
                 if jig_store::read_server_exec(dir).is_none() {
                     problems.push((
                         "warn",
-                        format!(
-                            "{name}: no se sabe si este servidor puede ejecutar sus comandos (server_exec falta o no se lee) y no los ejecuta; para permitirlo: jig project server-exec {name} on"
+                        tr!(es: "{name}: no se sabe si este servidor puede ejecutar sus comandos (server_exec falta o no se lee) y no los ejecuta; para permitirlo: jig project server-exec {name} on", en: "{name}: it is unknown whether this server may run its commands (server_exec is missing or unreadable), so it does not run them; to allow it: jig project server-exec {name} on"
                         ),
                     ));
                 } else if jig_store::server_exec_needs_review(dir) {
@@ -503,8 +496,7 @@ impl Server {
                 review.sort();
                 problems.push((
                     "warn",
-                    format!(
-                        "quedaron permitidos sin que conste que se crearan en esta máquina (por red, copias o anteriores al registro de quién crea): {}; revisa cada uno con jig project server-exec <p> on|off",
+                    tr!(es: "quedaron permitidos sin que conste que se crearan en esta máquina (por red, copias o anteriores al registro de quién crea): {}; revisa cada uno con jig project server-exec <p> on|off", en: "left allowed with no record that they were created on this machine (over the network, copies, or older than the record of who creates): {}; review each with jig project server-exec <p> on|off",
                         review.join(", ")
                     ),
                 ));
@@ -518,7 +510,7 @@ impl Server {
             .map(|(name, e)| {
                 problems.push((
                     "crit",
-                    format!("el proyecto {name} no abrió ({}): {}", e.code, e.message),
+                    tr!(es: "el proyecto {name} no abrió ({}): {}", en: "project {name} did not open ({}): {}", e.code, e.message),
                 ));
                 let said = json!({"name": name, "code": e.code, "message": e.message});
                 crate::server::kept_error(said, e)
@@ -532,7 +524,7 @@ impl Server {
                     .map_err(|e| JigError::invalid(format!("backup_dir: {}", e.message)))?;
                 Some(match list.last() {
                     None => {
-                        problems.push(("warn", format!("no hay respaldos en {dir}")));
+                        problems.push(("warn", tr!(es: "no hay respaldos en {dir}", en: "there are no backups in {dir}")));
                         json!({"dir": dir, "count": 0, "latest": null})
                     }
                     Some((name, m)) => {
@@ -540,7 +532,7 @@ impl Server {
                         if age > max_age {
                             problems.push((
                                 "warn",
-                                format!("el último respaldo ({name}) tiene {} h", age / 3600),
+                                tr!(es: "el último respaldo ({name}) tiene {} h", en: "the latest backup ({name}) is {} h old", age / 3600),
                             ));
                         }
                         json!({

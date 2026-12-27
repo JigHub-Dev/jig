@@ -3,9 +3,12 @@
 //! it opens no port. The token is issued by someone else and read from a file before every request, so
 //! whoever issues it (the issuer, or the test double in `examples/`) only has to rewrite that file.
 
-use std::io::Write;
+// lang:file
+
+use jig_fs::os::OpenOptionsExt;
+use jig_types::{msg, tr};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +84,7 @@ pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| fail("no hay azar del sistema"))?;
+        .map_err(|_| fail(msg!(es: "no hay azar del sistema", en: "no system randomness").get()))?;
     Ok(b64(&bytes))
 }
 
@@ -93,18 +96,23 @@ pub struct Key {
 impl Key {
     /// A key kept only in memory, for a client that signs nothing (see [`Client::anonymous`]).
     pub fn ephemeral() -> Result<Key> {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-            .map_err(|_| fail("no se pudo generar la clave"))?;
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| fail("no se pudo generar la clave"))?;
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| {
+            fail(msg!(es: "no se pudo generar la clave", en: "could not generate the key").get())
+        })?;
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| {
+            fail(msg!(es: "no se pudo generar la clave", en: "could not generate the key").get())
+        })?;
         Ok(Key { pair })
     }
 
     /// Reads the key of `path`, creating it (mode 0600) the first time.
     pub fn load_or_create(path: &Path) -> Result<Key> {
         if !path.exists() {
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-                .map_err(|_| fail("no se pudo generar la clave"))?;
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| {
+                fail(
+                    msg!(es: "no se pudo generar la clave", en: "could not generate the key").get(),
+                )
+            })?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -117,7 +125,7 @@ impl Key {
         }
         let bytes = std::fs::read(path)?;
         let pair = Ed25519KeyPair::from_pkcs8(&bytes)
-            .map_err(|_| fail(format!("{} no es una clave Ed25519", path.display())))?;
+            .map_err(|_| fail(tr!(es: "{} no es una clave Ed25519", en: "{} is not an Ed25519 key", path.display())))?;
         Ok(Key { pair })
     }
 
@@ -166,16 +174,22 @@ impl Key {
 /// Why there is no connection, for a person: a name that does not exist is not a server that is down.
 fn unreachable(host: &str, address: &str, e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::ConnectionRefused {
-        format!("{address} no acepta conexiones: el servidor está caído o el puerto no es ese")
+        tr!(
+            es: "{address} no acepta conexiones: el servidor está caído o el puerto no es ese",
+            en: "{address} refuses connections: the server is down or the port is wrong")
     } else if e.to_string().contains("lookup address") {
-        format!("no se encuentra {host}: revisa que esté bien escrito y que haya red")
+        tr!(
+            es: "no se encuentra {host}: revisa que esté bien escrito y que haya red",
+            en: "{host} was not found: check the spelling and the network")
     } else {
-        format!("no se pudo conectar con {address}: comprueba la red")
+        tr!(
+            es: "no se pudo conectar con {address}: comprueba la red",
+            en: "could not connect to {address}: check the network")
     }
 }
 
 fn cut(host: &str) -> String {
-    format!("se cortó la conexión con {host}")
+    tr!(es: "se cortó la conexión con {host}", en: "the connection to {host} was cut")
 }
 
 /// Opens the connection, sends the request and returns the answer with its body still to be read,
@@ -201,11 +215,15 @@ fn health_of_jig(status: u16, body: &[u8]) -> bool {
 
 fn not_offered(op: &str) -> Value {
     let list = match op {
-        "projects" => ": mira la lista en su web",
+        "projects" => {
+            msg!(es: ": mira la lista en su web", en: ": see the list on its website").get()
+        }
         _ => "",
     };
     json!({"ok": false, "error": {"code": "Unsupported",
-        "message": format!("este servidor no ofrece esta orden ({op}){list}"),
+        "message": tr!(
+            es: "este servidor no ofrece esta orden ({op}){list}",
+            en: "this server does not offer this command ({op}){list}"),
         "details": {"reason": "op_not_offered", "op": op}}})
 }
 
@@ -377,6 +395,76 @@ fn exchange_with_tip(
     })
 }
 
+/// The most bytes a compressed answer may become: the only one asked compressed carries at most 2 MiB
+/// of content, in base64.
+const UNPACKED_MAX: usize = 16 * 1024 * 1024;
+/// The largest window a compressed answer may make the decoder keep: 2^23, 8 MiB.
+const WINDOW_LOG_MAX: u32 = 23;
+
+/// The body of an answer as it was before `encoding` (its `Content-Encoding`), of at most `max`
+/// bytes when it came compressed.
+fn unpacked(host: &str, encoding: Option<&str>, body: Vec<u8>, max: usize) -> Result<Vec<u8>> {
+    match encoding.map(str::trim) {
+        None => return Ok(body),
+        Some(e) if e.is_empty() || e.eq_ignore_ascii_case("identity") => return Ok(body),
+        Some(e) if e.eq_ignore_ascii_case("zstd") => {}
+        Some(other) => {
+            let other: String = other.chars().take(40).collect();
+            return Err(fail(tr!(
+                es: "{host} respondió con una compresión que no se le pidió ({other})",
+                en: "{host} answered with a compression that was not asked for ({other})")));
+        }
+    }
+    let unreadable = |_: std::io::Error| {
+        fail(tr!(
+            es: "{host} respondió comprimido y no se puede leer",
+            en: "{host} sent a compressed answer that cannot be read"))
+    };
+    let mut decoder = zstd::stream::read::Decoder::new(body.as_slice()).map_err(unreadable)?;
+    decoder.window_log_max(WINDOW_LOG_MAX).map_err(unreadable)?;
+    let mut plain = Vec::new();
+    let mut part = vec![0u8; 64 * 1024];
+    loop {
+        let n = match decoder.read(&mut part) {
+            Ok(0) => return Ok(plain),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(unreadable(e)),
+        };
+        let size = plain.len() + n;
+        if size > max {
+            return Err(fail(tr!(
+                es: "{host} respondió más de lo que se admite (más de {max} bytes sin comprimir)",
+                en: "{host} answered more than is accepted (over {max} bytes uncompressed)")));
+        }
+        // Grown by hand: left to itself the vector could reserve twice `max`.
+        if size > plain.capacity() {
+            plain.reserve_exact((plain.capacity() * 2).clamp(size, max) - plain.len());
+        }
+        plain.extend_from_slice(&part[..n]);
+    }
+}
+
+/// An answer over a kept connection.
+struct Answer {
+    status: u16,
+    /// The `Jig-Tip` header.
+    tip: Option<String>,
+    /// The `Content-Encoding` header, all of them.
+    encoding: Option<String>,
+    body: Vec<u8>,
+}
+
+fn encoding_of(response: &Response<Incoming>) -> Option<String> {
+    let all: Vec<_> = response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
 /// An open connection and the engine that drives it.
 struct Kept {
     runtime: tokio::runtime::Runtime,
@@ -406,7 +494,7 @@ impl Kept {
         host: &str,
         request: Request<Full<Bytes>>,
         limit: Duration,
-    ) -> Result<(u16, Option<String>, Vec<u8>)> {
+    ) -> Result<Answer> {
         let sender = &mut self.sender;
         self.runtime.block_on(async {
             let answered = async {
@@ -417,13 +505,19 @@ impl Kept {
                     .map_err(|_| fail(cut(host)))?;
                 let status = response.status().as_u16();
                 let tip = tip_of(&response);
+                let encoding = encoding_of(&response);
                 let body = response
                     .into_body()
                     .collect()
                     .await
                     .map_err(|_| fail(cut(host)))?
                     .to_bytes();
-                Ok((status, tip, body.to_vec()))
+                Ok(Answer {
+                    status,
+                    tip,
+                    encoding,
+                    body: body.to_vec(),
+                })
             };
             tokio::time::timeout(limit, answered)
                 .await
@@ -588,6 +682,7 @@ impl Client {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header("dpop", proof)
             .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
             .header(header::USER_AGENT, "jig")
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| fail("petición al buzón inválida"))?;
@@ -625,6 +720,7 @@ impl Client {
         let bare = path.split('?').next().unwrap_or(path);
         let request = Request::get(path)
             .header(header::HOST, self.authority.as_str())
+            .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
             .header(header::USER_AGENT, "jig");
         let mut request = self.signed(request, "GET", &format!("{}{bare}", self.endpoint.url))?;
         for (name, value) in extra {
@@ -756,6 +852,7 @@ impl Client {
         let request = Request::get(path)
             .header(header::HOST, self.authority.as_str())
             .header(header::ACCEPT, "application/json")
+            .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
             .header(header::USER_AGENT, "jig");
         let request = self
             .signed(request, "GET", &format!("{}{path}", self.endpoint.url))?
@@ -769,20 +866,37 @@ impl Client {
     pub fn request(&self, id: &str, op: &str, args: Value) -> Result<(u16, Value)> {
         let path = format!("/v1/{op}");
         let limit = patience(op, &args);
-        let body = json!({"id": id, "op": op, "args": args}).to_string();
+        let mut body = json!({"id": id, "op": op, "args": args});
+        jig_types::lang::stamp(&mut body);
+        let body = body.to_string();
         let body = Bytes::from(body);
         // Signed each time it is sent: a proof is good once.
         let build = || {
             let request = Request::post(path.as_str())
                 .header(header::HOST, self.authority.as_str())
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
                 .header(header::USER_AGENT, "jig");
+            // The contents a copy brings are the only bulk worth compressing.
+            let request = match op {
+                "trunk_blobs" => request.header(header::ACCEPT_ENCODING, "zstd"),
+                _ => request,
+            };
             self.signed(request, "POST", &format!("{}{path}", self.endpoint.url))?
                 .body(Full::new(body.clone()))
                 .map_err(|e| fail(format!("petición inválida: {e}")))
         };
-        let (status, tip, bytes) = self.send_kept(&build, limit)?;
+        let Answer {
+            status,
+            tip,
+            encoding,
+            mut body,
+        } = self.send_kept(&build, limit)?;
         self.note_tip(tip.as_deref());
+        if op == "trunk_blobs" {
+            body = unpacked(&self.authority, encoding.as_deref(), body, UNPACKED_MAX)?;
+        }
+        let bytes = body;
         // A 404 of a server that answers as jig is an operation it does not offer, not an outage.
         if status == 404
             && serde_json::from_slice::<Value>(&bytes).is_err()
@@ -798,7 +912,7 @@ impl Client {
                 "details": {"reason": "too_many", "retry_after_s": 5}}})),
             _ => Err(e),
         });
-        let reply: Value = match parsed {
+        let mut reply: Value = match parsed {
             Ok(reply) => reply,
             // A proxy that lets nobody in without credentials answers in its own words.
             Err(_) if self.anonymous && matches!(status, 401 | 403) => json!({
@@ -821,6 +935,14 @@ impl Client {
                 "details": {"reason": "body_too_large"}}}),
             ));
         }
+        // A refusal made before the server read the request has no `id`: a server that did not
+        // follow the header is translated here.
+        if reply["id"].is_null()
+            && reply["ok"] == false
+            && let Some(said) = jig_types::refusal::said(&reply["error"])
+        {
+            reply["error"]["message"] = json!(said);
+        }
         Ok((status, reply))
     }
 
@@ -830,7 +952,7 @@ impl Client {
         &self,
         build: &dyn Fn() -> Result<Request<Full<Bytes>>>,
         limit: Duration,
-    ) -> Result<(u16, Option<String>, Vec<u8>)> {
+    ) -> Result<Answer> {
         let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner()).pop();
         loop {
             let (mut connection, reused) = match kept() {
@@ -852,6 +974,116 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unpacked_tests {
+    use super::*;
+
+    fn packed(plain: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(plain, 1).unwrap()
+    }
+
+    fn of(encoding: Option<&str>, body: Vec<u8>, max: usize) -> Result<Vec<u8>> {
+        unpacked("h.test", encoding, body, max)
+    }
+
+    #[test]
+    fn a_body_comes_out_as_it_was_compressed_or_not() {
+        let plain: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        for encoding in [None, Some("identity")] {
+            assert_eq!(of(encoding, plain.clone(), 10).unwrap(), plain);
+        }
+        for encoding in ["zstd", "ZSTD", " zstd "] {
+            let out = of(Some(encoding), packed(&plain), plain.len()).unwrap();
+            assert_eq!(out, plain);
+            assert!(out.capacity() <= plain.len(), "{}", out.capacity());
+        }
+    }
+
+    #[test]
+    fn a_bomb_is_refused_at_the_cap() {
+        let bomb = packed(&vec![0u8; 64 * 1024 * 1024]);
+        assert!(bomb.len() < 16 * 1024, "{}", bomb.len());
+        let said = of(Some("zstd"), bomb, UNPACKED_MAX).unwrap_err().message;
+        assert!(said.contains(&UNPACKED_MAX.to_string()), "{said}");
+        assert!(of(Some("zstd"), packed(&[7; 1001]), 1000).is_err());
+    }
+
+    #[test]
+    fn what_was_not_asked_for_or_is_broken_is_refused() {
+        for encoding in ["gzip", "br", "zstd, gzip", "zstd, zstd"] {
+            let said = of(Some(encoding), b"{}".to_vec(), 100).unwrap_err().message;
+            assert!(said.contains(encoding), "{said}");
+        }
+        assert!(of(Some("zstd"), b"{}".to_vec(), 100).is_err());
+        let mut short = packed(b"una respuesta que llega a medias, sin su final");
+        short.truncate(short.len() - 4);
+        assert!(of(Some("zstd"), short, 1000).is_err());
+        // A window over the limit is refused before it is reserved.
+        let mut wide = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        wide.window_log(WINDOW_LOG_MAX + 1).unwrap();
+        wide.write_all(b"x").unwrap();
+        assert!(of(Some("zstd"), wide.finish().unwrap(), 100).is_err());
+    }
+
+    /// The processor the client adds: `cargo test --release -p jig-runner --lib -- --ignored unpacking --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unpacking_a_clone_of_105_mb() {
+        fn sources(dir: &Path, out: &mut Vec<u8>) {
+            let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+            all.sort_by_key(std::fs::DirEntry::path);
+            for entry in all {
+                if entry.path().is_dir() {
+                    sources(&entry.path(), out);
+                } else if entry.path().extension().is_some_and(|e| e == "rs") {
+                    out.extend(std::fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        let mut text = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut text);
+        // Pages of 2 MiB of content in base64, as `trunk_blobs` answers.
+        const PAGE: usize = 2 * 1024 * 1024;
+        let pages = 40;
+        let round: Vec<u8> = text.iter().copied().cycle().take(pages * PAGE).collect();
+        let replies: Vec<Vec<u8>> = round
+            .chunks(PAGE)
+            .map(|page| {
+                json!({"ok": true, "result": {"blobs": [{
+                    "data": base64::engine::general_purpose::STANDARD.encode(page)}]}})
+                .to_string()
+                .into_bytes()
+            })
+            .collect();
+        let packs: Vec<Vec<u8>> = replies.iter().map(|r| packed(r)).collect();
+        let (mut unpack, mut parse) = (Vec::new(), Vec::new());
+        for _ in 0..7 {
+            let bodies = packs.clone();
+            let started = std::time::Instant::now();
+            for body in bodies {
+                std::hint::black_box(of(Some("zstd"), body, UNPACKED_MAX).unwrap());
+            }
+            unpack.push(started.elapsed());
+            let started = std::time::Instant::now();
+            for reply in &replies {
+                std::hint::black_box(serde_json::from_slice::<Value>(reply).unwrap());
+            }
+            parse.push(started.elapsed());
+        }
+        unpack.sort();
+        parse.sort();
+        let size = |all: &[Vec<u8>]| all.iter().map(Vec::len).sum::<usize>() / 1_000_000;
+        println!(
+            "source {} MB; {} MB plain, {} MB packed; unpack {:?}, JSON parse of the same {:?}",
+            text.len() / 1_000_000,
+            size(&replies),
+            size(&packs),
+            unpack[3],
+            parse[3]
+        );
     }
 }
 

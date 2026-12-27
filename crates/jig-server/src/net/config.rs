@@ -23,6 +23,9 @@
 //! dpop = "required"
 //! ```
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
@@ -46,7 +49,9 @@ pub(crate) use jig_net::serve::Cidr;
 pub use crate::util::NET_CONFIG_FILE;
 
 fn bad(message: impl std::fmt::Display) -> JigError {
-    JigError::invalid(format!("configuración de red inválida: {message}"))
+    JigError::invalid(tr!(
+        es: "configuración de red inválida: {message}",
+        en: "invalid network configuration: {message}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,22 +622,26 @@ fn resolve(base: &Path, path: PathBuf) -> PathBuf {
 
 fn parse_addr(what: &str, text: &str) -> Result<SocketAddr> {
     text.parse().map_err(|_| {
-        bad(format!(
-            "{what} = \"{text}\" no es una dirección host:puerto"
+        bad(tr!(
+                es: "{what} = \"{text}\" no es una dirección host:puerto",
+                en: "{what} = \"{text}\" is not a host:port address"
         ))
     })
 }
 
 fn parse_algs(what: &str, names: &[String]) -> Result<Vec<Alg>> {
     if names.is_empty() {
-        return Err(bad(format!("{what}: la lista de algoritmos está vacía")));
+        return Err(bad(tr!(
+            es: "{what}: la lista de algoritmos está vacía",
+            en: "{what}: the list of algorithms is empty")));
     }
     names
         .iter()
         .map(|name| {
             Alg::from_name(name).ok_or_else(|| {
-                bad(format!(
-                    "{what}: el algoritmo \"{name}\" no tiene verificador compilado (hay: Ed25519, EdDSA, ES256, RS256); `none` nunca se acepta"
+                bad(tr!(
+                        es: "{what}: el algoritmo \"{name}\" no tiene verificador compilado (hay: Ed25519, EdDSA, ES256, RS256); `none` nunca se acepta",
+                        en: "{what}: algorithm \"{name}\" has no compiled verifier (available: Ed25519, EdDSA, ES256, RS256); `none` is never accepted"
                 ))
             })
         })
@@ -648,7 +657,11 @@ pub fn load(home: &Path, explicit: Option<&Path>) -> Result<Option<NetConfig>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
             return Ok(None);
         }
-        Err(e) => return Err(bad(format!("no se pudo leer {}: {e}", path.display()))),
+        Err(e) => {
+            return Err(bad(
+                tr!(es: "no se pudo leer {}: {e}", en: "could not read {}: {e}", path.display()),
+            ));
+        }
     };
     let base = path.parent().unwrap_or(Path::new("."));
     parse(&text, base)
@@ -663,7 +676,11 @@ pub fn load_delegates(home: &Path, explicit: Option<&Path>) -> Result<Vec<String
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
             return Ok(Vec::new());
         }
-        Err(e) => return Err(bad(format!("no se pudo leer {}: {e}", path.display()))),
+        Err(e) => {
+            return Err(bad(
+                tr!(es: "no se pudo leer {}: {e}", en: "could not read {}: {e}", path.display()),
+            ));
+        }
     };
     let file: FileConfig = toml::from_str(&text).map_err(|e| bad(e.message()))?;
     Ok(file.delegates.allow)
@@ -845,7 +862,11 @@ fn load_file(home: &Path, explicit: Option<&Path>) -> Result<FileConfig> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => String::new(),
-        Err(e) => return Err(bad(format!("no se pudo leer {}: {e}", path.display()))),
+        Err(e) => {
+            return Err(bad(
+                tr!(es: "no se pudo leer {}: {e}", en: "could not read {}: {e}", path.display()),
+            ));
+        }
     };
     toml::from_str(&text).map_err(|e| bad(e.message()))
 }
@@ -866,40 +887,55 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
         .map(|t| parse_addr("listen_http", t))
         .transpose()?;
     if listen.is_none() && listen_http.is_none() {
-        return Err(bad("[net] necesita listen o listen_http"));
+        return Err(bad(msg!(
+            es: "[net] necesita listen o listen_http",
+            en: "[net] needs listen or listen_http"
+        )
+        .get()));
     }
-    let tls = match (net.tls_cert, net.tls_key) {
-        (Some(c), Some(k)) => Some((resolve(base, c), resolve(base, k))),
-        (None, None) => None,
-        _ => return Err(bad("tls_cert y tls_key van juntos")),
-    };
+    let tls =
+        match (net.tls_cert, net.tls_key) {
+            (Some(c), Some(k)) => Some((resolve(base, c), resolve(base, k))),
+            (None, None) => None,
+            _ => return Err(bad(
+                msg!(es: "tls_cert y tls_key van juntos", en: "tls_cert and tls_key go together")
+                    .get(),
+            )),
+        };
     if let Some(addr) = listen
         && tls.is_none()
         && !addr.ip().is_loopback()
     {
-        return Err(bad(format!(
-            "listen = \"{addr}\" sin TLS: fuera de 127.0.0.1 hace falta tls_cert y tls_key (o usa listen_http detrás de un proxy con behind_proxy = true)"
+        return Err(bad(tr!(
+                es: "listen = \"{addr}\" sin TLS: fuera de 127.0.0.1 hace falta tls_cert y tls_key (o usa listen_http detrás de un proxy con behind_proxy = true)",
+                en: "listen = \"{addr}\" without TLS: outside 127.0.0.1 it needs tls_cert and tls_key (or use listen_http behind a proxy with behind_proxy = true)"
         )));
     }
     if let Some(addr) = listen_http
         && !addr.ip().is_loopback()
         && !net.behind_proxy
     {
-        return Err(bad(format!(
-            "listen_http = \"{addr}\" sin TLS fuera de 127.0.0.1: solo se admite con behind_proxy = true, detrás de un proxy que termine TLS"
+        return Err(bad(tr!(
+                es: "listen_http = \"{addr}\" sin TLS fuera de 127.0.0.1: solo se admite con behind_proxy = true, detrás de un proxy que termine TLS",
+                en: "listen_http = \"{addr}\" without TLS outside 127.0.0.1: only allowed with behind_proxy = true, behind a proxy that terminates TLS"
         )));
     }
     if !net.trusted_proxies.is_empty() && !net.behind_proxy {
-        return Err(bad(
-            "trusted_proxies solo tiene sentido con behind_proxy = true",
-        ));
+        return Err(bad(msg!(
+            es: "trusted_proxies solo tiene sentido con behind_proxy = true",
+            en: "trusted_proxies only makes sense with behind_proxy = true"
+        )
+        .get()));
     }
     if net.behind_proxy
         && net.trusted_proxies.is_empty()
         && listen_http.is_some_and(|a| !a.ip().is_loopback())
     {
         return Err(bad(
-            "behind_proxy con listen_http fuera de 127.0.0.1 necesita trusted_proxies = [\"<ip del proxy>/32\"]",
+            msg!(
+                es: "behind_proxy con listen_http fuera de 127.0.0.1 necesita trusted_proxies = [\"<ip del proxy>/32\"]",
+                en: "behind_proxy with listen_http outside 127.0.0.1 needs trusted_proxies = [\"<proxy ip>/32\"]"
+            ).get(),
         ));
     }
     let proxies = if net.behind_proxy && net.trusted_proxies.is_empty() {
@@ -911,8 +947,9 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
         .iter()
         .map(|t| {
             Cidr::parse(t).ok_or_else(|| {
-                bad(format!(
-                    "trusted_proxies: \"{t}\" no es una dirección o un bloque CIDR (ni /0)"
+                bad(tr!(
+                        es: "trusted_proxies: \"{t}\" no es una dirección o un bloque CIDR (ni /0)",
+                        en: "trusted_proxies: \"{t}\" is not an address or a CIDR block (nor /0)"
                 ))
             })
         })
@@ -920,7 +957,11 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
     let public_url = match net.public_url {
         Some(url) => {
             if !url.starts_with("https://") && !url.starts_with("http://") {
-                return Err(bad("public_url debe empezar por https:// (o http://)"));
+                return Err(bad(msg!(
+                    es: "public_url debe empezar por https:// (o http://)",
+                    en: "public_url must start with https:// (or http://)"
+                )
+                .get()));
             }
             url.trim_end_matches('/').to_string()
         }
@@ -937,15 +978,18 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
         None | Some("human") => Approvers::Human,
         Some("any") => Approvers::Any,
         Some(other) => {
-            return Err(bad(format!(
-                "[auth] approvers = \"{other}\": debe ser \"human\" o \"any\""
+            return Err(bad(tr!(
+                    es: "[auth] approvers = \"{other}\": debe ser \"human\" o \"any\"",
+                    en: "[auth] approvers = \"{other}\": must be \"human\" or \"any\""
             )));
         }
     };
     if file.auth.issuers.is_empty() {
-        return Err(bad(
-            "la red está activada pero no hay ningún emisor: añade [auth.issuers.<nombre>]",
-        ));
+        return Err(bad(msg!(
+            es: "la red está activada pero no hay ningún emisor: añade [auth.issuers.<nombre>]",
+            en: "the network is on but there is no issuer: add [auth.issuers.<name>]"
+        )
+        .get()));
     }
     let mut issuers = Vec::new();
     let auth_issuers = file.auth.issuers;
@@ -953,14 +997,17 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
         let what = format!("[auth.issuers.{name}]");
         let source = if let Some(path) = i.jwks.strip_prefix("file://") {
             if path.is_empty() {
-                return Err(bad(format!("{what}: jwks = \"file://\" no trae una ruta")));
+                return Err(bad(tr!(
+                    es: "{what}: jwks = \"file://\" no trae una ruta",
+                    en: "{what}: jwks = \"file://\" has no path")));
             }
             KeySource::JwksFile(resolve(base, PathBuf::from(path)))
         } else if i.jwks.starts_with("https://") {
             jwks::check_url(&i.jwks).map_err(|e| bad(format!("{what}: jwks: {e}")))?;
             if i.jwks_timeout_s == 0 || i.jwks_max_bytes == 0 {
-                return Err(bad(format!(
-                    "{what}: jwks_timeout_s y jwks_max_bytes deben ser mayores que 0"
+                return Err(bad(tr!(
+                        es: "{what}: jwks_timeout_s y jwks_max_bytes deben ser mayores que 0",
+                        en: "{what}: jwks_timeout_s and jwks_max_bytes must be greater than 0"
                 )));
             }
             KeySource::JwksUrl(JwksUrl {
@@ -970,18 +1017,21 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
                 max_bytes: i.jwks_max_bytes,
             })
         } else {
-            return Err(bad(format!(
-                "{what}: jwks debe ser una URL https:// o file://<ruta>"
+            return Err(bad(tr!(
+                    es: "{what}: jwks debe ser una URL https:// o file://<ruta>",
+                    en: "{what}: jwks must be an https:// URL or file://<path>"
             )));
         };
         if i.jwks_ca_file.is_some() && !matches!(source, KeySource::JwksUrl(_)) {
-            return Err(bad(format!(
-                "{what}: jwks_ca_file solo tiene sentido con jwks = \"https://…\""
+            return Err(bad(tr!(
+                    es: "{what}: jwks_ca_file solo tiene sentido con jwks = \"https://…\"",
+                    en: "{what}: jwks_ca_file only makes sense with jwks = \"https://…\""
             )));
         }
         if i.iss.is_empty() || i.audience.is_empty() {
-            return Err(bad(format!(
-                "{what}: iss y audience no pueden estar vacíos"
+            return Err(bad(tr!(
+                    es: "{what}: iss y audience no pueden estar vacíos",
+                    en: "{what}: iss and audience cannot be empty"
             )));
         }
         let dpop = match i.dpop.as_deref() {
@@ -989,14 +1039,16 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
             Some("optional") => DpopMode::Optional,
             Some("off") => DpopMode::Off,
             Some(other) => {
-                return Err(bad(format!(
-                    "{what}: dpop = \"{other}\" debe ser required, optional u off"
+                return Err(bad(tr!(
+                        es: "{what}: dpop = \"{other}\" debe ser required, optional u off",
+                        en: "{what}: dpop = \"{other}\" must be required, optional or off"
                 )));
             }
         };
         if i.max_lifetime_s == 0 || i.dpop_window_s == 0 {
-            return Err(bad(format!(
-                "{what}: max_lifetime_s y dpop_window_s deben ser mayores que 0"
+            return Err(bad(tr!(
+                    es: "{what}: max_lifetime_s y dpop_window_s deben ser mayores que 0",
+                    en: "{what}: max_lifetime_s and dpop_window_s must be greater than 0"
             )));
         }
         issuers.push(IssuerConfig {
@@ -1025,7 +1077,11 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
             issuers
                 .iter()
                 .find(|i| &i.name == name)
-                .ok_or_else(|| bad(format!("login_issuer: no hay [auth.issuers.{name}]")))?
+                .ok_or_else(|| {
+                    bad(tr!(
+                    es: "login_issuer: no hay [auth.issuers.{name}]",
+                    en: "login_issuer: there is no [auth.issuers.{name}]"))
+                })?
                 .iss
                 .clone(),
         ),
@@ -1037,7 +1093,9 @@ pub(crate) fn parse(text: &str, base: &Path) -> Result<Option<NetConfig>> {
     let max_sse_streams = net.max_sse_streams.max(1);
     let dpop_proofs = net.limits.identity.iter().map(|i| i.dpop_proofs).collect();
     let pace = |value: Option<u64>, key: &str, default: u64| match value {
-        Some(0) => Err(bad(format!("[net.limits] {key} no puede ser 0"))),
+        Some(0) => Err(bad(
+            tr!(es: "[net.limits] {key} no puede ser 0", en: "[net.limits] {key} cannot be 0"),
+        )),
         other => Ok(other.unwrap_or(default)),
     };
     let window = pace(
@@ -1135,7 +1193,9 @@ fn limits_of(
     let defaults = CopyCaps::default();
     // A cap of zero would refuse every copy: it is said, not raised behind the administrator's back.
     let cap = |value: Option<usize>, key: &str, default: usize| match value {
-        Some(0) => Err(bad(format!("{key} no puede ser 0"))),
+        Some(0) => Err(bad(
+            tr!(es: "{key} no puede ser 0", en: "{key} cannot be 0"),
+        )),
         other => Ok(other.unwrap_or(default)),
     };
     let copies = CopyCaps {
@@ -1161,22 +1221,26 @@ fn limits_of(
             .map(|c| c.name.clone())
             .collect();
         if names.is_empty() {
-            return Err(bad(format!(
-                "[[net.limits.identity]]: ningún [auth.issuers.*] tiene iss = \"{}\"",
+            return Err(bad(tr!(
+                    es: "[[net.limits.identity]]: ningún [auth.issuers.*] tiene iss = \"{}\"",
+                    en: "[[net.limits.identity]]: no [auth.issuers.*] has iss = \"{}\"",
                 i.issuer
             )));
         }
         if i.client_id.is_empty() || i.sub.is_empty() {
-            return Err(bad(
-                "[[net.limits.identity]]: client_id y sub no pueden estar vacíos",
-            ));
+            return Err(bad(msg!(
+                es: "[[net.limits.identity]]: client_id y sub no pueden estar vacíos",
+                en: "[[net.limits.identity]]: client_id and sub cannot be empty"
+            )
+            .get()));
         }
         if exempt
             .iter()
             .any(|e| e.sub == i.sub && e.client_id == i.client_id && e.issuers == names)
         {
-            return Err(bad(format!(
-                "[[net.limits.identity]]: {} está dos veces",
+            return Err(bad(tr!(
+                    es: "[[net.limits.identity]]: {} está dos veces",
+                    en: "[[net.limits.identity]]: {} appears twice",
                 i.sub
             )));
         }
@@ -1211,15 +1275,22 @@ fn limits_of(
             .max(reserve_streams);
         let all = own_streams.saturating_add(streams);
         if all > most_streams {
-            return Err(bad(format!(
-                "los flujos de [net.limits] suman {all}: sube max_connections a {} o más",
+            return Err(bad(tr!(
+                    es: "los flujos de [net.limits] suman {all}: sube max_connections a {} o más",
+                    en: "the streams of [net.limits] add up to {all}: raise max_connections to {} or more",
                 all.saturating_mul(2)
             )));
         }
         (requests, streams)
     };
     let copy_reads_per_identity = match section.copy_reads_per_identity {
-        Some(0) => return Err(bad("[net.limits] copy_reads_per_identity no puede ser 0")),
+        Some(0) => {
+            return Err(bad(msg!(
+                es: "[net.limits] copy_reads_per_identity no puede ser 0",
+                en: "[net.limits] copy_reads_per_identity cannot be 0"
+            )
+            .get()));
+        }
         other => other,
     };
     Ok(Limits {

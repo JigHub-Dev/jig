@@ -1,5 +1,7 @@
-//! Text (Spanish) for the zone board, the zone notices and the resolver (contract F3).
+// lang:file
+//! Text for the zone board, the zone notices and the resolver (contract F3).
 
+use jig_types::{msg, tr};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -36,27 +38,37 @@ fn span(secs: u64) -> String {
 fn ago(v: &Value, key: &str) -> String {
     v.get(key)
         .and_then(Value::as_u64)
-        .map(|s| format!("hace {}", span(s)))
-        .unwrap_or_else(|| "sin foto".into())
+        .map(|s| {
+            tr!(
+            es: "hace {}",
+            en: "{} ago",
+            span(s))
+        })
+        .unwrap_or_else(|| msg!(es: "sin foto", en: "no snapshot").get().into())
 }
 
 fn who(o: &Value) -> String {
     let agent = o.get("agent").and_then(Value::as_str).unwrap_or("agent");
     match o.get("task").and_then(Value::as_str) {
-        Some(task) => format!("el agente {agent} (tarea «{task}»)"),
-        None => format!("el agente {agent}"),
+        Some(task) => tr!(
+            es: "el agente {agent} (tarea «{task}»)",
+            en: "agent {agent} (task “{task}”)"),
+        None => tr!(
+            es: "el agente {agent}",
+            en: "agent {agent}"),
     }
 }
 
 /// `jig board`.
 pub fn board(r: &Value) -> String {
     let folders: Vec<&Value> = list(r, "folders").collect();
-    let mut out = format!(
-        "Tablero de {} (tronco @{}): {} ocupada{}.\n",
+    let mut out = tr!(
+        es: "Tablero de {} (tronco @{}): {} ocupada{}.\n",
+        en: "Board of {} (trunk @{}): {} in use{}.\n",
         s(r, "project"),
         n(r, "tip"),
-        plural(folders.len() as u64, "carpeta", "carpetas"),
-        if folders.len() == 1 { "" } else { "s" }
+        plural(folders.len() as u64, msg!(es: "carpeta", en: "folder").get(), msg!(es: "carpetas", en: "folders").get()),
+        if folders.len() == 1 { "" } else { msg!(es: "s", en: "").get() }
     );
     for f in &folders {
         let zones: Vec<String> = list(f, "zones")
@@ -65,29 +77,46 @@ pub fn board(r: &Value) -> String {
         let age = f
             .get("age_s")
             .and_then(Value::as_u64)
-            .map(|a| format!("empezó hace {}", span(a)))
-            .unwrap_or_else(|| "inicio desconocido".into());
+            .map(|a| {
+                tr!(
+                es: "empezó hace {}",
+                en: "started {} ago",
+                span(a))
+            })
+            .unwrap_or_else(|| {
+                msg!(es: "inicio desconocido", en: "start unknown")
+                    .get()
+                    .into()
+            });
         let behind = match n(f, "behind") {
             0 => String::new(),
-            b => format!(" ({b} atrás)"),
+            b => tr!(
+                es: " ({b} atrás)",
+                en: " ({b} behind)"),
         };
         let files = n(f, "files");
         let what = if files == 0 {
-            "sin cambios todavía".to_string()
+            msg!(es: "sin cambios todavía", en: "no changes yet")
+                .get()
+                .to_string()
         } else {
-            format!(
-                "lleva {} en {}",
-                plural(files, "archivo", "archivos"),
+            tr!(
+                es: "lleva {} en {}",
+                en: "has {} in {}",
+                plural(files, msg!(es: "archivo", en: "file").get(), msg!(es: "archivos", en: "files").get()),
                 zones.join(", ")
             )
         };
-        out.push_str(&format!(
-            "  {}  agente {}{}  «{}»  base @{}{behind}  {what}  ({age}; última foto {})\n",
+        out.push_str(&tr!(
+            es: "  {}  agente {}{}  «{}»  base @{}{behind}  {what}  ({age}; última foto {})\n",
+            en: "  {}  agent {}{}  “{}”  base @{}{behind}  {what}  ({age}; last snapshot {})\n",
             s(f, "folder"),
             s(f, "agent"),
             f["responsible"]
                 .as_str()
-                .map(|r| format!(" · responsable {r}"))
+                .map(|r| tr!(
+                    es: " · responsable {r}",
+                    en: " · responsible {r}"))
                 .unwrap_or_default(),
             s(f, "task"),
             n(f, "base_tx"),
@@ -96,9 +125,9 @@ pub fn board(r: &Value) -> String {
     }
     let hot: Vec<&Value> = list(r, "hot_zones").collect();
     if hot.is_empty() {
-        out.push_str("Zonas calientes: ninguna.\n");
+        out.push_str(msg!(es: "Zonas calientes: ninguna.\n", en: "Hot zones: none.\n").get());
     } else {
-        out.push_str("Zonas calientes (dos o más carpetas a la vez):\n");
+        out.push_str(msg!(es: "Zonas calientes (dos o más carpetas a la vez):\n", en: "Hot zones (two or more folders at once):\n").get());
         for z in hot {
             let who: Vec<String> = list(z, "folders")
                 .map(|o| {
@@ -106,7 +135,11 @@ pub fn board(r: &Value) -> String {
                         "{} ({}, {})",
                         s(o, "folder"),
                         s(o, "agent"),
-                        plural(n(o, "files"), "archivo", "archivos")
+                        plural(
+                            n(o, "files"),
+                            msg!(es: "archivo", en: "file").get(),
+                            msg!(es: "archivos", en: "files").get()
+                        )
                     )
                 })
                 .collect();
@@ -114,19 +147,23 @@ pub fn board(r: &Value) -> String {
             let same = if shared.is_empty() {
                 String::new()
             } else {
-                format!("; el mismo archivo: {}", shared.join(", "))
+                tr!(
+                    es: "; el mismo archivo: {}",
+                    en: "; the same file: {}",
+                    shared.join(", "))
             };
             out.push_str(&format!("  {}: {}{same}\n", s(z, "zone"), who.join(", ")));
         }
     }
     let recent: Vec<&Value> = list(r, "recent").collect();
     if !recent.is_empty() {
-        out.push_str("Cambios recientes del tronco por zona:\n");
+        out.push_str(msg!(es: "Cambios recientes del tronco por zona:\n", en: "Recent trunk changes by zone:\n").get());
         for z in recent {
-            out.push_str(&format!(
-                "  {}  {}, el último @{} «{}» (agente {})\n",
+            out.push_str(&tr!(
+                es: "  {}  {}, el último @{} «{}» (agente {})\n",
+                en: "  {}  {}, the last one @{} “{}” (agent {})\n",
                 s(z, "zone"),
-                plural(n(z, "changes"), "cambio", "cambios"),
+                plural(n(z, "changes"), msg!(es: "cambio", en: "change").get(), msg!(es: "cambios", en: "changes").get()),
                 n(z, "last_tx"),
                 s(z, "last_motive"),
                 s(z, "last_agent")
@@ -145,14 +182,15 @@ pub fn occupied(r: &Value) -> String {
     if zones.is_empty() {
         return out;
     }
-    out.push_str("Zonas ocupadas por otros:\n");
+    out.push_str(msg!(es: "Zonas ocupadas por otros:\n", en: "Zones occupied by others:\n").get());
     for z in zones {
         for o in list(z, "folders") {
-            out.push_str(&format!(
-                "  {} — {} está cambiando {} allí (según su última foto, {}).\n",
+            out.push_str(&tr!(
+                es: "  {} — {} está cambiando {} allí (según su última foto, {}).\n",
+                en: "  {} — {} is changing {} there (as of its last snapshot, {}).\n",
                 s(z, "zone"),
                 who(o),
-                plural(n(o, "files"), "archivo", "archivos"),
+                plural(n(o, "files"), msg!(es: "archivo", en: "file").get(), msg!(es: "archivos", en: "files").get()),
                 ago(o, "idle_s")
             ));
         }
@@ -170,15 +208,17 @@ fn board_extras(r: &Value) -> String {
     let a = &r["approvals"];
     let (pending, approved, blocked) = (n(a, "pending"), n(a, "approved"), n(a, "blocked"));
     if pending + approved + blocked > 0 {
-        out.push_str(&format!(
-            "Cambios que esperan a una persona: {pending} pendiente{}, {approved} aprobado{} entrando, {blocked} sin poder entrar (`jig approvals`).\n",
-            if pending == 1 { "" } else { "s" },
-            if approved == 1 { "" } else { "s" },
+        out.push_str(&tr!(
+            es: "Cambios que esperan a una persona: {pending} pendiente{}, {approved} aprobado{} entrando, {blocked} sin poder entrar (`jig approvals`).\n",
+            en: "Changes waiting for a person: {pending} pending{}, {approved} approved{} landing, {blocked} unable to land (`jig approvals`).\n",
+            if pending == 1 { "" } else { msg!(es: "s", en: "").get() },
+            if approved == 1 { "" } else { msg!(es: "s", en: "").get() },
         ));
     }
     for rv in list(r, "reverts") {
-        out.push_str(&format!(
-            "Revertido @{} en @{} («{}», agente {}).\n",
+        out.push_str(&tr!(
+            es: "Revertido @{} en @{} («{}», agente {}).\n",
+            en: "Reverted @{} in @{} (“{}”, agent {}).\n",
             n(rv, "tx"),
             n(rv, "revert_tx"),
             s(rv, "motive"),
@@ -189,15 +229,16 @@ fn board_extras(r: &Value) -> String {
     let rs = &r["resolver"];
     if rs.is_object() {
         let b = &rs["budget"];
-        out.push_str(&format!(
-            "Resolutor: {} de {} corridas hoy; {} choque{} ya no se reintentan solos, {} en enfriamiento; {}, {}.\n",
+        out.push_str(&tr!(
+            es: "Resolutor: {} de {} corridas hoy; {} choque{} ya no se reintentan solos, {} en enfriamiento; {}, {}.\n",
+            en: "Resolver: {} of {} runs today; {} clash{} no longer retried on their own, {} cooling down; {}, {}.\n",
             n(b, "runs_today"),
             n(b, "max_runs_per_day"),
             n(b, "clashes_spent"),
-            if n(b, "clashes_spent") == 1 { "" } else { "s" },
+            if n(b, "clashes_spent") == 1 { "" } else { msg!(es: "s", en: "es").get() },
             n(b, "clashes_cooling"),
-            if rs["network"] == true { "con red" } else { "sin red" },
-            if rs["sandbox"] == false { "sin sandbox" } else { "con sandbox" },
+            if rs["network"] == true { msg!(es: "con red", en: "with network").get() } else { msg!(es: "sin red", en: "no network").get() },
+            if rs["sandbox"] == false { msg!(es: "sin sandbox", en: "no sandbox").get() } else { msg!(es: "con sandbox", en: "with sandbox").get() },
         ));
     }
     out
@@ -214,16 +255,21 @@ pub fn overlaps(r: &Value) -> String {
         for o in list(z, "others") {
             let same: Vec<&str> = list(o, "same_paths").filter_map(Value::as_str).collect();
             let agent = s(o, "agent");
-            let seen = format!("según su última foto, {}", ago(o, "idle_s"));
+            let seen = tr!(
+                es: "según su última foto, {}",
+                en: "as of its last snapshot, {}",
+                ago(o, "idle_s"));
             if same.is_empty() {
-                out.push_str(&format!(
-                    "El agente {agent} también está cambiando la zona {} ({}; {seen}).\n",
+                out.push_str(&tr!(
+                    es: "El agente {agent} también está cambiando la zona {} ({}; {seen}).\n",
+                    en: "Agent {agent} is also changing zone {} ({}; {seen}).\n",
                     s(z, "zone"),
-                    plural(n(o, "files"), "archivo", "archivos")
+                    plural(n(o, "files"), msg!(es: "archivo", en: "file").get(), msg!(es: "archivos", en: "files").get())
                 ));
             } else {
-                out.push_str(&format!(
-                    "El agente {agent} también está cambiando {} (misma ruta; {seen}).\n",
+                out.push_str(&tr!(
+                    es: "El agente {agent} también está cambiando {} (misma ruta; {seen}).\n",
+                    en: "Agent {agent} is also changing {} (same path; {seen}).\n",
                     same.join(", ")
                 ));
             }
@@ -254,25 +300,30 @@ fn overlaps_summary(r: &Value) -> String {
         .take(3)
         .map(|(zone, n)| format!("{zone} {n}"))
         .collect();
-    let mut line = format!(
-        "{} también están cambiando tus zonas ({}{})",
-        plural(agents.len() as u64, "agente", "agentes"),
+    let mut line = tr!(
+        es: "{} también están cambiando tus zonas ({}{})",
+        en: "{} are also changing your zones ({}{})",
+        plural(agents.len() as u64, msg!(es: "agente", en: "agent").get(), msg!(es: "agentes", en: "agents").get()),
         top.join(", "),
         if zones.len() > 3 { ", …" } else { "" },
     );
     if !same.is_empty() {
         let shown: Vec<&str> = same.iter().take(3).copied().collect();
-        line.push_str(&format!(
-            "; los mismos archivos: {}{}",
+        line.push_str(&tr!(
+            es: "; los mismos archivos: {}{}",
+            en: "; the same files: {}{}",
             shown.join(", "),
             if same.len() > 3 {
-                format!(" y {} más", same.len() - 3)
+                tr!(
+                    es: " y {} más",
+                    en: " and {} more",
+                    same.len() - 3)
             } else {
                 String::new()
             }
         ));
     }
-    line.push_str(". Quién y cuándo: jig status --detail.\n");
+    line.push_str(msg!(es: ". Quién y cuándo: jig status --detail.\n", en: ". Who and when: jig status --detail.\n").get());
     line
 }
 
@@ -285,8 +336,14 @@ pub fn resolved(r: &Value) -> String {
     let paths: Vec<&str> = list(res, "paths").filter_map(Value::as_str).collect();
     let theirs: Vec<String> = list(res, "theirs")
         .map(|c| match c.get("tx").and_then(Value::as_u64) {
-            Some(tx) => format!("@{tx} «{}» (agente {})", s(c, "motive"), s(c, "agent")),
-            None => format!("«{}» (agente {})", s(c, "motive"), s(c, "agent")),
+            Some(tx) => tr!(
+                es: "@{tx} «{}» (agente {})",
+                en: "@{tx} “{}” (agent {})",
+                s(c, "motive"), s(c, "agent")),
+            None => tr!(
+                es: "«{}» (agente {})",
+                en: "“{}” (agent {})",
+                s(c, "motive"), s(c, "agent")),
         })
         .collect();
     let explanation = match s(res, "explanation") {
@@ -294,12 +351,13 @@ pub fn resolved(r: &Value) -> String {
         e => format!(": {e}"),
     };
     let clean = if res["clean_copy"] == true {
-        " (el resultado del resolutor se verificó en una copia limpia)"
+        msg!(es: " (el resultado del resolutor se verificó en una copia limpia)", en: " (the resolver's result was verified on a clean copy)").get()
     } else {
         ""
     };
-    format!(
-        "El choque en {} lo resolvió el resolutor (intento {} de {}){explanation}. Chocaba con {}. Pasaron las pruebas de los dos cambios{clean}.\n",
+    tr!(
+        es: "El choque en {} lo resolvió el resolutor (intento {} de {}){explanation}. Chocaba con {}. Pasaron las pruebas de los dos cambios{clean}.\n",
+        en: "The resolver solved the clash in {} (attempt {} of {}){explanation}. It clashed with {}. The tests of both changes passed{clean}.\n",
         paths.join(", "),
         n(res, "attempts"),
         n(res, "max_attempts"),
@@ -312,26 +370,32 @@ fn reason_text(a: &Value) -> String {
         .get("side")
         .and_then(Value::as_str)
         .map(|sd| match sd {
-            "mine" => " del lado tuyo".to_string(),
-            "theirs" => " del lado del tronco".to_string(),
+            "mine" => msg!(es: " del lado tuyo", en: " on your side")
+                .get()
+                .to_string(),
+            "theirs" => msg!(es: " del lado del tronco", en: " on the trunk side")
+                .get()
+                .to_string(),
             _ => String::new(),
         })
         .unwrap_or_default();
     match s(a, "reason") {
-        "markers" => "dejó marcas de choque".into(),
-        "tests_failed" => format!("fallaron las pruebas{side}"),
-        "check_failed" => "falló el check".into(),
-        "timeout" => "se pasó del tiempo".into(),
-        "command_failed" => "su comando falló".into(),
-        "no_verdict" => "no dejó veredicto".into(),
-        "contradictory" => "dijo que las intenciones se contradicen".into(),
-        "cannot" => "dijo que no puede".into(),
-        "no_tests" => "ninguna prueba verifica la resolución".into(),
-        "missing_path" => "borró un archivo que los dos cambios conservan".into(),
-        "not_a_file" => "dejó un enlace simbólico u otra cosa que no es un archivo".into(),
-        "mode_changed" => "cambió el bit de ejecución de un archivo".into(),
-        "changed_during_tests" => "los archivos cambiaron mientras corrían las pruebas".into(),
-        "infrastructure" => "no se pudo construir la copia para verificar su resultado".into(),
+        "markers" => msg!(es: "dejó marcas de choque", en: "left clash marks").get().into(),
+        "tests_failed" => tr!(
+            es: "fallaron las pruebas{side}",
+            en: "the tests{side} failed"),
+        "check_failed" => msg!(es: "falló el check", en: "the check failed").get().into(),
+        "timeout" => msg!(es: "se pasó del tiempo", en: "timed out").get().into(),
+        "command_failed" => msg!(es: "su comando falló", en: "its command failed").get().into(),
+        "no_verdict" => msg!(es: "no dejó veredicto", en: "left no verdict").get().into(),
+        "contradictory" => msg!(es: "dijo que las intenciones se contradicen", en: "said the intentions contradict each other").get().into(),
+        "cannot" => msg!(es: "dijo que no puede", en: "said it cannot").get().into(),
+        "no_tests" => msg!(es: "ninguna prueba verifica la resolución", en: "no test verifies the resolution").get().into(),
+        "missing_path" => msg!(es: "borró un archivo que los dos cambios conservan", en: "deleted a file that both changes keep").get().into(),
+        "not_a_file" => msg!(es: "dejó un enlace simbólico u otra cosa que no es un archivo", en: "left a symbolic link or something else that is not a file").get().into(),
+        "mode_changed" => msg!(es: "cambió el bit de ejecución de un archivo", en: "changed the executable bit of a file").get().into(),
+        "changed_during_tests" => msg!(es: "los archivos cambiaron mientras corrían las pruebas", en: "the files changed while the tests ran").get().into(),
+        "infrastructure" => msg!(es: "no se pudo construir la copia para verificar su resultado", en: "the copy to verify its result could not be built").get().into(),
         other => other.to_string(),
     }
 }
@@ -341,23 +405,28 @@ pub fn resolver_failure(details: &Value) -> String {
     let r = &details["resolver"];
     let attempts: Vec<&Value> = list(r, "attempts").collect();
     let b = &r["budget"];
-    let spend = format!(
-        "Hoy el resolutor corrió {} de {} veces en el proyecto y {} de {} para ti.",
+    let spend = tr!(
+        es: "Hoy el resolutor corrió {} de {} veces en el proyecto y {} de {} para ti.",
+        en: "Today the resolver ran {} of {} times in the project and {} of {} for you.",
         n(b, "runs_today"),
         n(b, "max_runs_per_day"),
         n(b, "agent_runs_today"),
         n(b, "max_runs_per_agent_per_day")
     );
     let brake = match s(r, "gave_up") {
-        "already_tried" => format!(
-            "El resolutor ya intentó este mismo choque y no pudo; no se vuelve a lanzar solo. Edita los archivos en choque, o repite con `jig land --retry-resolver` (cuenta en el presupuesto). {spend}\n"
+        "already_tried" => tr!(
+            es: "El resolutor ya intentó este mismo choque y no pudo; no se vuelve a lanzar solo. Edita los archivos en choque, o repite con `jig land --retry-resolver` (cuenta en el presupuesto). {spend}\n",
+            en: "The resolver already tried this same clash and could not; it is not launched again on its own. Edit the clashing files, or repeat with `jig land --retry-resolver` (it counts in the budget). {spend}\n"
         ),
-        "cooldown" => format!(
-            "El resolutor falló hace poco con este choque; espera {} s antes de volver a intentarlo. {spend}\n",
+        "cooldown" => tr!(
+            es: "El resolutor falló hace poco con este choque; espera {} s antes de volver a intentarlo. {spend}\n",
+            en: "The resolver failed recently on this clash; wait {} s before trying again. {spend}\n",
             n(r, "retry_after_s")
         ),
         "budget" => {
-            format!("El resolutor no se lanzó: se agotó su presupuesto de corridas. {spend}\n")
+            tr!(
+                es: "El resolutor no se lanzó: se agotó su presupuesto de corridas. {spend}\n",
+                en: "The resolver was not launched: its run budget is used up. {spend}\n")
         }
         _ => String::new(),
     };
@@ -367,19 +436,20 @@ pub fn resolver_failure(details: &Value) -> String {
         }
         return match s(r, "gave_up") {
             "disabled_for_kind" => {
-                "El resolutor no se lanzó: este choque no es de contenido de archivos de texto.\n"
+                msg!(es: "El resolutor no se lanzó: este choque no es de contenido de archivos de texto.\n", en: "The resolver was not launched: this clash is not about the content of text files.\n").get()
                     .into()
             }
             "resolvers_busy" => {
-                "El resolutor no se lanzó: había demasiados resolutores en marcha.\n".into()
+                msg!(es: "El resolutor no se lanzó: había demasiados resolutores en marcha.\n", en: "The resolver was not launched: there were too many resolvers running.\n").get().into()
             }
             _ => String::new(),
         };
     }
     if s(r, "gave_up") == "infrastructure" {
         let detail = attempts.last().map_or("", |a| s(a, "detail"));
-        return format!(
-            "El resolutor corrió, pero su resultado no se pudo verificar; no cuenta como intento fallido. {detail}\nArregla la causa y repite `jig land`.\n"
+        return tr!(
+            es: "El resolutor corrió, pero su resultado no se pudo verificar; no cuenta como intento fallido. {detail}\nArregla la causa y repite `jig land`.\n",
+            en: "The resolver ran, but its result could not be verified; it does not count as a failed attempt. {detail}\nFix the cause and run `jig land` again.\n"
         );
     }
     let steps: Vec<String> = attempts
@@ -387,26 +457,31 @@ pub fn resolver_failure(details: &Value) -> String {
         .map(|a| {
             let explanation = match s(a, "explanation") {
                 "" => String::new(),
-                e => format!(" («{e}»)"),
+                e => tr!(
+                    es: " («{e}»)",
+                    en: " (“{e}”)"),
             };
-            format!(
-                "intento {}: {}{explanation}",
+            tr!(
+                es: "intento {}: {}{explanation}",
+                en: "attempt {}: {}{explanation}",
                 n(a, "attempt"),
                 reason_text(a)
             )
         })
         .collect();
-    let mut out = format!(
-        "El resolutor lo intentó ({}) y no pudo: {}.\n",
-        plural(attempts.len() as u64, "intento", "intentos"),
+    let mut out = tr!(
+        es: "El resolutor lo intentó ({}) y no pudo: {}.\n",
+        en: "The resolver tried ({}) and could not: {}.\n",
+        plural(attempts.len() as u64, msg!(es: "intento", en: "attempt").get(), msg!(es: "intentos", en: "attempts").get()),
         steps.join("; ")
     );
     out.push_str(&brake);
     for a in &attempts {
         let ignored: Vec<&str> = list(a, "ignored_paths").filter_map(Value::as_str).collect();
         if !ignored.is_empty() {
-            out.push_str(&format!(
-                "  (en el intento {} escribió fuera de las rutas en choque; se ignoró: {})\n",
+            out.push_str(&tr!(
+                es: "  (en el intento {} escribió fuera de las rutas en choque; se ignoró: {})\n",
+                en: "  (in attempt {} it wrote outside the clashing paths; ignored: {})\n",
                 n(a, "attempt"),
                 ignored.join(", ")
             ));
@@ -427,10 +502,11 @@ pub fn resolver_failure(details: &Value) -> String {
             let note = detail
                 .strip_prefix('(')
                 .and_then(|d| d.split_once(") "))
-                .filter(|(note, _)| note.contains("copia limpia"))
+                .filter(|(note, _)| note.contains("copia limpia") || note.contains("clean copy"))
                 .map_or(String::new(), |(note, _)| format!(" ({note})"));
-            out.push_str(&format!(
-                "  intento {}{note}: {}\n",
+            out.push_str(&tr!(
+                es: "  intento {}{note}: {}\n",
+                en: "  attempt {}{note}: {}\n",
                 n(a, "attempt"),
                 last.join(" | ")
             ));
@@ -438,7 +514,7 @@ pub fn resolver_failure(details: &Value) -> String {
     }
     if s(r, "gave_up") == "resolved_then_failed" {
         out.push_str(
-            "El resolutor había resuelto el choque; lo que falló fue el resto de la entrada.\n",
+            msg!(es: "El resolutor había resuelto el choque; lo que falló fue el resto de la entrada.\n", en: "The resolver had solved the clash; what failed was the rest of the land.\n").get(),
         );
     }
     out

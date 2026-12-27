@@ -11,6 +11,9 @@
 //! durable, and renamed into place. There is no registry to keep in step: the trunks of a project are
 //! the directories that hold a `trunk.json`.
 
+// lang:file
+
+use jig_types::tr;
 use std::path::{Path, PathBuf};
 
 use jig_types::{ErrorCode, JigError, TxRecord, trunk};
@@ -103,7 +106,9 @@ fn write_meta(dir: &Path, meta: &TrunkMeta) -> Result<()> {
 
 fn read_meta(dir: &Path, name: &str) -> Result<TrunkMeta> {
     let raw = std::fs::read(dir.join(META_FILE)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => JigError::not_found(format!("el tronco {name} no existe")),
+        std::io::ErrorKind::NotFound => JigError::not_found(
+            tr!(es: "el tronco {name} no existe", en: "trunk {name} does not exist"),
+        ),
         _ => e.into(),
     })?;
     serde_json::from_slice(&raw)
@@ -154,7 +159,7 @@ impl Store {
         trunk::valid_name(name)?;
         if name == trunk::PRINCIPAL {
             return Err(JigError::invalid(
-                "principal es el tronco del proyecto, no un tronco extra",
+                tr!(es: "principal es el tronco del proyecto, no un tronco extra", en: "principal is the project's trunk, not an extra trunk"),
             ));
         }
         self.open_trunk_dir(trunk_dir(&self.root, name), name)
@@ -174,6 +179,7 @@ impl Store {
         let info: ProjectInfo = self.info.clone();
         let store = Store {
             manifest_reads: Default::default(),
+            manifest_puts: Default::default(),
             dir,
             root: self.root.clone(),
             trunk: name.to_string(),
@@ -196,19 +202,19 @@ impl Store {
         trunk::valid_name(&meta.name)?;
         if meta.name == trunk::PRINCIPAL {
             return Err(JigError::invalid(
-                "principal es el tronco del proyecto: elige otro nombre",
+                tr!(es: "principal es el tronco del proyecto: elige otro nombre", en: "principal is the project's trunk: choose another name"),
             ));
         }
         if first.id.0 != 1 || first.parent.0 != 0 {
             return Err(JigError::invalid(
-                "el primer registro de un tronco es @1 con padre @0",
+                tr!(es: "el primer registro de un tronco es @1 con padre @0", en: "the first record of a trunk is @1 with parent @0"),
             ));
         }
         let dest = trunk_dir(&self.root, &meta.name);
         if dest.exists() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!("el tronco {} ya existe", meta.name),
+                tr!(es: "el tronco {} ya existe", en: "trunk {} already exists", meta.name),
             ));
         }
         self.mark_trunks_allowed()?;
@@ -248,7 +254,7 @@ impl Store {
             return Err(if dest.exists() {
                 JigError::new(
                     ErrorCode::Conflict,
-                    format!("el tronco {} ya existe", meta.name),
+                    tr!(es: "el tronco {} ya existe", en: "trunk {} already exists", meta.name),
                 )
             } else {
                 e.into()

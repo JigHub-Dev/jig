@@ -1,6 +1,9 @@
 //! `expect_project_id`: a request meant for one project is not served by another one born later
 //! under the same name (a client that remembers a deleted project, such as a web client).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, RwLock, RwLockReadGuard, TryLockError};
@@ -70,7 +73,10 @@ impl ExpectHead {
     pub(crate) fn parse(args: &Args<'_>) -> Result<Option<ExpectHead>> {
         let invalid = || {
             JigError::invalid(
-                "'expect_head' debe ser el @N de la punta (un número) o {\"<tronco>\": N, …}",
+                msg!(
+                    es: "'expect_head' debe ser el @N de la punta (un número) o {\"<tronco>\": N, …}",
+                    en: "'expect_head' must be the @N of the tip (a number) or {\"<trunk>\": N, …}"
+                ).get(),
             )
         };
         match args.0.get("expect_head") {
@@ -107,8 +113,9 @@ pub(crate) fn check_head(
         ExpectHead::Principal(tip) => {
             if actual.len() > 1 {
                 let trunks: Vec<&String> = actual.keys().collect();
-                return Err(JigError::invalid(format!(
-                    "{name} tiene varios troncos: 'expect_head' debe ser {{\"<tronco>\": N, …}} con todos"
+                return Err(JigError::invalid(tr!(
+                        es: "{name} tiene varios troncos: 'expect_head' debe ser {{\"<tronco>\": N, …}} con todos",
+                        en: "{name} has several trunks: 'expect_head' must be {{\"<trunk>\": N, …}} with all of them"
                 ))
                 .with_details(json!({"reason": "expect_head_needs_every_trunk", "trunks": trunks})));
             }
@@ -119,7 +126,9 @@ pub(crate) fn check_head(
     if *expected != actual {
         return Err(JigError::new(
             ErrorCode::Conflict,
-            format!("{name} no está donde se esperaba (cambió una punta o los troncos). No se hizo nada."),
+            tr!(
+                es: "{name} no está donde se esperaba (cambió una punta o los troncos). No se hizo nada.",
+                en: "{name} is not where it was expected (a tip or the trunks changed). Nothing was done."),
         )
         .with_details(json!({"reason": "head_moved", "expected": expected, "actual": actual})));
     }
@@ -145,8 +154,9 @@ pub(crate) fn check_head(
     }
     Err(JigError::new(
         ErrorCode::Conflict,
-        format!(
-            "{name} tiene cambios por entrar o por aprobar: decídelos, o pasa force_pending: true para descartarlos. No se hizo nada."
+        tr!(
+                es: "{name} tiene cambios por entrar o por aprobar: decídelos, o pasa force_pending: true para descartarlos. No se hizo nada.",
+                en: "{name} has changes waiting to land or to be approved: decide them, or pass force_pending: true to drop them. Nothing was done."
         ),
     )
     .with_details(json!({
@@ -172,7 +182,11 @@ impl Server {
             Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
             Some(_) => {
                 return Err(JigError::invalid(
-                    "'expect_project_id' debe ser el project_id, un texto",
+                    msg!(
+                        es: "'expect_project_id' debe ser el project_id, un texto",
+                        en: "'expect_project_id' must be the project_id, a string"
+                    )
+                    .get(),
                 ));
             }
         };
@@ -194,7 +208,9 @@ impl Server {
                     Err(TryLockError::WouldBlock) => {
                         return Err(JigError::new(
                             ErrorCode::Busy,
-                            format!("hay peticiones en curso sobre {name}: vuelve a intentar"),
+                            tr!(
+                                es: "hay peticiones en curso sobre {name}: vuelve a intentar",
+                                en: "there are requests in progress on {name}: try again"),
                         ));
                     }
                 }
@@ -212,8 +228,9 @@ impl Server {
             if crate::net::only_reads(op, args) {
                 return serve();
             }
-            return Err(JigError::invalid(format!(
-                "{op}: 'expect_project_id' pide también 'project' o 'folder'"
+            return Err(JigError::invalid(tr!(
+                    es: "{op}: 'expect_project_id' pide también 'project' o 'folder'",
+                    en: "{op}: 'expect_project_id' also needs 'project' or 'folder'"
             )));
         }
         let held = self.names.read(&names);
@@ -235,14 +252,19 @@ impl Server {
             };
             if actual.as_deref() != Some(expected) {
                 let what = if actual.is_some() {
-                    "es otro, creado después con el mismo nombre"
+                    msg!(
+                        es: "es otro, creado después con el mismo nombre",
+                        en: "it is another one, created later with the same name"
+                    )
+                    .get()
                 } else {
-                    "no existe"
+                    msg!(es: "no existe", en: "it does not exist").get()
                 };
                 return Err(JigError::new(
                     ErrorCode::ProjectMismatch,
-                    format!(
-                        "el proyecto {name} no es el que se esperaba: {what}. No se hizo nada."
+                    tr!(
+                            es: "el proyecto {name} no es el que se esperaba: {what}. No se hizo nada.",
+                            en: "project {name} is not the one expected: {what}. Nothing was done."
                     ),
                 )
                 .with_details(json!({"expected": expected, "actual": actual})));

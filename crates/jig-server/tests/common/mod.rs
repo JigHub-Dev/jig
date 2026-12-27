@@ -1,8 +1,8 @@
 //! Shared helpers: a real `jigd` process, a raw protocol client and a synthetic project.
 #![allow(dead_code)]
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -279,14 +279,7 @@ pub fn synthetic_project(extra: &[(&str, &str)]) -> TempDir {
     write(dir.path(), "README.md", "# Synthetic\n");
     write(dir.path(), ".gitignore", ".env\ntarget/\n");
     write(dir.path(), "tools/run.sh", "#!/bin/sh\necho run\n");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.path().join("tools/run.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    jig_fs::os::set_mode(&dir.path().join("tools/run.sh"), 0o755).unwrap();
     for (path, content) in extra {
         write(dir.path(), path, content);
     }

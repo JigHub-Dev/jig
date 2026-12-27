@@ -5,10 +5,11 @@
 //! home, by a `git` with no configuration of the machine, no hooks and no protocol, and what it
 //! holds enters as an import (a project that does not exist) or as one `land` per commit.
 
+use jig_fs::os::ExitStatusExt;
+use jig_types::tr;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind::NotFound;
 use std::io::Read;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -74,14 +75,12 @@ fn new_upload_name(owner: &str, name: &str, hash: &Hash) -> String {
 /// The most new projects one identity may have an upload waiting for.
 pub(crate) const NEW_PENDING_MAX: usize = 4;
 
+// lang:begin
 pub(crate) fn too_many_pending(projects: &[String], kept: &str) -> JigError {
     JigError::new(
         ErrorCode::Conflict,
-        format!(
-            "ya tienes {} subidas pendientes de proyectos nuevos ({}): termina alguna o espera a que caduque ({kept})",
-            projects.len(),
-            projects.join(", ")
-        ),
+        tr!(es: "ya tienes {} subidas pendientes de proyectos nuevos ({}): termina alguna o espera a que caduque ({kept})", en: "you already have {} pending uploads of new projects ({}): finish one or wait for it to expire ({kept})", projects.len(),
+            projects.join(", ")),
     )
     .with_details(json!({"reason": "upload_pending", "project": projects.first(),
                          "projects": projects, "max": NEW_PENDING_MAX}))
@@ -117,10 +116,14 @@ fn admit_new(dir: &Path, owner: &str, name: &str, file: &str, restarts: bool) ->
     }
     if !pending && others.len() >= NEW_PENDING_MAX {
         let others: Vec<String> = others.into_iter().collect();
-        return Err(too_many_pending(&others, "una hora"));
+        return Err(too_many_pending(
+            &others,
+            &tr!(es: "una hora", en: "one hour"),
+        ));
     }
     Ok(())
 }
+// lang:end
 
 /// `git` in `dir` over content somebody else wrote.
 fn sealed(dir: Option<&Path>) -> Command {
@@ -143,16 +146,16 @@ fn sealed(dir: Option<&Path>) -> Command {
     cmd
 }
 
+// lang:begin
 /// Refuses at its first part a bundle whose whole `size` is over `max`.
 fn check_size(args: &Args<'_>, max: u64) -> Result<()> {
     match args.opt_u64("size")? {
-        Some(size) if size > max => Err(JigError::invalid(format!(
-            "lo que se sube pesa {size} bytes y el máximo por subida es {max} ([intake] land_max_mb de jigd.toml): no se ha subido nada"
-        ))
+        Some(size) if size > max => Err(JigError::invalid(tr!(es: "lo que se sube pesa {size} bytes y el máximo por subida es {max} ([intake] land_max_mb de jigd.toml): no se ha subido nada", en: "what is uploaded is {size} bytes and the maximum per upload is {max} ([intake] land_max_mb in jigd.toml): nothing was uploaded"))
         .with_details(json!({"reason": "land_too_large", "size": size, "max": max}))),
         _ => Ok(()),
     }
 }
+// lang:end
 
 /// A bare repository of jig's own under `<home>/git-bundle`, removed when it is dropped. The ones a
 /// server that stopped left behind go after an hour.
@@ -178,13 +181,14 @@ fn scratch(home: &Path) -> Result<tempfile::TempDir> {
     Ok(repo)
 }
 
+// lang:begin
 /// Adds the objects of `bundle` to `repo` and answers its one reference: `(name, commit)`.
 fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, String)> {
     let bad = |why: &str| {
         refused(
             ErrorCode::InvalidArgument,
             "bad_bundle",
-            format!("el bundle no se puede abrir: {why}"),
+            tr!(es: "el bundle no se puede abrir: {why}", en: "the bundle cannot be opened: {why}"),
         )
     };
     // Under the home, so that it goes with the repository also when the server is killed.
@@ -195,9 +199,12 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
         .arg(bundle)
         .stdout(Stdio::piped())
         .stderr(said.reopen()?);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| git_err("bundle", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        git_err(
+            "bundle",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -222,17 +229,23 @@ fn unbundle(repo: &Path, bundle: &Path, deadline: Instant) -> Result<(String, St
     }
     let mut lines = heads.lines();
     let (Some(head), None) = (lines.next(), lines.next()) else {
-        return Err(bad("tiene que traer exactamente una referencia"));
+        return Err(bad(
+            &tr!(es: "tiene que traer exactamente una referencia", en: "it has to carry exactly one reference"),
+        ));
     };
     let Some((sha, name)) = head.split_once(' ') else {
-        return Err(bad("no dice qué referencia trae"));
+        return Err(bad(
+            &tr!(es: "no dice qué referencia trae", en: "it does not say which reference it carries"),
+        ));
     };
     let mut peel = sealed(Some(repo));
     peel.args(["rev-parse", "-q", "--verify", &format!("{sha}^{{commit}}")]);
-    let sha =
-        run_git(peel, "rev-parse").map_err(|_| bad("su referencia no es una confirmación"))?;
+    let sha = run_git(peel, "rev-parse").map_err(|_| {
+        bad(&tr!(es: "su referencia no es una confirmación", en: "its reference is not a commit"))
+    })?;
     Ok((name.to_string(), sha.trim().to_string()))
 }
+// lang:end
 
 /// How many of the files an upload left out its answer names.
 pub(crate) const EXCLUDED_LISTED: usize = 1000;
@@ -305,7 +318,7 @@ fn name_secrets(response: &mut Value, secrets: Vec<(String, String)>) {
         }
         more += 1;
         list.push(
-            json!({"path": path, "commit": commit, "why": crate::landfilter::SECRET,
+            json!({"path": path, "commit": commit, "why": crate::landfilter::said(crate::landfilter::SECRET),
                          "exposed_in_git": true}),
         );
     }
@@ -478,17 +491,19 @@ impl Server {
         let _ = std::fs::remove_file(dir.join(file));
     }
 
+    // lang:begin
     pub(crate) fn refuse_existing(&self, name: &str) -> Result<()> {
         jig_store::validate_name(name)?;
         if self.project(name).is_ok() {
             return Err(refused(
                 ErrorCode::Conflict,
                 "project_exists",
-                format!("el proyecto {name} ya existe: súbelo sin 'new'"),
+                tr!(es: "el proyecto {name} ya existe: súbelo sin 'new'", en: "project {name} already exists: upload it without 'new'"),
             ));
         }
         Ok(())
     }
+    // lang:end
 
     /// `git_bundle_apply(project, hash, new?, allow_mass_delete?)`. A refusal frees the place of the
     /// upload of a new project; a server that is busy, fails or stops keeps it to be applied again.
@@ -535,6 +550,7 @@ impl Server {
         let _ = std::fs::remove_file(dir.join(hash.to_hex()));
     }
 
+    // lang:begin
     fn apply_bundle(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
         let name = args.str("project")?;
         let hash = Hash::from_hex(args.str("hash")?)?;
@@ -566,7 +582,7 @@ impl Server {
             refused(
                 ErrorCode::NotFound,
                 "unknown_bundle",
-                "el servidor no tiene ese bundle entero: súbelo con git_bundle_put",
+                tr!(es: "el servidor no tiene ese bundle entero: súbelo con git_bundle_put", en: "the server does not have that bundle whole: upload it with git_bundle_put"),
             )
         };
         let project = match new {
@@ -652,9 +668,10 @@ impl Server {
         let outcome = self
             .git_import_run(request_id, &Args(&given), &source)
             .map_err(|mut e| {
-                e.message = e
-                    .message
-                    .replace(&repo.display().to_string(), "el repositorio subido");
+                e.message = e.message.replace(
+                    &repo.display().to_string(),
+                    &tr!(es: "el repositorio subido", en: "the uploaded repository"),
+                );
                 e
             });
         self.imports.finish(name, &outcome);
@@ -708,10 +725,7 @@ impl Server {
                 return Err(refused(
                     ErrorCode::Conflict,
                     "non_fast_forward",
-                    format!(
-                        "lo subido no es un avance directo del tronco (llega a @{}): trae el tronco con git fetch jig::{}, combina y vuelve a subir, o súbelo a un proyecto que no exista",
-                        tip.0, project.name
-                    ),
+                    tr!(es: "lo subido no es un avance directo del tronco (llega a @{}): trae el tronco con git fetch jig::{}, combina y vuelve a subir, o súbelo a un proyecto que no exista", en: "what you uploaded is not a direct advance of the trunk (it is at @{}): bring the trunk with git fetch jig::{}, combine and upload again, or upload it to a project that does not exist", tip.0, project.name),
                 ));
             };
             Some(base)
@@ -730,9 +744,7 @@ impl Server {
         // An empty project takes the history as the upload that creates one does.
         let max = project.tree_caps.push_commits;
         if count > max && !pristine {
-            return Err(JigError::invalid(format!(
-                "se suben {count} confirmaciones y a un proyecto que ya existe entran como mucho {max} por vez ([intake] push_commits de jigd.toml): sube por partes"
-            ))
+            return Err(JigError::invalid(tr!(es: "se suben {count} confirmaciones y a un proyecto que ya existe entran como mucho {max} por vez ([intake] push_commits de jigd.toml): sube por partes", en: "{count} commits are uploaded and a project that already exists takes at most {max} at a time ([intake] push_commits in jigd.toml): upload in parts"))
             .with_details(json!({"reason": "too_many_commits", "max": max, "count": count})));
         }
         check_unpacked(
@@ -883,10 +895,9 @@ impl Server {
                     continue;
                 }
                 if !matches!(raw.new_mode.as_str(), "100644" | "100755" | "120000") {
-                    return Err(wrap(JigError::invalid(format!(
-                        "{}: modo Git {} no soportado",
-                        raw.path, raw.new_mode
-                    ))));
+                    return Err(wrap(JigError::invalid(
+                        tr!(es: "{}: modo Git {} no soportado", en: "{}: Git mode {} not supported", raw.path, raw.new_mode),
+                    )));
                 }
                 if jig_scan::is_blocked_path(&path)
                     && ((secret_scan.as_ref())
@@ -905,7 +916,7 @@ impl Server {
                             false => crate::landfilter::SECRET,
                         };
                         excluded.push(json!({"path": path.as_str(), "commit": commit.sha,
-                            "why": why, "exposed_in_git": true, "kept_by_filter": kept}));
+                            "why": crate::landfilter::said(why), "exposed_in_git": true, "kept_by_filter": kept}));
                     }
                     continue;
                 }
@@ -934,7 +945,7 @@ impl Server {
                     }
                     if listed.insert(path.clone()) {
                         excluded.push(json!({"path": path.as_str(), "commit": commit.sha,
-                            "why": why, "exposed_in_git": true, "kept_by_filter": kept}));
+                            "why": crate::landfilter::said(&why), "exposed_in_git": true, "kept_by_filter": kept}));
                     }
                     continue;
                 }
@@ -1038,11 +1049,12 @@ impl Server {
             return Err(refused(
                 ErrorCode::Conflict,
                 "needs_approval",
-                "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land",
-            ));
+                tr!(es: "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land", en: "it touches something that needs a person’s approval and a history upload cannot wait for it: land that change with jig land"),
+            ).with_next("jig land"));
         }
         Ok(())
     }
+    // lang:end
 
     /// One `land` per commit, each joined from the change before it.
     #[allow(clippy::too_many_arguments)]

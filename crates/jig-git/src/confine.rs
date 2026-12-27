@@ -83,9 +83,9 @@ pub(crate) fn limit(cmd: &mut Command) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use jig_fs::os::PermissionsExt;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 

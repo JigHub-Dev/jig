@@ -1,3 +1,4 @@
+// lang:file
 //! The request of a folder's `land`, kept on disk until its answer is known.
 //!
 //! A `jig land` run again after `jigd` (or the command) died asks first what that very request
@@ -7,6 +8,7 @@
 
 use std::path::Path;
 
+use jig_types::tr;
 use serde_json::{Value, json};
 
 use crate::Fail;
@@ -37,8 +39,8 @@ pub(crate) fn land(
         id
     };
     if let Err(e) = write(file, id, &args) {
-        crate::err(&format!(
-            "Aviso: no se pudo guardar {} ({e}): si este land se queda sin respuesta, mira jig log antes de repetirlo.\n",
+        crate::err(&tr!(
+            es: "Aviso: no se pudo guardar {} ({e}): si este land se queda sin respuesta, mira jig log antes de repetirlo.\n", en: "Warning: could not save {} ({e}): if this land gets no answer, check jig log before repeating it.\n",
             file.display()
         ));
     }
@@ -86,8 +88,8 @@ pub(crate) fn resume(file: &Path, send: &mut SendLand<'_>) -> Result<Option<Valu
 /// Says that the earlier `land` had entered.
 pub(crate) fn say_entered(earlier: &Value) {
     if let Some(tx) = earlier["result"]["tx"].as_u64() {
-        crate::err(&format!(
-            "Tu jig land anterior había entrado como @{tx} (la respuesta no llegó); la carpeta ya está al día.\n"
+        crate::err(&tr!(
+            es: "Tu jig land anterior había entrado como @{tx} (la respuesta no llegó); la carpeta ya está al día.\n", en: "Your previous jig land had landed as @{tx} (the answer did not arrive); the folder is already up to date.\n"
         ));
     }
 }

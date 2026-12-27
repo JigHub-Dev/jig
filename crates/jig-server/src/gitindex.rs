@@ -4,11 +4,15 @@
 //! when, so reading the state never exports anything: a change that entered after the last export is
 //! `exported: false` with no commit, never an invented SHA.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+// lang:file
+use jig_types::tr;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use jig_fs::{WriteOptions, write_atomic};
-use jig_types::{JigError, TxId};
+use jig_store::ByteLru;
+use jig_types::{JigError, TxId, TxRecord};
 use serde_json::{Value, json};
 
 use crate::project::Project;
@@ -17,6 +21,189 @@ use jig_git::{git, run_git};
 
 /// The most entries `git_index` returns in one page.
 const PAGE: u64 = 1000;
+
+/// The SHAs a change came from: its own commit and, for a merge, the ones it brought in.
+type Origin = (Option<String>, Vec<String>);
+
+/// The [`Origin`] of the records one `log` request has already read, so that
+/// [`Project::annotate_git`] does not read them again. It lives as long as the request.
+pub(crate) type Origins = HashMap<u64, Origin>;
+
+fn origin_in(r: &TxRecord) -> Origin {
+    match &r.dossier.git {
+        Some(g) => (Some(g.commit.clone()), g.merged.clone()),
+        None => (r.dossier.snapshot_of.clone(), Vec::new()),
+    }
+}
+
+/// Keeps what `annotate_git` will want of `r`. The privacy of a public reader changes neither value.
+pub(crate) fn note_origin(seen: &mut Origins, r: &TxRecord) {
+    seen.insert(r.id.0, origin_in(r));
+}
+
+/// The most commits of one mirror kept in memory; a longer history is asked of git page by page.
+const MOST_COMMITS: usize = 1_000_000;
+/// The most bytes all the kept lines take together: the one asked for longest ago leaves first.
+const LINES_BYTES: u64 = 64 << 20;
+/// What an entry takes besides its SHAs, roughly: its key and its slot.
+const LINE_OVERHEAD: u64 = 256;
+
+/// The first-parent line of `main` of each mirror, by the mirror's directory, so that reading history
+/// does not start a `git` per request.
+///
+/// Bounds: [`MOST_COMMITS`] per mirror and [`LINES_BYTES`] in all. An entry is used only while its last
+/// SHA is what `refs/heads/main` says now, and a commit's first-parent line never changes: a mirror
+/// that advanced adds what is new, any other change (rewritten, rebuilt, a project born again with the
+/// name) reads it all again. Entries of mirrors that are gone leave when any line is next read.
+///
+/// It shows nobody anything new: it holds only the SHAs `log` gives, and it is asked only after the
+/// request was let into the project, whose own mirror and reference are what pick the entry.
+static LINES: LazyLock<ByteLru<PathBuf, Line>> = LazyLock::new(|| ByteLru::new(LINES_BYTES));
+
+#[cfg(test)]
+thread_local! {
+    /// How many `git rev-list` this thread started to answer with SHAs.
+    static REV_LISTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn rev_list(dir: &Path, args: &[&str]) -> Result<String> {
+    #[cfg(test)]
+    REV_LISTS.set(REV_LISTS.get() + 1);
+    let mut cmd = git(Some(dir));
+    cmd.arg("rev-list").arg("--first-parent").args(args);
+    run_git(cmd, "rev-list")
+}
+
+/// What `refs/heads/main` of the bare repository `dir` points to, read from its files. `None` when
+/// they do not say it plainly (no branch, a symbolic one, another reference format): git is asked.
+fn branch_head(dir: &Path) -> Option<String> {
+    let sha = |s: &str| {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        (matches!(s.len(), 40 | 64) && s.bytes().all(hex)).then(|| s.to_string())
+    };
+    match std::fs::read_to_string(dir.join("refs/heads/main")) {
+        Ok(loose) => sha(loose.trim_end()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(dir.join("packed-refs"))
+                .ok()?
+                .lines()
+                .find_map(|line| line.strip_suffix(" refs/heads/main").and_then(sha))
+        }
+        Err(_) => None,
+    }
+}
+
+/// The SHAs of a first-parent line, oldest first, side by side in one string.
+struct Line {
+    hex: String,
+    /// The length of each SHA; 0 marks a history too long to keep, with nothing in `hex`.
+    width: usize,
+}
+
+impl Line {
+    fn head(&self) -> &str {
+        &self.hex[self.hex.len() - self.width..]
+    }
+
+    /// The whole line of `head`, or the mark of one over `most` commits.
+    fn read(dir: &Path, head: &str, most: usize) -> Result<Line> {
+        let out = rev_list(dir, &[&format!("--max-count={}", most + 1), head])?;
+        let shas: Vec<&str> = out.lines().collect();
+        let kept = !shas.is_empty() && shas.len() <= most;
+        let width = if kept { head.len() } else { 0 };
+        let mut hex = String::with_capacity(shas.len() * width);
+        if width > 0 {
+            hex.extend(shas.into_iter().rev());
+        }
+        Ok(Line { hex, width })
+    }
+
+    /// This line with the commits up to `head`, reading only those. `None` when `head` does not come
+    /// after it on the first-parent line (or git cannot tell, or it grew over `most`).
+    fn grown(&self, dir: &Path, head: &str, most: usize) -> Option<Line> {
+        if head.len() != self.width {
+            return None;
+        }
+        let range = format!("{}..{head}", self.head());
+        let max = format!("--max-count={}", most + 1);
+        let out = rev_list(dir, &["--parents", &max, &range]).ok()?;
+        let mut newer = Vec::new();
+        let mut expected = head;
+        for line in out.lines() {
+            let mut words = line.split(' ');
+            let sha = words.next().filter(|sha| *sha == expected)?;
+            expected = words.next()?;
+            newer.push(sha);
+        }
+        if expected != self.head() || self.hex.len() / self.width + newer.len() > most {
+            return None;
+        }
+        let mut hex = String::with_capacity(self.hex.len() + newer.len() * self.width);
+        hex.push_str(&self.hex);
+        hex.extend(newer.into_iter().rev());
+        Some(Line {
+            hex,
+            width: self.width,
+        })
+    }
+
+    /// What `rev-list --skip=up_to-to --max-count=to-from+1` says of this line, numbered from `to` down.
+    fn page(&self, from: u64, to: u64, up_to: u64) -> Vec<(u64, String)> {
+        let len = (self.hex.len() / self.width) as u64;
+        let skip = up_to - to;
+        let count = (to - from + 1).min(len.saturating_sub(skip));
+        (0..count)
+            .map(|i| {
+                let at = (len - 1 - skip - i) as usize * self.width;
+                (to - i, self.hex[at..at + self.width].to_string())
+            })
+            .collect()
+    }
+}
+
+/// The line of `head` in the mirror `dir`, from memory when it has not moved. `None` when it is over
+/// `most` commits.
+fn mirror_line(dir: &Path, head: &str, most: usize) -> Result<Option<Arc<Line>>> {
+    let key = dir.to_path_buf();
+    let kept = LINES.get(&key);
+    if let Some(line) = &kept {
+        if line.width == 0 {
+            return Ok(None);
+        }
+        if line.head() == head {
+            return Ok(kept);
+        }
+    }
+    let line = match kept.and_then(|old| old.grown(dir, head, most)) {
+        Some(line) => line,
+        None => Line::read(dir, head, most)?,
+    };
+    let line = Arc::new(line);
+    LINES.retain(|mirror| mirror.exists());
+    LINES.insert(
+        key,
+        Arc::clone(&line),
+        line.hex.len() as u64 + LINE_OVERHEAD,
+    );
+    Ok((line.width > 0).then_some(line))
+}
+
+/// `(tx, sha)` of `@from..=@to` asked of git, `main` of the mirror being `@up_to`.
+fn paged_shas(dir: &Path, from: u64, to: u64, up_to: u64) -> Result<Vec<(u64, String)>> {
+    let out = rev_list(
+        dir,
+        &[
+            &format!("--skip={}", up_to - to),
+            &format!("--max-count={}", to - from + 1),
+            "refs/heads/main",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .enumerate()
+        .map(|(i, sha)| (to - i as u64, sha.to_string()))
+        .collect())
+}
 
 struct MirrorState {
     head: String,
@@ -84,30 +271,20 @@ impl Project {
         if from == 0 || from > to || to > up_to {
             return Ok(Vec::new());
         }
-        let mut cmd = git(Some(&self.mirror_dir()));
-        cmd.args([
-            "rev-list",
-            "--first-parent",
-            &format!("--skip={}", up_to - to),
-            &format!("--max-count={}", to - from + 1),
-            "refs/heads/main",
-        ]);
-        let out = run_git(cmd, "rev-list")?;
-        Ok(out
-            .lines()
-            .enumerate()
-            .map(|(i, sha)| (to - i as u64, sha.to_string()))
-            .collect())
+        let dir = self.mirror_dir();
+        if let Some(head) = branch_head(&dir)
+            && let Some(line) = mirror_line(&dir, &head, MOST_COMMITS)?
+        {
+            return Ok(line.page(from, to, up_to));
+        }
+        paged_shas(&dir, from, to, up_to)
     }
 
     /// The SHAs `@tx` came from in the repository it was imported or pushed from: its own commit and,
     /// for a merge, the ones it brought in.
-    fn origin_of(&self, tx: u64) -> (Option<String>, Vec<String>) {
+    fn origin_of(&self, tx: u64) -> Origin {
         match self.store.record(TxId(tx)) {
-            Ok(r) => match r.dossier.git {
-                Some(g) => (Some(g.commit), g.merged),
-                None => (r.dossier.snapshot_of, Vec::new()),
-            },
+            Ok(r) => origin_in(&r),
             Err(_) => (None, Vec::new()),
         }
     }
@@ -120,9 +297,9 @@ impl Project {
             one => vec![one],
         };
         if list.is_empty() || list.len() as u64 > PAGE {
-            return Err(JigError::invalid(format!(
-                "'origin' admite de 1 a {PAGE} SHA"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "'origin' admite de 1 a {PAGE} SHA", en: "'origin' takes 1 to {PAGE} SHAs"),
+            ));
         }
         let shas = list
             .into_iter()
@@ -132,7 +309,7 @@ impl Project {
                     .filter(|s| (7..=64).contains(&s.len()))
                     .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
                     .ok_or_else(|| {
-                        JigError::invalid("'origin': cada SHA es de 7 a 64 cifras hexadecimales")
+                        JigError::invalid(tr!(es: "'origin': cada SHA es de 7 a 64 cifras hexadecimales", en: "'origin': each SHA is 7 to 64 hexadecimal digits"))
                     })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -168,9 +345,9 @@ impl Project {
                     json!({"origin": sha, "origin_commit": full, "tx": tx, "merged": merged}),
                 ),
                 (Some(_), Some(_)) => {
-                    return Err(JigError::invalid(format!(
-                        "'origin': {sha} es el comienzo de varios SHA; da más cifras"
-                    )));
+                    return Err(JigError::invalid(
+                        tr!(es: "'origin': {sha} es el comienzo de varios SHA; da más cifras", en: "'origin': {sha} is the start of several SHAs; give more digits"),
+                    ));
                 }
                 (None, _) => missing.push(sha),
             }
@@ -218,8 +395,8 @@ impl Project {
     }
 
     /// Fills `git_commit` (and `git_exported`) in the records of a `log` answer and in a `show`
-    /// answer from the mirror, without exporting anything.
-    pub(crate) fn annotate_git(&self, result: &mut Value) {
+    /// answer from the mirror, without exporting anything. A change missing from `seen` is read.
+    pub(crate) fn annotate_git(&self, result: &mut Value, mut seen: Origins) {
         let up_to = self.mirror_state().map_or(0, |s| s.tx);
         let txs: Vec<u64> = match result.get("records").and_then(Value::as_array) {
             Some(records) => records.iter().filter_map(|r| r["tx"].as_u64()).collect(),
@@ -233,9 +410,10 @@ impl Project {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let fill = |r: &mut Value| {
+        let mut fill = |r: &mut Value| {
             let Some(tx) = r["tx"].as_u64() else { return };
-            if let (Some(origin), merged) = self.origin_of(tx) {
+            let found = seen.remove(&tx).unwrap_or_else(|| self.origin_of(tx));
+            if let (Some(origin), merged) = found {
                 r["origin_commit"] = json!(origin);
                 if !merged.is_empty() {
                     r["origin_merged"] = json!(merged);
@@ -254,5 +432,146 @@ impl Project {
         } else {
             fill(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Server;
+
+    /// Each form of `log` hands over what it read: annotating its answer reads no record again, and
+    /// says the same as when every record is read for it.
+    #[test]
+    fn annotating_a_log_reads_no_record_again() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let ask = |op: &str, args: Value| {
+            let line = json!({"id": op, "op": op, "args": args}).to_string();
+            server.handle_line(line.as_bytes())
+        };
+        let imported = ask("import", json!({"project": "demo", "dir": src.path()}));
+        assert_eq!(imported["ok"], true, "{imported}");
+        let files = json!([{"path": "a.txt", "content": "dos\n"}]);
+        let landed = ask(
+            "land",
+            json!({"project": "demo", "motive": "otro", "agent": "a", "files": files}),
+        );
+        assert_eq!(landed["result"]["tx"], 2, "{landed}");
+        let project = server.project("demo").unwrap();
+        for form in ["plain", "query", "filtered"] {
+            let mut seen = Origins::new();
+            let mut answer = match form {
+                "plain" => project.log(None, None, 20, false, &mut seen),
+                "query" => project.log_query(&Args(&json!({"order": "asc"})), &mut seen),
+                _ => project.log_filtered(Some("a.txt"), None, None, 20, false, &mut seen),
+            }
+            .unwrap();
+            assert_eq!(seen.len(), 2, "{form}");
+            let mut reread = answer.clone();
+            project.annotate_git(&mut reread, Origins::new());
+            let before = project.store.record_reads();
+            project.annotate_git(&mut answer, seen);
+            assert_eq!(project.store.record_reads(), before, "{form}");
+            assert_eq!(answer, reread, "{form}");
+        }
+    }
+
+    /// Every page of the mirror as `project` answers it, against git asked for that page, and how
+    /// many `rev-list` answering them all took.
+    fn same_as_git(project: &Project, up_to: u64, state: &str) -> u64 {
+        let dir = project.mirror_dir();
+        let mut asked = 0;
+        for up_to in up_to.saturating_sub(2).max(1)..=up_to + 2 {
+            for from in 1..=up_to {
+                for to in from..=up_to {
+                    let before = REV_LISTS.get();
+                    let kept = project.mirror_shas(from, to, up_to).unwrap();
+                    asked += REV_LISTS.get() - before;
+                    let direct = paged_shas(&dir, from, to, up_to).unwrap();
+                    assert_eq!(kept, direct, "{state}: {from}..={to} of {up_to}");
+                }
+            }
+        }
+        asked
+    }
+
+    #[test]
+    fn the_shas_kept_in_memory_are_the_ones_git_gives() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "0\n").unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let ask = |op: &str, args: Value| {
+            let line = json!({"id": op, "op": op, "args": args}).to_string();
+            let answer = server.handle_line(line.as_bytes());
+            assert_eq!(answer["ok"], true, "{answer}");
+        };
+        let land = |text: &str| {
+            let files = json!([{"path": "a.txt", "content": text}]);
+            ask(
+                "land",
+                json!({"project": "demo", "motive": "otro", "agent": "a", "files": files}),
+            );
+        };
+        ask("import", json!({"project": "demo", "dir": src.path()}));
+        land("1\n");
+        land("2\n");
+        let project = server.project("demo").unwrap();
+        let dir = project.mirror_dir();
+
+        // No mirror yet: no commit, and no git.
+        let before = REV_LISTS.get();
+        let none = project.git_index_op(&Args(&json!({}))).unwrap();
+        assert_eq!(none["exported_up_to"], 0, "{none}");
+        assert_eq!(REV_LISTS.get(), before);
+
+        project.git_mirror(true).unwrap();
+        assert_eq!(same_as_git(&project, 3, "new"), 1);
+        assert_eq!(same_as_git(&project, 3, "unchanged"), 0);
+
+        // The trunk goes ahead and the mirror stays behind, then catches up: only the new are read.
+        land("3\n");
+        land("4\n");
+        assert_eq!(same_as_git(&project, 3, "behind"), 0);
+        project.git_mirror(true).unwrap();
+        assert_eq!(same_as_git(&project, 5, "advanced"), 1);
+
+        let run = |args: &[&str]| {
+            let mut cmd = git(Some(&dir));
+            cmd.args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t.invalid");
+            run_git(cmd, "test").unwrap().trim().to_string()
+        };
+        run(&["pack-refs", "--all"]);
+        assert!(branch_head(&dir).is_some());
+        assert_eq!(same_as_git(&project, 5, "packed"), 0);
+
+        // Moved back, and then to a commit beside the old one: read again from the start.
+        run(&["update-ref", "refs/heads/main", "refs/heads/main~2"]);
+        assert_eq!(same_as_git(&project, 3, "moved back"), 2);
+        let tree = "refs/heads/main^{tree}";
+        let other = run(&["commit-tree", tree, "-p", "refs/heads/main~1", "-m", "x"]);
+        run(&["update-ref", "refs/heads/main", &other]);
+        assert_eq!(same_as_git(&project, 3, "rewritten"), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        project.git_mirror(true).unwrap();
+        same_as_git(&project, 5, "rebuilt");
+        assert_eq!(same_as_git(&project, 5, "rebuilt, again"), 0);
+
+        // A history over the limit is not kept.
+        LINES.remove(&dir);
+        let head = branch_head(&dir).unwrap();
+        assert!(mirror_line(&dir, &head, 2).unwrap().is_none());
+        assert!(same_as_git(&project, 5, "over the limit") > 1);
+        LINES.remove(&dir);
     }
 }

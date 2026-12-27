@@ -1,12 +1,15 @@
+use jig_fs::os::FileExt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::{Bound, RangeBounds};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
 
-use jig_types::{ErrorCode, Hash, JigError, TxId, TxRecord};
+use jig_types::{Author, ErrorCode, Hash, JigError, TxId, TxKind, TxRecord};
+
+use crate::cache::ByteLru;
 
 type Result<T> = std::result::Result<T, JigError>;
 
@@ -127,6 +130,65 @@ pub struct TxHead {
     pub kind: jig_types::TxKind,
 }
 
+/// What the filters of a history search look at in a record: not its changes nor its card.
+#[derive(Debug, serde::Deserialize)]
+pub struct TxAbout {
+    /// Commit time, milliseconds since the Unix epoch.
+    pub time_unix_ms: u64,
+    pub kind: TxKind,
+    pub motive: String,
+    pub task: String,
+    pub author: Author,
+}
+
+/// Records are kept in runs of this many, which is what enters and leaves the cache.
+const ABOUT_RUN: u64 = 256;
+/// The ceiling of [`ABOUT`].
+const ABOUT_BYTES: u64 = 32 << 20;
+
+struct Run {
+    rows: Vec<Option<Arc<TxAbout>>>,
+    bytes: u64,
+}
+
+/// The [`TxAbout`] already read, by the history of a log and the run of records.
+///
+/// Ceiling: [`ABOUT_BYTES`] for all trunks together; the run used longest ago leaves first.
+/// Emptied: a record never changes while its log keeps its history, and a log takes a new history
+/// number when it is opened or [`TrunkLog::replace`]d, dropping what it had; so does closing it (a
+/// project deleted, restored or reclaimed is opened again). Runs nobody asks for leave with the rest
+/// of the idle memory. It shows nobody anything new: it holds what the records say, unfiltered, and
+/// whoever asks applies the reader's permissions to it in each request, as to a record from disk.
+static ABOUT: LazyLock<ByteLru<(u64, u64), Run>> = LazyLock::new(|| ByteLru::new(ABOUT_BYTES));
+
+fn new_history() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn forget(history: u64) {
+    ABOUT.retain(|(of, _)| *of != history);
+}
+
+pub(crate) fn release_unused(after: Duration) -> bool {
+    ABOUT.release_unused(after)
+}
+
+/// What an entry of [`ABOUT`] takes: the struct, its strings and what the allocator adds to each.
+fn weight(about: &TxAbout) -> u64 {
+    let author = &about.author;
+    let responsible = (author.responsible.as_ref()).map_or(0, |r| {
+        r.id.capacity() + r.display.as_ref().map_or(0, String::capacity)
+    });
+    let text = about.motive.capacity()
+        + about.task.capacity()
+        + author.agent.capacity()
+        + author.model.as_ref().map_or(0, String::capacity)
+        + author.human.as_ref().map_or(0, String::capacity)
+        + responsible;
+    (std::mem::size_of::<TxAbout>() + text + 7 * 16) as u64
+}
+
 /// The append-only trunk log: `u32 len | u32 crc32 | JSON payload` per record after a 12-byte header.
 #[derive(Debug)]
 pub(crate) struct TrunkLog {
@@ -143,6 +205,16 @@ pub(crate) struct TrunkLog {
     head: Mutex<Option<(TxId, TxHead)>>,
     /// How many times a whole record has been parsed.
     reads: AtomicU64,
+    /// What [`ABOUT`] knows this log's records by.
+    history: AtomicU64,
+    /// How many times a [`TxAbout`] has been read from disk.
+    about_reads: AtomicU64,
+}
+
+impl Drop for TrunkLog {
+    fn drop(&mut self) {
+        forget(*self.history.get_mut());
+    }
 }
 
 #[derive(Debug)]
@@ -428,6 +500,8 @@ impl TrunkLog {
             },
             head: Mutex::new(None),
             reads: AtomicU64::new(0),
+            history: AtomicU64::new(new_history()),
+            about_reads: AtomicU64::new(0),
         })
     }
 
@@ -512,6 +586,7 @@ impl TrunkLog {
         ix.offsets = offsets;
         *self.head.lock().unwrap_or_else(|e| e.into_inner()) = None;
         ix.end = bytes.len() as u64;
+        forget(self.history.swap(new_history(), Ordering::SeqCst));
         drop(ix);
         if let Some(dir) = self.path.parent() {
             jig_fs::sync_dir(dir)?;
@@ -634,6 +709,34 @@ impl TrunkLog {
         Ok(head)
     }
 
+    /// What a search filters record `id` by, from [`ABOUT`] when it was read before.
+    pub(crate) fn about(&self, id: TxId) -> Result<Arc<TxAbout>> {
+        let Some(at) = id.0.checked_sub(1) else {
+            return self.parsed(id).map(Arc::new);
+        };
+        let key = (self.history.load(Ordering::SeqCst), at / ABOUT_RUN);
+        let slot = (at % ABOUT_RUN) as usize;
+        let run = ABOUT.get(&key);
+        if let Some(about) = run.as_ref().and_then(|run| run.rows[slot].clone()) {
+            return Ok(about);
+        }
+        let about: Arc<TxAbout> = Arc::new(self.parsed(id)?);
+        self.about_reads.fetch_add(1, Ordering::Relaxed);
+        // Two requests filling one run at once may lose a row: it is read again later.
+        let (mut rows, bytes) = match &run {
+            Some(run) => (run.rows.clone(), run.bytes),
+            None => (vec![None; ABOUT_RUN as usize], ABOUT_RUN * 8 + 128),
+        };
+        rows[slot] = Some(Arc::clone(&about));
+        let bytes = bytes + weight(&about);
+        ABOUT.insert(key, Arc::new(Run { rows, bytes }), bytes);
+        Ok(about)
+    }
+
+    pub(crate) fn about_reads(&self) -> u64 {
+        self.about_reads.load(Ordering::Relaxed)
+    }
+
     /// Record `id`, as much of it as `T` asks for.
     fn parsed<T: serde::de::DeserializeOwned>(&self, id: TxId) -> Result<T> {
         // The offset and the file it is of are taken together.
@@ -681,6 +784,61 @@ impl TrunkLog {
         }
         .min(tip);
         (start..=end).map(|i| self.record(TxId(i))).collect()
+    }
+}
+
+#[cfg(test)]
+mod about_tests {
+    use super::*;
+
+    fn record(n: u64, motive: &str) -> TxRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": n, "parent": n - 1, "manifest": Hash([7; 32]), "changes": [],
+            "kind": {"type": "land"}, "motive": motive, "task": "t",
+            "author": {"agent": "a", "model": null, "human": "h"},
+            "folder": null, "time_unix_ms": n,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn read_once_until_the_history_is_replaced_or_the_log_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        create(&path).unwrap();
+        let log = TrunkLog::open(&path, |_, _| true).unwrap();
+        let all: Vec<TxRecord> = (1..=600).map(|n| record(n, &format!("m{n}"))).collect();
+        log.append_all(&all[..599]).unwrap();
+        for _ in 0..2 {
+            for r in &all[..599] {
+                let about = log.about(r.id).unwrap();
+                assert_eq!(
+                    (
+                        &about.motive,
+                        &about.task,
+                        &about.author,
+                        about.time_unix_ms
+                    ),
+                    (&r.motive, &r.task, &r.author, r.time_unix_ms)
+                );
+                assert_eq!(about.kind, r.kind);
+            }
+        }
+        assert_eq!(log.about_reads(), 599);
+        assert!(log.about(TxId(0)).is_err() && log.about(TxId(600)).is_err());
+        // The trunk grows: only the new one is read.
+        log.append(&all[599]).unwrap();
+        assert_eq!(log.about(TxId(600)).unwrap().motive, "m600");
+        assert_eq!(log.about(TxId(1)).unwrap().motive, "m1");
+        assert_eq!(log.about_reads(), 600);
+        // Rewritten and shorter: nothing of before is served.
+        log.replace(&[record(1, "other")]).unwrap();
+        assert_eq!(log.about(TxId(1)).unwrap().motive, "other");
+        assert!(log.about(TxId(2)).is_err());
+        let history = log.history.load(Ordering::SeqCst);
+        assert!(ABOUT.get(&(history, 0)).is_some());
+        drop(log);
+        assert!(ABOUT.get(&(history, 0)).is_none());
     }
 }
 

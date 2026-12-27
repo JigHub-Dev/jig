@@ -3,6 +3,9 @@
 //! rewritten to it at the door. A home from before this rule may hold two names that differ only in
 //! case: the exact one wins and any other spelling is refused.
 
+// lang:file
+
+use jig_types::tr;
 use jig_types::{ErrorCode, JigError};
 use serde_json::{Value, json};
 
@@ -33,8 +36,9 @@ fn pick<'a>(keys: impl Iterator<Item = &'a String>, name: &str) -> Result<Option
             let list: Vec<&str> = many.iter().map(|k| k.as_str()).collect();
             Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "{name} es ambiguo: hay proyectos que solo se distinguen por las mayúsculas ({}); escribe el nombre exacto",
+                tr!(
+                        es: "{name} es ambiguo: hay proyectos que solo se distinguen por las mayúsculas ({}); escribe el nombre exacto",
+                        en: "{name} is ambiguous: some projects differ only in letter case ({}); type the exact name",
                     list.join(", ")
                 ),
             )

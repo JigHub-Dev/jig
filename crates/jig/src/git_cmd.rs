@@ -1,3 +1,4 @@
+// lang:file
 //! `jig git pull` and `jig git mirror set|off|status|run`: the commands that reach a Git remote.
 //!
 //! The network is used by this process, with the person's own `git` and credentials; `jigd` only
@@ -19,6 +20,7 @@ use crate::push_cmd::{Scan, env_named, taken_by, warnings_said};
 use crate::term::{self, err, out};
 use crate::trust_cmd::confirm;
 use crate::{App, EXIT_OTHER, EXIT_UNTRUSTED, EXIT_USAGE, Fail};
+use jig_types::{lang::Text, msg, tr};
 
 /// The remote of the cached repository that the mirror pushes to.
 const MIRROR_REMOTE: &str = "jig-mirror";
@@ -38,7 +40,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_ALLOW_PROTOCOL", "file:git:ssh:http:https")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("no se pudo ejecutar git ({e}); ¿está instalado?"))?;
+        .map_err(|e| tr!(es: "no se pudo ejecutar git ({e}); ¿está instalado?", en: "could not run git ({e}); is it installed?"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -56,7 +58,9 @@ fn recommit(dir: &Path, commit: &str, parent: &str) -> Result<String, String> {
     let who = raw("--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd")?;
     let who: Vec<&str> = who.split('\0').collect();
     let [an, ae, ad, cn, ce, cd] = who[..] else {
-        return Err(format!("no se pudo leer la confirmación {commit}"));
+        return Err(
+            tr!(es: "no se pudo leer la confirmación {commit}", en: "could not read commit {commit}"),
+        );
     };
     let object = Process::new("git")
         .arg("-C")
@@ -70,7 +74,7 @@ fn recommit(dir: &Path, commit: &str, parent: &str) -> Result<String, String> {
     let start = bytes
         .windows(2)
         .position(|w| w == b"\n\n")
-        .ok_or_else(|| format!("no se pudo leer la confirmación {commit}"))?;
+        .ok_or_else(|| tr!(es: "no se pudo leer la confirmación {commit}", en: "could not read commit {commit}"))?;
     let mut child = Process::new("git")
         .arg("-C")
         .arg(dir)
@@ -115,17 +119,18 @@ fn bare_repo(dir: &Path) -> Result<(), String> {
 /// The remote as Git will be given it: a local path made absolute, or a URL.
 fn remote_url(arg: &str) -> Result<String, String> {
     if arg.starts_with('-') || arg.contains("::") {
-        return Err("el remoto no puede empezar por «-» ni usar un helper «::»".into());
+        return Err(msg!(es: "el remoto no puede empezar por «-» ni usar un helper «::»", en: "the remote cannot start with “-” or use a “::” helper").get().into());
     }
-    if let Ok(path) = std::fs::canonicalize(arg) {
+    if let Ok(path) = jig_fs::canonicalize(arg) {
         return Ok(path.to_string_lossy().into_owned());
     }
     if arg.contains(':') {
         return Ok(arg.to_string());
     }
-    Err(format!(
-        "{arg}: da la URL o la ruta del repositorio (en un clon tuyo: git remote get-url {arg})"
-    ))
+    Err(
+        tr!(es: "{arg}: da la URL o la ruta del repositorio (en un clon tuyo: git remote get-url {arg})", en: "{arg}: give the URL or path of the repository (in a clone of yours: git remote get-url {arg})"
+        ),
+    )
 }
 
 /// `text` without the user and password of any URL in it.
@@ -157,7 +162,7 @@ const UPLOAD_PART: usize = 2 * 1024 * 1024;
 fn upload_tip(repo: &Path, branch: Option<&str>) -> Result<(String, String), String> {
     if git(repo, &["rev-parse", "--is-shallow-repository"])? == "true" {
         return Err(
-            "es un clon superficial: trae su historia entera (git fetch --unshallow)".into(),
+            msg!(es: "es un clon superficial: trae su historia entera (git fetch --unshallow)", en: "this is a shallow clone: fetch its whole history (git fetch --unshallow)").get().into(),
         );
     }
     let name = match branch {
@@ -173,7 +178,7 @@ fn upload_tip(repo: &Path, branch: Option<&str>) -> Result<(String, String), Str
 
 /// The bundle of `name`, without what `have` already holds when `name` follows it.
 fn bundle_of(repo: &Path, name: &str, have: Option<&str>) -> Result<Vec<u8>, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use jig_fs::os::DirBuilderExt as _;
     let range = match have {
         Some(h) if git(repo, &["merge-base", "--is-ancestor", h, name]).is_ok() => {
             format!("{h}..{name}")
@@ -221,7 +226,11 @@ fn count_after(repo: &Path, base: Option<&str>, sha: &str) -> Result<u64, String
         &["rev-list", "--count", "--first-parent", &range, "--"],
     )?
     .parse()
-    .map_err(|_| "git no contó las confirmaciones".to_string())
+    .map_err(|_| {
+        msg!(es: "git no contó las confirmaciones", en: "git did not count the commits")
+            .get()
+            .to_string()
+    })
 }
 
 /// How many file versions one request of the preview describes, at most.
@@ -251,7 +260,7 @@ fn mark_exposed(r: &mut Value, secrets: &[(String, String)]) {
             Some(at) => &mut left[at],
             None => {
                 left.push(
-                    json!({"path": path, "why": "lo bloquean las reglas de seguridad (secretos)"}),
+                    json!({"path": path, "why": msg!(es: "lo bloquean las reglas de seguridad (secretos)", en: "blocked by the security rules (secrets)").get()}),
                 );
                 let at = left.len() - 1;
                 &mut left[at]
@@ -277,8 +286,7 @@ fn left_out(r: &Value, said: &str) -> String {
     let (kept, left) = (list("kept_by_filter"), list("excluded"));
     let mut text = String::new();
     if !kept.is_empty() {
-        text.push_str(&format!(
-            "{} archivo(s) que jig ya tiene {said} sin actualizar (jig conserva su versión):\n",
+        text.push_str(&tr!(es: "{} archivo(s) que jig ya tiene {said} sin actualizar (jig conserva su versión):\n", en: "{} file(s) jig already has {said} not updated (jig keeps its version):\n",
             kept.len()
         ));
     }
@@ -290,33 +298,34 @@ fn left_out(r: &Value, said: &str) -> String {
         ));
     }
     if !left.is_empty() {
-        text.push_str(&format!(
-            "{} archivo(s) {said} fuera (solo entra código fuente):\n",
+        text.push_str(&tr!(es: "{} archivo(s) {said} fuera (solo entra código fuente):\n", en: "{} file(s) {said} out (only source code goes in):\n",
             left.len()
         ));
     }
     for f in &left {
-        let size = f["size"].as_u64().map(|n| format!("{n} bytes, "));
-        text.push_str(&format!(
-            "  {} ({}confirmación {}): {}\n",
-            term::line(f["path"].as_str().unwrap_or("")),
-            size.unwrap_or_default(),
-            short(f),
-            term::line(f["why"].as_str().unwrap_or("")),
-        ));
+        let size = f["size"]
+            .as_u64()
+            .map(|n| tr!(es: "{n} bytes, ", en: "{n} bytes, "));
+        text.push_str(
+            &tr!(es: "  {} ({}confirmación {}): {}\n", en: "  {} ({}commit {}): {}\n",
+                term::line(f["path"].as_str().unwrap_or("")),
+                size.unwrap_or_default(),
+                short(f),
+                term::line(f["why"].as_str().unwrap_or("")),
+            ),
+        );
     }
     let exposed: Vec<&&Value> = (kept.iter().chain(&left))
         .filter(|f| f["exposed_in_git"] == true)
         .collect();
     for f in &exposed {
-        text.push_str(&format!(
-            "AVISO: esa clave ya estuvo en git, cámbiala: {} (primera confirmación {}).\n",
+        text.push_str(&tr!(es: "AVISO: esa clave ya estuvo en git, cámbiala: {} (primera confirmación {}).\n", en: "WARNING: that key was in git before, change it: {} (first commit {}).\n",
             term::line(f["path"].as_str().unwrap_or("")),
             short(f),
         ));
     }
     if !exposed.is_empty() {
-        text.push_str("Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\" o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n");
+        text.push_str(msg!(es: "Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\" o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n", en: ".env files (class env) and key files (class keys) are left out because of [scan] env or keys = \"block\", or because the server does not take them. To send them: in the jig.toml of the destination (in a new project, the one in what you upload), [scan] env = \"block\", keys = \"block\" and one [[scan.allow]] per path (class, path, reason); what [scan] does not say stays off.\n").get());
     }
     text
 }
@@ -326,26 +335,27 @@ fn compared(r: &Value) -> String {
     let project = term::line(r["project"].as_str().unwrap_or(""));
     let commits = r["commits"].as_u64().unwrap_or(0);
     if r["project_exists"] == false {
-        return format!(
-            "{}{project} no existe: subirlo lo crearía con {commits} confirmaciones. No se ha subido nada.",
-            left_out(r, "quedarían")
+        return tr!(es: "{}{project} no existe: subirlo lo crearía con {commits} confirmaciones. No se ha subido nada.", en: "{}{project} does not exist: uploading would create it with {commits} commits. Nothing was uploaded.",
+            left_out(r, msg!(es: "quedarían", en: "would be left").get())
         );
     }
     let mut text = match r["base"]["commit"].as_str() {
-        Some(base) => format!(
-            "Base común: {} (@{}). El tronco de {project} llega a @{}.\n",
-            &base[..12.min(base.len())],
-            r["base"]["tx"],
-            r["tx"]
-        ),
-        None => format!(
-            "Sin confirmación común con {project}, que llega a @{}.\n",
-            r["tx"]
-        ),
+        Some(base) => {
+            tr!(es: "Base común: {} (@{}). El tronco de {project} llega a @{}.\n", en: "Common base: {} (@{}). The trunk of {project} reaches @{}.\n",
+                &base[..12.min(base.len())],
+                r["base"]["tx"],
+                r["tx"]
+            )
+        }
+        None => {
+            tr!(es: "Sin confirmación común con {project}, que llega a @{}.\n", en: "No commit in common with {project}, which reaches @{}.\n",
+                r["tx"]
+            )
+        }
     };
-    text.push_str(&format!("Confirmaciones que faltan en jig: {commits}.\n"));
+    text.push_str(&tr!(es: "Confirmaciones que faltan en jig: {commits}.\n", en: "Commits jig is missing: {commits}.\n"));
     let only = r["jig_only"]["count"].as_u64().unwrap_or(0);
-    text.push_str(&format!("Cambios de jig que Git no tiene: {only}.\n"));
+    text.push_str(&tr!(es: "Cambios de jig que Git no tiene: {only}.\n", en: "jig changes Git does not have: {only}.\n"));
     for c in r["jig_only"]["changes"].as_array().into_iter().flatten() {
         let motive = c["motive"].as_str().unwrap_or("");
         text.push_str(&format!(
@@ -354,23 +364,27 @@ fn compared(r: &Value) -> String {
             term::line(motive.lines().next().unwrap_or(""))
         ));
     }
-    text.push_str(&left_out(r, "quedarían"));
+    text.push_str(&left_out(
+        r,
+        msg!(es: "quedarían", en: "would be left").get(),
+    ));
     let stopped = r["refused"].as_array();
     for f in stopped.into_iter().flatten() {
-        text.push_str(&format!(
-            "  no entra: {}: {}\n",
-            term::line(f["path"].as_str().unwrap_or("")),
-            term::line(f["why"].as_str().unwrap_or("")),
-        ));
+        text.push_str(
+            &tr!(es: "  no entra: {}: {}\n", en: "  does not go in: {}: {}\n",
+                term::line(f["path"].as_str().unwrap_or("")),
+                term::line(f["why"].as_str().unwrap_or("")),
+            ),
+        );
     }
     if stopped.is_some() {
-        text.push_str("La subida se rechazaría. No se ha subido nada.");
+        text.push_str(msg!(es: "La subida se rechazaría. No se ha subido nada.", en: "The upload would be rejected. Nothing was uploaded.").get());
         return text;
     }
     text.push_str(match r["would_upload"] == true {
-        true => "La subida entraría. No se ha subido nada.",
+        true => msg!(es: "La subida entraría. No se ha subido nada.", en: "The upload would go in. Nothing was uploaded.").get(),
         false => {
-            "La subida se rechazaría: trae antes los cambios de jig a Git. No se ha subido nada."
+            msg!(es: "La subida se rechazaría: trae antes los cambios de jig a Git. No se ha subido nada.", en: "The upload would be rejected: bring the jig changes into Git first. Nothing was uploaded.").get()
         }
     });
     text
@@ -380,13 +394,12 @@ fn compared(r: &Value) -> String {
 fn uploaded(r: &Value) -> String {
     let project = term::line(r["project"].as_str().unwrap_or(""));
     if r["up_to_date"] == true {
-        return format!("{project} ya tiene esa historia (@{}).\n", r["tx"]);
+        return tr!(es: "{project} ya tiene esa historia (@{}).\n", en: "{project} already has that history (@{}).\n", r["tx"]);
     }
-    let mut text = format!(
-        "Historia subida a {project}: {} confirmaciones; el tronco llega a @{}.\n",
+    let mut text = tr!(es: "Historia subida a {project}: {} confirmaciones; el tronco llega a @{}.\n", en: "History uploaded to {project}: {} commits; the trunk reaches @{}.\n",
         r["commits"], r["tx"]
     );
-    text.push_str(&left_out(r, "quedaron"));
+    text.push_str(&left_out(r, msg!(es: "quedaron", en: "were left").get()));
     text
 }
 
@@ -403,11 +416,12 @@ fn warn_twins(code: u8, files: &[(String, String, bool, String)], taken: &BTreeS
     }
     let twins = crate::git_history::twins(files);
     for (path, secret) in twins.into_iter().filter(|(_, s)| !taken.contains(*s)) {
-        err(&format!(
-            "AVISO: {} se ha subido y es idéntico a {}, que se quedó fuera: revisa si lleva esa clave.\n",
-            term::line(path),
-            term::line(secret)
-        ));
+        err(
+            &tr!(es: "AVISO: {} se ha subido y es idéntico a {}, que se quedó fuera: revisa si lleva esa clave.\n", en: "WARNING: {} was uploaded and is identical to {}, which was left out: check whether it holds that key.\n",
+                term::line(path),
+                term::line(secret)
+            ),
+        );
     }
 }
 
@@ -420,12 +434,15 @@ fn entering_text<'a>(paths: impl IntoIterator<Item = &'a str>, dry_run: bool) ->
     }
     let more = match names.len().saturating_sub(20) {
         0 => String::new(),
-        n => format!(" y {n} más"),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
     };
     let shown: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
-    let verb = if dry_run { "ENTRARÍAN" } else { "ENTRARON" };
-    format!(
-        "Aviso: {verb} en el proyecto, con su contenido: {}{more}. Este proyecto no frena esos nombres. Para que no entren: sácalos de la historia de Git, o pon en su jig.toml [scan] env = \"block\", keys = \"block\". Lo que ya entró queda en la historia: cambia esas claves.\n",
+    let verb = if dry_run {
+        msg!(es: "ENTRARÍAN", en: "WOULD ENTER").get()
+    } else {
+        msg!(es: "ENTRARON", en: "ENTERED").get()
+    };
+    tr!(es: "Aviso: {verb} en el proyecto, con su contenido: {}{more}. Este proyecto no frena esos nombres. Para que no entren: sácalos de la historia de Git, o pon en su jig.toml [scan] env = \"block\", keys = \"block\". Lo que ya entró queda en la historia: cambia esas claves.\n", en: "Warning: these {verb} the project, with their content: {}{more}. This project does not stop those names. To keep them out: remove them from the Git history, or put [scan] env = \"block\", keys = \"block\" in its jig.toml. What already got in stays in the history: change those keys.\n",
         shown.join(", ")
     )
 }
@@ -440,17 +457,19 @@ fn unsent(all: &[(String, String)], taken: &BTreeSet<String>) -> Vec<(String, St
 
 /// The server's definitive answer for an operation it does not have; any other error is one.
 fn unknown_op(error: &Value) -> bool {
-    error["message"]
-        .as_str()
-        .is_some_and(|m| m.starts_with("operación desconocida"))
+    // A server that answers without the reason speaks only Spanish.
+    let spanish = msg!(es: "operación desconocida", en: "unknown operation").es;
+    error["details"]["reason"] == "unknown_op"
+        || error["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with(spanish))
 }
 
 /// The secrets of a history, one a line.
 fn secret_list(secrets: &[(String, String)]) -> String {
     (secrets.iter())
         .map(|(path, commit)| {
-            format!(
-                "  {} (confirmación {}): lo bloquean las reglas de seguridad (secretos)",
+            tr!(es: "  {} (confirmación {}): lo bloquean las reglas de seguridad (secretos)", en: "  {} (commit {}): blocked by the security rules (secrets)",
                 term::line(path),
                 term::line(&commit[..12.min(commit.len())]),
             )
@@ -461,18 +480,20 @@ fn secret_list(secrets: &[(String, String)]) -> String {
 
 /// Why what holds `secrets` goes nowhere without `--include-secrets`.
 fn unfiltered(secrets: &[(String, String)]) -> String {
-    format!(
-        "el servidor no admite la subida filtrada; esto subiría secretos. No se ha enviado nada.\n{}\nPara enviarlos igualmente: --include-secrets",
+    tr!(es: "el servidor no admite la subida filtrada; esto subiría secretos. No se ha enviado nada.\n{}\nPara enviarlos igualmente: --include-secrets", en: "the server does not support filtered uploads; this would upload secrets. Nothing was sent.\n{}\nTo send them anyway: --include-secrets",
         secret_list(secrets)
     )
 }
 
 /// What an upload says when jig has changes the Git history does not.
-const PULL_FIRST: &str = "trae antes los cambios de jig a Git";
+const PULL_FIRST: Text = msg!(
+    es: "trae antes los cambios de jig a Git",
+    en: "bring the jig changes into Git first",
+);
 
 /// The repository `repo` names: a folder of this machine, or a URL cloned here.
 fn opened(repo: &str) -> Result<(PathBuf, Option<Cloned>), String> {
-    match std::fs::canonicalize(repo) {
+    match jig_fs::canonicalize(repo) {
         Ok(dir) => Ok((dir, None)),
         Err(_) => {
             let clone = remote_url(repo).and_then(|url| clone_of(&url))?;
@@ -484,7 +505,7 @@ fn opened(repo: &str) -> Result<(PathBuf, Option<Cloned>), String> {
 /// What `jig git import` says of the server's answer.
 fn imported(r: &Value) -> String {
     let mut text = crate::render_verify::git_import(r);
-    text.push_str(&left_out(r, "quedaron"));
+    text.push_str(&left_out(r, msg!(es: "quedaron", en: "were left").get()));
     text
 }
 
@@ -502,7 +523,7 @@ impl Drop for Cloned {
 }
 
 fn clone_of(url: &str) -> Result<Cloned, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use jig_fs::os::DirBuilderExt as _;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -529,8 +550,8 @@ fn import_tip(dir: &Path, branch: Option<&str>) -> Result<(String, String), Stri
         }
     }
     Err(match branch {
-        Some(b) => format!("la rama {b} no existe en el repositorio"),
-        None => "el repositorio no tiene main, master ni HEAD con confirmaciones".into(),
+        Some(b) => tr!(es: "la rama {b} no existe en el repositorio", en: "branch {b} does not exist in the repository"),
+        None => msg!(es: "el repositorio no tiene main, master ni HEAD con confirmaciones", en: "the repository has no main, master or HEAD with commits").get().into(),
     })
 }
 
@@ -547,20 +568,18 @@ fn pulled(r: &Value) -> String {
     let count = r["commits"].as_u64().unwrap_or(0);
     if count == 0 {
         let ahead = r["ahead"].as_u64().unwrap_or(0);
-        text.push_str(&format!("Nada nuevo en el remoto (base {base})."));
+        text.push_str(&tr!(es: "Nada nuevo en el remoto (base {base}).", en: "Nothing new in the remote (base {base})."));
         if ahead > 0 {
-            text.push_str(&format!(
-                " jig tiene {ahead} cambios que el remoto no tiene."
+            text.push_str(&tr!(es: " jig tiene {ahead} cambios que el remoto no tiene.", en: " jig has {ahead} changes the remote does not have."
             ));
         }
         text.push('\n');
         return text;
     }
     if r["dry_run"] == true {
-        text.push_str(&format!("Entrarían {count} confirmaciones sobre {base}:\n"));
+        text.push_str(&tr!(es: "Entrarían {count} confirmaciones sobre {base}:\n", en: "{count} commits would go in on top of {base}:\n"));
     } else {
-        text.push_str(&format!(
-            "{count} confirmaciones procesadas; el tronco llega a @{}:\n",
+        text.push_str(&tr!(es: "{count} confirmaciones procesadas; el tronco llega a @{}:\n", en: "{count} commits processed; the trunk reaches @{}:\n",
             r["tx"]
         ));
     }
@@ -572,14 +591,15 @@ fn pulled(r: &Value) -> String {
                 format!("{} ({})", s, c["author"].as_str().unwrap_or("?"))
             }
             (_, Some(tx)) => format!("@{tx}"),
-            _ => "ya estaba en jig".into(),
+            _ => msg!(es: "ya estaba en jig", en: "already in jig")
+                .get()
+                .into(),
         };
         text.push_str(&format!("  {sha} {}\n", term::line(&what)));
     }
     let merges = r["merges"].as_u64().unwrap_or(0);
     if merges > 0 {
-        text.push_str(&format!(
-            "{merges} fusiones aplanadas: cada una es un solo cambio con el árbol que produjo.\n"
+        text.push_str(&tr!(es: "{merges} fusiones aplanadas: cada una es un solo cambio con el árbol que produjo.\n", en: "{merges} merges flattened: each one is a single change with the tree it produced.\n"
         ));
     }
     text
@@ -612,7 +632,7 @@ impl App {
     fn git_project(&self) -> Result<String, u8> {
         if self.client.remote.is_some() {
             return Err(self.git_refuse(
-                "esta orden se ejecuta en la máquina del servidor, no contra uno remoto",
+                msg!(es: "esta orden se ejecuta en la máquina del servidor, no contra uno remoto", en: "this command runs on the server’s machine, not against a remote one").get(),
             ));
         }
         self.project()
@@ -628,15 +648,15 @@ impl App {
     ) -> u8 {
         let folder = self.folder.as_ref().map(|f| f.project.clone());
         let Some(project) = self.cli.project.clone().or(folder) else {
-            err("uso: jig git upload [--branch <rama>] <repositorio local> --project <nombre>\n");
+            err(msg!(es: "uso: jig git upload [--branch <rama>] <repositorio local> --project <nombre>\n", en: "usage: jig git upload [--branch <branch>] <local repository> --project <name>\n").get());
             return EXIT_USAGE;
         };
         if let Err(e) = Process::new("git").arg("--version").output()
             && e.kind() == std::io::ErrorKind::NotFound
         {
-            return self.git_refuse("necesitas git instalado para subir un repositorio git: instálalo (en macOS, xcode-select --install; en Linux, el paquete git) y repite la orden");
+            return self.git_refuse(msg!(es: "necesitas git instalado para subir un repositorio git: instálalo (en macOS, xcode-select --install; en Linux, el paquete git) y repite la orden", en: "you need git installed to upload a git repository: install it (on macOS, xcode-select --install; on Linux, the git package) and run the command again").get());
         }
-        let local = std::fs::canonicalize(repo)
+        let local = jig_fs::canonicalize(repo)
             .map_err(|e| format!("{repo}: {e}"))
             .and_then(|dir| upload_tip(&dir, branch).map(|tip| (dir, tip)));
         let (dir, (name, sha)) = match local {
@@ -662,10 +682,11 @@ impl App {
             if !include_secrets {
                 return self.git_refuse(&unfiltered(&secrets));
             }
-            err(&format!(
-                "AVISO: se envían secretos:\n{}\n",
-                secret_list(&secrets)
-            ));
+            err(
+                &tr!(es: "AVISO: se envían secretos:\n{}\n", en: "WARNING: secrets are being sent:\n{}\n",
+                    secret_list(&secrets)
+                ),
+            );
         }
         let (new, head) =
             match self.mirror_in_turn("git_mirror", json!({"project": project, "sync": true})) {
@@ -678,11 +699,13 @@ impl App {
             };
         if head.as_deref() == Some(sha.as_str()) {
             let same = json!({"project": project, "commits": 0, "up_to_date": true, "head": sha});
-            return self.git_say(same, &format!("{project} ya está en esa confirmación."));
+            return self.git_say(same, &tr!(es: "{project} ya está en esa confirmación.", en: "{project} is already at that commit."));
         }
         let bytes = match bundle_of(&dir, &name, head.as_deref()) {
             Ok(b) => b,
-            Err(e) => return self.git_refuse(&format!("no se pudo hacer el bundle: {e}")),
+            Err(e) => return self.git_refuse(
+                &tr!(es: "no se pudo hacer el bundle: {e}", en: "could not make the bundle: {e}"),
+            ),
         };
         let hash = jig_types::Hash::of(&bytes).to_hex();
         let mut offset = 0;
@@ -694,7 +717,7 @@ impl App {
             match self.request("git_bundle_put", part) {
                 Ok(r) if r["result"]["stored"] == true => break,
                 Ok(_) if to < bytes.len() => offset = to,
-                Ok(_) => return self.git_refuse("el servidor no guardó el bundle entero"),
+                Ok(_) => return self.git_refuse(msg!(es: "el servidor no guardó el bundle entero", en: "the server did not keep the whole bundle").get()),
                 Err(fail) => return self.report(fail),
             }
         }
@@ -707,10 +730,11 @@ impl App {
                     if error["details"]["reason"] == "apply_busy")
             },
             |pause| {
-                err(&format!(
-                    "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n",
-                    pause.as_secs()
-                ));
+                err(
+                    &tr!(es: "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n", en: "waiting for a turn: the server is applying another upload; retrying in {} s\n",
+                        pause.as_secs()
+                    ),
+                );
                 std::thread::sleep(pause);
             },
         );
@@ -777,7 +801,7 @@ impl App {
         if base == Some(sha) {
             let same = json!({"project": project, "commits": 0, "up_to_date": true,
                               "head": sha, "tx": found["tx"]});
-            return Some(self.git_say(same, &format!("{project} ya está en esa confirmación.")));
+            return Some(self.git_say(same, &tr!(es: "{project} ya está en esa confirmación.", en: "{project} is already at that commit.")));
         }
         if found["pristine"] != true {
             // A base only the server's mirror knows (commits jig wrote) goes as a bundle.
@@ -786,9 +810,10 @@ impl App {
             if found["base"]["tx"] != found["tx"] {
                 let error = json!({"code": "Conflict",
                 "details": {"reason": "non_fast_forward"},
-                "message": format!(
-                    "la subida se rechaza: jig llega a @{} y Git parte de @{}; {PULL_FIRST}. No se ha enviado nada.",
-                    found["tx"], found["base"]["tx"]
+                "message": tr!(
+                    es: "la subida se rechaza: jig llega a @{} y Git parte de @{}; {}. No se ha enviado nada.",
+                    en: "the upload is rejected: jig reaches @{} and Git starts from @{}; {}. Nothing was sent.",
+                    found["tx"], found["base"]["tx"], PULL_FIRST.get()
                 )});
                 let response = json!({"ok": false, "error": error});
                 return Some(self.report(Fail::Server { error, response }));
@@ -808,7 +833,7 @@ impl App {
         };
         let file = history.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
-        let lots = crate::upload_pack::lot_max(&ping);
+        let lots = crate::upload_pack::lots_of(&ping["result"]);
         if let Err(code) = self.put_missing(project, new, dir, &history, (&hash, file), lots) {
             return Some(code);
         }
@@ -842,7 +867,7 @@ impl App {
         crate::git_remote_export::patient(
             || self.request(op, args.clone()),
             |why, pause| {
-                err(&format!("jig git: {}\n", crate::term::line(why)));
+                err(&tr!(es: "jig git: {}\n", en: "jig git: {}\n", crate::term::line(why)));
                 std::thread::sleep(pause);
             },
         )
@@ -857,10 +882,11 @@ impl App {
                     if error["details"]["reason"] == "apply_busy")
             },
             |pause| {
-                err(&format!(
-                    "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n",
-                    pause.as_secs()
-                ));
+                err(
+                    &tr!(es: "esperando turno: el servidor está aplicando otra subida; reintento en {} s\n", en: "waiting for a turn: the server is applying another upload; retrying in {} s\n",
+                        pause.as_secs()
+                    ),
+                );
                 std::thread::sleep(pause);
             },
         )
@@ -881,7 +907,8 @@ impl App {
             Err(fail) => return Some(self.report(fail)),
         };
         if offers_history(&ping) {
-            return Some(self.import_from(project, repo, branch, history));
+            let lots = crate::upload_pack::lots_of(&ping["result"]);
+            return Some(self.import_from(project, repo, branch, history, lots));
         }
         // The server reads the repository itself and leaves no secret out: it is read here first.
         let found = opened(repo).and_then(|(dir, _cloned)| {
@@ -891,21 +918,26 @@ impl App {
         match found {
             Ok(secrets) if secrets.is_empty() => None,
             Ok(secrets) if include_secrets => {
-                err(&format!(
-                    "AVISO: se envían secretos:\n{}\n",
+                err(&tr!(es: "AVISO: se envían secretos:\n{}\n", en: "WARNING: secrets are being sent:\n{}\n",
                     secret_list(&secrets)
                 ));
                 None
             }
             Ok(secrets) => Some(self.git_refuse(&unfiltered(&secrets))),
             Err(_) if include_secrets => None,
-            Err(e) => Some(self.git_refuse(&format!(
-                "el servidor no admite la subida filtrada y el repositorio no se puede revisar aquí ({e}). No se ha enviado nada."
+            Err(e) => Some(self.git_refuse(&tr!(es: "el servidor no admite la subida filtrada y el repositorio no se puede revisar aquí ({e}). No se ha enviado nada.", en: "the server does not support filtered uploads and the repository cannot be checked here ({e}). Nothing was sent."
             ))),
         }
     }
 
-    fn import_from(&self, project: &str, repo: &str, branch: Option<&str>, history: bool) -> u8 {
+    fn import_from(
+        &self,
+        project: &str,
+        repo: &str,
+        branch: Option<&str>,
+        history: bool,
+        lots: Option<crate::upload_pack::Lots>,
+    ) -> u8 {
         let (dir, _cloned) = match opened(repo) {
             Ok(found) => found,
             Err(e) => return self.git_refuse(&e),
@@ -917,12 +949,12 @@ impl App {
         let shallow = git(&dir, &["rev-parse", "--is-shallow-repository"]);
         if history && shallow.is_ok_and(|s| s == "true") {
             return self.git_refuse(
-                "es un clon superficial: trae su historia entera (git fetch --unshallow)",
+                msg!(es: "es un clon superficial: trae su historia entera (git fetch --unshallow)", en: "this is a shallow clone: fetch its whole history (git fetch --unshallow)").get(),
             );
         }
         let mut converted = match crate::git_history::convert(&dir, None, &sha, !history) {
             Ok(Some(converted)) => converted,
-            Ok(None) => return self.git_refuse("no se pudo leer la historia del repositorio"),
+            Ok(None) => return self.git_refuse(msg!(es: "no se pudo leer la historia del repositorio", en: "could not read the history of the repository").get()),
             Err(e) => return self.git_refuse(&e),
         };
         let secrets = match crate::git_history::secrets(&dir, &sha) {
@@ -935,7 +967,7 @@ impl App {
         };
         let file = converted.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
-        if let Err(code) = self.put_missing(project, true, &dir, &converted, (&hash, file), None) {
+        if let Err(code) = self.put_missing(project, true, &dir, &converted, (&hash, file), lots) {
             return code;
         }
         let apply = json!({"project": project, "hash": hash, "new": true, "takes_secrets": true,
@@ -956,8 +988,8 @@ impl App {
     }
 
     /// Uploads the objects of `dir` and the history file that the server does not have yet, so a
-    /// cut upload goes on where it was: in lots when the server takes them (`lots`, their size)
-    /// and the project exists, else one content after another.
+    /// cut upload goes on where it was: in lots when the server takes them (`lots`; for a `new`
+    /// project, only one that says so), else one content after another.
     fn put_missing(
         &self,
         project: &str,
@@ -965,7 +997,7 @@ impl App {
         dir: &Path,
         history: &crate::git_history::History,
         (file_hash, file): (&str, &[u8]),
-        lots: Option<usize>,
+        lots: Option<crate::upload_pack::Lots>,
     ) -> Result<(), u8> {
         let mut hashes: Vec<&str> = history.objects.keys().map(String::as_str).collect();
         hashes.push(file_hash);
@@ -982,10 +1014,11 @@ impl App {
                     .map(str::to_string),
             );
         }
-        if let Some(max) = lots.filter(|_| !new) {
-            return self.put_lots(project, dir, history, (file_hash, file), &missing, max);
+        if let Some(lots) = lots.filter(|l| !new || l.creating) {
+            let file = (file_hash, file);
+            return self.put_lots(project, new, dir, history, file, &missing, lots.max);
         }
-        let max = lots.unwrap_or(usize::MAX);
+        let max = lots.map_or(usize::MAX, |l| l.max);
         let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
         for hash in hashes.into_iter().filter(|h| missing.contains(*h)) {
             let read;
@@ -1056,10 +1089,11 @@ impl App {
         }
         let failed = |fail: Fail| {
             if !secrets.is_empty() {
-                err(&format!(
-                    "Secretos en la historia:\n{}\n",
-                    secret_list(&secrets)
-                ));
+                err(
+                    &tr!(es: "Secretos en la historia:\n{}\n", en: "Secrets in the history:\n{}\n",
+                        secret_list(&secrets)
+                    ),
+                );
             }
             self.report(fail)
         };
@@ -1102,7 +1136,7 @@ impl App {
         }
         if found.as_ref().is_some_and(|r| r["pristine"].is_null()) {
             return self.git_refuse(
-                "este servidor es demasiado antiguo para comparar sin subir nada: actualízalo (la subida sin --dry-run va por el camino antiguo)",
+                msg!(es: "este servidor es demasiado antiguo para comparar sin subir nada: actualízalo (la subida sin --dry-run va por el camino antiguo)", en: "this server is too old to compare without uploading anything: update it (the upload without --dry-run takes the old path)").get(),
             );
         }
         let base = found.as_ref().and_then(|r| r["base"]["commit"].as_str());
@@ -1408,7 +1442,7 @@ impl App {
         })();
         let (cache, sha) = match fetched {
             Ok(f) => f,
-            Err(e) => return self.git_refuse(&format!("no se pudo traer del remoto: {e}")),
+            Err(e) => return self.git_refuse(&tr!(es: "no se pudo traer del remoto: {e}", en: "could not fetch from the remote: {e}")),
         };
         let response = self.request(
             "git_push",
@@ -1436,7 +1470,7 @@ impl App {
     ) -> u8 {
         if !self.can_ask() {
             err(
-                "jig: a qué repositorio se envía el código lo decide una persona, no un agente: pídele que corra en su terminal interactiva «jig git mirror set <remoto>» (sin JIG_AGENT ni --json)\n",
+                msg!(es: "jig: a qué repositorio se envía el código lo decide una persona, no un agente: pídele que corra en su terminal interactiva «jig git mirror set <remoto>» (sin JIG_AGENT ni --json)\n", en: "jig: a person decides which repository the code is sent to, not an agent: ask them to run “jig git mirror set <remote>” in their interactive terminal (without JIG_AGENT or --json)\n").get(),
             );
             return EXIT_UNTRUSTED;
         }
@@ -1446,7 +1480,7 @@ impl App {
         };
         let when = when.unwrap_or("green");
         if !matches!(when, "land" | "green") {
-            err("--when es land o green\n");
+            err(msg!(es: "--when es land o green\n", en: "--when is land or green\n").get());
             return EXIT_USAGE;
         }
         let branch = branch.unwrap_or("main");
@@ -1458,7 +1492,9 @@ impl App {
                 &repo,
                 &["check-ref-format", &format!("refs/heads/{branch}")],
             )
-            .map_err(|_| format!("{branch}: no es un nombre de rama"))?;
+            .map_err(
+                |_| tr!(es: "{branch}: no es un nombre de rama", en: "{branch}: not a branch name"),
+            )?;
             // Absent unless an earlier run was interrupted.
             let _ = git(&repo, &["remote", "remove", CHECK_REMOTE]);
             git(&repo, &["remote", "add", "--", CHECK_REMOTE, &url])?;
@@ -1475,12 +1511,13 @@ impl App {
             Err(e) => return self.git_refuse(&e),
         };
         let shown = redact(&target);
-        if !confirm(&format!(
-            "El proyecto {project} se empujará a:\n  {}\n  rama {branch}, {}.\n¿Encender el espejo? [s/N] ",
-            term::line(&shown),
-            when_text(when)
-        )) {
-            err("No se cambió nada.\n");
+        if !confirm(
+            &tr!(es: "El proyecto {project} se empujará a:\n  {}\n  rama {branch}, {}.\n¿Encender el espejo? [s/N] ", en: "Project {project} will be pushed to:\n  {}\n  branch {branch}, {}.\nTurn the mirror on? [y/N] ",
+                term::line(&shown),
+                when_text(when)
+            ),
+        ) {
+            err(msg!(es: "No se cambió nada.\n", en: "Nothing changed.\n").get());
             return EXIT_UNTRUSTED;
         }
         let saved = (|| -> Result<(), String> {
@@ -1496,8 +1533,7 @@ impl App {
         }
         self.git_say(
             json!({"enabled": true, "target": shown, "branch": branch, "when": when}),
-            &format!(
-                "Espejo encendido: {project} → {shown} (rama {branch}, {}).\nLo empuja `jig git mirror run`; nunca fuerza.",
+            &tr!(es: "Espejo encendido: {project} → {shown} (rama {branch}, {}).\nLo empuja `jig git mirror run`; nunca fuerza.", en: "Mirror on: {project} → {shown} (branch {branch}, {}).\n`jig git mirror run` pushes it; it never forces.",
                 when_text(when)
             ),
         )
@@ -1516,7 +1552,7 @@ impl App {
         }
         self.git_say(
             json!({"enabled": false}),
-            &format!("Espejo apagado en {project}. El repositorio remoto no se ha tocado."),
+            &tr!(es: "Espejo apagado en {project}. El repositorio remoto no se ha tocado.", en: "Mirror off in {project}. The remote repository was not touched."),
         )
     }
 
@@ -1529,20 +1565,21 @@ impl App {
         let Some(c) = read_config(&config) else {
             return self.git_say(
                 json!({"enabled": false}),
-                &format!("Espejo apagado en {project}."),
+                &tr!(es: "Espejo apagado en {project}.", en: "Mirror off in {project}."),
             );
         };
         let target = redact(c["target"].as_str().unwrap_or(""));
         let branch = c["branch"].as_str().unwrap_or("main");
         let when = c["when"].as_str().unwrap_or("green");
         let last = match c["last_tx"].as_u64() {
-            Some(tx) => format!("Último empujado: @{tx}."),
-            None => "Todavía no se ha empujado nada.".into(),
+            Some(tx) => tr!(es: "Último empujado: @{tx}.", en: "Last pushed: @{tx}."),
+            None => msg!(es: "Todavía no se ha empujado nada.", en: "Nothing has been pushed yet.")
+                .get()
+                .into(),
         };
         self.git_say(
             json!({"enabled": true, "target": target, "branch": branch, "when": when, "last_tx": c["last_tx"]}),
-            &format!(
-                "Espejo de {project} → {target} (rama {branch}, {}).\n{last}",
+            &tr!(es: "Espejo de {project} → {target} (rama {branch}, {}).\n{last}", en: "Mirror of {project} → {target} (branch {branch}, {}).\n{last}",
                 when_text(when)
             ),
         )
@@ -1557,7 +1594,7 @@ impl App {
         let Some(mut c) = read_config(&config) else {
             return self.git_say(
                 json!({"enabled": false, "pushed": false}),
-                &format!("Espejo apagado en {project}: no se empuja nada."),
+                &tr!(es: "Espejo apagado en {project}: no se empuja nada.", en: "Mirror off in {project}: nothing is pushed."),
             );
         };
         let (Some(target), Some(branch), Some(when)) = (
@@ -1566,7 +1603,7 @@ impl App {
             c["when"].as_str().map(str::to_string),
         ) else {
             return self
-                .git_refuse("la configuración del espejo está incompleta: vuelve a usar set");
+                .git_refuse(msg!(es: "la configuración del espejo está incompleta: vuelve a usar set", en: "the mirror configuration is incomplete: use set again").get());
         };
         let now = git(
             &repo,
@@ -1574,7 +1611,7 @@ impl App {
         );
         if now.as_deref() != Ok(target.as_str()) {
             return self.git_refuse(
-                "el destino del espejo ya no es el que se confirmó (¿cambió insteadOf en tu git?): vuelve a usar jig git mirror set",
+                msg!(es: "el destino del espejo ya no es el que se confirmó (¿cambió insteadOf en tu git?): vuelve a usar jig git mirror set", en: "the mirror destination is no longer the confirmed one (did insteadOf change in your git?): use jig git mirror set again").get(),
             );
         }
         // The server writes the commits, with its rules about private paths and secrets; no `push`.
@@ -1592,13 +1629,13 @@ impl App {
             {
                 return self.git_say(
                     json!({"enabled": true, "pushed": false}),
-                    "Nada que empujar: todavía no hay verde.",
+                    msg!(es: "Nada que empujar: todavía no hay verde.", en: "Nothing to push: there is no green yet.").get(),
                 );
             }
             Err(fail) => return self.report(fail),
         };
         let (Some(head), Some(tx)) = (result["head"].as_str(), result["tx"].as_u64()) else {
-            return self.git_refuse("jigd no dijo qué confirmación empujar");
+            return self.git_refuse(msg!(es: "jigd no dijo qué confirmación empujar", en: "jigd did not say which commit to push").get());
         };
         let (head, tx) = match self.over_remote(&project, &repo, &branch, &c, head, tx) {
             Ok(pushing) => pushing,
@@ -1611,8 +1648,7 @@ impl App {
             &["push", "-q", "--no-follow-tags", MIRROR_REMOTE, &spec],
         );
         if let Err(e) = pushed {
-            return self.git_refuse(&format!(
-                "el espejo no entró y no se fuerza: {e}\nSi el remoto tiene confirmaciones que jig no conoce, tráelas con jig git pull <remoto>."
+            return self.git_refuse(&tr!(es: "el espejo no entró y no se fuerza: {e}\nSi el remoto tiene confirmaciones que jig no conoce, tráelas con jig git pull <remoto>.", en: "the mirror was not updated and is not forced: {e}\nIf the remote has commits jig does not know, bring them in with jig git pull <remote>."
             ));
         }
         c["last_tx"] = json!(tx);
@@ -1622,7 +1658,7 @@ impl App {
         }
         self.git_say(
             json!({"enabled": true, "pushed": true, "tx": tx, "head": head}),
-            &format!("Espejo al día: @{tx} en {}.", redact(&target)),
+            &tr!(es: "Espejo al día: @{tx} en {}.", en: "Mirror up to date: @{tx} at {}.", redact(&target)),
         )
     }
 }
@@ -1651,7 +1687,7 @@ impl App {
             return Ok((head.to_string(), tx));
         }
         let unknown = || {
-            "el espejo no entró y no se fuerza: el remoto tiene confirmaciones que jig no conoce. Tráelas con jig git pull <remoto>.".to_string()
+            msg!(es: "el espejo no entró y no se fuerza: el remoto tiene confirmaciones que jig no conoce. Tráelas con jig git pull <remoto>.", en: "the mirror was not updated and is not forced: the remote has commits jig does not know. Bring them in with jig git pull <remote>.").get().to_string()
         };
         // What the last run pushed, else what the server recognizes.
         let known = if config["last_head"] == theirs.as_str() {
@@ -1688,8 +1724,11 @@ impl App {
 
 fn when_text(when: &str) -> &'static str {
     match when {
-        "land" => "hasta el último cambio que entró",
-        _ => "solo hasta el último verde",
+        "land" => {
+            msg!(es: "hasta el último cambio que entró", en: "up to the latest change that landed")
+                .get()
+        }
+        _ => msg!(es: "solo hasta el último verde", en: "only up to the latest green").get(),
     }
 }
 
@@ -1699,8 +1738,8 @@ fn read_config(path: &Path) -> Option<Value> {
 
 /// Writes the setting for its owner only: a URL may carry a token.
 fn write_private(path: &Path, value: &Value) -> Result<(), String> {
+    use jig_fs::os::OpenOptionsExt as _;
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)

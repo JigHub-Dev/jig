@@ -3,6 +3,9 @@
 //! tool's variables; it says when the configured command looks like it needs that one. A read-only
 //! heuristic: when unsure, it says nothing.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -48,12 +51,20 @@ pub(crate) fn warning(command: &str, passthrough: &[String]) -> Option<String> {
         return None;
     }
     let place = match scripts.first() {
-        Some((path, _)) => format!("en {}, antes de llamar a claude", path.display()),
-        None => "al principio del command de jig.toml".to_string(),
+        Some((path, _)) => {
+            tr!(es: "en {}, antes de llamar a claude", en: "in {}, before calling claude", path.display())
+        }
+        None => msg!(
+            es: "al principio del command de jig.toml",
+            en: "at the start of the command in jig.toml"
+        )
+        .get()
+        .to_string(),
     };
-    Some(format!(
-        "claude tiene la herramienta Bash y nada fija {VARIABLE}: dentro del aislamiento fallará \
-         (EPERM en /tmp/claude-<uid>). Añade `{LINE}` {place}"
+    Some(tr!(
+            es: "claude tiene la herramienta Bash y nada fija {VARIABLE}: dentro del aislamiento fallará \
+         (EPERM en /tmp/claude-<uid>). Añade `{LINE}` {place}",
+            en: "claude has the Bash tool and nothing sets {VARIABLE}: inside the sandbox it will fail (EPERM in /tmp/claude-<uid>). Add `{LINE}` {place}"
     ))
 }
 

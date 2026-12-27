@@ -1,6 +1,9 @@
 //! Names of trunks and references to a change of a trunk (P1): `v1@12`, `principal@70`, `v1@verde`.
 
+// lang:file
+
 use crate::error::JigError;
+use crate::tr;
 
 /// The trunk every project has, and the one a request without a trunk means.
 pub const PRINCIPAL: &str = "principal";
@@ -29,9 +32,10 @@ pub fn valid_name(name: &str) -> Result<(), JigError> {
     if ok {
         Ok(())
     } else {
-        Err(JigError::invalid(format!(
-            "nombre de tronco inválido {name:?}: usa 1 a {NAME_MAX} caracteres entre a-z, 0-9, '.', '_', '-' y '/', que empiece por letra minúscula o cifra, sin '..', sin segmentos vacíos y que no sean solo cifras (por ejemplo v1, mantenimiento-1.x o propuesta/ana-12)"
-        )))
+        Err(JigError::invalid(
+            tr!(es: "nombre de tronco inválido {name:?}: usa 1 a {NAME_MAX} caracteres entre a-z, 0-9, '.', '_', '-' y '/', que empiece por letra minúscula o cifra, sin '..', sin segmentos vacíos y que no sean solo cifras (por ejemplo v1, mantenimiento-1.x o propuesta/ana-12)", en: "invalid trunk name {name:?}: use 1 to {NAME_MAX} characters among a-z, 0-9, '.', '_', '-' and '/', starting with a lowercase letter or a digit, without '..', without empty segments and not digits only (for example v1, maintenance-1.x or proposal/ana-12)"
+            ),
+        ))
     }
 }
 

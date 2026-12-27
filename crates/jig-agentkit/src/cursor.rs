@@ -3,6 +3,7 @@
 //! is `{"version": 1, "hooks": {"sessionStart": [{"command": …, "timeout": <s>}]}}` and the hook answers
 //! `{"additional_context": …}`.
 
+use jig_types::tr;
 use serde_json::{Map, Value, json};
 
 use crate::hooks::{HOOK_TIMEOUT_S, quote};
@@ -66,6 +67,7 @@ pub fn has_hook(text: &str) -> bool {
     })
 }
 
+// lang:begin
 /// `hooks.json` with jig's hook installed (or removed), keeping everything else. `Ok(None)` when
 /// nothing but the version is left. `Err` when `existing` is not what it should be: it is not touched.
 pub fn merge_hooks(
@@ -73,7 +75,7 @@ pub fn merge_hooks(
     jig_bin: &str,
     install: bool,
 ) -> Result<Option<String>, String> {
-    let bad = || format!("{HOOKS_FILE} no tiene la forma esperada; no se toca");
+    let bad = || tr!(es: "{HOOKS_FILE} no tiene la forma esperada; no se toca", en: "{HOOKS_FILE} does not have the expected shape; it is not touched");
     let mut root: Value = match existing {
         Some(t) if !t.trim().is_empty() => serde_json::from_str(t).map_err(|_| bad())?,
         _ => json!({}),
@@ -108,6 +110,8 @@ pub fn merge_hooks(
     text.push('\n');
     Ok(Some(text))
 }
+
+// lang:end
 
 /// The stdout of Cursor's `sessionStart` hook.
 pub fn context_output(text: &str) -> String {

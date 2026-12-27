@@ -1,10 +1,13 @@
 //! The rich card of a change (contract F6 §2): notes, typed links, what the server observed, notes added
 //! afterwards, and the questions agents ask of them (`show`, `log` filters, `why`).
 
+// lang:file
+
 pub(crate) mod blame;
 pub(crate) mod logq;
 pub mod post;
 
+use jig_types::{msg, tr};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,6 +19,7 @@ use jig_types::{
 use serde_json::{Value, json};
 
 use crate::caller::Person;
+use crate::gitindex::{Origins, note_origin};
 use crate::project::Project;
 use crate::util::{Result, lock, now_ms, op_name};
 use post::PostNotes;
@@ -251,8 +255,9 @@ impl Project {
         }
         if let Some(text) = extras.notes.as_deref().filter(|t| !t.trim().is_empty()) {
             if text.len() > NOTES_MAX_BYTES {
-                return Err(JigError::invalid(format!(
-                    "las notas pesan {} bytes; el tope es {NOTES_MAX_BYTES}. Resume o parte el texto",
+                return Err(JigError::invalid(tr!(
+                        es: "las notas pesan {} bytes; el tope es {NOTES_MAX_BYTES}. Resume o parte el texto",
+                        en: "the notes are {} bytes; the limit is {NOTES_MAX_BYTES}. Shorten or split the text",
                     text.len()
                 ))
                 .with_details(json!({"reason": "notes_too_large", "bytes": text.len(), "max": NOTES_MAX_BYTES})));
@@ -261,22 +266,26 @@ impl Project {
             d.notes_bytes = text.len() as u64;
         }
         if extras.links.len() > LINKS_MAX {
-            return Err(JigError::invalid(format!(
-                "un cambio admite hasta {LINKS_MAX} enlaces, no {}",
+            return Err(JigError::invalid(tr!(
+                    es: "un cambio admite hasta {LINKS_MAX} enlaces, no {}",
+                    en: "a change takes up to {LINKS_MAX} links, not {}",
                 extras.links.len()
             )));
         }
         let tip = self.store.tip().0;
         for (name, to) in &extras.links {
             let kind = LinkKind::declared(name).ok_or_else(|| {
-                JigError::invalid(format!(
-                    "enlace desconocido: {name} (usa follows, fixes o relates; reverts, reapplies, resolves-conflict-with y batch-with los pone el servidor)"
+                JigError::invalid(tr!(
+                        es: "enlace desconocido: {name} (usa follows, fixes o relates; reverts, reapplies, resolves-conflict-with y batch-with los pone el servidor)",
+                        en: "unknown link: {name} (use follows, fixes or relates; the server sets reverts, reapplies, resolves-conflict-with and batch-with)"
                 ))
             })?;
             if *to == 0 || *to > tip {
                 return Err(JigError::new(
                     ErrorCode::NotFound,
-                    format!("--{name} @{to}: ese cambio no existe; el tronco llega a @{tip}"),
+                    tr!(
+                        es: "--{name} @{to}: ese cambio no existe; el tronco llega a @{tip}",
+                        en: "--{name} @{to}: that change does not exist; trunk goes up to @{tip}"),
                 )
                 .with_details(json!({"reason": "link_target", "to": to, "tip": tip})));
             }
@@ -495,7 +504,10 @@ impl Project {
                 "zones": evidence.zones,
                 "agent_test": evidence.agent_test.as_ref().map(|t| json!({
                     "command": t.command, "exit_code": t.exit_code, "duration_ms": t.duration_ms,
-                    "receipt": t.receipt, "source": "jig test (lo corrió el cliente, no el servidor)"})),
+                    "receipt": t.receipt, "source": msg!(
+                        es: "jig test (lo corrió el cliente, no el servidor)",
+                        en: "jig test (run by the client, not by the server)"
+                    ).get()})),
                 "approved_by": evidence.approved_by,
                 "approval": self.approval_of_tx(r.id.0),
                 "merged_by": evidence.merged_by,
@@ -525,6 +537,7 @@ impl Project {
         since: Option<&str>,
         limit: u64,
         public: bool,
+        seen: &mut Origins,
     ) -> Result<Value> {
         let tip = self.store.tip().0;
         let (floor_tx, floor_ms) = match since.map(parse_since).transpose()? {
@@ -600,6 +613,9 @@ impl Project {
             }
         }
         let counts = self.post_notes().counts()?;
+        for record in &records {
+            note_origin(seen, record);
+        }
         Ok(json!({
             "project": self.name,
             "tip": tip,
@@ -651,8 +667,9 @@ impl Project {
             }
         }
         if txs.is_empty() {
-            return Err(JigError::not_found(format!(
-                "ningún cambio del tronco tocó {rel}; jig log --path <ruta> busca por ruta"
+            return Err(JigError::not_found(tr!(
+                    es: "ningún cambio del tronco tocó {rel}; jig log --path <ruta> busca por ruta",
+                    en: "no change on trunk touched {rel}; jig log --path <path> searches by path"
             )));
         }
         let mut changes = Vec::new();
@@ -710,19 +727,21 @@ impl Project {
                 None => None,
                 Some(n) => {
                     let entry = file(&ctx.scan()?.manifest).ok_or_else(|| {
-                        JigError::not_found(format!("{rel} no está en tu borrador"))
+                        JigError::not_found(tr!(es: "{rel} no está en tu borrador", en: "{rel} is not in your draft"))
                     })?;
                     if entry.size as usize > BLAME_MAX_BYTES {
-                        return Err(JigError::invalid(format!(
-                            "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                        return Err(JigError::invalid(tr!(
+                                es: "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                                en: "{rel} is {} bytes; line attribution goes up to {BLAME_MAX_BYTES}",
                             entry.size
                         )));
                     }
                     let current = self.store.read(&entry.hash)?;
                     let lines = jig_core::split_lines(&current);
                     if n == 0 || n as usize > lines.len() {
-                        return Err(JigError::invalid(format!(
-                            "{rel} tiene {} líneas; pediste la {n}",
+                        return Err(JigError::invalid(tr!(
+                                es: "{rel} tiene {} líneas; pediste la {n}",
+                                en: "{rel} has {} lines; you asked for line {n}",
                             lines.len()
                         )));
                     }
@@ -880,22 +899,25 @@ impl Project {
             .get(rel)
             .filter(|e| matches!(e.kind, jig_types::EntryKind::File { .. }))
             .ok_or_else(|| {
-                JigError::not_found(format!(
-                    "{rel} ya no existe en la punta @{}; sin línea, jig why {rel} lista sus cambios",
+                JigError::not_found(tr!(
+                        es: "{rel} ya no existe en la punta @{}; sin línea, jig why {rel} lista sus cambios",
+                        en: "{rel} no longer exists at the tip @{}; without a line, jig why {rel} lists its changes",
                     tip.0
                 ))
             })?;
         if entry.size as usize > BLAME_MAX_BYTES {
-            return Err(JigError::invalid(format!(
-                "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+            return Err(JigError::invalid(tr!(
+                    es: "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                    en: "{rel} is {} bytes; line attribution goes up to {BLAME_MAX_BYTES}",
                 entry.size
             )));
         }
         let current = self.store.read(&entry.hash)?;
         let lines = jig_core::split_lines(&current);
         if line == 0 || line as usize > lines.len() {
-            return Err(JigError::invalid(format!(
-                "{rel} tiene {} líneas; pediste la {line}",
+            return Err(JigError::invalid(tr!(
+                    es: "{rel} tiene {} líneas; pediste la {line}",
+                    en: "{rel} has {} lines; you asked for line {line}",
                 lines.len()
             )));
         }
@@ -1049,8 +1071,9 @@ enum Since {
 fn parse_since(s: &str) -> Result<Since> {
     let s = s.trim();
     let bad = || {
-        JigError::invalid(format!(
-            "--since {s:?}: usa 2h, 30m, 3d, 1w, @N o milisegundos"
+        JigError::invalid(tr!(
+                es: "--since {s:?}: usa 2h, 30m, 3d, 1w, @N o milisegundos",
+                en: "--since {s:?}: use 2h, 30m, 3d, 1w, @N or milliseconds"
         ))
     };
     if let Some(n) = s.strip_prefix('@') {

@@ -2,9 +2,12 @@
 //! server lacks and `blob_put` takes it in parts (P16 §4.2). A finished upload waits in
 //! `<home>/uploads/<project>/`, outside every project, until a `land` names it or an hour passes.
 
+// lang:file
+
+use jig_fs::os::FileExt;
+use jig_types::{msg, tr};
 use std::collections::HashMap;
 use std::io::ErrorKind::NotFound;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -38,8 +41,16 @@ pub(crate) fn directory(home: &Path, project: &Project) -> PathBuf {
     home.join("uploads").join(project.base_name())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`sweep`] ran in this thread: each one lists and stats a whole directory.
+    static SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Drops what has waited for too long and says how much is left, in bytes and in files.
 fn sweep(dir: &Path) -> (u64, usize) {
+    #[cfg(test)]
+    SWEEPS.set(SWEEPS.get() + 1);
     let mut left = 0;
     let mut files = 0;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -163,7 +174,11 @@ pub(crate) fn take(home: &Path, project: &Project, hash: &Hash, keep: bool) -> R
             Ok(Some(bytes.len() as u64))
         }
         Ok(_) => Err(JigError::corrupt(
-            "una subida guardada no coincide con su hash",
+            msg!(
+                es: "una subida guardada no coincide con su hash",
+                en: "a stored upload does not match its hash"
+            )
+            .get(),
         )),
         // Another `land` may have taken it between the two looks.
         Err(e) if e.kind() == NotFound => {
@@ -250,14 +265,14 @@ impl Part {
     pub(crate) fn of(args: &Args<'_>) -> Result<Part> {
         let hash = Hash::from_hex(args.str("hash")?)?;
         let offset = args.u64("offset")?;
-        let data = STANDARD
-            .decode(args.str("data")?)
-            .map_err(|e| JigError::invalid(format!("data ilegible ({e})")))?;
+        let data = STANDARD.decode(args.str("data")?).map_err(|e| {
+            JigError::invalid(tr!(es: "data ilegible ({e})", en: "unreadable data ({e})"))
+        })?;
         if data.len() > PART_MAX {
-            return Err(
-                JigError::invalid(format!("una parte lleva como mucho {PART_MAX} bytes"))
-                    .with_details(json!({"reason": "too_large", "max_part": PART_MAX})),
-            );
+            return Err(JigError::invalid(tr!(
+                    es: "una parte lleva como mucho {PART_MAX} bytes",
+                    en: "a part carries at most {PART_MAX} bytes"))
+            .with_details(json!({"reason": "too_large", "max_part": PART_MAX})));
         }
         Ok(Part {
             hash,
@@ -277,10 +292,10 @@ impl Part {
         if self.offset.saturating_add(self.data.len() as u64) <= max {
             return Ok(());
         }
-        Err(
-            JigError::invalid(format!("un contenido no pasa de {max} bytes"))
-                .with_details(json!({"reason": "land_too_large", "max": max})),
-        )
+        Err(JigError::invalid(tr!(
+                es: "un contenido no pasa de {max} bytes",
+                en: "a content cannot exceed {max} bytes"))
+        .with_details(json!({"reason": "land_too_large", "max": max})))
     }
 
     /// Writes the part into `<dir>/<name>`, unless `dir` already holds more than `backstop` bytes.
@@ -300,12 +315,19 @@ impl Part {
         let _one = lock(&writer);
         std::fs::create_dir_all(dir)?;
         sweep_all(home);
-        sweep(dir);
+        let left = sweep(dir);
         admit()?;
-        let (bytes, files) = sweep(dir);
-        if bytes > backstop || (files >= MAX_WAITING && !part.exists()) {
+        let full = |(bytes, files): (u64, usize)| {
+            bytes > backstop || (files >= MAX_WAITING && !part.exists())
+        };
+        // `admit` only takes files away: what was counted before it may refuse too much, never too
+        // little, so it is counted again only to refuse.
+        if full(left) && full(sweep(dir)) {
             return Err(crate::util::busy(
-                "hay demasiadas subidas sin entrar en este proyecto; entra lo que subiste o espera una hora",
+                msg!(
+                    es: "hay demasiadas subidas sin entrar en este proyecto; entra lo que subiste o espera una hora",
+                    en: "too many uploads not yet landed in this project; land what you uploaded or wait an hour"
+                ).get(),
             ));
         }
         self.store_in(dir, name, room)
@@ -332,8 +354,9 @@ impl Part {
             .open(&part)?;
         let have = file.metadata()?.len();
         if self.offset > have {
-            return Err(JigError::invalid(format!(
-                "esa subida va por {have}: la parte siguiente empieza ahí"
+            return Err(JigError::invalid(tr!(
+                    es: "esa subida va por {have}: la parte siguiente empieza ahí",
+                    en: "that upload is at {have}: the next part starts there"
             ))
             .with_details(json!({"reason": "offset", "next": have})));
         }
@@ -347,7 +370,11 @@ impl Part {
         if Hash::of_reader(std::fs::File::open(&part)?)? != self.hash {
             std::fs::remove_file(&part)?;
             return Err(JigError::invalid(
-                "lo subido no coincide con su hash: súbelo de nuevo desde 0",
+                msg!(
+                    es: "lo subido no coincide con su hash: súbelo de nuevo desde 0",
+                    en: "the upload does not match its hash: upload it again from 0"
+                )
+                .get(),
             )
             .with_details(json!({"reason": "hash_mismatch"})));
         }
@@ -360,6 +387,30 @@ impl Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_lists_its_directory_once_and_counts_what_admit_left() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("uploads/p");
+        let part = Part {
+            hash: Hash::of(b"x"),
+            offset: 0,
+            data: b"x".to_vec(),
+            last: false,
+        };
+        let put = |admit: &dyn Fn() -> Result<()>| {
+            part.write(home.path(), &dir, "n", 10, admit, &|_| Ok(()))
+        };
+        // The first one of a home also drops the expired ones of every project.
+        put(&|| Ok(())).unwrap();
+        let before = SWEEPS.get();
+        put(&|| Ok(())).unwrap();
+        assert_eq!(SWEEPS.get() - before, 1);
+        let other = dir.join("otra");
+        std::fs::write(&other, [0; 100]).unwrap();
+        assert!(put(&|| Ok(())).is_err(), "over the backstop");
+        put(&|| Ok(std::fs::remove_file(&other)?)).unwrap();
+    }
 
     #[test]
     fn a_writer_of_one_project_does_not_stop_the_others() {

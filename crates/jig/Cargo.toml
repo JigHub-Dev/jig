@@ -18,7 +18,6 @@ jig-store.workspace = true
 zstd.workspace = true
 jig-types.workspace = true
 base64.workspace = true
-libc.workspace = true
 unicode-normalization.workspace = true
 jig-agentkit.workspace = true
 jig-core.workspace = true
@@ -33,3 +32,6 @@ jig-server = { workspace = true, features = ["test-rig", "person"] }
 rcgen = { workspace = true, features = ["ring", "pem"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

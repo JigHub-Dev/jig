@@ -1,7 +1,7 @@
 //! End-to-end tests of `jig`: real `jig` and `jigd` processes with temporary homes and folders roots.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -242,6 +242,7 @@ fn init_takes_an_empty_directory_and_one_with_files() {
     assert_eq!(inside.code, 2, "{}", inside.stderr);
 }
 
+#[cfg(unix)]
 #[test]
 fn open_prints_the_folder_and_hands_it_to_the_editor() {
     let env = Env::new();
@@ -1294,8 +1295,8 @@ fn init_says_which_symlinks_leave_the_folder() {
     std::fs::create_dir_all(&src).unwrap();
     write(base.path(), "fuera.txt", "x\n");
     write(&src, "a.txt", "x\n");
-    std::os::unix::fs::symlink("a.txt", src.join("dentro")).unwrap();
-    std::os::unix::fs::symlink("../fuera.txt", src.join("sale")).unwrap();
+    jig_fs::os::symlink("a.txt", src.join("dentro")).unwrap();
+    jig_fs::os::symlink("../fuera.txt", src.join("sale")).unwrap();
     let said = env.jig(&src, &["init"]);
     assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
     for needle in [
@@ -1312,4 +1313,34 @@ fn init_says_which_symlinks_leave_the_folder() {
     let left = &reply["result"]["excluded"][0];
     assert_eq!(left["path"], "sale", "{reply}");
     assert_eq!(left["link"], true, "{reply}");
+}
+
+#[test]
+fn what_a_client_decides_on_comes_as_data() {
+    let env = Env::new();
+    let dir = tempfile::tempdir().unwrap();
+    let out = env.jig(dir.path(), &["--version", "--json"]);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["name"], "jig", "{v}");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"), "{v}");
+    assert!(v.as_object().unwrap().contains_key("trunk_tx"), "{v}");
+
+    let out = env.jig(dir.path(), &["frobnicate", "--json"]);
+    assert_eq!(out.code, 2);
+    assert_eq!(out.stderr, "comando desconocido: frobnicate; jig help\n");
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["error"]["details"]["reason"], "unknown_command", "{v}");
+    // A wrong use of a command that exists is not that.
+    let out = env.jig(dir.path(), &["land", "--json"]);
+    assert_eq!(out.stdout, "");
+
+    let server = ["log", "--project", "demo", "--server", "https://h.test"];
+    let out = env.jig(dir.path(), &[&server[..], &["--json"]].concat());
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["error"]["details"]["reason"], "not_signed_in", "{v}");
+    assert_eq!(
+        v["error"]["details"]["next"], "jig login https://h.test",
+        "{v}"
+    );
 }

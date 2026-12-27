@@ -5,6 +5,9 @@
 //! unless the caller says `--with-shared`, and a file nobody recorded (written by a `Bash` command) is never
 //! guessed: it is reported as unattributed and stays in the folder.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -192,7 +195,10 @@ impl FolderCtx<'_> {
     ) -> Result<Selection> {
         if who.trim().is_empty() {
             return Err(JigError::invalid(
-                "--mine necesita saber quién eres: JIG_AGENT, --agent o --as <ruta del agente>",
+                msg!(
+                    es: "--mine necesita saber quién eres: JIG_AGENT, --agent o --as <ruta del agente>",
+                    en: "--mine needs to know who you are: JIG_AGENT, --agent or --as <agent path>"
+                ).get(),
             ));
         }
         let register = load(&self.authorship_file());
@@ -256,7 +262,13 @@ impl Project {
         self.with_folder(folder, |ctx| match action {
             "record" => {
                 if agent_path.trim().is_empty() {
-                    return Err(JigError::invalid("authorship record necesita agent_path"));
+                    return Err(JigError::invalid(
+                        msg!(
+                            es: "authorship record necesita agent_path",
+                            en: "authorship record needs agent_path"
+                        )
+                        .get(),
+                    ));
                 }
                 ctx.require_busy()?;
                 let foreign = ctx.authorship_record(agent_path, paths, task)?;
@@ -264,8 +276,9 @@ impl Project {
             }
             "check" => Ok(json!({"foreign": ctx.authorship_check(agent_path, paths)})),
             "list" => Ok(ctx.authorship_list()),
-            other => Err(JigError::invalid(format!(
-                "authorship: acción desconocida «{other}» (record, check o list)"
+            other => Err(JigError::invalid(tr!(
+                    es: "authorship: acción desconocida «{other}» (record, check o list)",
+                    en: "authorship: unknown action “{other}” (record, check or list)"
             ))),
         })
     }

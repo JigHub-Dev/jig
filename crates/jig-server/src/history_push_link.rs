@@ -1,6 +1,8 @@
 //! The link of a project that receives pushes, `push_state` and `push_unlink`. A linked project only
 //! receives until it is unlinked, which is for good.
 
+// lang:file
+use jig_types::tr;
 use std::path::{Path, PathBuf};
 
 use jig_types::JigError;
@@ -63,7 +65,7 @@ pub(super) fn link(dir: &Path, linked: &Linked) -> Result<()> {
 pub(crate) fn receive_only() -> JigError {
     conflict(
         "linked_receive_only",
-        "el proyecto recibe las subidas de otro servidor y no admite otros cambios",
+        tr!(es: "el proyecto recibe las subidas de otro servidor y no admite otros cambios", en: "the project receives uploads from another server and takes no other changes"),
     )
 }
 
@@ -71,7 +73,7 @@ pub(crate) fn receive_only() -> JigError {
 pub(super) fn unlinked() -> JigError {
     conflict(
         "unlinked",
-        "el proyecto se desenlazó de su origen y no admite más subidas",
+        tr!(es: "el proyecto se desenlazó de su origen y no admite más subidas", en: "the project was unlinked from its origin and takes no more uploads"),
     )
 }
 
@@ -119,9 +121,7 @@ impl Server {
     pub(crate) fn push_unlink(&self, args: &Args<'_>) -> Result<Value> {
         let name = args.str("project")?;
         if args.opt_str("confirm")? != Some(name) {
-            return Err(JigError::invalid(format!(
-                "desenlazar no se puede deshacer: repite el nombre en 'confirm' (confirm: \"{name}\")"
-            ))
+            return Err(JigError::invalid(tr!(es: "desenlazar no se puede deshacer: repite el nombre en 'confirm' (confirm: \"{name}\")", en: "unlinking cannot be undone: repeat the name in 'confirm' (confirm: \"{name}\")"))
             .with_details(json!({"reason": "confirm_required", "project": name})));
         }
         let project = self.project(name)?;
@@ -132,7 +132,7 @@ impl Server {
         let Some(mut link_of) = linked(&dir)? else {
             return Err(conflict(
                 "not_linked",
-                "el proyecto no está enlazado a ningún origen",
+                tr!(es: "el proyecto no está enlazado a ningún origen", en: "the project is not linked to any origin"),
             ));
         };
         let done = match &link_of.unlinked {

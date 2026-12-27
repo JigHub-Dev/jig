@@ -1,5 +1,8 @@
 //! Path patterns of `jig.toml` (contract F2 §A.4.2): `*`, `?` and `**` components.
 
+// lang:file
+
+use jig_types::tr;
 use jig_types::zone_key;
 
 /// A compiled pattern over `/`-separated relative paths.
@@ -57,29 +60,34 @@ impl Glob {
 
 fn compile(pattern: &str) -> Result<Vec<Part>, String> {
     if pattern.is_empty() {
-        return Err("el patrón está vacío".into());
+        return Err(tr!(es: "el patrón está vacío", en: "the pattern is empty"));
     }
     if pattern.starts_with('/') || pattern.contains('\0') || pattern.contains('\\') {
-        return Err(format!(
-            "el patrón '{pattern}' no es una ruta relativa válida"
-        ));
+        return Err(
+            tr!(es: "el patrón '{pattern}' no es una ruta relativa válida", en: "pattern '{pattern}' is not a valid relative path"
+            ),
+        );
     }
     if pattern.contains(['[', ']', '{', '}']) {
-        return Err(format!(
-            "el patrón '{pattern}' usa clases o llaves, que no se admiten"
-        ));
+        return Err(
+            tr!(es: "el patrón '{pattern}' usa clases o llaves, que no se admiten", en: "pattern '{pattern}' uses classes or braces, which are not supported"
+            ),
+        );
     }
     let mut parts = Vec::new();
     for comp in pattern.split('/') {
         if comp.is_empty() {
-            return Err(format!("el patrón '{pattern}' tiene un componente vacío"));
+            return Err(
+                tr!(es: "el patrón '{pattern}' tiene un componente vacío", en: "pattern '{pattern}' has an empty component"),
+            );
         }
         if comp == "**" {
             parts.push(Part::AnyDirs);
         } else if comp.contains("**") {
-            return Err(format!(
-                "el patrón '{pattern}': '**' debe ser un componente completo"
-            ));
+            return Err(
+                tr!(es: "el patrón '{pattern}': '**' debe ser un componente completo", en: "pattern '{pattern}': '**' must be a whole component"
+                ),
+            );
         } else {
             parts.push(Part::Name(
                 comp.chars()

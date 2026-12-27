@@ -175,7 +175,7 @@ fn a_pushed_tree_never_writes_outside_the_folder() {
     };
     run(&["init", "-q"]);
     let sha = run(&["hash-object", "-w", "blob"]).trim().to_string();
-    std::os::unix::fs::symlink(&outside, root.join("A")).unwrap();
+    jig_fs::os::symlink(&outside, root.join("A")).unwrap();
     let mut cat = CatFile::open(&repo).unwrap();
     for (status, path) in [
         (b'A', "a/sub"),

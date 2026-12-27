@@ -1,8 +1,8 @@
 //! `copy_history_into` and `origin.json` (P6): what a copy holds, how independent it stays, what a cut or
 //! missing notes keep out.
 
+use jig_fs::os::MetadataExt;
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -319,4 +319,494 @@ fn the_origin_file_and_the_relation_between_copies() {
     let loner = Store::create(home.path(), "solo").unwrap();
     drop(loner);
     assert!(share("solo").is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Walking the changes gives what opening every tree gives.
+
+/// Builds a history one tree at a time; each record names a manifest written as the test says.
+struct History {
+    store: Store,
+    tree: Manifest,
+    last: Option<Hash>,
+    id: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Kept {
+    /// A record against the manifest of the change before.
+    Follows,
+    /// Two records, the first against the manifest before and named by no change.
+    ThroughOne,
+    /// A record against the manifest of an earlier change.
+    Hangs(usize),
+    /// Its whole JSON, as before records.
+    Whole,
+}
+
+impl History {
+    fn new(home: &Path) -> History {
+        History {
+            store: Store::create(home, "origen").unwrap(),
+            tree: Manifest::new(),
+            last: None,
+            id: 0,
+        }
+    }
+
+    fn file(&mut self, path: &str, body: &str) {
+        let hash = self.store.put_bytes(body.as_bytes()).unwrap();
+        self.tree.insert(
+            rel(path),
+            Entry {
+                mode: None,
+                kind: EntryKind::File { executable: false },
+                hash,
+                size: body.len() as u64,
+            },
+        );
+    }
+
+    fn empty_dir(&mut self, path: &str) {
+        self.tree.insert(
+            rel(path),
+            Entry {
+                mode: None,
+                kind: EntryKind::Dir,
+                hash: Hash::of(b""),
+                size: 0,
+            },
+        );
+    }
+
+    fn land(&mut self, kept: Kept) -> Hash {
+        self.tree.prune_dirs();
+        let put = |store: &Store, base: Option<&Hash>, tree: &Manifest| match base {
+            Some(base) => store.put_manifest_after(base, tree).unwrap(),
+            None => store.put_manifest(tree).unwrap(),
+        };
+        let manifest = match kept {
+            Kept::Follows => put(&self.store, self.last.as_ref(), &self.tree),
+            Kept::ThroughOne => {
+                let mut between = self.tree.clone();
+                let body = format!("only between {}", self.id);
+                let hash = self.store.put_bytes(body.as_bytes()).unwrap();
+                between.insert(
+                    rel("between.txt"),
+                    Entry {
+                        mode: None,
+                        kind: EntryKind::File { executable: false },
+                        hash,
+                        size: body.len() as u64,
+                    },
+                );
+                let between = put(&self.store, self.last.as_ref(), &between);
+                put(&self.store, Some(&between), &self.tree)
+            }
+            Kept::Hangs(n) => {
+                let earlier = self.store.records(1..).unwrap()[n].manifest;
+                put(&self.store, Some(&earlier), &self.tree)
+            }
+            Kept::Whole => self.store.put_bytes(&self.tree.canonical_bytes()).unwrap(),
+        };
+        self.id += 1;
+        let mut record = TxRecord {
+            by_verifier: false,
+            id: TxId(self.id),
+            parent: TxId(self.id - 1),
+            manifest,
+            changes: Vec::new(),
+            kind: TxKind::Land,
+            motive: "m".into(),
+            task: "t".into(),
+            author: Author {
+                agent: "a".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 1_700_000_000_000 + self.id,
+            dossier: Default::default(),
+        };
+        record.dossier.notes_bytes = 0;
+        self.store.sync_blobs().unwrap();
+        self.store.append(&record).unwrap();
+        self.last = Some(manifest);
+        manifest
+    }
+}
+
+/// Imports, reverts, a branch off an earlier change, manifests no change names, a whole JSON one,
+/// empty files and empty folders.
+fn mixed(home: &Path) -> Store {
+    let mut h = History::new(home);
+    for i in 0..30 {
+        h.file(&format!("src/f{i}.rs"), &format!("fn f{i}() {{}}"));
+    }
+    h.file("empty", "");
+    h.empty_dir("hollow");
+    h.land(Kept::Follows);
+    h.file("src/f0.rs", "two");
+    h.land(Kept::Follows);
+    let back = h.tree.clone();
+    h.tree.entries.remove(&rel("empty"));
+    h.empty_dir("hollow2");
+    h.land(Kept::ThroughOne);
+    h.file("hollow/now.txt", "filled");
+    h.land(Kept::ThroughOne);
+    // Back to an earlier tree, the same manifest again.
+    h.tree = back;
+    h.land(Kept::Follows);
+    h.file("src/f1.rs", "from the second");
+    h.land(Kept::Hangs(1));
+    h.tree.entries.remove(&rel("src/f2.rs"));
+    h.land(Kept::Whole);
+    h.file("src/f3.rs", "after the whole one");
+    h.land(Kept::Follows);
+    for i in 0..6 {
+        h.file(&format!("src/f{i}.rs"), &format!("again {i}"));
+        h.land(if i % 2 == 0 {
+            Kept::ThroughOne
+        } else {
+            Kept::Hangs(i)
+        });
+    }
+    h.store
+}
+
+fn union_of_trees(store: &Store) -> std::collections::BTreeSet<Hash> {
+    let mut out = std::collections::BTreeSet::new();
+    for r in store.records(1..).unwrap() {
+        let m = store.read_manifest(&r.manifest).unwrap();
+        out.extend(
+            m.entries
+                .values()
+                .filter(|e| e.kind != EntryKind::Dir)
+                .map(|e| e.hash),
+        );
+    }
+    out
+}
+
+#[test]
+fn the_walk_hands_over_the_union_of_the_trees_and_nothing_else() {
+    for packed in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let store = mixed(home.path());
+        if packed {
+            pack_all(&store);
+        }
+        for verify in [false, true] {
+            let mut trees = crate::copy::Trees::new(
+                |h: &Hash| store.blobs().manifest_record(h),
+                |h: &Hash| store.blobs().read(h),
+                verify,
+            );
+            let mut got = std::collections::BTreeSet::new();
+            for r in store.records(1..).unwrap() {
+                trees
+                    .visit(&r.manifest, &mut |_, _| {}, &mut |_, e| {
+                        got.insert(e.hash);
+                    })
+                    .unwrap();
+            }
+            assert_eq!(got, union_of_trees(&store), "{packed} {verify}");
+        }
+    }
+}
+
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut next = vec![dir.to_path_buf()];
+    while let Some(d) = next.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                next.push(e.path());
+            } else {
+                let p = e.path();
+                out.push(p.strip_prefix(dir).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_copy_holds_what_opening_every_tree_would_have_copied() {
+    for (packed, until, notes) in [
+        (false, None, true),
+        (true, None, true),
+        (true, Some(9), true),
+        (true, None, false),
+        (false, Some(4), true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let src = mixed(home.path());
+        if packed {
+            pack_all(&src);
+        }
+        let o = CopyOptions {
+            until,
+            notes,
+            share: ShareMode::Clone,
+        };
+        crate::copy::LONG_WAY.set(true);
+        let (old, before) = copy(home.path(), &src, "viejo", &o);
+        crate::copy::LONG_WAY.set(false);
+        let (new, after) = copy(home.path(), &src, "nuevo", &o);
+        assert_eq!(
+            files_under(&old.dir().join("blobs")),
+            files_under(&new.dir().join("blobs")),
+            "{packed} {until:?} {notes}"
+        );
+        assert_eq!(
+            (before.blobs, before.packed_rebuilt),
+            (after.blobs, after.packed_rebuilt)
+        );
+        for r in new.records(1..).unwrap() {
+            let m = new.read_manifest(&r.manifest).unwrap();
+            assert_eq!(m, src.read_manifest(&r.manifest).unwrap());
+            for e in m.entries.values().filter(|e| e.kind != EntryKind::Dir) {
+                assert_eq!(new.read(&e.hash).unwrap().len() as u64, e.size);
+            }
+        }
+    }
+}
+
+/// A record whose CRC is sound and whose tree is not the one its name says.
+#[derive(Debug, Clone, Copy)]
+enum Damage {
+    /// The record of another tree in its place.
+    OtherTree,
+    /// The length of the JSON in its header.
+    Size,
+}
+
+/// @2 is damaged. The tip rests on @1 and not on it, so opening the project does not read it.
+fn damaged(home: &Path, damage: Damage, packed: bool) {
+    let built = home.join("built");
+    let mut h = History::new(&built);
+    h.file("a.txt", "a");
+    h.file("b.txt", "one");
+    h.land(Kept::Follows);
+    h.file("b.txt", "two");
+    let victim = h.land(Kept::Follows);
+    h.file("b.txt", "six");
+    let other = h.land(Kept::Hangs(0));
+    for body in ["four", "five"] {
+        h.file("a.txt", body);
+        h.land(Kept::Follows);
+    }
+    if packed {
+        pack_all(&h.store);
+    }
+    let kept = h.store.blobs().manifest_record(&victim).unwrap().unwrap();
+    let wrong = match damage {
+        Damage::OtherTree => h.store.blobs().manifest_record(&other).unwrap().unwrap(),
+        Damage::Size => {
+            // Magic, flags, depth, size, base, body length, CRC and the body, not compressed.
+            let mut record = kept.clone();
+            assert_eq!(record[4], 1, "a base and no zstd");
+            record[6] += 1;
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&record[..50]);
+            crc.update(&record[54..]);
+            record[50..54].copy_from_slice(&crc.finalize().to_le_bytes());
+            record
+        }
+    };
+    assert_eq!(kept.len(), wrong.len());
+    assert_ne!(kept, wrong);
+    let blobs = h.store.root_dir().join("blobs");
+    let file = if packed {
+        let packs = h.store.blobs().packs_dir();
+        files_under(&packs)
+            .into_iter()
+            .map(|name| packs.join(name))
+            .find(|p| p.extension().is_some_and(|e| e == "pack"))
+            .unwrap()
+    } else {
+        crate::manifests::record_path(&blobs, &victim)
+    };
+    let mut bytes = std::fs::read(&file).unwrap();
+    let at = bytes.windows(kept.len()).position(|w| w == kept).unwrap();
+    bytes[at..at + kept.len()].copy_from_slice(&wrong);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    drop(h);
+    // Under another folder nothing built while writing is in the caches of trees.
+    std::fs::rename(&built, home.join("damaged")).unwrap();
+}
+
+#[test]
+fn a_copy_refuses_a_record_that_holds_another_tree() {
+    let mut wrong = Vec::new();
+    for damage in [Damage::OtherTree, Damage::Size] {
+        for packed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            damaged(home.path(), damage, packed);
+            let home = home.path().join("damaged");
+            let src = Store::open(&home, "origen").unwrap();
+            for (name, until) in [("entero", None), ("corte", Some(4))] {
+                let o = CopyOptions {
+                    until,
+                    ..opts(ShareMode::Clone)
+                };
+                let staged = Store::stage(&home, name).unwrap();
+                let got = src.copy_history_into(&staged, &o).map_err(|e| e.code);
+                if !matches!(got, Err(ErrorCode::Corrupt)) {
+                    wrong.push(format!("{damage:?} packed={packed} until={until:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "copied without complaint: {wrong:#?}");
+}
+
+fn median(mut times: Vec<f64>) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// `files` files and `changes` changes of three files each; every fourth one rests on a manifest
+/// no change names.
+fn big(home: &Path, files: usize, changes: u64, whole: bool) -> Store {
+    let mut h = History::new(home);
+    for i in 0..files {
+        h.file(
+            &format!("d{:02}/s{}/file{i}.rs", i % 97, i % 13),
+            &format!("fn f{i}() {{}}"),
+        );
+    }
+    let mut manifest = None;
+    for id in 1..=changes {
+        for k in 0..3 {
+            let i = (id as usize * 7 + k * 1009) % files;
+            h.file(
+                &format!("d{:02}/s{}/file{i}.rs", i % 97, i % 13),
+                &format!("{id} {k}"),
+            );
+        }
+        let previous: Option<Hash> = manifest;
+        let put = |base: Option<Hash>, tree: &Manifest| match base {
+            Some(base) => h.store.put_manifest_after(&base, tree).unwrap(),
+            None => h.store.put_manifest(tree).unwrap(),
+        };
+        let next = if whole {
+            h.store.put_bytes(&h.tree.canonical_bytes()).unwrap()
+        } else if id % 4 == 0 {
+            let mut between = h.tree.clone();
+            between.entries.pop_first();
+            put(Some(put(previous, &between)), &h.tree)
+        } else {
+            put(previous, &h.tree)
+        };
+        manifest = Some(next);
+        let record = TxRecord {
+            by_verifier: false,
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest: next,
+            changes: Vec::new(),
+            kind: TxKind::Land,
+            motive: "m".into(),
+            task: "t".into(),
+            author: Author {
+                agent: "a".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 1_700_000_000_000 + id,
+            dossier: Default::default(),
+        };
+        h.store.append_unsynced(&record).unwrap();
+    }
+    h.store.sync_blobs().unwrap();
+    h.store.sync_log().unwrap();
+    h.store
+}
+
+/// `cargo test --release -p jig-store --lib bench_walk -- --ignored --nocapture`
+#[test]
+#[ignore = "a benchmark"]
+fn bench_walk() {
+    let passes = 3;
+    for (label, files, changes, whole, packed) in [
+        ("records, loose", 10_000, 5_000, false, false),
+        ("records, packed", 10_000, 5_000, false, true),
+        ("whole JSON, loose", 10_000, 1_000, true, false),
+        ("whole JSON, packed", 10_000, 1_000, true, true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let src = big(home.path(), files, changes, whole);
+        if packed {
+            pack_all(&src);
+        }
+        println!(
+            "== {label}: built in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        let mut times: std::collections::BTreeMap<&str, [Vec<f64>; 2]> = Default::default();
+        let mut run = 0;
+        for _ in 0..passes {
+            for (way, long) in [(0, true), (1, false)] {
+                crate::copy::LONG_WAY.set(long);
+                let mut time = |name: &'static str, f: &mut dyn FnMut()| {
+                    let t = std::time::Instant::now();
+                    f();
+                    times.entry(name).or_default()[way].push(t.elapsed().as_secs_f64());
+                };
+                for (name, until) in [("copy", None), ("copy to tip-1", Some(changes - 1))] {
+                    run += 1;
+                    let o = CopyOptions {
+                        until,
+                        ..opts(ShareMode::Clone)
+                    };
+                    time(name, &mut || {
+                        let staged = Store::stage(home.path(), &format!("c{run}")).unwrap();
+                        src.copy_history_into(&staged, &o).unwrap();
+                        drop(staged.publish().unwrap());
+                    });
+                    std::fs::remove_dir_all(crate::project_dir(home.path(), &format!("c{run}")))
+                        .unwrap();
+                }
+                let dest = tempfile::tempdir().unwrap();
+                let options = crate::BackupOptions {
+                    projects: vec!["origen".into()],
+                    ..Default::default()
+                };
+                let mut dir = None;
+                for name in ["backup, first", "backup, again"] {
+                    time(name, &mut || {
+                        let r = crate::backup(home.path(), dest.path(), &options).unwrap();
+                        println!(
+                            "   {name} (long={long}): copy {} ms, check {} ms",
+                            r.copy_ms, r.verify_ms
+                        );
+                        dir = Some(r.dir);
+                    });
+                }
+                time("verify", &mut || {
+                    assert!(
+                        crate::verify_backup(dir.as_ref().unwrap(), false, &[])
+                            .unwrap()
+                            .ok()
+                    );
+                });
+            }
+        }
+        crate::copy::LONG_WAY.set(false);
+        for (name, [old, new]) in times {
+            let (old, new) = (median(old), median(new));
+            println!(
+                "{label} | {name}: {old:.2} s -> {new:.2} s ({:.1}x)",
+                old / new
+            );
+        }
+    }
 }

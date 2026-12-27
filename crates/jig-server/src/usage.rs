@@ -1,10 +1,14 @@
 //! What a project takes on disk (`usage`) and the limit somebody outside puts on it
 //! (`project_quota`). jig does not charge or decide the number: it refuses a `land` over it.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+// lang:begin
+
+use jig_types::{msg, tr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use jig_store::{Store, Trial};
 use jig_types::{Change, ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
@@ -121,8 +125,9 @@ impl TreeCaps {
             return Ok(());
         }
         let max = self.per_commit;
-        Err(JigError::invalid(format!(
-            "el árbol trae más de {max} entradas, que es el tope de este servidor por confirmación"
+        Err(JigError::invalid(tr!(
+                es: "el árbol trae más de {max} entradas, que es el tope de este servidor por confirmación",
+                en: "the tree has more than {max} entries, this server's limit per commit"
         ))
         .with_details(json!({"reason": "too_many_entries", "max": max})))
     }
@@ -133,8 +138,9 @@ impl TreeCaps {
             return Ok(());
         }
         let max = self.total_changes;
-        Err(JigError::invalid(format!(
-            "las confirmaciones cambian en total más de {max} entradas ([intake] changes_per_import de jigd.toml): trae menos confirmaciones a la vez, importa sin historia o sube el tope"
+        Err(JigError::invalid(tr!(
+                es: "las confirmaciones cambian en total más de {max} entradas ([intake] changes_per_import de jigd.toml): trae menos confirmaciones a la vez, importa sin historia o sube el tope",
+                en: "the commits change more than {max} entries in total ([intake] changes_per_import in jigd.toml): bring fewer commits at once, import without history or raise the limit"
         ))
         .with_details(json!({"reason": "too_many_changes_total", "max": max})))
     }
@@ -264,7 +270,11 @@ impl crate::server::Server {
         }
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            "el disco del servidor está casi lleno: no admite subidas por ahora",
+            msg!(
+                es: "el disco del servidor está casi lleno: no admite subidas por ahora",
+                en: "the server's disk is almost full: no uploads for now"
+            )
+            .get(),
         )
         .with_details(json!({"reason": "disk_full"})))
     }
@@ -284,8 +294,9 @@ impl crate::server::Server {
         }
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            format!(
-                "tus subidas a medias ocupan {waiting} bytes y su tope es {max}: termínalas o espera a que caduquen"
+            tr!(
+                    es: "tus subidas a medias ocupan {waiting} bytes y su tope es {max}: termínalas o espera a que caduquen",
+                    en: "your unfinished uploads take {waiting} bytes and their limit is {max}: finish them or wait for them to expire"
             ),
         )
         .with_details(json!({"reason": "pending_uploads", "waiting_bytes": waiting, "max": max})))
@@ -354,10 +365,12 @@ impl Project {
             self.sweep(&gone)
         })();
         if let Err(e) = done {
+            // lang:end
             eprintln!(
                 "jig: no se pudo recoger lo rechazado en {folder}: {}",
                 e.message
             );
+            // lang:begin
         }
     }
 
@@ -375,13 +388,22 @@ impl Project {
 
     /// What counts against the quota: the contents on disk that are not known to be garbage, the
     /// uploads that wait for their `land`, the Git mirrors, the records and the minimum of every
-    /// entry.
-    fn used_bytes(&self) -> u64 {
+    /// entry. Without `exact` the mirrors may be a remembered size: only [`over`] asks for that.
+    fn used_bytes(&self, exact: bool) -> u64 {
+        self.used_with(exact, crate::uploads::waiting_contents(&self.home, self))
+    }
+
+    /// [`Project::used_bytes`] with the uploads that wait already counted.
+    fn used_with(&self, exact: bool, waiting: u64) -> u64 {
         let (usage, unreferenced) = self.disk();
+        let mirrors = match exact {
+            true => crate::lifecycle::bytes_below(&self.mirrors()),
+            false => remembered_below(&self.mirrors()),
+        };
         (usage.loose_bytes + usage.pack_bytes)
             .saturating_sub(unreferenced)
-            .saturating_add(crate::uploads::waiting_contents(&self.home, self))
-            .saturating_add(crate::lifecycle::bytes_below(&self.mirrors()))
+            .saturating_add(waiting)
+            .saturating_add(mirrors)
             .saturating_add(self.store.blobs().entry_charge())
             .saturating_add(record_bytes(self.store.root_dir()))
     }
@@ -404,10 +426,11 @@ impl Project {
         if bytes <= max {
             return Ok(());
         }
-        Err(JigError::invalid(format!(
-            "este land trae {bytes} bytes de contenido nuevo y el máximo por land es {max} ([intake] land_max_mb de jigd.toml); tu trabajo sigue en la carpeta: quita lo que no sea código o entra por partes (jig land --paths)"
+        Err(JigError::invalid(tr!(
+                es: "este land trae {bytes} bytes de contenido nuevo y el máximo por land es {max} ([intake] land_max_mb de jigd.toml); tu trabajo sigue en la carpeta: quita lo que no sea código o entra por partes (jig land --paths)",
+                en: "this land brings {bytes} bytes of new content and the maximum per land is {max} ([intake] land_max_mb in jigd.toml); your work is still in the folder: remove what is not code or land in parts (jig land --paths)"
         ))
-        .with_details(json!({"reason": "land_too_large", "new_bytes": bytes, "max_bytes": max})))
+        .with_details(json!({"reason": "land_too_large", "new_bytes": bytes, "max_bytes": max})).with_next("jig land --paths <ruta>"))
     }
 
     /// Bytes on disk, and of them the ones a collection is known to be able to free.
@@ -453,7 +476,7 @@ impl Project {
             "upload_bytes": crate::uploads::waiting_bytes(&self.home, self),
             "mirror_bytes": crate::lifecycle::bytes_below(&self.mirrors()),
             "record_bytes": record_bytes(self.store.root_dir()),
-            "used_bytes": self.used_bytes(),
+            "used_bytes": self.used_bytes(true),
             "changes": tip,
             "tip_bytes": tip_bytes,
             "entries": self.store.blobs().entries(),
@@ -473,7 +496,7 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(u64::MAX);
         };
-        Ok(quota.saturating_sub(self.used_bytes()))
+        Ok(quota.saturating_sub(self.used_bytes(true)))
     }
 
     /// Like [`Project::check_quota`] counting `extra` bytes about to be written. Uploads that wait
@@ -482,18 +505,110 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(());
         };
-        let used = self.used_bytes();
-        if used.saturating_add(extra) <= quota {
+        // Once, also near the limit, and before the contents: one that enters meanwhile counts twice,
+        // never not at all.
+        let waiting = crate::uploads::waiting_contents(&self.home, self);
+        let Some(used) = over(quota, extra, |exact| Ok(self.used_with(exact, waiting)))? else {
             return Ok(());
-        }
+        };
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            format!(
-                "el proyecto ocupa {used} bytes y su tope es {quota}: no admite contenido nuevo. Tu trabajo sigue en la carpeta; pide a quien administra el proyecto que suba el tope (project_quota) o libere espacio, y repite jig land"
+            tr!(
+                    es: "el proyecto ocupa {used} bytes y su tope es {quota}: no admite contenido nuevo. Tu trabajo sigue en la carpeta; pide a quien administra el proyecto que suba el tope (project_quota) o libere espacio, y repite jig land",
+                    en: "the project takes {used} bytes and its limit is {quota}: it takes no new content. Your work is still in the folder; ask the project administrator to raise the limit (project_quota) or free space, and run jig land again"
             ),
         )
-        .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
+        .with_details(json!({"used_bytes": used, "quota_bytes": quota})).with_next("jig land"))
     }
+}
+
+/// The distance to a limit under which a remembered size is not believed (an eighth of the limit
+/// when that is more): a mirror can grow without any of its directories changing only while a
+/// file already there is being written.
+const TRUSTED_GAP: u64 = 64 * MB;
+
+/// `Some(used)` when `more` bytes over what is used pass `limit`. `used(false)`, which may come from
+/// a remembered walk, only ever lets pass what is far from the limit; the rest is counted again, so
+/// nothing is refused, or let in near the limit, on a remembered number.
+fn over(limit: u64, more: u64, used: impl Fn(bool) -> Result<u64>) -> Result<Option<u64>> {
+    let gap = (limit / 8).max(TRUSTED_GAP);
+    if limit > gap && used(false)?.saturating_add(more) <= limit - gap {
+        return Ok(None);
+    }
+    let exact = used(true)?;
+    Ok((exact.saturating_add(more) > limit).then_some(exact))
+}
+
+/// How long a remembered walk is trusted at most.
+const WALK_KEPT_FOR: Duration = Duration::from_secs(60);
+/// A directory changed this recently may change again without its time moving (file systems keep
+/// it in steps): such a walk is not remembered.
+const WALK_SETTLE: Duration = Duration::from_secs(2);
+/// The most walks remembered, one per project.
+const WALKS_MAX: usize = 1024;
+
+struct Walk {
+    bytes: u64,
+    /// Every directory walked and when it had last changed (`None`: it was not there).
+    dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    at: Instant,
+}
+
+/// The size of the mirrors of each project, by their directory.
+///
+/// Cap: [`WALKS_MAX`] entries, one per project; a new one that does not fit empties it. An entry is
+/// walked again when a directory of it changes, appears or goes (so also when the project is deleted
+/// and another takes its name) and after [`WALK_KEPT_FOR`]. Nothing of it is shown to anybody: it
+/// only lets pass what is far from its limit ([`over`]); refusals and `usage` walk again.
+static WALKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Walk>>>> = LazyLock::new(Default::default);
+
+fn changed_at(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
+/// [`crate::lifecycle::bytes_below`], noting each directory and when it had changed before it was
+/// listed.
+fn walk_below(dir: &Path, dirs: &mut Vec<(PathBuf, Option<SystemTime>)>) -> u64 {
+    dirs.push((dir.to_path_buf(), changed_at(dir)));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => walk_below(&e.path(), dirs),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// `bytes_below(root)` as last walked, while no directory under it has changed: one `stat` per
+/// directory instead of listing each and one `stat` per file.
+fn remembered_below(root: &Path) -> u64 {
+    let kept = lock(&WALKS).get(root).cloned();
+    if let Some(walk) = kept
+        && walk.at.elapsed() < WALK_KEPT_FOR
+        && walk.dirs.iter().all(|(dir, at)| changed_at(dir) == *at)
+    {
+        return walk.bytes;
+    }
+    let (at, began) = (Instant::now(), SystemTime::now());
+    let mut dirs = Vec::new();
+    let bytes = walk_below(root, &mut dirs);
+    let settled = dirs.iter().all(|(_, changed)| {
+        changed.is_none_or(|c| began.duration_since(c).is_ok_and(|age| age > WALK_SETTLE))
+    });
+    let mut walks = lock(&WALKS);
+    if settled {
+        if walks.len() >= WALKS_MAX && !walks.contains_key(root) {
+            walks.clear();
+        }
+        walks.insert(root.to_path_buf(), Arc::new(Walk { bytes, dirs, at }));
+    } else {
+        walks.remove(root);
+    }
+    bytes
 }
 
 /// The bytes of what a project keeps outside its contents and that grows with each request: the
@@ -535,7 +650,9 @@ pub(crate) fn check_staged_records(staged: &Store, records: &[TxRecord]) -> Resu
     }
     Err(JigError::new(
         ErrorCode::QuotaExceeded,
-        format!("lo subido ocupa {used} bytes y el tope del proyecto es {quota}"),
+        tr!(
+            es: "lo subido ocupa {used} bytes y el tope del proyecto es {quota}",
+            en: "the upload takes {used} bytes and the project limit is {quota}"),
     )
     .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
 }
@@ -548,16 +665,19 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(());
         };
-        let used = self
-            .used_bytes()
-            .saturating_add(crate::history::waiting_bytes(&self.home, self.base_name()));
-        if used.saturating_add(more) <= quota.saturating_add(quota.max(slack)) {
+        let most = quota.saturating_add(quota.max(slack));
+        let Some(used) = over(most, more, |exact| {
+            let waiting = crate::history::waiting_bytes(&self.home, self.base_name());
+            Ok(self.used_bytes(exact).saturating_add(waiting))
+        })?
+        else {
             return Ok(());
-        }
+        };
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            format!(
-                "el proyecto y lo que espera entrar ocupan {used} bytes, demasiado para su tope ({quota})"
+            tr!(
+                    es: "el proyecto y lo que espera entrar ocupan {used} bytes, demasiado para su tope ({quota})",
+                    en: "the project and what is waiting to land take {used} bytes, too much for its limit ({quota})"
             ),
         )
         .with_details(json!({"used_bytes": used, "quota_bytes": quota})))
@@ -603,18 +723,21 @@ impl Server {
             _ => return Ok(()),
         };
         let cap = limits.projects_total_quota_gb.saturating_mul(1 << 30);
-        let held = self
-            .all_projects()
-            .iter()
-            .fold(self.backup_bytes()?, |sum, p| {
-                sum.saturating_add(p.used_bytes())
-            });
-        if held.saturating_add(incoming) <= cap {
+        let held = |exact: bool| -> Result<u64> {
+            let projects = self.all_projects();
+            Ok(projects.iter().fold(self.backup_bytes()?, |sum, p| {
+                sum.saturating_add(p.used_bytes(exact))
+            }))
+        };
+        if over(cap, incoming, held)?.is_none() {
             return Ok(());
         }
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            "este servidor no admite más contenido: borra algo o pídeselo a quien administra el servidor",
+            msg!(
+                es: "este servidor no admite más contenido: borra algo o pídeselo a quien administra el servidor",
+                en: "this server takes no more content: delete something or ask the server administrator"
+            ).get(),
         )
         .with_details(json!({"reason": "projects_total"})))
     }
@@ -643,7 +766,13 @@ impl Server {
             let quota = match value {
                 Value::Null => None,
                 v => Some(v.as_u64().ok_or_else(|| {
-                    JigError::invalid("'quota_bytes' debe ser un número de bytes o null")
+                    JigError::invalid(
+                        msg!(
+                            es: "'quota_bytes' debe ser un número de bytes o null",
+                            en: "'quota_bytes' must be a number of bytes or null"
+                        )
+                        .get(),
+                    )
                 })?)
                 .filter(|n| *n > 0),
             };
@@ -653,6 +782,7 @@ impl Server {
     }
 }
 
+// lang:end
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1197,5 +1327,73 @@ mod limits_tests {
             "{reply}"
         );
         assert!(reply["result"]["capabilities"].is_array(), "{reply}");
+    }
+}
+
+#[cfg(test)]
+mod remembered_tests {
+    use super::{MB, over};
+
+    #[test]
+    fn a_remembered_size_never_decides_near_the_limit() {
+        let limit = 1000 * MB;
+        let far = over(limit, 1, |exact| {
+            assert!(!exact, "far from the limit nothing is counted again");
+            Ok(10 * MB)
+        });
+        assert_eq!(far.unwrap(), None);
+        // Remembered short of what there is: the count decides.
+        let short = over(limit, 0, |exact| {
+            Ok(if exact { 1001 * MB } else { 900 * MB })
+        });
+        assert_eq!(short.unwrap(), Some(1001 * MB));
+        // Remembered over what there is: nothing is refused for it.
+        let long = over(limit, 0, |exact| {
+            Ok(if exact { 900 * MB } else { 1001 * MB })
+        });
+        assert_eq!(long.unwrap(), None);
+        let small = over(100, 0, |exact| {
+            assert!(exact, "a small limit is always counted");
+            Ok(101)
+        });
+        assert_eq!(small.unwrap(), Some(101));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_is_walked_again_only_when_a_directory_of_it_changes() {
+        use std::io::Write;
+
+        use super::remembered_below;
+        use crate::lifecycle::bytes_below;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("git-mirror");
+        assert_eq!(remembered_below(&root), 0);
+        let objects = root.join("p.git/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(root.join("p.state.json"), "{}").unwrap();
+        std::fs::write(objects.join("a"), "uno\n").unwrap();
+        // As directories nobody has touched for a while.
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        for dir in [root.clone(), root.join("p.git"), objects.clone()] {
+            let dir = std::fs::File::open(dir).unwrap();
+            dir.set_modified(before).unwrap();
+        }
+        let walked = remembered_below(&root);
+        assert_eq!(walked, bytes_below(&root));
+        // Written in place: no directory changes, so nothing is listed again.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(objects.join("a"))
+            .unwrap();
+        file.write_all(b"dos\n").unwrap();
+        assert_eq!(remembered_below(&root), walked);
+        std::fs::write(objects.join("b"), "tres\n").unwrap();
+        assert_eq!(remembered_below(&root), bytes_below(&root));
+        std::fs::remove_file(objects.join("a")).unwrap();
+        assert_eq!(remembered_below(&root), bytes_below(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(remembered_below(&root), 0);
     }
 }

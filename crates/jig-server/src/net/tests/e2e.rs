@@ -398,6 +398,43 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
+fn a_refusal_before_the_body_follows_the_header_and_after_it_the_lang_of_the_body() {
+    let fx = Fixture::start("", "");
+    let other = Client::new("project:other:read");
+    runtime().block_on(async {
+        let nobody = |language: Option<&'static str>| {
+            let body = json!({"id": "r", "op": "log", "args": {"project": "demo"}, "lang": "es"});
+            let body = body.to_string().into_bytes();
+            let mut req = Fixture::request("POST", "/v1/log", Some("nonsense"), None, body);
+            if let Some(language) = language {
+                let value: hyper::header::HeaderValue = language.parse().unwrap();
+                req.headers_mut().insert("accept-language", value);
+            }
+            req
+        };
+        for (language, said) in [
+            (None, "not authenticated"),
+            (Some("fr"), "not authenticated"),
+            (Some("es"), "no autenticado"),
+        ] {
+            let r = fx.exec(true, nobody(language)).await.json();
+            assert_eq!(r["error"]["message"], said, "{language:?}");
+            assert_eq!(r["error"]["details"]["reason"], "unauthenticated");
+        }
+        // Once the body is read, its `lang` rules whatever the header says.
+        let args = json!({"project": "demo"});
+        let headers = [("accept-language", "en")];
+        let r = fx
+            .call_id(&other, true, "log", args, "net-es", &headers)
+            .await
+            .json();
+        assert_eq!(r["error"]["details"]["reason"], "scope", "{r}");
+        let said = r["error"]["message"].as_str().unwrap();
+        assert!(said.starts_with("el token"), "{r}");
+    });
+}
+
+#[test]
 fn the_git_mirror_says_where_it_is_only_on_the_local_socket() {
     let fx = Fixture::start("", "");
     let me = Client::new("all:read");
@@ -897,7 +934,8 @@ fn n2_n3_n13_requests_that_must_be_refused() {
         );
         assert_eq!(
             r.json()["error"],
-            json!({"code": "Unauthenticated", "message": "no autenticado", "details": null})
+            json!({"code": "Unauthenticated", "message": "not authenticated",
+                   "details": {"reason": "unauthenticated"}})
         );
         let health = fx
             .exec(
@@ -960,7 +998,7 @@ fn n2_n3_n13_requests_that_must_be_refused() {
                 )
                 .await;
             assert_eq!(r.status, 401, "{why}");
-            assert_eq!(r.json()["error"]["message"], "no autenticado", "{why}");
+            assert_eq!(r.json()["error"]["message"], "not authenticated", "{why}");
         }
         // A valid token without its proof; with a proof of another key; with a proof used twice.
         let token = reader.token(&fx, 300);

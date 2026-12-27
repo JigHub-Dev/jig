@@ -7,9 +7,9 @@
 //! file, write the record (from here `jigd` does not open an unmounted home), write fstab, rename the
 //! old folders aside (they stay until the person deletes them) and mount.
 
+use jig_fs::os::{DirBuilderExt, MetadataExt};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,10 +19,16 @@ use serde_json::json;
 
 use crate::ops_cmd::human_bytes;
 use crate::{EXIT_OTHER, EXIT_USAGE, discover, err, out};
+use jig_types::{lang::Text, msg, tr};
+
+// lang:begin
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-const USAGE: &str = "uso: jig disco [estado] | jig disco crear --gb N [--fs xfs|btrfs] [--reservar] [--work <carpeta>] [--plan] | jig disco ampliar --gb N | jig disco deshacer";
+const USAGE: Text = msg!(
+    es: "uso: jig disco [estado] | jig disco crear --gb N [--fs xfs|btrfs] [--reservar] [--work <carpeta>] [--plan] | jig disco ampliar --gb N | jig disco deshacer",
+    en: "usage: jig disco [estado] | jig disco crear --gb N [--fs xfs|btrfs] [--reservar] [--work <folder>] [--plan] | jig disco ampliar --gb N | jig disco deshacer",
+);
 /// Says once that a start copied its files and what can be done about it.
 const HINTED: &str = "disco.avisado";
 
@@ -71,13 +77,17 @@ impl Flags {
                     rest.next()
                         .and_then(|v| v.parse::<u64>().ok())
                         .filter(|n| (1..=1 << 20).contains(n))
-                        .ok_or("--gb necesita un número de GiB (1 o más)")?,
+                        .ok_or(msg!(es: "--gb necesita un número de GiB (1 o más)", en: "--gb needs a number of GiB (1 or more)").get())?,
                 );
             }
             "--fs" => {
                 let fs = rest.next().map(String::as_str).unwrap_or_default();
                 if !["xfs", "btrfs"].contains(&fs) {
-                    return Err("--fs admite xfs o btrfs".into());
+                    return Err(
+                        msg!(es: "--fs admite xfs o btrfs", en: "--fs takes xfs or btrfs")
+                            .get()
+                            .into(),
+                    );
                 }
                 self.fs = Some(fs.to_string());
             }
@@ -95,18 +105,24 @@ pub fn parse(rest: &[String], flags: Flags, work: Option<String>) -> Result<Disc
     match verb.as_slice() {
         [] | ["estado"] => Ok(DiscoCmd::Status),
         ["crear"] => Ok(DiscoCmd::Create(Create {
-            gb: flags.gb.ok_or("jig disco crear necesita --gb N")?,
+            gb: flags.gb.ok_or(
+                msg!(es: "jig disco crear necesita --gb N", en: "jig disco crear needs --gb N")
+                    .get(),
+            )?,
             fs: flags.fs,
             reserve: flags.reserve,
             work,
             plan: flags.plan,
         })),
         ["ampliar"] => Ok(DiscoCmd::Grow {
-            gb: flags.gb.ok_or("jig disco ampliar necesita --gb N")?,
+            gb: flags.gb.ok_or(
+                msg!(es: "jig disco ampliar necesita --gb N", en: "jig disco ampliar needs --gb N")
+                    .get(),
+            )?,
             plan: flags.plan,
         }),
         ["deshacer"] => Ok(DiscoCmd::Undo { plan: flags.plan }),
-        _ => Err(USAGE.into()),
+        _ => Err(USAGE.get().into()),
     }
 }
 
@@ -118,7 +134,7 @@ pub fn hint(home: &Path, clone_mode: Option<&str>, linux: bool) -> Option<&'stat
     // Only whoever creates the file says it, so it is said once.
     File::create_new(home.join(HINTED)).ok()?;
     Some(
-        "Sugerencia (solo esta vez): con un volumen copy-on-write en un archivo de disco, cada carpeta sale al instante y casi no ocupa. `jig disco` lo explica y `jig disco crear --gb N` lo crea; nada se hace solo.\n",
+        msg!(es: "Sugerencia (solo esta vez): con un volumen copy-on-write en un archivo de disco, cada carpeta sale al instante y casi no ocupa. `jig disco` lo explica y `jig disco crear --gb N` lo crea; nada se hace solo.\n", en: "Tip (only this once): with a copy-on-write volume in a disk file, each folder appears instantly and takes almost no space. `jig disco` explains it and `jig disco crear --gb N` creates it; nothing happens by itself.\n").get(),
     )
 }
 
@@ -230,24 +246,28 @@ fn measure(path: &Path, seen: &mut HashSet<(u64, u64)>, tally: &mut Tally) -> Re
 fn compare(a: &Path, b: &Path) -> Result<u64, String> {
     let ma = fs::symlink_metadata(a).map_err(|e| at(a, &e))?;
     let mb = fs::symlink_metadata(b).map_err(|e| at(b, &e))?;
-    let differ = |what: &str| Err(format!("la copia no es igual ({what}): {}", a.display()));
+    let differ = |what: &str| {
+        Err(
+            tr!(es: "la copia no es igual ({what}): {}", en: "the copy is not the same ({what}): {}", a.display()),
+        )
+    };
     if ma.file_type() != mb.file_type() {
-        return differ("tipo");
+        return differ(msg!(es: "tipo", en: "type").get());
     }
     if ma.is_symlink() {
         let (la, lb) = (fs::read_link(a), fs::read_link(b));
         return match (la, lb) {
             (Ok(la), Ok(lb)) if la == lb => Ok(1),
-            _ => differ("enlace"),
+            _ => differ(msg!(es: "enlace", en: "link").get()),
         };
     }
-    if ma.permissions().mode() != mb.permissions().mode() {
-        return differ("permisos");
+    if jig_fs::os::mode_of(&ma) != jig_fs::os::mode_of(&mb) {
+        return differ(msg!(es: "permisos", en: "permissions").get());
     }
     if ma.is_dir() {
         let names = entries(a)?;
         if names != entries(b)? {
-            return differ("contenido de la carpeta");
+            return differ(msg!(es: "contenido de la carpeta", en: "folder contents").get());
         }
         let mut files = 0;
         for name in names {
@@ -261,7 +281,7 @@ fn compare(a: &Path, b: &Path) -> Result<u64, String> {
                 .map_err(|e| at(p, &e))
         };
         if ma.len() != mb.len() || hash(a)? != hash(b)? {
-            return differ("bytes");
+            return differ(msg!(es: "bytes", en: "bytes").get());
         }
         Ok(1)
     } else {
@@ -288,8 +308,10 @@ fn run(command: &mut Command) -> Result<(), String> {
     let shown = format!("{command:?}");
     match command.status() {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("falló ({status}): {shown}")),
-        Err(e) => Err(format!("no se pudo ejecutar {shown}: {e}")),
+        Ok(status) => Err(tr!(es: "falló ({status}): {shown}", en: "failed ({status}): {shown}")),
+        Err(e) => {
+            Err(tr!(es: "no se pudo ejecutar {shown}: {e}", en: "could not run {shown}: {e}"))
+        }
     }
 }
 
@@ -360,7 +382,7 @@ fn may_mount() -> Result<(), String> {
     if admin && Path::new("/dev/loop-control").exists() {
         return Ok(());
     }
-    Err("este entorno no permite montar discos (es un contenedor sin privilegios o no tiene /dev/loop-control). Crea el volumen en la máquina anfitriona y monta ahí el hogar de jig, o trabaja con copia normal. No se cambió nada.".into())
+    Err(msg!(es: "este entorno no permite montar discos (es un contenedor sin privilegios o no tiene /dev/loop-control). Crea el volumen en la máquina anfitriona y monta ahí el hogar de jig, o trabaja con copia normal. No se cambió nada.", en: "this environment does not allow mounting disks (it is an unprivileged container or has no /dev/loop-control). Create the volume on the host machine and mount the jig home there, or work with plain copies. Nothing changed.").get().into())
 }
 
 /// Bytes free for this user on the filesystem of `path`.
@@ -404,8 +426,7 @@ fn standing_in(dirs: &[&Path]) -> Vec<String> {
         };
         if dirs.iter().any(|d| cwd.starts_with(d)) {
             let name = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-            found.push(format!(
-                "{} {} en {}",
+            found.push(tr!(es: "{} {} en {}", en: "{} {} in {}",
                 entry.file_name().to_string_lossy(),
                 name.trim(),
                 cwd.display()
@@ -458,10 +479,11 @@ impl Stopped {
         if restart {
             systemctl_user("start");
         }
-        Err(format!(
-            "hay un jigd usando {}: páralo (`jig service uninstall`, `sudo systemctl stop jigd` o `pkill -x jigd`) y repite. No se cambió nada.",
-            home.display()
-        ))
+        Err(
+            tr!(es: "hay un jigd usando {}: páralo (`jig service uninstall`, `sudo systemctl stop jigd` o `pkill -x jigd`) y repite. No se cambió nada.", en: "a jigd is using {}: stop it (`jig service uninstall`, `sudo systemctl stop jigd` or `pkill -x jigd`) and retry. Nothing changed.",
+                home.display()
+            ),
+        )
     }
 
     /// Closes the lock file, which lives in the home and would keep it from being unmounted.
@@ -504,7 +526,10 @@ fn on_wsl() -> bool {
     fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft"))
 }
 
-const WSL_UNTESTED: &str = "Aviso: jig disco no se ha probado en WSL (ni con systemd ni sin él). WSL monta /etc/fstab al arrancar salvo que /etc/wsl.conf diga mountFsTab=false; comprueba tras reiniciar que `jig disco` dice «montado».\n";
+const WSL_UNTESTED: Text = msg!(
+    es: "Aviso: jig disco no se ha probado en WSL (ni con systemd ni sin él). WSL monta /etc/fstab al arrancar salvo que /etc/wsl.conf diga mountFsTab=false; comprueba tras reiniciar que `jig disco` dice «montado».\n",
+    en: "Warning: jig disco has not been tested on WSL (with or without systemd). WSL mounts /etc/fstab on start unless /etc/wsl.conf says mountFsTab=false; after a restart, check that `jig disco` says “mounted”.\n",
+);
 
 /// A folder of its own on the disk of its parent: not a link, not already a mount.
 fn plain_folder(path: &Path) -> Result<(), String> {
@@ -522,16 +547,18 @@ fn plain_folder(path: &Path) -> Result<(), String> {
     let parent = path.parent().unwrap_or(Path::new("/"));
     let above = fs::metadata(parent).map_err(|e| at(parent, &e))?;
     if !meta.is_dir() {
-        return Err(format!(
-            "{} no es una carpeta (¿es un enlace?): jig disco solo mueve carpetas de verdad",
-            path.display()
-        ));
+        return Err(
+            tr!(es: "{} no es una carpeta (¿es un enlace?): jig disco solo mueve carpetas de verdad", en: "{} is not a folder (is it a link?): jig disco only moves real folders",
+                path.display()
+            ),
+        );
     }
     if meta.dev() != above.dev() {
-        return Err(format!(
-            "{} ya es un punto de montaje: jig disco no lo toca",
-            path.display()
-        ));
+        return Err(
+            tr!(es: "{} ya es un punto de montaje: jig disco no lo toca", en: "{} is already a mount point: jig disco does not touch it",
+                path.display()
+            ),
+        );
     }
     Ok(())
 }
@@ -543,7 +570,7 @@ fn plain_folder(path: &Path) -> Result<(), String> {
 /// Runs `jig disco`.
 pub fn run_cmd(cmd: &DiscoCmd, home_flag: Option<&str>, json_out: bool) -> u8 {
     let Some(home) = discover::default_home(home_flag) else {
-        err("No se pudo determinar JIG_HOME (define JIG_HOME).\n");
+        err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not determine JIG_HOME (set JIG_HOME).\n").get());
         return EXIT_USAGE;
     };
     if *cmd == DiscoCmd::Status {
@@ -551,12 +578,12 @@ pub fn run_cmd(cmd: &DiscoCmd, home_flag: Option<&str>, json_out: bool) -> u8 {
     }
     if !cfg!(target_os = "linux") {
         err(
-            "jig disco es para Linux con un disco sin reflink (ext4). En macOS el disco (APFS) ya clona: no hace falta.\n",
+            msg!(es: "jig disco es para Linux con un disco sin reflink (ext4). En macOS el disco (APFS) ya clona: no hace falta.\n", en: "jig disco is for Linux on a disk without reflink (ext4). On macOS the disk (APFS) already clones: it is not needed.\n").get(),
         );
         return EXIT_USAGE;
     }
     if is_root() && std::env::var_os("SUDO_USER").is_some() {
-        err("Ejecuta jig disco sin sudo: él lo pide solo para montar y para /etc/fstab.\n");
+        err(msg!(es: "Ejecuta jig disco sin sudo: él lo pide solo para montar y para /etc/fstab.\n", en: "Run jig disco without sudo: it asks for it only to mount and for /etc/fstab.\n").get());
         return EXIT_USAGE;
     }
     let done = match cmd {
@@ -568,7 +595,7 @@ pub fn run_cmd(cmd: &DiscoCmd, home_flag: Option<&str>, json_out: bool) -> u8 {
     match done {
         Ok(()) => 0,
         Err(message) => {
-            err(&format!("Error: {message}\n"));
+            err(&tr!(es: "Error: {message}\n", en: "Error: {message}\n"));
             EXIT_OTHER
         }
     }
@@ -591,20 +618,20 @@ fn reserved(image: &Path) -> bool {
 
 fn create(home: &Path, options: &Create) -> Result<(), String> {
     if Volume::of(home).map_err(|e| e.to_string())?.is_some() {
-        return Err("este hogar ya tiene un volumen: `jig disco` lo muestra".into());
+        return Err(msg!(es: "este hogar ya tiene un volumen: `jig disco` lo muestra", en: "this home already has a volume: `jig disco` shows it").get().into());
     }
     let work =
-        work_of(options.work.as_deref()).ok_or("no se pudo determinar la carpeta de trabajo")?;
+        work_of(options.work.as_deref()).ok_or(msg!(es: "no se pudo determinar la carpeta de trabajo", en: "could not determine the work folder").get())?;
     let home = std::path::absolute(home).map_err(|e| at(home, &e))?;
     let work = std::path::absolute(&work).map_err(|e| at(&work, &e))?;
     if work.starts_with(&home) || home.starts_with(&work) {
         return Err(
-            "el hogar y la carpeta de trabajo no pueden estar una dentro de la otra".into(),
+            msg!(es: "el hogar y la carpeta de trabajo no pueden estar una dentro de la otra", en: "the home and the work folder cannot be inside one another").get().into(),
         );
     }
     let parent = home
         .parent()
-        .ok_or("el hogar no puede ser la raíz")?
+        .ok_or(msg!(es: "el hogar no puede ser la raíz", en: "the home cannot be the root").get())?
         .to_path_buf();
     may_mount()?;
     let fs_kind = match options.fs.as_deref() {
@@ -613,7 +640,7 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
         None => "btrfs".into(),
     };
     let mkfs = tool(&format!("mkfs.{fs_kind}")).ok_or(
-        "falta la herramienta para formatear: `sudo apt install xfsprogs` (o btrfs-progs)",
+        msg!(es: "falta la herramienta para formatear: `sudo apt install xfsprogs` (o btrfs-progs)", en: "the formatting tool is missing: `sudo apt install xfsprogs` (or btrfs-progs)").get(),
     )?;
     let size = options.gb * GIB;
     let v = Volume {
@@ -631,17 +658,19 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
     let aside = (beside(&home, "antes-disco"), beside(&work, "antes-disco"));
     for taken in [&v.image, &aside.0, &aside.1] {
         if taken.symlink_metadata().is_ok() {
-            return Err(format!(
-                "ya existe {}: es de una vez anterior. Bórralo o muévelo cuando no lo necesites y repite",
-                taken.display()
-            ));
+            return Err(
+                tr!(es: "ya existe {}: es de una vez anterior. Bórralo o muévelo cuando no lo necesites y repite", en: "{} already exists: it is from an earlier time. Delete or move it when you no longer need it and retry",
+                    taken.display()
+                ),
+            );
         }
     }
     if reflinks(&parent) {
-        return Err(format!(
-            "el disco de {} ya comparte bloques (reflink): no hace falta un volumen",
-            parent.display()
-        ));
+        return Err(
+            tr!(es: "el disco de {} ya comparte bloques (reflink): no hace falta un volumen", en: "the disk of {} already shares blocks (reflink): no volume is needed",
+                parent.display()
+            ),
+        );
     }
     let mut tally = Tally::default();
     let mut seen = HashSet::new();
@@ -650,15 +679,19 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
             measure(dir, &mut seen, &mut tally)?;
         }
     }
-    let free = free_at(&parent).ok_or("no se pudo leer el espacio libre (df)")?;
+    let free = free_at(&parent).ok_or(
+        msg!(es: "no se pudo leer el espacio libre (df)", en: "could not read the free space (df)")
+            .get(),
+    )?;
     let needed = tally.bytes + tally.bytes / 5 + 512 * MIB;
     if size < needed {
-        return Err(format!(
-            "con {} GiB no caben {} de datos con holgura: usa --gb {} o más",
-            options.gb,
-            human_bytes(tally.bytes),
-            needed.div_ceil(GIB)
-        ));
+        return Err(
+            tr!(es: "con {} GiB no caben {} de datos con holgura: usa --gb {} o más", en: "with {} GiB, {} of data do not fit with room to spare: use --gb {} or more",
+                options.gb,
+                human_bytes(tally.bytes),
+                needed.div_ceil(GIB)
+            ),
+        );
     }
     let room = if options.reserve {
         size
@@ -666,43 +699,48 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
         tally.bytes + 256 * MIB
     };
     if free < room {
-        return Err(format!(
-            "en {} quedan {} libres y hacen falta {} (la copia anterior se conserva hasta que la borres)",
-            parent.display(),
-            human_bytes(free),
-            human_bytes(room)
-        ));
+        return Err(
+            tr!(es: "en {} quedan {} libres y hacen falta {} (la copia anterior se conserva hasta que la borres)", en: "{} has {} free and {} are needed (the earlier copy is kept until you delete it)",
+                parent.display(),
+                human_bytes(free),
+                human_bytes(room)
+            ),
+        );
     }
-    out(&format!(
-        "Volumen {fs_kind} de {} GiB en {} ({}). Se mueven {} y {} ({} en {} archivos); las rutas no cambian.\n\
-         Pedirá sudo para: montar ({}), dar la raíz del volumen a tu usuario, y añadir 3 líneas a /etc/fstab (copia en /etc/fstab.jig-antes).\n\
-         Lo de ahora queda en {} y {} hasta que lo borres.\n",
-        options.gb,
-        v.image.display(),
-        if options.reserve {
-            "reservado entero"
-        } else {
-            "disperso: ocupa solo lo escrito"
-        },
-        home.display(),
-        work.display(),
-        human_bytes(tally.bytes),
-        tally.files,
-        v.mountpoint.display(),
-        aside.0.display(),
-        aside.1.display(),
-    ));
+    out(
+        &tr!(es: "Volumen {fs_kind} de {} GiB en {} ({}). Se mueven {} y {} ({} en {} archivos); las rutas no cambian.\n\
+             Pedirá sudo para: montar ({}), dar la raíz del volumen a tu usuario, y añadir 3 líneas a /etc/fstab (copia en /etc/fstab.jig-antes).\n\
+             Lo de ahora queda en {} y {} hasta que lo borres.\n", en: "{fs_kind} volume of {} GiB at {} ({}). {} and {} move ({} in {} files); the paths do not change.\n\
+             It will ask for sudo to: mount ({}), give the volume root to your user, and add 3 lines to /etc/fstab (copy in /etc/fstab.jig-antes).\n\
+             What is there now stays in {} and {} until you delete it.\n",
+            options.gb,
+            v.image.display(),
+            if options.reserve {
+                msg!(es: "reservado entero", en: "fully reserved").get()
+            } else {
+                msg!(es: "disperso: ocupa solo lo escrito", en: "sparse: takes only what is written").get()
+            },
+            home.display(),
+            work.display(),
+            human_bytes(tally.bytes),
+            tally.files,
+            v.mountpoint.display(),
+            aside.0.display(),
+            aside.1.display(),
+        ),
+    );
     if !options.reserve && size > free {
-        out(&format!(
-            "Aviso: el volumen puede crecer más que lo libre del disco ({}). Si ese disco se llena, el volumen falla al escribir; vigílalo con `jig disco` o usa --reservar.\n",
-            human_bytes(free)
-        ));
+        out(
+            &tr!(es: "Aviso: el volumen puede crecer más que lo libre del disco ({}). Si ese disco se llena, el volumen falla al escribir; vigílalo con `jig disco` o usa --reservar.\n", en: "Warning: the volume can grow beyond what is free on the disk ({}). If that disk fills up, the volume fails on write; watch it with `jig disco` or use --reservar.\n",
+                human_bytes(free)
+            ),
+        );
     }
     if on_wsl() {
-        out(WSL_UNTESTED);
+        out(WSL_UNTESTED.get());
     }
     if options.plan {
-        out("--plan: no se cambió nada.\n");
+        out(msg!(es: "--plan: no se cambió nada.\n", en: "--plan: nothing changed.\n").get());
         return Ok(());
     }
     plain_folder(&home)?;
@@ -711,10 +749,11 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
     let inside = standing_in(&[&home, &work]);
     if !inside.is_empty() {
         stopped.resume();
-        return Err(format!(
-            "hay procesos dentro de las carpetas que se van a mover (sal o ciérralos y repite):\n  {}",
-            inside.join("\n  ")
-        ));
+        return Err(
+            tr!(es: "hay procesos dentro de las carpetas que se van a mover (sal o ciérralos y repite):\n  {}", en: "there are processes inside the folders to be moved (leave or close them and retry):\n  {}",
+                inside.join("\n  ")
+            ),
+        );
     }
     let done =
         build(&v, size, options.reserve, &mkfs).and_then(|()| switch(&v, options.reserve, &aside));
@@ -725,11 +764,14 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
         let _ = fs::remove_file(&v.image);
     }
     stopped.resume();
-    let files = done.map_err(|e| format!("{e}\nTodo sigue como estaba."))?;
-    out(&format!(
-        "Listo: {files}. {} y {} están en el volumen.\n\
+    let files = done.map_err(
+        |e| tr!(es: "{e}\nTodo sigue como estaba.", en: "{e}\nEverything is as it was."),
+    )?;
+    out(&tr!(es: "Listo: {files}. {} y {} están en el volumen.\n\
          Lo anterior sigue en {} y {}; cuando compruebes que todo va bien: rm -rf '{}' '{}'\n\
-         Ver estado: jig disco · ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n",
+         Ver estado: jig disco · ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n", en: "Done: {files}. {} and {} are on the volume.\n\
+         The old data is still in {} and {}; once you check all is well: rm -rf '{}' '{}'\n\
+         See the state: jig disco · grow: jig disco ampliar --gb N · go back: jig disco deshacer\n",
         home.display(),
         work.display(),
         aside.0.display(),
@@ -738,7 +780,7 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
         aside.1.display(),
     ));
     if on_wsl() {
-        out(WSL_UNTESTED);
+        out(WSL_UNTESTED.get());
     }
     Ok(())
 }
@@ -746,9 +788,7 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
 /// Makes the disk file, formats and mounts it. Nothing of the person's is touched.
 fn build(v: &Volume, size: u64, reserve: bool, mkfs: &Path) -> Result<(), String> {
     let image = File::create_new(&v.image).map_err(|e| at(&v.image, &e))?;
-    image
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|e| at(&v.image, &e))?;
+    jig_fs::os::set_mode(&v.image, 0o600).map_err(|e| at(&v.image, &e))?;
     image.set_len(size).map_err(|e| at(&v.image, &e))?;
     drop(image);
     let mut format = Command::new(mkfs);
@@ -771,12 +811,14 @@ fn build(v: &Volume, size: u64, reserve: bool, mkfs: &Path) -> Result<(), String
         "loop,discard"
     };
     root_on(&["mount", "-o", options], &[&v.image, &v.mountpoint]).map_err(|e| {
-        format!("{e}. Si es un contenedor o una máquina sin permiso para montar, jig disco no puede usarse aquí")
+        tr!(es: "{e}. Si es un contenedor o una máquina sin permiso para montar, jig disco no puede usarse aquí", en: "{e}. If this is a container or a machine without permission to mount, jig disco cannot be used here")
     })?;
     let owner = format!(
         "{}:{}",
-        first_of(proc_field("Uid")).ok_or("no se pudo saber tu uid")?,
-        first_of(proc_field("Gid")).ok_or("no se pudo saber tu gid")?
+        first_of(proc_field("Uid"))
+            .ok_or(msg!(es: "no se pudo saber tu uid", en: "could not find out your uid").get())?,
+        first_of(proc_field("Gid"))
+            .ok_or(msg!(es: "no se pudo saber tu gid", en: "could not find out your gid").get())?
     );
     root_on(&["chown", &owner], &[&v.mountpoint])
 }
@@ -814,7 +856,7 @@ fn switch(v: &Volume, reserve: bool, aside: &(PathBuf, PathBuf)) -> Result<Strin
         root_on(&["mount"], &[&v.home])?;
         root_on(&["mount"], &[&v.work])?;
         if !v.mounted() {
-            return Err("el volumen no quedó montado donde debía".to_string());
+            return Err(msg!(es: "el volumen no quedó montado donde debía", en: "the volume was not mounted where it should be").get().to_string());
         }
         Ok(())
     })();
@@ -829,24 +871,27 @@ fn switch(v: &Volume, reserve: bool, aside: &(PathBuf, PathBuf)) -> Result<Strin
         let _ = fs::remove_file(&record);
         return Err(e);
     }
-    Ok(format!(
-        "{files} archivos copiados y comparados byte a byte"
-    ))
+    Ok(
+        tr!(es: "{files} archivos copiados y comparados byte a byte", en: "{files} files copied and compared byte by byte"
+        ),
+    )
 }
 
 fn volume_of(home: &Path) -> Result<Volume, String> {
     let home = std::path::absolute(home).map_err(|e| at(home, &e))?;
     Volume::of(&home)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "este hogar no tiene volumen (`jig disco crear --gb N`)".into())
+        .ok_or_else(|| msg!(es: "este hogar no tiene volumen (`jig disco crear --gb N`)", en: "this home has no volume (`jig disco crear --gb N`)").get().into())
 }
 
 fn mounted_volume(home: &Path) -> Result<Volume, String> {
     let v = volume_of(home)?;
     if !v.mounted() {
-        return Err(jig_fs::check_volume(&v.home)
-            .err()
-            .unwrap_or_else(|| "el volumen no está montado".into()));
+        return Err(jig_fs::check_volume(&v.home).err().unwrap_or_else(|| {
+            msg!(es: "el volumen no está montado", en: "the volume is not mounted")
+                .get()
+                .into()
+        }));
     }
     Ok(v)
 }
@@ -856,20 +901,22 @@ fn grow(home: &Path, gb: u64, plan: bool) -> Result<(), String> {
     let size = gb * GIB;
     let now = fs::metadata(&v.image).map_err(|e| at(&v.image, &e))?.len();
     if size <= now {
-        return Err(format!(
-            "el volumen ya es de {}: solo se puede ampliar",
-            human_bytes(now)
-        ));
+        return Err(
+            tr!(es: "el volumen ya es de {}: solo se puede ampliar", en: "the volume is already {}: it can only grow",
+                human_bytes(now)
+            ),
+        );
     }
     let reserve = reserved(&v.image);
     if reserve && free_at(&v.image).is_some_and(|free| free < size - now) {
-        return Err("no hay sitio en el disco para reservar la ampliación".into());
+        return Err(msg!(es: "no hay sitio en el disco para reservar la ampliación", en: "there is no room on the disk to reserve the growth").get().into());
     }
-    out(&format!(
-        "Ampliar {} de {} a {gb} GiB, sin desmontar. Pedirá sudo para avisar al disco y crecer el sistema de archivos.\n",
-        v.image.display(),
-        human_bytes(now)
-    ));
+    out(
+        &tr!(es: "Ampliar {} de {} a {gb} GiB, sin desmontar. Pedirá sudo para avisar al disco y crecer el sistema de archivos.\n", en: "Grow {} from {} to {gb} GiB, without unmounting. It will ask for sudo to tell the disk and grow the file system.\n",
+            v.image.display(),
+            human_bytes(now)
+        ),
+    );
     if plan {
         return Ok(());
     }
@@ -890,24 +937,30 @@ fn grow(home: &Path, gb: u64, plan: bool) -> Result<(), String> {
             .arg(&v.mountpoint),
     )
     .filter(|d| d.starts_with("/dev/loop"))
-    .ok_or("no se encontró el dispositivo del volumen (findmnt)")?;
+    .ok_or(msg!(es: "no se encontró el dispositivo del volumen (findmnt)", en: "the device of the volume was not found (findmnt)").get())?;
     root_on(&["losetup", "-c", &device], &[])?;
     if v.fs == "xfs" {
         root_on(&["xfs_growfs"], &[&v.mountpoint])?;
     } else {
         root_on(&["btrfs", "filesystem", "resize", "max"], &[&v.mountpoint])?;
     }
-    out("Ampliado.\n");
+    out(msg!(es: "Ampliado.\n", en: "Grown.\n").get());
     Ok(())
 }
 
 fn undo(home: &Path, plan: bool) -> Result<(), String> {
     let v = mounted_volume(home)?;
-    let parent = v.home.parent().ok_or("el hogar no puede ser la raíz")?;
+    let parent = v.home.parent().ok_or(
+        msg!(es: "el hogar no puede ser la raíz", en: "the home cannot be the root").get(),
+    )?;
+    // lang:end
     let copies = (beside(&v.home, "de-disco"), beside(&v.work, "de-disco"));
+    // lang:begin
     for taken in [&copies.0, &copies.1] {
         if taken.symlink_metadata().is_ok() {
-            return Err(format!("ya existe {}: muévelo y repite", taken.display()));
+            return Err(
+                tr!(es: "ya existe {}: muévelo y repite", en: "{} already exists: move it and retry", taken.display()),
+            );
         }
     }
     let mut tally = Tally::default();
@@ -915,48 +968,55 @@ fn undo(home: &Path, plan: bool) -> Result<(), String> {
     for dir in [&v.home, &v.work] {
         measure(dir, &mut seen, &mut tally)?;
     }
-    let free = free_at(parent).ok_or("no se pudo leer el espacio libre (df)")?;
+    let free = free_at(parent).ok_or(
+        msg!(es: "no se pudo leer el espacio libre (df)", en: "could not read the free space (df)")
+            .get(),
+    )?;
     // Without reflink every clone takes its whole size again.
     if free < tally.bytes + 256 * MIB {
-        return Err(format!(
-            "sacar los datos del volumen necesita {} y en {} quedan {}",
-            human_bytes(tally.bytes),
-            parent.display(),
-            human_bytes(free)
-        ));
+        return Err(
+            tr!(es: "sacar los datos del volumen necesita {} y en {} quedan {}", en: "taking the data out of the volume needs {} and {} has {} left",
+                human_bytes(tally.bytes),
+                parent.display(),
+                human_bytes(free)
+            ),
+        );
     }
-    out(&format!(
-        "Se copian {} y {} ({}) de vuelta al disco normal, se comparan y se quitan los montajes y las líneas de /etc/fstab (pide sudo). El archivo {} se conserva.\n",
-        v.home.display(),
-        v.work.display(),
-        human_bytes(tally.bytes),
-        v.image.display()
-    ));
+    out(
+        &tr!(es: "Se copian {} y {} ({}) de vuelta al disco normal, se comparan y se quitan los montajes y las líneas de /etc/fstab (pide sudo). El archivo {} se conserva.\n", en: "{} and {} ({}) are copied back to the normal disk, compared, and the mounts and the /etc/fstab lines are removed (asks for sudo). The file {} is kept.\n",
+            v.home.display(),
+            v.work.display(),
+            human_bytes(tally.bytes),
+            v.image.display()
+        ),
+    );
     if plan {
-        out("--plan: no se cambió nada.\n");
+        out(msg!(es: "--plan: no se cambió nada.\n", en: "--plan: nothing changed.\n").get());
         return Ok(());
     }
     let mut stopped = Stopped::take(&v.home)?;
     let done = leave(&v, &copies, &mut stopped);
     stopped.resume();
     done?;
-    out(&format!(
-        "Listo: {} y {} vuelven a estar en el disco normal.\nCuando lo compruebes puedes borrar: rm '{}'; rmdir '{}'\n",
-        v.home.display(),
-        v.work.display(),
-        v.image.display(),
-        v.mountpoint.display()
-    ));
+    out(
+        &tr!(es: "Listo: {} y {} vuelven a estar en el disco normal.\nCuando lo compruebes puedes borrar: rm '{}'; rmdir '{}'\n", en: "Done: {} and {} are back on the normal disk.\nOnce you check it you can delete: rm '{}'; rmdir '{}'\n",
+            v.home.display(),
+            v.work.display(),
+            v.image.display(),
+            v.mountpoint.display()
+        ),
+    );
     Ok(())
 }
 
 fn leave(v: &Volume, copies: &(PathBuf, PathBuf), stopped: &mut Stopped) -> Result<(), String> {
     let inside = standing_in(&[&v.home, &v.work]);
     if !inside.is_empty() {
-        return Err(format!(
-            "hay procesos dentro de las carpetas (sal o ciérralos y repite):\n  {}",
-            inside.join("\n  ")
-        ));
+        return Err(
+            tr!(es: "hay procesos dentro de las carpetas (sal o ciérralos y repite):\n  {}", en: "there are processes inside the folders (leave or close them and retry):\n  {}",
+                inside.join("\n  ")
+            ),
+        );
     }
     let pairs = [(&v.home, &copies.0), (&v.work, &copies.1)];
     let drop_copies = || {
@@ -969,7 +1029,9 @@ fn leave(v: &Volume, copies: &(PathBuf, PathBuf), stopped: &mut Stopped) -> Resu
             .and_then(|()| copy_tree(from, to));
         if let Err(e) = copied {
             drop_copies();
-            return Err(format!("{e}\nTodo sigue en el volumen."));
+            return Err(
+                tr!(es: "{e}\nTodo sigue en el volumen.", en: "{e}\nEverything is still on the volume."),
+            );
         }
     }
     for (_, to) in pairs {
@@ -985,9 +1047,10 @@ fn leave(v: &Volume, copies: &(PathBuf, PathBuf), stopped: &mut Stopped) -> Resu
     });
     if let Err(e) = unmounted {
         drop_copies();
-        return Err(format!(
-            "{e}\nHay algo usando las carpetas; todo sigue en el volumen."
-        ));
+        return Err(
+            tr!(es: "{e}\nHay algo usando las carpetas; todo sigue en el volumen.", en: "{e}\nSomething is using the folders; everything is still on the volume."
+            ),
+        );
     }
     for (dir, copy) in pairs {
         // What was written under the mount while it was not there is kept.
@@ -1010,7 +1073,7 @@ fn status(home: &Path, json_out: bool) -> u8 {
     let v = match Volume::of(&home) {
         Ok(v) => v,
         Err(e) => {
-            err(&format!("Error: {e}\n"));
+            err(&tr!(es: "Error: {e}\n", en: "Error: {e}\n"));
             return EXIT_OTHER;
         }
     };
@@ -1024,13 +1087,13 @@ fn status(home: &Path, json_out: bool) -> u8 {
             ));
         } else if !cfg!(target_os = "linux") {
             out(
-                "Sin volumen propio. jig disco es para Linux con un disco sin reflink; en macOS (APFS) no hace falta.\n",
+                msg!(es: "Sin volumen propio. jig disco es para Linux con un disco sin reflink; en macOS (APFS) no hace falta.\n", en: "No volume of its own. jig disco is for Linux on a disk without reflink; on macOS (APFS) it is not needed.\n").get(),
             );
         } else if shares {
-            out("Sin volumen propio: este disco ya comparte bloques (reflink), no hace falta.\n");
+            out(msg!(es: "Sin volumen propio: este disco ya comparte bloques (reflink), no hace falta.\n", en: "No volume of its own: this disk already shares blocks (reflink), it is not needed.\n").get());
         } else {
             out(
-                "Sin volumen propio y el disco no comparte bloques: cada carpeta de trabajo es una copia entera.\nPara crear uno (nada se hace solo): jig disco crear --gb N   (--plan enseña qué haría)\n",
+                msg!(es: "Sin volumen propio y el disco no comparte bloques: cada carpeta de trabajo es una copia entera.\nPara crear uno (nada se hace solo): jig disco crear --gb N   (--plan enseña qué haría)\n", en: "No volume of its own and the disk does not share blocks: each work folder is a full copy.\nTo create one (nothing happens by itself): jig disco crear --gb N   (--plan shows what it would do)\n").get(),
             );
         }
         return 0;
@@ -1060,42 +1123,42 @@ fn status(home: &Path, json_out: bool) -> u8 {
         ));
         return 0;
     }
-    let mut text = format!(
-        "Volumen {} en {}: {}.\nTamaño {}; ocupa {} en el disco; libre en el disco de debajo {}.\n",
+    let mut text = tr!(es: "Volumen {} en {}: {}.\nTamaño {}; ocupa {} en el disco; libre en el disco de debajo {}.\n", en: "Volume {} at {}: {}.\nSize {}; takes {} on disk; free on the underlying disk {}.\n",
         v.fs,
         v.image.display(),
-        if mounted { "montado" } else { "SIN MONTAR" },
+        if mounted { msg!(es: "montado", en: "mounted").get() } else { msg!(es: "SIN MONTAR", en: "NOT MOUNTED").get() },
         human_bytes(size),
         human_bytes(used_on_disk),
         free_below.map_or("?".into(), human_bytes),
     );
     if let Some(free) = free_inside {
-        text.push_str(&format!(
-            "Libre dentro del volumen: {}.\n",
-            human_bytes(free)
-        ));
+        text.push_str(
+            &tr!(es: "Libre dentro del volumen: {}.\n", en: "Free inside the volume: {}.\n",
+                human_bytes(free)
+            ),
+        );
         if !reserved(&v.image) && free_below.is_some_and(|below| below < free) {
-            text.push_str("Aviso: el disco de debajo se llenará antes que el volumen; libera sitio en él (si se llena, el volumen falla al escribir).\n");
+            text.push_str(msg!(es: "Aviso: el disco de debajo se llenará antes que el volumen; libera sitio en él (si se llena, el volumen falla al escribir).\n", en: "Warning: the underlying disk will fill up before the volume; free space on it (if it fills up, the volume fails on write).\n").get());
         }
     }
     if !mounted {
-        text.push_str(&format!(
-            "Móntalo: sudo mount '{}' && sudo mount '{}' && sudo mount '{}'\n",
+        text.push_str(&tr!(es: "Móntalo: sudo mount '{}' && sudo mount '{}' && sudo mount '{}'\n", en: "Mount it: sudo mount '{}' && sudo mount '{}' && sudo mount '{}'\n",
             v.mountpoint.display(),
             v.home.display(),
             v.work.display()
         ));
     }
     if !old.is_empty() {
-        text.push_str(&format!(
-            "La copia de antes del volumen sigue en {} (bórrala con rm -rf cuando no la quieras).\n",
-            old.join(" y ")
+        text.push_str(&tr!(es: "La copia de antes del volumen sigue en {} (bórrala con rm -rf cuando no la quieras).\n", en: "The copy from before the volume is still in {} (delete it with rm -rf when you no longer want it).\n",
+            old.join(msg!(es: " y ", en: " and ").get())
         ));
     }
-    text.push_str("Ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n");
+    text.push_str(msg!(es: "Ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n", en: "Grow: jig disco ampliar --gb N · go back: jig disco deshacer\n").get());
     out(&text);
     0
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {
@@ -1137,7 +1200,7 @@ mod tests {
         for dir in [&a, &b] {
             fs::create_dir_all(dir.join("sub")).unwrap();
             fs::write(dir.join("sub/f"), "uno").unwrap();
-            std::os::unix::fs::symlink("sub/f", dir.join("l")).unwrap();
+            jig_fs::os::symlink("sub/f", dir.join("l")).unwrap();
         }
         assert_eq!(compare(&a, &b), Ok(2));
         fs::write(b.join("sub/f"), "unu").unwrap();

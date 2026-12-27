@@ -3,6 +3,9 @@
 //! the record says so ([`Truncated`]). Limits are in characters; a character is at most 4 bytes of
 //! UTF-8, so each also bounds the bytes.
 
+// lang:file
+
+use crate::{msg, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -47,8 +50,7 @@ pub struct Truncated {
 }
 
 fn too_long(field: &str, what: &str, length: usize, limit: usize) -> JigError {
-    JigError::invalid(format!(
-        "{what} tiene {length} caracteres; el máximo es {limit}"
+    JigError::invalid(tr!(es: "{what} tiene {length} caracteres; el máximo es {limit}", en: "`{field}` is {length} characters long; the limit is {limit}"
     ))
     .with_details(
         json!({"reason": "field_too_long", "field": field, "limit": limit, "length": length}),
@@ -68,9 +70,19 @@ pub fn check(field: &str, what: &str, text: &str, max: usize) -> Result<(), JigE
 /// [`AGENT_PATH_MAX`].
 pub fn check_agent(field: &str, name: &str) -> Result<(), JigError> {
     for part in name.trim().split('/') {
-        check(field, "el nombre de agente", part, AGENT_PART_MAX)?;
+        check(
+            field,
+            msg!(es: "el nombre de agente", en: "agent name").get(),
+            part,
+            AGENT_PART_MAX,
+        )?;
     }
-    check(field, "la ruta de agente", name, AGENT_PATH_MAX)
+    check(
+        field,
+        msg!(es: "la ruta de agente", en: "agent path").get(),
+        name,
+        AGENT_PATH_MAX,
+    )
 }
 
 /// The first `max` characters of `text`.

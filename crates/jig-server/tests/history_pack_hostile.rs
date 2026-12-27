@@ -7,9 +7,9 @@
 
 mod common;
 
+use jig_fs::os::UnixStream;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 
@@ -543,19 +543,52 @@ fn the_request_keeps_its_limits() {
     let data = encoded(&[full(&good())]);
     s.refused_data("over 3 MiB", &"A".repeat(DATA_MAX + 4), &["pack_too_large"]);
 
+    // With `new` the name must be free; a lot waits without making the project.
     let before = s.state();
-    let reply = s.d.call(
-        "history_pack",
-        json!({"project": "nuevo", "new": true, "data": data}),
-    );
-    assert_eq!(reply["error"]["details"]["reason"], "pack_new", "{reply}");
     let reply = s.d.call(
         "history_pack",
         json!({"project": "p", "new": true, "data": data}),
     );
-    assert_eq!(reply["error"]["details"]["reason"], "pack_new", "{reply}");
-    assert_eq!(s.state(), before);
+    assert_eq!(
+        reply["error"]["details"]["reason"], "project_exists",
+        "{reply}"
+    );
+    let bad = encoded(&[Rec {
+        hash: Hash::of(b"otro"),
+        ..full(&good())
+    }]);
+    let reply = s.d.call(
+        "history_pack",
+        json!({"project": "nuevo", "new": true, "data": bad}),
+    );
+    assert_eq!(
+        reply["error"]["details"]["reason"], "hash_mismatch",
+        "{reply}"
+    );
+    assert_eq!(s.state(), before, "a refused lot leaves no room");
+    let reply = s.d.ok(
+        "history_pack",
+        json!({"project": "nuevo", "new": true, "data": data}),
+    );
+    assert_eq!(reply["stored"], 1, "{reply}");
     s.d.err("log", json!({"project": "nuevo"}));
+    // A few projects that do not exist per identity.
+    for n in 2..=4 {
+        let name = format!("nuevo{n}");
+        s.d.ok(
+            "history_pack",
+            json!({"project": name, "new": true, "data": data}),
+        );
+    }
+    let reply = s.d.call(
+        "history_pack",
+        json!({"project": "nuevo5", "new": true, "data": data}),
+    );
+    assert_eq!(
+        reply["error"]["details"]["reason"], "upload_pending",
+        "{reply}"
+    );
+    let before = s.state();
 
     for name in ["../p", "p/../q", ".history", ""] {
         let reply = s.d.call(

@@ -3,9 +3,10 @@
 
 mod common;
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -1141,6 +1142,7 @@ fn files_get_the_time_of_the_write_unless_the_project_asks_to_preserve_mtime() {
 // R17
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn r17_the_home_is_made_private_on_every_start() {
     let mut d = Daemon::launch();

@@ -1,5 +1,8 @@
 //! Folder cards: the server's record of each working folder.
 
+// lang:file
+
+use jig_types::tr;
 use std::path::Path;
 
 use jig_fs::{WriteOptions, write_atomic};
@@ -177,18 +180,22 @@ impl FolderCard {
     /// Reads the card `id` from the cards directory.
     pub fn load(dir: &Path, id: &str) -> Result<FolderCard> {
         if !valid_folder_id(id) {
-            return Err(JigError::invalid(format!(
-                "identificador de carpeta inválido: {id:?}"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "identificador de carpeta inválido: {id:?}", en: "invalid folder id: {id:?}"
+                ),
+            ));
         }
         let raw = std::fs::read(dir.join(format!("{id}.json"))).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                JigError::not_found(format!("la carpeta {id} no existe"))
-            }
+            std::io::ErrorKind::NotFound => JigError::not_found(
+                tr!(es: "la carpeta {id} no existe", en: "folder {id} does not exist"),
+            ),
             _ => e.into(),
         })?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| JigError::corrupt(format!("ficha de la carpeta {id}: {e}")))
+        serde_json::from_slice(&raw).map_err(|e| {
+            JigError::corrupt(
+                tr!(es: "ficha de la carpeta {id}: {e}", en: "record of folder {id}: {e}"),
+            )
+        })
     }
 
     /// Writes the card atomically and so that it survives a power cut. The manifests

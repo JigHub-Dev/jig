@@ -1,5 +1,8 @@
 //! A minimal HTTP/1.1 reader and writer over `std`: one request per connection, hard limits everywhere.
 
+// lang:file
+
+use jig_types::msg;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -126,12 +129,20 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
             break i;
         }
         if buf.len() > MAX_HEAD {
-            return Err(Response::text(431, "cabeceras demasiado grandes"));
+            return Err(Response::text(
+                431,
+                msg!(es: "cabeceras demasiado grandes", en: "headers too large").get(),
+            ));
         }
         fill(stream, &mut buf, &mut chunk, started)?;
     };
     let head = std::str::from_utf8(&buf[..head_end])
-        .map_err(|_| Response::text(400, "cabeceras no válidas"))?
+        .map_err(|_| {
+            Response::text(
+                400,
+                msg!(es: "cabeceras no válidas", en: "invalid headers").get(),
+            )
+        })?
         .to_string();
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -139,33 +150,55 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(Response::text(400, "línea de petición no válida"));
+        return Err(Response::text(
+            400,
+            msg!(es: "línea de petición no válida", en: "invalid request line").get(),
+        ));
     };
     if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
-        return Err(Response::text(400, "petición no válida"));
+        return Err(Response::text(
+            400,
+            msg!(es: "petición no válida", en: "invalid request").get(),
+        ));
     }
     let mut headers = HashMap::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
-            return Err(Response::text(400, "cabecera no válida"));
+            return Err(Response::text(
+                400,
+                msg!(es: "cabecera no válida", en: "invalid header").get(),
+            ));
         };
         let name = name.trim().to_ascii_lowercase();
         if headers.insert(name, value.trim().to_string()).is_some() {
             // A repeated header is ambiguous: refuse it rather than pick one.
-            return Err(Response::text(400, "cabecera repetida"));
+            return Err(Response::text(
+                400,
+                msg!(es: "cabecera repetida", en: "repeated header").get(),
+            ));
         }
     }
     if headers.contains_key("transfer-encoding") {
-        return Err(Response::text(400, "Transfer-Encoding no se admite"));
+        return Err(Response::text(
+            400,
+            msg!(es: "Transfer-Encoding no se admite", en: "Transfer-Encoding is not supported")
+                .get(),
+        ));
     }
     let length: usize = match headers.get("content-length") {
         None => 0,
-        Some(v) => v
-            .parse()
-            .map_err(|_| Response::text(400, "Content-Length no válido"))?,
+        Some(v) => v.parse().map_err(|_| {
+            Response::text(
+                400,
+                msg!(es: "Content-Length no válido", en: "invalid Content-Length").get(),
+            )
+        })?,
     };
     if length > MAX_BODY {
-        return Err(Response::text(413, "cuerpo demasiado grande"));
+        return Err(Response::text(
+            413,
+            msg!(es: "cuerpo demasiado grande", en: "body too large").get(),
+        ));
     }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < length {
@@ -194,15 +227,27 @@ fn fill(
     let left = READ_DEADLINE
         .checked_sub(started.elapsed())
         .filter(|d| !d.is_zero())
-        .ok_or_else(|| Response::text(408, "la petición tardó demasiado"))?;
+        .ok_or_else(|| {
+            Response::text(
+                408,
+                msg!(es: "la petición tardó demasiado", en: "the request took too long").get(),
+            )
+        })?;
     let _ = stream.set_read_timeout(Some(left));
     match stream.read(chunk) {
-        Ok(0) => Err(Response::text(400, "conexión cerrada antes de terminar")),
+        Ok(0) => Err(Response::text(
+            400,
+            msg!(es: "conexión cerrada antes de terminar", en: "connection closed before the end")
+                .get(),
+        )),
         Ok(n) => {
             buf.extend_from_slice(&chunk[..n]);
             Ok(())
         }
-        Err(_) => Err(Response::text(408, "la petición tardó demasiado")),
+        Err(_) => Err(Response::text(
+            408,
+            msg!(es: "la petición tardó demasiado", en: "the request took too long").get(),
+        )),
     }
 }
 

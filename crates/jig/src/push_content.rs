@@ -19,14 +19,86 @@ use jig_core::review::{ASSIGNED, PRIVATE_KEY, TOKEN};
 use jig_core::review::{entropy, homes, mails, public_ips, secrets, utf16};
 use jig_scan::is_blocked_path;
 use jig_types::RelPath;
+use jig_types::lang::Text;
+use jig_types::msg;
 use regex::bytes::{Regex, RegexBuilder};
 
-const EMAIL: &str = "correo";
-const PUBLIC_IP: &str = "IP pública";
-const HOME: &str = "ruta de una cuenta";
-const WORK_NOTE: &str = "nota interna de trabajo";
-const ENTROPY: &str = "cadena de mucha entropía";
-const REPEATED_CUT: &str = "título repetido";
+// lang:begin
+// The classes of what stays behind. The Spanish one is the value: it is kept in the cache, given in
+// `--json` and compared; `shown` says it in the language of the person.
+pub(crate) const PRIVATE_KEY_CLASS: Text = msg!(es: "clave privada", en: "private key");
+pub(crate) const TOKEN_CLASS: Text = msg!(es: "token", en: "token");
+pub(crate) const ASSIGNED_CLASS: Text = msg!(es: "clave=valor", en: "key=value");
+pub(crate) const EMAIL_CLASS: Text = msg!(es: "correo", en: "email address");
+pub(crate) const PUBLIC_IP_CLASS: Text = msg!(es: "IP pública", en: "public IP");
+pub(crate) const HOME_CLASS: Text = msg!(es: "ruta de una cuenta", en: "home folder path");
+pub(crate) const WORK_NOTE_CLASS: Text =
+    msg!(es: "nota interna de trabajo", en: "internal work note");
+pub(crate) const ENTROPY_CLASS: Text =
+    msg!(es: "cadena de mucha entropía", en: "high-entropy string");
+pub(crate) const REPEATED_CUT_CLASS: Text = msg!(es: "título repetido", en: "repeated title");
+pub(crate) const CUT_CLASS: Text = msg!(es: "corte", en: "cut");
+pub(crate) const PERSON_CLASS: Text = msg!(es: "nombre de persona", en: "name of a person");
+pub(crate) const REDACTED_CLASS: Text =
+    msg!(es: "nota no disponible en el origen", en: "note not available at the origin");
+pub(crate) const CONTROL_CLASS: Text = msg!(es: "caracteres de control", en: "control characters");
+pub(crate) const TOO_LONG_CLASS: Text = msg!(es: "demasiado largo", en: "too long");
+/// How every reason why a symlink stays here begins.
+pub(crate) const LINK_CLASS: Text = msg!(es: "enlace simbólico", en: "symlink");
+pub(crate) const LINK_UNSUPPORTED_CLASS: Text = msg!(es: "enlace simbólico: el destino no los admite todavía", en: "symlink: the destination does not take them yet");
+pub(crate) const LINK_OUTSIDE_CLASS: Text =
+    msg!(es: "enlace simbólico que sale del proyecto", en: "symlink that leaves the project");
+/// May go on with the class of what keeps the target here, in parentheses.
+pub(crate) const LINK_BLOCKED_CLASS: Text = msg!(es: "enlace simbólico con un destino que no puede salir", en: "symlink with a target that cannot be sent");
+/// The class of a rule of `<project>.private` is this and the name of the rule.
+const PRIVATE_CLASS: Text = msg!(es: "privado", en: "private");
+
+const CLASSES: [Text; 17] = [
+    PRIVATE_KEY_CLASS,
+    TOKEN_CLASS,
+    ASSIGNED_CLASS,
+    EMAIL_CLASS,
+    PUBLIC_IP_CLASS,
+    HOME_CLASS,
+    WORK_NOTE_CLASS,
+    ENTROPY_CLASS,
+    REPEATED_CUT_CLASS,
+    CUT_CLASS,
+    PERSON_CLASS,
+    REDACTED_CLASS,
+    CONTROL_CLASS,
+    TOO_LONG_CLASS,
+    LINK_UNSUPPORTED_CLASS,
+    LINK_OUTSIDE_CLASS,
+    LINK_BLOCKED_CLASS,
+];
+
+/// A class as a person reads it. One jig does not know (a name from a rules file) stays as it is.
+pub(crate) fn shown(class: &str) -> String {
+    if let Some(known) = CLASSES.iter().find(|known| known.es == class) {
+        return known.get().to_string();
+    }
+    let of_rule = class.strip_prefix(PRIVATE_CLASS.es);
+    if let Some(name) = of_rule.and_then(|rest| rest.strip_prefix(": ")) {
+        return format!("{}: {name}", PRIVATE_CLASS.get());
+    }
+    let target = class
+        .strip_prefix(LINK_BLOCKED_CLASS.es)
+        .and_then(|rest| rest.strip_prefix(" ("))
+        .and_then(|rest| rest.strip_suffix(')'));
+    match target {
+        Some(inner) => format!("{} ({})", LINK_BLOCKED_CLASS.get(), shown(inner)),
+        None => class.to_string(),
+    }
+}
+// lang:end
+
+const EMAIL: &str = EMAIL_CLASS.es;
+const PUBLIC_IP: &str = PUBLIC_IP_CLASS.es;
+const HOME: &str = HOME_CLASS.es;
+const WORK_NOTE: &str = WORK_NOTE_CLASS.es;
+const ENTROPY: &str = ENTROPY_CLASS.es;
+const REPEATED_CUT: &str = REPEATED_CUT_CLASS.es;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RulesError {
@@ -109,6 +181,7 @@ fn rule_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
 }
 
+// lang:begin
 fn compile(file: &'static str, line: usize, expr: &str) -> Result<Regex, RulesError> {
     let fail = |msg: String| RulesError { file, line, msg };
     let found = RegexBuilder::new(expr)
@@ -117,7 +190,8 @@ fn compile(file: &'static str, line: usize, expr: &str) -> Result<Regex, RulesEr
         .build()
         .map_err(|e| fail(e.to_string()))?;
     if found.is_match(b"") {
-        return Err(fail("the expression matches the empty text".into()));
+        let msg = msg!(es: "la expresión casa con el texto vacío", en: "the expression matches the empty text");
+        return Err(fail(msg.get().into()));
     }
     Ok(found)
 }
@@ -129,7 +203,8 @@ impl ContentRules {
         for (line, text) in rule_lines(private) {
             let file = ".private";
             let Some((name, expr)) = text.split_once('\t') else {
-                let msg = "expected name<TAB>expression".into();
+                let msg = msg!(es: "se esperaba nombre<TAB>expresión", en: "expected name<TAB>expression");
+                let msg = msg.get().into();
                 return Err(RulesError { file, line, msg });
             };
             let found = compile(file, line, expr)?;
@@ -141,9 +216,8 @@ impl ContentRules {
             let mut parts = text.splitn(3, '\t');
             let (Some(class), Some(path), Some(value)) = (parts.next(), parts.next(), parts.next())
             else {
-                return Err(fail(
-                    "expected class<TAB>path expression<TAB>value expression".into(),
-                ));
+                let msg = msg!(es: "se esperaba clase<TAB>expresión de ruta<TAB>expresión de valor", en: "expected class<TAB>path expression<TAB>value expression");
+                return Err(fail(msg.get().into()));
             };
             rules.allow.push(Allow {
                 class: class.to_string(),
@@ -162,9 +236,8 @@ impl ContentRules {
                     with: with.into(),
                 }),
                 _ => {
-                    let msg = "expected class<TAB>expression<TAB>replacement or \
-                               corte<TAB>path<TAB>title"
-                        .into();
+                    let msg = msg!(es: "se esperaba clase<TAB>expresión<TAB>reemplazo o corte<TAB>ruta<TAB>título", en: "expected class<TAB>expression<TAB>replacement or corte<TAB>path<TAB>title");
+                    let msg = msg.get().into();
                     return Err(RulesError { file, line, msg });
                 }
             }
@@ -174,6 +247,8 @@ impl ContentRules {
             .any(|t| rule_lines(t).next().is_some());
         Ok(rules)
     }
+
+    // lang:end
 
     /// The class of the private rule that `text` breaks, for texts that are not files.
     pub fn private_class(&self, text: &str) -> Option<String> {
@@ -459,6 +534,60 @@ mod tests {
         match out {
             Outcome::Publish(b) => String::from_utf8(b.into_owned()).unwrap(),
             Outcome::Omit(class) => panic!("left out: {class}"),
+        }
+    }
+
+    #[test]
+    fn every_class_is_shown_in_the_language_in_force_and_kept_in_spanish() {
+        use jig_types::lang::{Lang, enter};
+        let pairs = [
+            (PRIVATE_KEY, "private key"),
+            (TOKEN, "token"),
+            (ASSIGNED, "key=value"),
+            (EMAIL, "email address"),
+            (PUBLIC_IP, "public IP"),
+            (HOME, "home folder path"),
+            (WORK_NOTE, "internal work note"),
+            (ENTROPY, "high-entropy string"),
+            (REPEATED_CUT, "repeated title"),
+            ("corte", "cut"),
+            ("nombre de persona", "name of a person"),
+            (
+                "nota no disponible en el origen",
+                "note not available at the origin",
+            ),
+            ("caracteres de control", "control characters"),
+            ("demasiado largo", "too long"),
+            (
+                "enlace simbólico: el destino no los admite todavía",
+                "symlink: the destination does not take them yet",
+            ),
+            (
+                "enlace simbólico que sale del proyecto",
+                "symlink that leaves the project",
+            ),
+            (
+                "enlace simbólico con un destino que no puede salir",
+                "symlink with a target that cannot be sent",
+            ),
+            (
+                "enlace simbólico con un destino que no puede salir (privado: nombre)",
+                "symlink with a target that cannot be sent (private: nombre)",
+            ),
+            ("privado: nombre", "private: nombre"),
+            ("casa", "casa"),
+        ];
+        for (kept, english) in pairs {
+            assert_eq!(shown(kept), kept);
+            let _english = enter(Some(Lang::En));
+            assert_eq!(shown(kept), english);
+        }
+        for known in CLASSES {
+            assert!(
+                pairs.iter().any(|(kept, _)| *kept == known.es),
+                "{}",
+                known.es
+            );
         }
     }
 

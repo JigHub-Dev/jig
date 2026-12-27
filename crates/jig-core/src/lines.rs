@@ -48,11 +48,9 @@ const MYERS_STEPS: usize = 60_000_000;
 pub fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, b) in data.iter().enumerate() {
-        if *b == b'\n' {
-            out.push(&data[start..=i]);
-            start = i + 1;
-        }
+    for i in memchr::memchr_iter(b'\n', data) {
+        out.push(&data[start..=i]);
+        start = i + 1;
     }
     if start < data.len() {
         out.push(&data[start..]);
@@ -608,8 +606,57 @@ pub struct LineHunk {
     pub b_end: usize,
 }
 
+/// Bytes compared at once while looking for the common ends of two texts.
+const CHUNK: usize = 64;
+
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let chunks = a
+        .as_chunks::<CHUNK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<CHUNK>().0);
+    let whole = chunks.take_while(|(x, y)| x == y).count() * CHUNK;
+    let rest = a[whole..].iter().zip(&b[whole..]);
+    whole + rest.take_while(|(x, y)| x == y).count()
+}
+
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let chunks =
+        (a.as_rchunks::<CHUNK>().1.iter().rev()).zip(b.as_rchunks::<CHUNK>().1.iter().rev());
+    let whole = chunks.take_while(|(x, y)| x == y).count() * CHUNK;
+    let rest = a[..a.len() - whole]
+        .iter()
+        .rev()
+        .zip(b[..b.len() - whole].iter().rev());
+    whole + rest.take_while(|(x, y)| x == y).count()
+}
+
+/// What is left of `a` and `b` without the whole lines they share at the start and at the end,
+/// after the number of lines dropped at the start. Comparing bytes is far cheaper than splitting
+/// and hashing every line of two files that differ in a few.
+///
+/// The start drops exactly the common leading lines (all but an unterminated last line of equal
+/// texts, which the end drops), as [`diff_ids`] would before looking at the end; so the blocks of
+/// the middle, shifted by that number, are those of the whole texts.
+fn differing_middle<'a>(a: &'a [u8], b: &'a [u8]) -> (usize, &'a [u8], &'a [u8]) {
+    let same = common_prefix(a, b);
+    let cut = memchr::memrchr(b'\n', &a[..same]).map_or(0, |i| i + 1);
+    let skipped = memchr::memchr_iter(b'\n', &a[..cut]).count();
+    let (a, b) = (&a[cut..], &b[cut..]);
+    let shared = common_suffix(a, b);
+    // The shared bytes are dropped from the first position where a line starts in both texts.
+    let starts_line = |s: &[u8]| s.len() == shared || s[s.len() - shared - 1] == b'\n';
+    let drop = if starts_line(a) && starts_line(b) {
+        shared
+    } else {
+        memchr::memchr(b'\n', &a[a.len() - shared..]).map_or(0, |i| shared - i - 1)
+    };
+    (skipped, &a[..a.len() - drop], &b[..b.len() - drop])
+}
+
 /// The blocks that differ between `a` and `b` (a minimal edit script, sorted, disjoint).
 pub fn line_hunks(a: &[u8], b: &[u8]) -> Vec<LineHunk> {
+    let (skipped, a, b) = differing_middle(a, b);
     let (al, bl) = (split_lines(a), split_lines(b));
     let mut interner = Interner {
         ids: HashMap::new(),
@@ -618,10 +665,10 @@ pub fn line_hunks(a: &[u8], b: &[u8]) -> Vec<LineHunk> {
     diff_ids(&ai, &bi)
         .into_iter()
         .map(|h| LineHunk {
-            a_start: h.a_start,
-            a_end: h.a_end,
-            b_start: h.b_start,
-            b_end: h.b_end,
+            a_start: skipped + h.a_start,
+            a_end: skipped + h.a_end,
+            b_start: skipped + h.b_start,
+            b_end: skipped + h.b_end,
         })
         .collect()
 }
@@ -687,6 +734,147 @@ mod tests {
             ]
         );
         assert!(line_hunks(b"same\n", b"same\n").is_empty());
+    }
+
+    /// `split_lines` as it was, one byte at a time.
+    fn split_bytewise(data: &[u8]) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for (i, b) in data.iter().enumerate() {
+            if *b == b'\n' {
+                out.push(&data[start..=i]);
+                start = i + 1;
+            }
+        }
+        if start < data.len() {
+            out.push(&data[start..]);
+        }
+        out
+    }
+
+    /// `line_hunks` as it was: every line of both texts split and interned.
+    fn hunks_of_whole_texts(a: &[u8], b: &[u8]) -> Vec<LineHunk> {
+        let (al, bl) = (split_bytewise(a), split_bytewise(b));
+        let mut interner = Interner {
+            ids: HashMap::new(),
+        };
+        let (ai, bi) = (interner.ids(&al), interner.ids(&bl));
+        diff_ids(&ai, &bi)
+            .into_iter()
+            .map(|h| LineHunk {
+                a_start: h.a_start,
+                a_end: h.a_end,
+                b_start: h.b_start,
+                b_end: h.b_end,
+            })
+            .collect()
+    }
+
+    fn below(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % n as u64) as usize
+    }
+
+    /// Few different lines, so they repeat; some end in CRLF, some are longer than [`CHUNK`].
+    fn some_lines(seed: &mut u64, most: usize) -> Vec<Vec<u8>> {
+        let long = "z".repeat(CHUNK + 7);
+        let words = ["", "a", "b", "ab", "a\r", "\r", long.as_str()];
+        (0..below(seed, most + 1))
+            .map(|_| format!("{}\n", words[below(seed, words.len())]).into_bytes())
+            .collect()
+    }
+
+    /// Changes `text` at the start, at the end or anywhere: by whole lines or by bytes, so one
+    /// text can be a prefix of the other or end without a newline.
+    fn changed(seed: &mut u64, text: &[u8]) -> Vec<u8> {
+        let mut out = text.to_vec();
+        for _ in 0..1 + below(seed, 3) {
+            let at = match below(seed, 3) {
+                0 => 0,
+                1 => out.len(),
+                _ => below(seed, out.len() + 1),
+            };
+            match below(seed, 5) {
+                0 => {
+                    let new = some_lines(seed, 3).concat();
+                    out.splice(at..at, new);
+                }
+                1 => {
+                    let end = (at + 1 + below(seed, 8)).min(out.len());
+                    out.drain(at.min(end)..end);
+                }
+                2 => out.insert(at, b"ab\r\n"[below(seed, 4)]),
+                3 => out.truncate(at),
+                _ => {
+                    out.pop();
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn line_hunks_and_split_lines_match_the_plain_algorithm() {
+        let check = |a: &[u8], b: &[u8]| {
+            assert_eq!(split_lines(a), split_bytewise(a), "{:?}", a.escape_ascii());
+            for (x, y) in [(a, b), (b, a), (a, a)] {
+                assert_eq!(
+                    line_hunks(x, y),
+                    hunks_of_whole_texts(x, y),
+                    "{} -> {}",
+                    x.escape_ascii(),
+                    y.escape_ascii()
+                );
+            }
+        };
+        let edges: [&[u8]; 14] = [
+            b"",
+            b"\n",
+            b"\n\n",
+            b"a",
+            b"a\n",
+            b"a\r\n",
+            b"a\na",
+            b"a\na\n",
+            b"a\n\na\n",
+            b"ba\n",
+            b"b\na\n",
+            b"x\ny\nz\n",
+            b"x\ny\nz",
+            b"q\nr\n",
+        ];
+        for a in edges {
+            for b in edges {
+                check(a, b);
+            }
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..6000 {
+            let most = [3, 12, 60][below(&mut seed, 3)];
+            let a = some_lines(&mut seed, most).concat();
+            let b = if below(&mut seed, 8) == 0 {
+                some_lines(&mut seed, most).concat()
+            } else {
+                changed(&mut seed, &a)
+            };
+            check(&a, &b);
+        }
+    }
+
+    #[test]
+    fn only_the_changed_middle_is_split_into_lines() {
+        let old: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 1000\n", "line one thousand\n");
+        assert_eq!(
+            differing_middle(old.as_bytes(), new.as_bytes()),
+            (1000, &b"line 1000\n"[..], &b"line one thousand\n"[..])
+        );
+        assert_eq!(
+            differing_middle(old.as_bytes(), old.as_bytes()),
+            (2000, &b""[..], &b""[..])
+        );
     }
 
     #[test]

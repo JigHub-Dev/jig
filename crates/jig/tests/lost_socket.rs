@@ -8,7 +8,7 @@ fn a_server_without_its_socket_is_said_as_such() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap().join("home");
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use jig_fs::os::DirBuilderExt;
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&home)

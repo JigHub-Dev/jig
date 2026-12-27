@@ -151,6 +151,33 @@ pub fn excerpt(output: &str, limit: usize) -> String {
     out
 }
 
+/// Which of `lines` a short view of a failing output shows, in order and at most `max` of them: the first
+/// lines that report a failure, with what follows each, and then the end. The end alone when none does.
+pub fn excerpt_lines(lines: &[&str], max: usize) -> Vec<usize> {
+    let all = lines.len();
+    if all <= max {
+        return (0..all).collect();
+    }
+    let tail_from = all - max / 3;
+    let head = max - max / 3;
+    let mut picked: Vec<usize> = Vec::new();
+    for (i, line) in lines[..tail_from].iter().enumerate() {
+        if picked.len() >= head {
+            break;
+        }
+        if is_failure_line(line) {
+            let from = picked.last().map_or(i, |last| i.max(last + 1));
+            picked.extend(from..(i + 4).min(tail_from));
+        }
+    }
+    if picked.is_empty() {
+        return (all - max..all).collect();
+    }
+    picked.truncate(head);
+    picked.extend(tail_from..all);
+    picked
+}
+
 fn last_bytes(text: &str, limit: usize) -> String {
     let mut cut = text.len() - limit;
     while !text.is_char_boundary(cut) {

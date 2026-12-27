@@ -1,5 +1,8 @@
 //! Work a thread does for somebody who may stop wanting it: the loops over a history ask here.
 
+// lang:file
+
+use jig_types::tr;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,7 +34,7 @@ pub fn check_stop() -> Result<(), JigError> {
     }
     let mut e = JigError::new(
         ErrorCode::Io,
-        "quien lo pidió se ha ido: se deja de calcular",
+        tr!(es: "quien lo pidió se ha ido: se deja de calcular", en: "whoever asked for it is gone: the computation stops"),
     );
     e.details = json!({"reason": "caller_gone"});
     Err(e)

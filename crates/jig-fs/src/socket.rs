@@ -4,6 +4,9 @@
 //! `~/.jig/remotes/<server>` can exceed it. Then the socket goes to a short per-user directory
 //! under `/tmp`, named after a hash of the home, so server and client agree without talking.
 
+// lang:file
+
+use jig_types::tr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, RawFd};
@@ -43,10 +46,11 @@ pub fn check_socket_len(socket: &Path) -> Result<(), String> {
     if len <= SOCKET_PATH_MAX {
         return Ok(());
     }
-    Err(format!(
-        "la ruta del socket local es demasiado larga ({len} bytes; el sistema admite {SOCKET_PATH_MAX}): {}",
-        socket.display()
-    ))
+    Err(
+        tr!(es: "la ruta del socket local es demasiado larga ({len} bytes; el sistema admite {SOCKET_PATH_MAX}): {}", en: "the path of the local socket is too long ({len} bytes; the system allows {SOCKET_PATH_MAX}): {}",
+            socket.display()
+        ),
+    )
 }
 
 /// For a socket in the short directory: the directory, if it exists, must be this user's alone.
@@ -298,13 +302,12 @@ fn check_private_dir(dir: &Path, owner: u32) -> io::Result<()> {
     let refused = |why: String| {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "no se usa {}: {why} (debe ser un directorio de este usuario con permisos 0700; bórralo o pide a su dueño que lo haga)",
+            tr!(es: "no se usa {}: {why} (debe ser un directorio de este usuario con permisos 0700; bórralo o pide a su dueño que lo haga)", en: "{} is not used: {why} (it must be a directory of this user with permissions 0700; delete it or ask its owner to)",
                 dir.display()
             ),
         ))
     };
-    let other = |uid: u32| format!("es de otro usuario (uid {uid})");
+    let other = |uid: u32| tr!(es: "es de otro usuario (uid {uid})", en: "it belongs to another user (uid {uid})");
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -314,8 +317,12 @@ fn check_private_dir(dir: &Path, owner: u32) -> io::Result<()> {
         // Why it did not open.
         Err(e) => {
             return match fs::symlink_metadata(dir) {
-                Ok(m) if m.is_symlink() => refused("es un enlace simbólico".into()),
-                Ok(m) if !m.is_dir() => refused("no es un directorio".into()),
+                Ok(m) if m.is_symlink() => {
+                    refused(tr!(es: "es un enlace simbólico", en: "it is a symbolic link"))
+                }
+                Ok(m) if !m.is_dir() => {
+                    refused(tr!(es: "no es un directorio", en: "it is not a directory"))
+                }
                 Ok(m) if m.uid() != owner => refused(other(m.uid())),
                 _ => Err(e),
             };
@@ -325,10 +332,11 @@ fn check_private_dir(dir: &Path, owner: u32) -> io::Result<()> {
         return refused(other(meta.uid()));
     }
     if meta.mode() & 0o077 != 0 {
-        return refused(format!(
-            "tiene permisos {:04o}, más amplios que 0700",
-            meta.mode() & 0o7777
-        ));
+        return refused(
+            tr!(es: "tiene permisos {:04o}, más amplios que 0700", en: "its permissions are {:04o}, wider than 0700",
+                meta.mode() & 0o7777
+            ),
+        );
     }
     Ok(())
 }

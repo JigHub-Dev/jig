@@ -1,8 +1,8 @@
 //! F11 end to end: `jig repair`, `jig verify` and `jig show` through the real `jig` and `jigd` (docs/F11-CONTRATO.md).
 //! The repairers are the `fake-repair-*.sh` scripts: no model is called.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;

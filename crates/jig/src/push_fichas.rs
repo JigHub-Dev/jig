@@ -15,18 +15,20 @@ use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::dossier_cmd::NOTES_MAX;
+use crate::push_content;
 use crate::push_limits::{COMMAND_MAX, ZONES_MAX};
+use jig_types::tr;
 
-const KEY: &str = "clave privada";
-const TOKEN: &str = "token";
-const ENTROPY: &str = "cadena de mucha entropía";
-const EMAIL: &str = "correo";
-const IP: &str = "IP pública";
-const HOME: &str = "ruta de una cuenta";
-const PERSON: &str = "nombre de persona";
-const REDACTED: &str = "nota no disponible en el origen";
-const CONTROL: &str = "caracteres de control";
-const TOO_LONG: &str = "demasiado largo";
+const KEY: &str = push_content::PRIVATE_KEY_CLASS.es;
+const TOKEN: &str = push_content::TOKEN_CLASS.es;
+const ENTROPY: &str = push_content::ENTROPY_CLASS.es;
+const EMAIL: &str = push_content::EMAIL_CLASS.es;
+const IP: &str = push_content::PUBLIC_IP_CLASS.es;
+const HOME: &str = push_content::HOME_CLASS.es;
+const PERSON: &str = push_content::PERSON_CLASS.es;
+const REDACTED: &str = push_content::REDACTED_CLASS.es;
+const CONTROL: &str = push_content::CONTROL_CLASS.es;
+const TOO_LONG: &str = push_content::TOO_LONG_CLASS.es;
 
 /// The shortest run of letters and digits taken for a key.
 const LONG: usize = 24;
@@ -274,12 +276,14 @@ fn shortened(text: Value, max: usize, label: &str, whole: &mut Vec<String>) -> V
 
 /// The ficha of the change `show` answered about. `project_id` is the origin project's.
 pub(crate) fn ficha(show: &Value, project_id: &str, filter: &TextFilter) -> Result<Ficha, String> {
+    // lang:begin
     let number = |key: &str| {
         show[key]
             .as_u64()
-            .ok_or_else(|| format!("la respuesta de show no trae {key}"))
+            .ok_or_else(|| tr!(es: "la respuesta de show no trae {key}", en: "the show answer does not bring {key}"))
     };
     let n = number("tx")?;
+    // lang:end
     let said = &show["agent_says"];
     let saw = &show["server_saw"];
     // Read only to keep their names out of the texts.

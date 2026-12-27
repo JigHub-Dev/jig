@@ -1,5 +1,6 @@
+#[cfg(unix)]
+use jig_fs::os::PermissionsExt;
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use jig_fs::{lstat, set_mtime_ns};
@@ -235,8 +236,8 @@ fn new_blobs_counts_only_contents_new_to_the_store() {
     put(&a, "two.txt", "only in a");
     put(&b, "copy.txt", "shared content");
     put(&b, "three.txt", "only in b");
-    std::os::unix::fs::symlink("one.txt", a.join("link")).unwrap();
-    std::os::unix::fs::symlink("one.txt", b.join("link")).unwrap();
+    jig_fs::os::symlink("one.txt", a.join("link")).unwrap();
+    jig_fs::os::symlink("one.txt", b.join("link")).unwrap();
     let first = scan(&a, &fx.store, &mut StatCache::new()).unwrap();
     assert_eq!(first.new_blobs.len(), 3, "two files and the link target");
     let second = scan(&b, &fx.store, &mut StatCache::new()).unwrap();
@@ -327,9 +328,9 @@ fn symlinks_are_recorded_not_followed() {
     put(&outside, "secret.txt", "do not read");
     let d = fx.dir("a");
     put(&d, "real.txt", "1");
-    std::os::unix::fs::symlink(&outside, d.join("dirlink")).unwrap();
-    std::os::unix::fs::symlink("real.txt", d.join("link")).unwrap();
-    std::os::unix::fs::symlink("nowhere/at/all", d.join("dangling")).unwrap();
+    jig_fs::os::symlink(&outside, d.join("dirlink")).unwrap();
+    jig_fs::os::symlink("real.txt", d.join("link")).unwrap();
+    jig_fs::os::symlink("nowhere/at/all", d.join("dangling")).unwrap();
     let out = scan(&d, &fx.store, &mut StatCache::new()).unwrap();
     assert_eq!(
         paths(&out.manifest),
@@ -344,6 +345,7 @@ fn symlinks_are_recorded_not_followed() {
     assert_eq!(out.stats.files, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn executable_bit_is_recorded() {
     let fx = fx();
@@ -367,7 +369,7 @@ fn special_files_are_skipped() {
     let fx = fx();
     let d = fx.dir("a");
     put(&d, "a.txt", "1");
-    let _listener = std::os::unix::net::UnixListener::bind(d.join("sock")).unwrap();
+    let _listener = jig_fs::os::UnixListener::bind(d.join("sock")).unwrap();
     let out = scan(&d, &fx.store, &mut StatCache::new()).unwrap();
     assert_eq!(paths(&out.manifest), ["a.txt"]);
     assert_eq!(out.stats.skipped_special, 1);
@@ -439,7 +441,7 @@ fn build_a(d: &Path) {
     put(d, "deep/er/still/x.txt", "x");
     put(d, "type/swap", "file now");
     put(d, "tool.sh", "#!/bin/sh");
-    std::os::unix::fs::symlink("keep.txt", d.join("link")).unwrap();
+    jig_fs::os::symlink("keep.txt", d.join("link")).unwrap();
 }
 
 fn build_b(d: &Path) {
@@ -449,9 +451,9 @@ fn build_b(d: &Path) {
     put(d, "renamed/name.txt", "renamed file");
     put(d, "type/swap/inside.txt", "dir now");
     put(d, "tool.sh", "#!/bin/sh");
-    std::fs::set_permissions(d.join("tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink("mod.txt", d.join("link")).unwrap();
-    std::os::unix::fs::symlink("added", d.join("newlink")).unwrap();
+    jig_fs::os::set_mode(&d.join("tool.sh"), 0o755).unwrap();
+    jig_fs::os::symlink("mod.txt", d.join("link")).unwrap();
+    jig_fs::os::symlink("added", d.join("newlink")).unwrap();
 }
 
 #[test]
@@ -485,6 +487,7 @@ fn apply_round_trip_adds_modifies_deletes_renames_and_flips() {
         std::fs::read_link(c.join("newlink")).unwrap(),
         Path::new("added")
     );
+    #[cfg(unix)]
     assert!(lstat(&c.join("tool.sh")).unwrap().executable);
 
     let back = apply(&c, &mb, &ma, &fx.store).unwrap();
@@ -783,7 +786,7 @@ fn apply_never_writes_through_a_symlinked_directory() {
     let (a, b, outside) = (fx.dir("a"), fx.dir("b"), fx.dir("outside"));
     put(&b, "d/x.txt", "x");
     let mb = fx.scan(&b);
-    std::os::unix::fs::symlink(&outside, a.join("d")).unwrap();
+    jig_fs::os::symlink(&outside, a.join("d")).unwrap();
     let out = apply(&a, &Manifest::new(), &mb, &fx.store).unwrap();
     assert_eq!(out.skipped_dirty, [rel("d/x.txt")]);
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
@@ -864,8 +867,8 @@ fn clone_tree_clones_everything_except_excluded_paths() {
     put(&t, "node_modules/.pnpm/x/index.js", "m");
     put(&t, "node_modules/.vitest-cache/y", "c");
     put(&t, ".jig/env", "must not be cloned");
-    std::os::unix::fs::symlink("a.txt", t.join("link")).unwrap();
-    std::fs::set_permissions(t.join("a.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    jig_fs::os::symlink("a.txt", t.join("link")).unwrap();
+    jig_fs::os::set_mode(&t.join("a.txt"), 0o755).unwrap();
     let dest = fx.work.path().join("deep/new/dest");
     clone_tree(
         &t,
@@ -892,6 +895,7 @@ fn clone_tree_clones_everything_except_excluded_paths() {
         Path::new("a.txt")
     );
     assert!(!dest.join(".jig").exists());
+    #[cfg(unix)]
     assert!(lstat(&dest.join("a.txt")).unwrap().executable);
     // The clone is independent of the template.
     std::fs::write(dest.join("a.txt"), "changed").unwrap();
@@ -960,10 +964,12 @@ fn perf_scan_lab_example() {
     assert_eq!(second.stats.reread, 0);
 }
 
+#[cfg(unix)]
 fn chmod(root: &Path, rel: &str, mode: u32) {
     std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[cfg(unix)]
 fn mode_of(root: &Path, rel: &str) -> u32 {
     std::fs::symlink_metadata(root.join(rel))
         .unwrap()
@@ -972,6 +978,7 @@ fn mode_of(root: &Path, rel: &str) -> u32 {
         & 0o7777
 }
 
+#[cfg(unix)]
 #[test]
 fn empty_directories_and_exact_modes_survive_scan_and_apply() {
     let fx = fx();
@@ -1114,6 +1121,7 @@ fn warmed(fx: &Fx, d: &Path) -> StatCache {
     cache
 }
 
+#[cfg(unix)]
 #[test]
 fn a_remembered_folder_shows_every_kind_of_change() {
     let fx = fx();
@@ -1126,7 +1134,7 @@ fn a_remembered_folder_shows_every_kind_of_change() {
         );
     }
     put(&d, "run.sh", "#!/bin/sh\n");
-    std::os::unix::fs::symlink("run.sh", d.join("link")).unwrap();
+    jig_fs::os::symlink("run.sh", d.join("link")).unwrap();
     put(&d, ".gitignore", "*.log\n");
     let mut cache = warmed(&fx, &d);
 
@@ -1195,7 +1203,7 @@ fn a_remembered_folder_shows_every_kind_of_change() {
 
     // A symlink pointed elsewhere.
     std::fs::remove_file(d.join("link")).unwrap();
-    std::os::unix::fs::symlink("src", d.join("link")).unwrap();
+    jig_fs::os::symlink("src", d.join("link")).unwrap();
     assert_matches_cold(&fx, &d, &mut cache, "symlink");
     settle();
     assert_matches_cold(&fx, &d, &mut cache, "settled");
@@ -1302,6 +1310,7 @@ fn dropping_the_remembered_folder_frees_it_and_the_next_scan_rebuilds_it() {
     assert_eq!(cache.warm_len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_warm_scan_keeps_empty_directories_and_sees_a_chmod() {
     let fx = fx();
@@ -1520,7 +1529,7 @@ fn many_new_files_are_read_together_and_give_the_same_state_as_one_by_one() {
     for i in 0..300 {
         put(&d, &format!("d{}/f{i:03}.txt", i % 7), &body(i));
     }
-    std::os::unix::fs::symlink("d0/f000.txt", d.join("link")).unwrap();
+    jig_fs::os::symlink("d0/f000.txt", d.join("link")).unwrap();
     let mut cache = StatCache::new();
     let first = scan(&d, &fx.store, &mut cache).unwrap();
     assert_eq!(first.stats.reread, 300);
@@ -1568,9 +1577,9 @@ fn a_rule_file_that_is_a_link_or_huge_is_not_read() {
     let d = fx.dir("a");
     put(&d, "rules.txt", "keep.txt\n");
     put(&d, "keep.txt", "x");
-    std::os::unix::fs::symlink("rules.txt", d.join(".jigignore")).unwrap();
+    jig_fs::os::symlink("rules.txt", d.join(".jigignore")).unwrap();
     // Endless: reading it would take all the memory.
-    std::os::unix::fs::symlink("/dev/zero", d.join(".gitignore")).unwrap();
+    jig_fs::os::symlink("/dev/zero", d.join(".gitignore")).unwrap();
     put(&d, "sub/keep.txt", "x");
     assert_eq!(
         paths(&fx.scan(&d)),
@@ -1762,7 +1771,11 @@ fn what_apply_wrote_is_not_read_again_by_the_next_scan() {
     let fx = fx();
     let (a, b) = (fx.dir("a"), fx.dir("b"));
     for i in 0..40 {
-        put(&a, &format!("d{}/e/f{i}.txt", i % 4), &format!("content {i}"));
+        put(
+            &a,
+            &format!("d{}/e/f{i}.txt", i % 4),
+            &format!("content {i}"),
+        );
     }
     let tree = fx.scan(&a);
     let done = apply(&b, &Manifest::new(), &tree, &fx.store).unwrap();
@@ -1775,7 +1788,11 @@ fn what_apply_wrote_is_not_read_again_by_the_next_scan() {
     // A warm folder brought up to date does not read them again either.
     for i in 0..10 {
         put(&a, &format!("d0/e/n{i}.txt"), &format!("new {i}"));
-        put(&a, &format!("d{}/e/f{i}.txt", i % 4), &format!("changed {i}"));
+        put(
+            &a,
+            &format!("d{}/e/f{i}.txt", i % 4),
+            &format!("changed {i}"),
+        );
     }
     let next = fx.scan(&a);
     let done = apply(&b, &tree, &next, &fx.store).unwrap();

@@ -1,8 +1,8 @@
 //! Who may touch a runner's job, and what its result says of who ran it. The requests carry what the network
 //! transport would put beside them (`runner`, `caller`).
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 

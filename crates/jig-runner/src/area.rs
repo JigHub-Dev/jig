@@ -1,6 +1,9 @@
 //! What a runner keeps for one project of one server: its working folders, its `HOME` (and so the tool caches
 //! of its commands) and the contents it downloaded. Nothing of it is shared with another project.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -54,7 +57,7 @@ impl Area {
         let installed = std::fs::read_dir(machine.join("toolchains"));
         for entry in installed.into_iter().flatten().flatten() {
             // A linked toolchain is cloned from where it points: a copy of the link would be shared.
-            let Ok(source) = entry.path().canonicalize() else {
+            let Ok(source) = jig_fs::canonicalize(entry.path()) else {
                 continue;
             };
             let (name, stamp) = (entry.file_name(), stamp(&source));
@@ -77,8 +80,12 @@ impl Area {
             });
             if let Err(e) = made {
                 eprintln!(
-                    "jig runner: no pude copiar el toolchain {}: {e}; el proyecto instalará el suyo",
-                    source.display()
+                    "{}",
+                    tr!(
+                            es: "jig runner: no pude copiar el toolchain {}: {e}; el proyecto instalará el suyo",
+                            en: "jig runner: could not copy the toolchain {}: {e}; the project will install its own",
+                        source.display()
+                    )
                 );
                 continue;
             }
@@ -103,8 +110,9 @@ impl Area {
             .map(|d| self.root.join(d));
         for path in parents.chain([self.root.clone()]).chain(own) {
             if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-                return Err(JigError::invalid(format!(
-                    "{} es un enlace o un archivo: el runner no trabaja a través de él",
+                return Err(JigError::invalid(tr!(
+                        es: "{} es un enlace o un archivo: el runner no trabaja a través de él",
+                        en: "{} is a link or a file: the runner does not work through it",
                     path.display()
                 )));
             }
@@ -165,12 +173,18 @@ impl Area {
         let path = self.blob(hash);
         let why = match std::fs::read(&path) {
             Ok(bytes) if Hash::of(&bytes) == *hash => return Ok(Some(bytes)),
-            Ok(_) => "no coincide con su hash".to_string(),
+            Ok(_) => msg!(es: "no coincide con su hash", en: "does not match its hash")
+                .get()
+                .to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => format!("no se puede leer ({e})"),
+            Err(e) => tr!(es: "no se puede leer ({e})", en: "cannot be read ({e})"),
         };
         eprintln!(
-            "jig runner: el contenido {hash} de la caché {why}: lo descarto y lo vuelvo a pedir"
+            "{}",
+            tr!(
+                    es: "jig runner: el contenido {hash} de la caché {why}: lo descarto y lo vuelvo a pedir",
+                    en: "jig runner: the cached content {hash} {why}: discarding it and fetching it again"
+            )
         );
         std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path))?;
         Ok(None)
@@ -179,8 +193,9 @@ impl Area {
     /// Stores downloaded content, only if it is what `hash` says.
     pub(crate) fn keep(&self, hash: &Hash, bytes: &[u8]) -> Result<()> {
         if Hash::of(bytes) != *hash {
-            return Err(JigError::invalid(format!(
-                "el contenido {hash} no llegó entero"
+            return Err(JigError::invalid(tr!(
+                    es: "el contenido {hash} no llegó entero",
+                    en: "content {hash} did not arrive whole"
             )));
         }
         std::fs::create_dir_all(self.root.join("blobs"))?;
@@ -208,7 +223,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         if kind.is_dir() {
             copy_tree(&source, &target)?;
         } else if kind.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+            jig_fs::os::symlink(std::fs::read_link(&source)?, &target)?;
         } else if kind.is_file() {
             std::fs::copy(&source, &target)?;
         }
@@ -243,10 +258,19 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn remove_old_layout(runner: &Path) {
     let log = |path: &Path, done: std::io::Result<()>| match done {
         Ok(()) => eprintln!(
-            "jig runner: borro {}, de la disposición anterior",
-            path.display()
+            "{}",
+            tr!(
+                    es: "jig runner: borro {}, de la disposición anterior",
+                    en: "jig runner: removing {}, from the previous layout",
+                path.display()
+            )
         ),
-        Err(e) => eprintln!("jig runner: no pude borrar {}: {e}", path.display()),
+        Err(e) => eprintln!(
+            "{}",
+            tr!(
+            es: "jig runner: no pude borrar {}: {e}",
+            en: "jig runner: could not remove {}: {e}", path.display())
+        ),
     };
     let entries = |dir: &Path| {
         // A link is not followed: what it points to is not the runner's.
@@ -276,8 +300,12 @@ pub(crate) fn remove_old_layout(runner: &Path) {
     }
     if contents > 0 {
         eprintln!(
-            "jig runner: borro {contents} contenidos de {}, de la disposición anterior",
-            blobs.display()
+            "{}",
+            tr!(
+                    es: "jig runner: borro {contents} contenidos de {}, de la disposición anterior",
+                    en: "jig runner: removing {contents} contents from {}, from the previous layout",
+                blobs.display()
+            )
         );
     }
     // Only if nothing else is left in them.
@@ -392,16 +420,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&poisoned).unwrap(), "real");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_full_copy_keeps_modes_and_links() {
-        use std::os::unix::fs::PermissionsExt as _;
+        use jig_fs::os::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let from = dir.path().join("from");
         std::fs::create_dir_all(from.join("bin")).unwrap();
         std::fs::write(from.join("bin/rustc"), "real").unwrap();
         let run = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(from.join("bin/rustc"), run).unwrap();
-        std::os::unix::fs::symlink("rustc", from.join("bin/link")).unwrap();
+        jig_fs::os::symlink("rustc", from.join("bin/link")).unwrap();
         let to = dir.path().join("to");
         copy_tree(&from, &to).unwrap();
         let mode = std::fs::metadata(to.join("bin/rustc"))
@@ -442,7 +471,7 @@ mod tests {
         let work = area.work("principal");
         let parent = work.parent().unwrap();
         std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(dir.path(), parent).unwrap();
+        jig_fs::os::symlink(dir.path(), parent).unwrap();
         assert!(area.refuse_links().is_err());
     }
 
@@ -451,7 +480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (victim, at) = (dir.path().join("victim"), dir.path().join("at"));
         std::fs::write(&victim, "precious").unwrap();
-        std::os::unix::fs::symlink(&victim, &at).unwrap();
+        jig_fs::os::symlink(&victim, &at).unwrap();
         write_new(&at, b"new").unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         assert_eq!(std::fs::read(&at).unwrap(), b"new");

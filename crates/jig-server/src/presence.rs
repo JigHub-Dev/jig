@@ -2,6 +2,9 @@
 //! memory and gone when it expires. An agent announces itself with `presence`; the one that hangs
 //! from another says goodbye with `child_finished` in the diary of events.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jig_types::{Author, Hash, JigError, Responsible, TxId};
@@ -123,15 +126,20 @@ impl Server {
         let project = self.project(args.str("project")?)?;
         let agent = args.str("agent")?.trim().to_string();
         if agent.is_empty() {
-            return Err(JigError::invalid("'agent' no puede estar vacío"));
+            return Err(JigError::invalid(
+                msg!(es: "'agent' no puede estar vacío", en: "'agent' cannot be empty").get(),
+            ));
         }
         let now = now_ms();
         project.sweep_presence(now);
         let id = row_id(&project.name, &agent);
         if let Some(end) = args.0.get("end").filter(|e| !e.is_null()) {
-            let unlanded = end["unlanded"]
-                .as_u64()
-                .ok_or_else(|| JigError::invalid("'end' es {unlanded: <entero>}"))?;
+            let unlanded = end["unlanded"].as_u64().ok_or_else(|| {
+                JigError::invalid(
+                    msg!(es: "'end' es {unlanded: <entero>}", en: "'end' is {unlanded: <integer>}")
+                        .get(),
+                )
+            })?;
             let row = lock(&project.presence).remove(&agent);
             if let Some(row) = row.filter(|r| r.parent.is_some()) {
                 let data = project.row_finished(&row, Some(unlanded), now);
@@ -144,15 +152,24 @@ impl Server {
             }));
         }
         let task = cut(args.str("task")?.trim().to_string(), TEXT_CAP);
-        let base = tx_of(args.0.get("base"))
-            .ok_or_else(|| JigError::invalid("'base' es el @N sobre el que se trabaja"))?;
+        let base = tx_of(args.0.get("base")).ok_or_else(|| {
+            JigError::invalid(
+                msg!(
+                    es: "'base' es el @N sobre el que se trabaja",
+                    en: "'base' is the @N being worked on"
+                )
+                .get(),
+            )
+        })?;
         let ttl = match args.0.get("ttl_s").filter(|v| !v.is_null()) {
             None => TTL_MAX_S,
             Some(v) => v
                 .as_u64()
                 .filter(|n| (TTL_MIN_S..=TTL_MAX_S).contains(n))
                 .ok_or_else(|| {
-                    JigError::invalid(format!("'ttl_s' va de {TTL_MIN_S} a {TTL_MAX_S}"))
+                    JigError::invalid(tr!(
+                        es: "'ttl_s' va de {TTL_MIN_S} a {TTL_MAX_S}",
+                        en: "'ttl_s' goes from {TTL_MIN_S} to {TTL_MAX_S}"))
                 })?,
         };
         let mut paths: Vec<String> = args

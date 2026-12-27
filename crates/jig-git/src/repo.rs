@@ -1,5 +1,8 @@
 //! Reading a Git repository: blobs, commit headers and raw changes.
 
+// lang:file
+
+use jig_types::tr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -46,9 +49,12 @@ impl CatFile {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| git_err("cat-file", &format!("no se pudo ejecutar git ({e})")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            git_err(
+                "cat-file",
+                &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+            )
+        })?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let out = BufReader::with_capacity(1 << 16, child.stdout.take().expect("stdout was piped"));
         Ok(CatFile {
@@ -89,7 +95,7 @@ impl CatFile {
         if std::io::copy(&mut (&mut self.out).take(size), out)? != size {
             return Err(git_err(
                 "cat-file",
-                &format!("el objeto {sha} llegó cortado"),
+                &tr!(es: "el objeto {sha} llegó cortado", en: "object {sha} arrived cut short"),
             ));
         }
         self.out.read_exact(&mut [0u8])?;
@@ -110,8 +116,7 @@ impl CatFile {
         ) else {
             return Err(git_err(
                 "cat-file",
-                &format!(
-                    "el objeto {sha} no es un archivo legible: {}",
+                &tr!(es: "el objeto {sha} no es un archivo legible: {}", en: "object {sha} is not a readable file: {}",
                     header.trim()
                 ),
             ));
@@ -119,13 +124,13 @@ impl CatFile {
         if size > MAX_BLOB {
             return Err(git_err(
                 "cat-file",
-                &format!("el objeto {sha} ocupa {size} bytes; el tope es {MAX_BLOB}"),
+                &tr!(es: "el objeto {sha} ocupa {size} bytes; el tope es {MAX_BLOB}", en: "object {sha} takes {size} bytes; the limit is {MAX_BLOB}"),
             ));
         }
         if size as u64 > self.left {
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!("el contenido descomprimido pasa del tope de importación (objeto {sha})"),
+                tr!(es: "el contenido descomprimido pasa del tope de importación (objeto {sha})", en: "the decompressed content is over the import limit (object {sha})"),
             ));
         }
         self.left -= size as u64;
@@ -147,9 +152,12 @@ impl CatSizes {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| git_err("cat-file", &format!("no se pudo ejecutar git ({e})")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            git_err(
+                "cat-file",
+                &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+            )
+        })?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let out = BufReader::new(child.stdout.take().expect("stdout was piped"));
         Ok(CatSizes { child, stdin, out })
@@ -166,8 +174,7 @@ impl CatSizes {
             (Some("blob"), Some(size)) => Ok(size),
             _ => Err(git_err(
                 "cat-file",
-                &format!(
-                    "el objeto {sha} no es un archivo legible: {}",
+                &tr!(es: "el objeto {sha} no es un archivo legible: {}", en: "object {sha} is not a readable file: {}",
                     header.trim()
                 ),
             )),
@@ -221,7 +228,10 @@ pub fn parse_header(token: &str) -> Result<Header> {
     let (Some(sha), Some(author), Some(committer), Some(message)) =
         (f.next(), f.next(), f.next(), f.next())
     else {
-        return Err(git_err("log", "salida de git log ilegible"));
+        return Err(git_err(
+            "log",
+            &tr!(es: "salida de git log ilegible", en: "unreadable git log output"),
+        ));
     };
     Ok(Header {
         sha: sha.to_string(),
@@ -330,7 +340,10 @@ fn read_path(r: &mut impl BufRead, buf: &mut Vec<u8>, change: &str, what: &str) 
         .take(MAX_PATH_BYTES as u64 + 1)
         .read_until(0, buf)?;
     if n == 0 {
-        return Err(git_err(what, "ruta que falta en la salida de git"));
+        return Err(git_err(
+            what,
+            &tr!(es: "ruta que falta en la salida de git", en: "a path is missing from the output of git"),
+        ));
     }
     if buf.last() == Some(&0) {
         buf.pop();
@@ -349,8 +362,7 @@ fn commit_header(token: &str, length: Option<u64>) -> Result<Header> {
         return parse_header(token);
     };
     let mut header = parse_header(token).map_err(|_| {
-        JigError::invalid(format!(
-            "la cabecera de una confirmación (autor y confirmador) pasa de {MAX_TOKEN_BYTES} bytes"
+        JigError::invalid(tr!(es: "la cabecera de una confirmación (autor y confirmador) pasa de {MAX_TOKEN_BYTES} bytes", en: "the header of a commit (author and committer) is over {MAX_TOKEN_BYTES} bytes"
         ))
     })?;
     // What was before the message is not part of its length.
@@ -373,8 +385,7 @@ fn push_capped(changes: &mut Vec<Raw>, raw: Raw, max: usize, path_bytes: &mut us
     let max = max.min(MAX_COMMIT_FILES);
     *path_bytes += raw.path.len();
     if changes.len() >= max || *path_bytes > MAX_COMMIT_PATH_BYTES {
-        return Err(JigError::invalid(format!(
-            "una confirmación cambia más de {max} entradas, o {MAX_COMMIT_PATH_BYTES} bytes de rutas ([intake] entries_per_commit de jigd.toml)"
+        return Err(JigError::invalid(tr!(es: "una confirmación cambia más de {max} entradas, o {MAX_COMMIT_PATH_BYTES} bytes de rutas ([intake] entries_per_commit de jigd.toml)", en: "a commit changes more than {max} entries, or {MAX_COMMIT_PATH_BYTES} bytes of paths ([intake] entries_per_commit in jigd.toml)"
         ))
         .with_details(serde_json::json!({"reason": "too_many_entries", "max": max})));
     }
@@ -423,7 +434,8 @@ pub fn stream_commits(
             let sha = current.as_ref().map_or("", |(h, _)| h.sha.as_str());
             let short = sha[..12.min(sha.len())].to_string();
             let named = |mut e: JigError| {
-                e.message = format!("confirmación {short}: {}", e.message);
+                e.message =
+                    tr!(es: "confirmación {short}: {}", en: "commit {short}: {}", e.message);
                 e
             };
             let path = read_path(&mut r, &mut buf, &token, "log").map_err(named)?;

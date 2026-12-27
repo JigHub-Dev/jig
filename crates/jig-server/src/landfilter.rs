@@ -11,6 +11,9 @@
 //! projects_widen_filter = false`, and always with `host_only`), `allow` is ignored and
 //! `max_file_bytes` can only lower the default.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -18,6 +21,7 @@ use jig_core::Glob;
 use jig_core::review::{Action, Effective, Finder, Words, effective_scan, named, unreadable_scan};
 use jig_scan::{RULE_FILES, TreeRules, is_blocked_path, link_stays_inside};
 use jig_store::Store;
+use jig_types::lang::Text;
 use jig_types::{
     Change, ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, RelPath, zone_key,
 };
@@ -61,6 +65,9 @@ const LOCKFILES: [&str; 18] = [
     "mix.lock",
 ];
 
+/// Why a file does not enter, how to fix it and, when it is its size, its size and the limit.
+type Refused = (String, String, Option<(u64, u64)>);
+
 /// What the rules say of one file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -73,6 +80,8 @@ pub(crate) enum Verdict {
     Refused {
         why: String,
         fix: String,
+        /// Its size and the limit, when that is why.
+        over: Option<(u64, u64)>,
     },
 }
 
@@ -161,7 +170,7 @@ impl Filter {
         self.allow.iter().any(|g| g.matches_exact(path))
     }
 
-    fn refusal(&self, path: &RelPath, entry: &Entry, head: &[u8]) -> Option<(String, String)> {
+    fn refusal(&self, path: &RelPath, entry: &Entry, head: &[u8]) -> Option<Refused> {
         let comps: Vec<&str> = path.components().collect();
         // A directory of the name anywhere above, or a link standing for one.
         let dirs = match entry.kind {
@@ -169,17 +178,17 @@ impl Filter {
             EntryKind::Symlink | EntryKind::Dir => &comps[..],
         };
         let exception = if self.widens {
-            format!(
-                "si de verdad debe versionarse, añade \"{}\" a [land] allow en jig.toml del tronco (entra primero ese cambio)",
+            tr!(es: "si de verdad debe versionarse, añade \"{}\" a [land] allow en jig.toml del tronco (entra primero ese cambio)", en: "if it really must be versioned, add \"{}\" to [land] allow in jig.toml on the trunk (land that change first)",
                 path.as_str()
             )
         } else {
-            "este servidor no deja que un proyecto amplíe el filtro".to_string()
+            msg!(es: "este servidor no deja que un proyecto amplíe el filtro", en: "this server does not let a project widen the filter").get().to_string()
         };
         if let Some(dir) = dirs.iter().find(|c| BUILD_DIRS.contains(c)) {
             return Some((
-                format!("está en {dir}/, que se regenera"),
-                format!("añade {dir}/ a .jigignore; {exception}"),
+                tr!(es: "está en {dir}/, que se regenera", en: "it is in {dir}/, which is regenerated"),
+                tr!(es: "añade {dir}/ a .jigignore; {exception}", en: "add {dir}/ to .jigignore; {exception}"),
+                None,
             ));
         }
         if !matches!(entry.kind, EntryKind::File { .. }) {
@@ -187,17 +196,18 @@ impl Filter {
         }
         if let Some(format) = compiled_binary(head) {
             return Some((
-                format!("es un binario compilado ({format})"),
-                format!("bórralo o añádelo a .jigignore; {exception}"),
+                tr!(es: "es un binario compilado ({format})", en: "it is a compiled binary ({format})"),
+                tr!(es: "bórralo o añádelo a .jigignore; {exception}", en: "delete it or add it to .jigignore; {exception}"),
+                None,
             ));
         }
         (entry.size > self.max_bytes).then(|| {
             (
-                format!(
-                    "ocupa {} bytes y el tope es {} ([land] max_file_bytes)",
+                tr!(es: "ocupa {} bytes y el tope es {} ([land] max_file_bytes)", en: "it is {} bytes and the limit is {} ([land] max_file_bytes)",
                     entry.size, self.max_bytes
                 ),
-                format!("sácalo del proyecto (o añádelo a .jigignore); {exception}"),
+                tr!(es: "sácalo del proyecto (o añádelo a .jigignore); {exception}", en: "move it out of the project (or add it to .jigignore); {exception}"),
+                Some((entry.size, self.max_bytes)),
             )
         })
     }
@@ -207,11 +217,11 @@ impl Filter {
         if LOCKFILES.contains(&path.file_name()) || entry.kind == EntryKind::Dir {
             return Verdict::Clean;
         }
-        if let Some((why, fix)) = self.refusal(path, entry, head) {
+        if let Some((why, fix, over)) = self.refusal(path, entry, head) {
             return if self.allows(path.as_str()) {
                 Verdict::Allowed(why)
             } else {
-                Verdict::Refused { why, fix }
+                Verdict::Refused { why, fix, over }
             };
         }
         if self.allows(path.as_str()) {
@@ -220,11 +230,11 @@ impl Filter {
         let name = path.file_name();
         let comps: Vec<&str> = path.components().collect();
         if comps[..comps.len().saturating_sub(1)].contains(&"dist") {
-            Verdict::Doubtful("está en dist/, que suele ser generado".into())
+            Verdict::Doubtful(msg!(es: "está en dist/, que suele ser generado", en: "it is in dist/, which is usually generated").get().into())
         } else if name.ends_with(".gen.go") || name.ends_with("_templ.go") {
-            Verdict::Doubtful("por su nombre es código generado".into())
+            Verdict::Doubtful(msg!(es: "por su nombre es código generado", en: "by its name it is generated code").get().into())
         } else if matches!(entry.kind, EntryKind::File { .. }) && says_generated(head) {
-            Verdict::Doubtful("dice que es generado (DO NOT EDIT / Code generated)".into())
+            Verdict::Doubtful(msg!(es: "dice que es generado (DO NOT EDIT / Code generated)", en: "it says it is generated (DO NOT EDIT / Code generated)").get().into())
         } else {
             Verdict::Clean
         }
@@ -239,16 +249,17 @@ impl Filter {
     }
 }
 
-const LEFT_LINK: &str =
-    "es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar)";
+const LEFT_LINK: Text = msg!(
+    es: "es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar)",
+    en: "it is a symlink that leaves the project (or stands in for an ignore file)"
+);
 
 /// Refuses a link that [`link_stays_inside`] does not accept.
 pub(crate) fn check_link(path: &RelPath, target: &[u8]) -> Result<()> {
     if link_stays_inside(path, target) {
         return Ok(());
     }
-    Err(JigError::invalid(format!(
-        "{}: es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar) y no puede entrar; haz que apunte dentro del proyecto con una ruta relativa, o bórralo, y repite",
+    Err(JigError::invalid(tr!(es: "{}: es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar) y no puede entrar; haz que apunte dentro del proyecto con una ruta relativa, o bórralo, y repite", en: "{}: it is a symlink that leaves the project (or stands in for an ignore file) and cannot land; point it inside the project with a relative path, or delete it, and try again",
         path.as_str()
     ))
     .with_details(json!({"reason": "unsafe_symlink", "path": path.as_str()})))
@@ -398,9 +409,9 @@ pub(crate) fn secret_gate(
         let paths: Vec<&str> = blocked.iter().map(|(path, ..)| *path).collect();
         return Err(JigError::new(
             ErrorCode::BlockedPath,
-            format!(
-                "Texto bloqueado por [scan] de jig.toml (\"block\"): {field}, línea {line}: {class}. \
-                 Quítalo del texto y repite el land."
+            tr!(es: "Texto bloqueado por [scan] de jig.toml (\"block\"): {field}, línea {line}: {class}. \
+                 Quítalo del texto y repite el land.", en: "Text blocked by [scan] in jig.toml (\"block\"): {field}, line {line}: {class}. \
+                 Remove it from the text and land again."
             ),
         )
         .with_details(json!({"reason": "scan", "paths": paths, "findings": findings})));
@@ -419,10 +430,11 @@ pub(crate) fn secret_gate(
         };
         return Err(JigError::new(
             ErrorCode::BlockedPath,
-            format!(
-                "Rutas bloqueadas por [scan] de jig.toml (\"block\"): {}. Si es un falso positivo, \
+            tr!(es: "Rutas bloqueadas por [scan] de jig.toml (\"block\"): {}. Si es un falso positivo, \
                  entra primero en jig.toml:\n[[scan.allow]]\nclass = \"{class}\"\npath = \"{}\"\n\
-                 reason = \"por qué puede entrar\"",
+                 reason = \"por qué puede entrar\"", en: "Paths blocked by [scan] in jig.toml (\"block\"): {}. If it is a false positive, \
+                 first land this in jig.toml:\n[[scan.allow]]\nclass = \"{class}\"\npath = \"{}\"\n\
+                 reason = \"why it may land\"",
                 paths.join(", "),
                 paths[0],
             ),
@@ -439,8 +451,8 @@ fn public_secret(path: &str, kind: &str, line: Option<usize>) -> Value {
         "path": path,
         "type": kind,
         "line": line,
-        "message": format!("{at}: {kind} en un proyecto público; cualquiera puede verlo"),
-        "next": "cambia las claves; para no avisar: [scan] public_warning_off",
+        "message": tr!(es: "{at}: {kind} en un proyecto público; cualquiera puede verlo", en: "{at}: {kind} in a public project; anyone can see it"),
+        "next": msg!(es: "cambia las claves; para no avisar: [scan] public_warning_off", en: "rotate the keys; to stop this warning: [scan] public_warning_off").get(),
     })
 }
 
@@ -451,8 +463,8 @@ fn text_warn(field: &str, class: &str, line: usize) -> Value {
         "field": field,
         "type": class,
         "line": line,
-        "message": format!("{field}, línea {line}: {class}"),
-        "next": "no escribas ese dato en los textos del cambio",
+        "message": tr!(es: "{field}, línea {line}: {class}", en: "{field}, line {line}: {class}"),
+        "next": msg!(es: "no escribas ese dato en los textos del cambio", en: "do not write that data in the change’s texts").get(),
     })
 }
 
@@ -465,8 +477,15 @@ fn scan_warn(path: &str, class: &str, line: Option<usize>) -> Value {
         "type": class,
         "line": line,
         "message": format!("{at}: {class}"),
-        "next": "quítalo o declara [[scan.allow]]",
+        "next": msg!(es: "quítalo o declara [[scan.allow]]", en: "remove it or declare [[scan.allow]]").get(),
     })
+}
+
+fn with_size(file: &mut Value, over: Option<(u64, u64)>) {
+    if let Some((bytes, max)) = over {
+        file["bytes"] = json!(bytes);
+        file["max_bytes"] = json!(max);
+    }
 }
 
 /// Screens what a `land` adds or modifies: the error names every refused file, why and how to fix
@@ -492,8 +511,10 @@ pub(crate) fn screen(
         }
         let (code, why) = match filter.check(store, &c.path, entry)? {
             Verdict::Clean => continue,
-            Verdict::Refused { why, fix } => {
-                refused.push(json!({"path": path, "why": why, "fix": fix}));
+            Verdict::Refused { why, fix, over } => {
+                let mut file = json!({"path": path, "why": why, "fix": fix});
+                with_size(&mut file, over);
+                refused.push(file);
                 continue;
             }
             Verdict::Allowed(why) => ("allowed_path", why),
@@ -505,9 +526,9 @@ pub(crate) fn screen(
                 "path": path,
                 "message": format!("{path}: {why}"),
                 "next": if code == "allowed_path" {
-                    "entra por [land] allow"
+                    msg!(es: "entra por [land] allow", en: "lands through [land] allow").get()
                 } else {
-                    "si no debe versionarse, añádelo a .jigignore y bórralo"
+                    msg!(es: "si no debe versionarse, añádelo a .jigignore y bórralo", en: "if it must not be versioned, add it to .jigignore and delete it").get()
                 },
             }));
         }
@@ -515,17 +536,17 @@ pub(crate) fn screen(
     if refused.is_empty() {
         return Ok(warnings);
     }
-    let mut message = format!(
-        "{} archivo(s) no pueden entrar en el tronco (solo entra código fuente); tu trabajo sigue en la carpeta:",
+    let mut message = tr!(es: "{} archivo(s) no pueden entrar en el tronco (solo entra código fuente); tu trabajo sigue en la carpeta:", en: "{} file(s) cannot land on the trunk (only source code lands); your work is still in the folder:",
         refused.len()
     );
     for r in refused.iter().take(LIST_CAP) {
-        message.push_str(&format!(
-            "\n- {}: {}. Arreglo: {}",
-            r["path"].as_str().unwrap_or_default(),
-            r["why"].as_str().unwrap_or_default(),
-            r["fix"].as_str().unwrap_or_default()
-        ));
+        message.push_str(
+            &tr!(es: "\n- {}: {}. Arreglo: {}", en: "\n- {}: {}. Fix: {}",
+                r["path"].as_str().unwrap_or_default(),
+                r["why"].as_str().unwrap_or_default(),
+                r["fix"].as_str().unwrap_or_default()
+            ),
+        );
     }
     refused.truncate(LIST_CAP);
     Err(JigError::invalid(message).with_details(json!({"reason": "not_source", "files": refused})))
@@ -549,7 +570,7 @@ fn offered_entry(f: &Offered, hash: Hash, size: u64) -> Entry {
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> Result<()> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(JigError::invalid(
-            "la importación superó su límite de tiempo ([intake] import_timeout_s)",
+            msg!(es: "la importación superó su límite de tiempo ([intake] import_timeout_s)", en: "the import ran past its time limit ([intake] import_timeout_s)").get(),
         ));
     }
     Ok(())
@@ -557,10 +578,28 @@ pub(crate) fn check_deadline(deadline: Option<Instant>) -> Result<()> {
 
 /// The filter of an import: nothing is refused, what does not qualify is left out and reported.
 /// Why a file the security rules block is left out of an upload.
-pub(crate) const SECRET: &str = "lo bloquean las reglas de seguridad (secretos)";
+pub(crate) const SECRET: &str = SECRET_TEXT.es;
+const SECRET_TEXT: Text = msg!(
+    es: "lo bloquean las reglas de seguridad (secretos)",
+    en: "blocked by the security rules (secrets)"
+);
 /// Why a secret jig already has is not brought up to date.
-pub(crate) const KEPT_SECRET: &str = "no se actualizó: parece un secreto";
-const IGNORED: &str = "lo cubre un archivo de ignorar del proyecto";
+pub(crate) const KEPT_SECRET: &str = KEPT_SECRET_TEXT.es;
+const KEPT_SECRET_TEXT: Text =
+    msg!(es: "no se actualizó: parece un secreto", en: "not updated: it looks like a secret");
+const IGNORED: Text = msg!(
+    es: "lo cubre un archivo de ignorar del proyecto",
+    en: "an ignore file of the project covers it"
+);
+
+/// [`SECRET`] and [`KEPT_SECRET`], which are compared in Spanish, as the person reads them.
+pub(crate) fn said(why: &str) -> &str {
+    match why {
+        SECRET => SECRET_TEXT.get(),
+        KEPT_SECRET => KEPT_SECRET_TEXT.get(),
+        _ => why,
+    }
+}
 
 /// One file left out.
 struct Left {
@@ -568,6 +607,7 @@ struct Left {
     /// The first commit of an upload it was seen in.
     commit: Option<String>,
     secret: bool,
+    over: Option<(u64, u64)>,
     /// jig has a version of it, which stays.
     kept: bool,
 }
@@ -644,8 +684,7 @@ pub(crate) fn look_at(
         let (class, line) = (&found.class, found.line);
         if found.action == Action::Block {
             looked.why.get_or_insert_with(|| {
-                format!(
-                    "{class} en la línea {line}: lo bloquea [scan] (\"block\"); para que vaya: [[scan.allow]] class = \"{class}\", path = \"{path}\", reason = \"…\" en su jig.toml"
+                tr!(es: "{class} en la línea {line}: lo bloquea [scan] (\"block\"); para que vaya: [[scan.allow]] class = \"{class}\", path = \"{path}\", reason = \"…\" en su jig.toml", en: "{class} on line {line}: [scan] (\"block\") blocks it; to let it through: [[scan.allow]] class = \"{class}\", path = \"{path}\", reason = \"…\" in its jig.toml"
                 )
             });
         } else if public && class == "keys" {
@@ -765,19 +804,25 @@ impl ImportScreen {
                 EntryKind::Symlink => match check_stored_link(store, path, &entry) {
                     Ok(()) => None,
                     Err(e) if e.details["reason"] == "unsafe_symlink" => {
-                        Some(LEFT_LINK.to_string())
+                        Some(LEFT_LINK.get().to_string())
                     }
                     Err(e) => return Err(e),
                 },
                 _ => None,
             };
+            let mut over = None;
             let why = if let Some(why) = link {
                 why
             } else if ignored {
-                IGNORED.to_string()
+                IGNORED.get().to_string()
             } else {
                 match self.filter.check(store, path, &entry)? {
-                    Verdict::Refused { why, .. } => why,
+                    Verdict::Refused {
+                        why, over: size, ..
+                    } => {
+                        over = size;
+                        why
+                    }
                     _ => {
                         let link = entry.kind == EntryKind::Symlink;
                         if let Some(scan) = &self.arriving {
@@ -796,6 +841,7 @@ impl ImportScreen {
             };
             manifest.entries.remove(path);
             self.leave(path, why, false);
+            self.sized(path, over);
         }
         Ok(())
     }
@@ -811,7 +857,7 @@ impl ImportScreen {
         for path in named {
             if keeps_name(scan, path.as_str()) {
                 manifest.entries.remove(&path);
-                let why = "lo bloquea [scan] de jig.toml (\"block\")".to_string();
+                let why = msg!(es: "lo bloquea [scan] de jig.toml (\"block\")", en: "blocked by [scan] in jig.toml (\"block\")").get().to_string();
                 self.leave(&path, why, true);
             } else {
                 entered.push(path.as_str().to_string());
@@ -822,7 +868,7 @@ impl ImportScreen {
 
     /// Why `path` was left out, if it was.
     pub(crate) fn why(&self, path: &str) -> Option<&str> {
-        self.excluded.get(path).map(|left| left.why.as_str())
+        self.excluded.get(path).map(|left| said(&left.why))
     }
 
     fn leave(&mut self, path: &RelPath, why: String, secret: bool) {
@@ -832,6 +878,7 @@ impl ImportScreen {
             why,
             commit,
             secret,
+            over: None,
             kept: false,
         });
     }
@@ -887,13 +934,14 @@ impl ImportScreen {
             let out = if self.blocks(&f.path) {
                 true
             } else if rules.is_ignored(&f.path) {
-                self.leave(&f.path, IGNORED.to_string(), false);
+                self.leave(&f.path, IGNORED.get().to_string(), false);
                 true
             } else {
                 let entry = offered_entry(f, Hash::of(&f.head), f.size);
                 match self.filter.classify(&f.path, &entry, &f.head) {
-                    Verdict::Refused { why, .. } => {
+                    Verdict::Refused { why, over, .. } => {
                         self.leave(&f.path, why, false);
+                        self.sized(&f.path, over);
                         true
                     }
                     _ => self.preview_inside(f),
@@ -924,7 +972,11 @@ impl ImportScreen {
                 && !(scan.allow.iter())
                     .any(|a| a.class == "out" && listed(std::slice::from_ref(&a.path)));
             let why = match out {
-                true => Some("lo bloquea [scan] out".to_string()),
+                true => Some(
+                    msg!(es: "lo bloquea [scan] out", en: "blocked by [scan] out")
+                        .get()
+                        .to_string(),
+                ),
                 false => inside(scan).why,
             };
             if let Some(why) = why {
@@ -943,10 +995,16 @@ impl ImportScreen {
         }
     }
 
+    fn sized(&mut self, path: &RelPath, over: Option<(u64, u64)>) {
+        if let Some(left) = self.excluded.get_mut(path.as_str()) {
+            left.over = over;
+        }
+    }
+
     /// The files a preview says the upload would be refused for.
     pub(crate) fn refused(&self) -> Vec<Value> {
         (self.refused.iter().take(self.listed))
-            .map(|(path, why)| json!({"path": path, "why": why}))
+            .map(|(path, why)| json!({"path": path, "why": said(why)}))
             .collect()
     }
 
@@ -965,7 +1023,8 @@ impl ImportScreen {
         let list = wanted()
             .take(self.listed)
             .map(|(path, left)| {
-                let mut entry = json!({"path": path, "why": left.why});
+                let mut entry = json!({"path": path, "why": said(&left.why)});
+                with_size(&mut entry, left.over);
                 if left.secret {
                     entry["secret"] = json!(true);
                 }

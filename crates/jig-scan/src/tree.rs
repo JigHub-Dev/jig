@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use jig_fs::{FileKind, clone_dir, clone_entry, lstat};
@@ -58,7 +57,7 @@ pub fn clone_tree(template: &Path, dest: &Path, exclude: &[RelPath]) -> Result<(
         excluded,
         ancestors,
     };
-    let result = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(st.mode))
+    let result = jig_fs::os::set_mode(dest, st.mode)
         .map_err(JigError::from)
         .and_then(|()| plan.clone_children(template, dest, ""));
     if result.is_err() {
@@ -140,7 +139,7 @@ impl Plan<'_> {
             match st.kind {
                 FileKind::Dir if rel.as_deref().is_some_and(|r| self.ancestors.contains(r)) => {
                     std::fs::create_dir(&to)?;
-                    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(st.mode))?;
+                    jig_fs::os::set_mode(&to, st.mode)?;
                     self.clone_children(&from, &to, rel.as_deref().unwrap_or_default())?;
                 }
                 FileKind::Dir => {

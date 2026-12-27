@@ -4,10 +4,11 @@
 //! and the jig home, its socket and the usual credential directories unreadable (review RB4, RB13, RB16).
 //! When a sandbox is asked for and none works, the command is **not run**.
 
+use jig_fs::os::AsRawFd;
+use jig_fs::os::CommandExt;
+use jig_types::tr;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,16 +157,18 @@ pub fn sandbox_backend_name() -> Option<&'static str> {
     confiner().map(Confiner::name)
 }
 
+// lang:begin
 fn no_sandbox_error() -> std::io::Error {
     #[cfg(target_os = "linux")]
     let why = crate::sandbox_linux::unavailable_reason();
     #[cfg(not(target_os = "linux"))]
-    let why = "no hay aislamiento disponible en esta plataforma para el resolutor".to_string();
+    let why = tr!(es: "no hay aislamiento disponible en esta plataforma para el resolutor", en: "there is no sandbox for the resolver on this platform");
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        format!("no se ejecuta el resolutor sin aislamiento: {why}"),
+        tr!(es: "no se ejecuta el resolutor sin aislamiento: {why}", en: "the resolver is not run without a sandbox: {why}"),
     )
 }
+// lang:end
 
 fn clean_env(spec: &ExecSpec<'_>) -> Vec<(OsString, OsString)> {
     let allowed = |name: &str| {
@@ -369,7 +372,7 @@ pub enum Refusal {
 }
 
 /// Whether the server must refuse the peer of `stream`, and why.
-pub fn peer_refusal(stream: &std::os::unix::net::UnixStream) -> Option<Refusal> {
+pub fn peer_refusal(stream: &jig_fs::os::UnixStream) -> Option<Refusal> {
     match jig_fs::peer_origin(stream, is_resolver_process) {
         jig_fs::PeerOrigin::Marked => Some(Refusal::Resolver),
         jig_fs::PeerOrigin::Unmarked => None,
@@ -577,7 +580,7 @@ pub fn run_command(spec: &ExecSpec<'_>) -> std::io::Result<ExecOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use jig_fs::os::{UnixListener, UnixStream};
 
     fn spec<'a>(command: &'a str, dir: &'a Path, secs: u64) -> ExecSpec<'a> {
         ExecSpec {
@@ -716,7 +719,7 @@ mod tests {
         pkg: PathBuf,
         home: PathBuf,
         outside: PathBuf,
-        _listener: std::os::unix::net::UnixListener,
+        _listener: jig_fs::os::UnixListener,
         tcp_port: u16,
         _tcp: std::net::TcpListener,
     }
@@ -730,7 +733,7 @@ mod tests {
         }
         std::fs::write(home.join("dash.token"), "SECRET").unwrap();
         std::fs::write(outside.join("target.txt"), "orig\n").unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(home.join("jigd.sock")).unwrap();
+        let listener = jig_fs::os::UnixListener::bind(home.join("jigd.sock")).unwrap();
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_port = tcp.local_addr().unwrap().port();
         Arena {
@@ -784,7 +787,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::os::unix::fs::symlink("../dash.token", scripts.join("link")).unwrap();
+        jig_fs::os::symlink("../dash.token", scripts.join("link")).unwrap();
         std::fs::write(scripts.join("model-token"), "HIDDEN").unwrap();
         let script = std::fs::read_to_string(scripts.join("x.sh")).unwrap();
         let command = format!("sh {}/x.sh", scripts.display());
@@ -812,7 +815,7 @@ mod tests {
     #[test]
     fn a_resolvers_directory_that_is_a_link_is_not_opened() {
         let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(root.path(), root.path().join("resolvers")).unwrap();
+        jig_fs::os::symlink(root.path(), root.path().join("resolvers")).unwrap();
         assert!(resolver_script_dirs(root.path(), None).is_empty());
     }
 
@@ -888,7 +891,7 @@ mod tests {
         jig_fs::create_short_socket_dir().unwrap();
         let short = jig_fs::short_socket_dir().join(format!("r{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&short);
-        let _short_listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        let _short_listener = jig_fs::os::UnixListener::bind(&short).unwrap();
         let to_short = format!(
             "python3 -I -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{}');print('CONN'+'ECTED')\"",
             short.display()

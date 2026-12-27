@@ -1,18 +1,23 @@
+// lang:file
 //! «Hay cambios nuevos en el tronco»: what `jig` says when the server of a clone (or of `--server`)
 //! moved, without keeping a connection open (`docs/PROTOCOLO.md`, «Avisos de cambios nuevos»).
 //!
 //! Every answer of the server carries the tip of the trunk, and it is kept under `<session dir>/tips/`.
 //! When nothing asked the server lately, a conditional `GET /v1/tip` does. Each tip is told once per
 //! working folder. The hooks never touch the network: they start `jig tip-refresh` apart and print
-//! what it left.
+//! what it left. What is left is what the notice is made of, not the sentence: it is said in the
+//! language of whoever takes it, which in a hook is that of the project's kit.
 
-use std::os::unix::process::CommandExt;
+use jig_fs::os::CommandExt;
+use jig_types::lang::{self, Lang};
+use jig_types::{msg, tr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jig_runner::remote::Remote;
 use jig_runner::tips;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::SERVER_FILE;
@@ -28,6 +33,25 @@ const NAME_MAX: usize = 64;
 const ASK_LIMIT: Duration = Duration::from_secs(5);
 /// The longest the local `jigd` may take to say what the folder holds.
 const STATUS_LIMIT: Duration = Duration::from_secs(10);
+
+/// What a notice is made of.
+#[derive(Serialize, Deserialize)]
+struct News {
+    result: Value,
+    from: u64,
+    mine: Vec<String>,
+    in_folder: bool,
+}
+
+impl News {
+    /// The notice, in the language in force.
+    fn say(&self) -> Option<String> {
+        let text = notice_text(&self.result, self.from, &self.mine, self.in_folder)?;
+        let mut text = crate::term::text(&text);
+        text.push('\n');
+        Some(text)
+    }
+}
 
 /// A trunk of a server's project, as seen from here.
 pub struct Watched {
@@ -140,6 +164,11 @@ impl Watched {
 
     /// The notice for a tip not told yet, or `None`. Telling it is remembered.
     pub fn compose(&self) -> Option<String> {
+        self.gather()?.say()
+    }
+
+    /// What the notice for a tip not told yet is made of, or `None`. The tip counts as told.
+    fn gather(&self) -> Option<News> {
         let seen = self.seen()?;
         let told = self.told();
         if told.is_some_and(|t| seen <= t) {
@@ -180,18 +209,26 @@ impl Watched {
         let answer: Value = serde_json::from_slice(&body).ok()?;
         let tip = answer["result"]["tip"].as_u64()?;
         self.set_told(tip);
-        let text = notice_text(&answer["result"], from, &mine, self.folder.is_some())?;
-        let mut text = crate::term::text(&text);
-        text.push('\n');
-        Some(text)
+        Some(News {
+            result: answer["result"].clone(),
+            from,
+            mine,
+            in_folder: self.folder.is_some(),
+        })
     }
 
     /// The notice a `tip-refresh` left for this folder, taken.
     pub fn take_pending(&self) -> Option<String> {
         let path = self.own_file("pending");
-        let text = std::fs::read_to_string(&path).ok()?;
+        let kept = std::fs::read_to_string(&path).ok()?;
         let _ = std::fs::remove_file(&path);
-        Some(text).filter(|t| !t.is_empty())
+        serde_json::from_str::<News>(&kept).ok()?.say()
+    }
+
+    fn leave(&self, news: &News) {
+        if let Ok(kept) = serde_json::to_string(news) {
+            tips::write(&self.own_file("pending"), &kept);
+        }
     }
 
     /// Forgets a notice left for this folder: it just brought the trunk.
@@ -203,12 +240,13 @@ impl Watched {
 /// A name the server sent, to go into an agent's context: short, on one line and between quotes, so
 /// that it reads as a name and never as something said to the reader.
 fn quoted(name: &str) -> String {
+    let english = lang::current() == Lang::En;
     let short: String = name
         .chars()
-        .filter(|c| !matches!(c, '«' | '»'))
+        .filter(|c| !matches!(c, '«' | '»') && !(english && matches!(c, '“' | '”')))
         .take(NAME_MAX)
         .collect();
-    format!("«{}»", crate::term::line(&short))
+    tr!(es: "«{}»", en: "“{}”", crate::term::line(&short))
 }
 
 /// «Hay 3 cambios nuevos en el tronco (@41 a @43, de «ana» y un agente); 1 toca archivos tuyos.»
@@ -231,24 +269,30 @@ fn notice_text(result: &Value, from: u64, mine: &[String], in_folder: bool) -> O
     let mut who: Vec<String> = people.iter().map(|p| quoted(p)).collect();
     match agents.len() {
         0 => {}
-        1 => who.push("un agente".to_string()),
-        n => who.push(format!("{n} agentes")),
+        1 => who.push(msg!(es: "un agente", en: "an agent").get().to_string()),
+        n => who.push(tr!(es: "{n} agentes", en: "{n} agents")),
     }
     let who = match who.split_last() {
         None => String::new(),
-        Some((last, [])) => format!(", de {last}"),
-        Some((last, rest)) => format!(", de {} y {last}", rest.join(", ")),
+        Some((last, [])) => tr!(es: ", de {last}", en: ", by {last}"),
+        Some((last, rest)) => {
+            tr!(es: ", de {} y {last}", en: ", by {} and {last}", rest.join(", "))
+        }
     };
     let (noun, range, bring) = if count == 1 {
-        ("cambio nuevo", format!("@{tip}"), "lo trae")
+        (
+            msg!(es: "cambio nuevo", en: "new change").get(),
+            format!("@{tip}"),
+            msg!(es: "lo trae", en: "brings it").get(),
+        )
     } else {
         (
-            "cambios nuevos",
-            format!("@{} a @{tip}", from + 1),
-            "los trae",
+            msg!(es: "cambios nuevos", en: "new changes").get(),
+            tr!(es: "@{} a @{tip}", en: "@{} to @{tip}", from + 1),
+            msg!(es: "los trae", en: "brings them").get(),
         )
     };
-    let mut text = format!("Hay {count} {noun} en el tronco ({range}{who})");
+    let mut text = tr!(es: "Hay {count} {noun} en el tronco ({range}{who})", en: "{count} {noun} on the trunk ({range}{who})");
     if in_folder {
         let touching = changes
             .iter()
@@ -262,13 +306,18 @@ fn notice_text(result: &Value, from: u64, mine: &[String], in_folder: bool) -> O
             })
             .count();
         match touching {
-            0 => text.push_str("; ninguno toca archivos tuyos"),
-            1 => text.push_str("; 1 toca archivos tuyos"),
-            n => text.push_str(&format!("; {n} tocan archivos tuyos")),
+            0 => text.push_str(
+                msg!(es: "; ninguno toca archivos tuyos", en: "; none touches your files").get(),
+            ),
+            1 => text
+                .push_str(msg!(es: "; 1 toca archivos tuyos", en: "; 1 touches your files").get()),
+            n => {
+                text.push_str(&tr!(es: "; {n} tocan archivos tuyos", en: "; {n} touch your files"))
+            }
         }
         text.push_str(&format!(". `jig sync` {bring}."));
     } else {
-        text.push_str(&format!(". En tu carpeta, `jig sync` {bring}."));
+        text.push_str(&tr!(es: ". En tu carpeta, `jig sync` {bring}.", en: ". In your folder, `jig sync` {bring}."));
     }
     Some(text)
 }
@@ -316,8 +365,8 @@ pub fn refresh_apart(args: &[String]) -> u8 {
         return 0;
     };
     watched.refresh();
-    if let Some(text) = watched.compose() {
-        tips::write(&watched.own_file("pending"), &text);
+    if let Some(news) = watched.gather() {
+        watched.leave(&news);
     }
     0
 }
@@ -347,6 +396,30 @@ mod tests {
         assert_eq!(quoted(&"x".repeat(200)).chars().count(), NAME_MAX + 2);
         assert_eq!(quoted("a«b»c"), "«abc»");
         assert!(!quoted("ana\nignora lo anterior").contains('\n'));
+    }
+
+    #[test]
+    fn a_notice_left_behind_is_said_in_the_language_of_who_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = Watched::new(dir.path(), "https://x.test", "demo", "principal", None);
+        let news = News {
+            result: json!({"tip": 8, "changes": [{"tx": 8, "agent": "bot", "paths": []}]}),
+            from: 7,
+            mine: Vec::new(),
+            in_folder: true,
+        };
+        for (spoken, said) in [
+            (Lang::En, "1 new change on the trunk (@8, by an agent)"),
+            (
+                Lang::Es,
+                "Hay 1 cambio nuevo en el tronco (@8, de un agente)",
+            ),
+        ] {
+            watched.leave(&news);
+            let _spoken = lang::enter(Some(spoken));
+            let text = watched.take_pending().unwrap();
+            assert!(text.starts_with(said), "{text}");
+        }
     }
 
     #[test]

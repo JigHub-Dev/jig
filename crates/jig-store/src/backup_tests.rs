@@ -121,9 +121,7 @@ fn first_blob_of(backup: &Path) -> PathBuf {
 }
 
 fn flip_byte(path: &Path, offset: u64) {
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
-    fs::set_permissions(path, perms).unwrap();
+    jig_fs::os::set_mode(path, 0o644).unwrap();
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -571,7 +569,7 @@ fn a_backup_counts_what_it_copies_and_checks() {
 /// What a power cut can leave behind: the right length, all zeros.
 fn zero(blob: &Path) {
     let len = fs::metadata(blob).unwrap().len() as usize;
-    fs::set_permissions(blob, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(blob, 0o644).unwrap();
     fs::write(blob, vec![0u8; len]).unwrap();
 }
 
@@ -690,4 +688,255 @@ fn the_folders_of_blobs_are_cloned_whole_without_what_a_copy_leaves_out() {
         + inside(&src.join(manifests::DIR)).len();
     assert_eq!(counts.whole_dirs, folders as u64);
     assert_eq!(counts.cloned, files.len() as u64);
+}
+
+/// A home of `records` whose files have been still long enough to be noted.
+fn settled_home(records: u64) -> (tempfile::TempDir, Store) {
+    let made = make_home(records);
+    std::thread::sleep(Duration::from_millis(250));
+    made
+}
+
+fn take(home: &Path, dest: &Path) -> BackupReport {
+    backup(home, dest, &BackupOptions::default()).unwrap()
+}
+
+fn take_full(home: &Path, dest: &Path) -> Result<BackupReport> {
+    let options = BackupOptions {
+        full: true,
+        ..BackupOptions::default()
+    };
+    backup(home, dest, &options)
+}
+
+/// A first backup, and whether this volume clones: where it copies, every byte is read every time.
+fn first_backup(home: &Path, dest: &Path) -> Option<BackupReport> {
+    let first = take(home, dest);
+    assert_eq!(first.reused, 0);
+    assert!(first.dir.join(checked::NOTE_NAME).is_file());
+    (first.copied == 0).then_some(first)
+}
+
+fn live_blobs(home: &Path) -> PathBuf {
+    project_dir(home, "demo").join("blobs")
+}
+
+/// The loose blob of the live store that holds `body`.
+fn live_blob(home: &Path, body: &str) -> PathBuf {
+    let hex = Hash::of(body.as_bytes()).to_hex();
+    live_blobs(home).join(&hex[..2]).join(&hex[2..])
+}
+
+#[test]
+fn a_repeated_backup_reads_only_what_is_new() {
+    let (home, store) = settled_home(40);
+    let dest = tempfile::tempdir().unwrap();
+    let Some(first) = first_backup(home.path(), dest.path()) else {
+        return;
+    };
+    REBUILT.with(|n| n.set(0));
+    let second = take(home.path(), dest.path());
+    assert_eq!((second.hashed, second.reused), (0, first.hashed));
+    assert_eq!(REBUILT.with(std::cell::Cell::get), 0, "no old manifest");
+
+    add_record(&store, 41);
+    let third = take(home.path(), dest.path());
+    assert_eq!(third.reused, first.hashed);
+    assert!(third.hashed > 0 && third.hashed <= 5, "{}", third.hashed);
+    assert!(REBUILT.with(std::cell::Cell::get) < 10);
+    assert!(verify_backup(&third.dir, false, &[]).unwrap().ok());
+
+    let full = take_full(home.path(), dest.path()).unwrap();
+    assert_eq!((full.reused, full.hashed), (0, first.hashed + third.hashed));
+}
+
+#[test]
+fn a_blob_damaged_in_the_home_is_read_again_and_found() {
+    let (home, _store) = settled_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    if first_backup(home.path(), dest.path()).is_none() {
+        return;
+    }
+    flip_byte(&live_blob(home.path(), "readme 0"), 0);
+    let e = backup(home.path(), dest.path(), &BackupOptions::default()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Corrupt, "{}", e.message);
+}
+
+#[test]
+fn what_was_verified_is_not_read_again_for_its_age_or_the_backups_since() {
+    let (home, _store) = settled_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    let Some(first) = first_backup(home.path(), dest.path()) else {
+        return;
+    };
+    let mut last = first.dir.clone();
+    for _ in 0..30 {
+        let next = take(home.path(), dest.path());
+        assert_eq!((next.hashed, next.reused), (0, first.hashed));
+        last = next.dir;
+    }
+    // The last one as if it had been taken in 1970.
+    let mut manifest: BackupManifest =
+        serde_json::from_slice(&fs::read(last.join(MANIFEST_NAME)).unwrap()).unwrap();
+    manifest.created_unix_ms = 1;
+    fs::write(
+        last.join(MANIFEST_NAME),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    checked::forge(&last, &live_blobs(home.path()), |_| {});
+    for (name, _) in list_backups(dest.path()).unwrap() {
+        if last.file_name() != Some(name.as_ref()) {
+            fs::remove_dir_all(dest.path().join(name)).unwrap();
+        }
+    }
+    let old = take(home.path(), dest.path());
+    assert_eq!((old.hashed, old.reused), (0, first.hashed));
+}
+
+#[test]
+fn damage_that_leaves_no_trace_is_found_by_full_and_by_a_restore() {
+    let (home, _store) = settled_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    let Some(first) = first_backup(home.path(), dest.path()) else {
+        return;
+    };
+    flip_byte(&live_blob(home.path(), "readme 0"), 0);
+    checked::forge(&first.dir, &live_blobs(home.path()), |_| {});
+    let partial = take(home.path(), dest.path());
+    assert!(partial.reused > 0);
+    assert!(!verify_backup(&partial.dir, false, &[]).unwrap().ok());
+    let full = take_full(home.path(), dest.path()).unwrap_err();
+    assert_eq!(full.code, ErrorCode::Corrupt);
+}
+
+#[test]
+fn a_note_that_is_missing_damaged_or_of_another_backup_means_reading_all() {
+    let (home, _store) = settled_home(4);
+    let dest = tempfile::tempdir().unwrap();
+    let Some(mut last) = first_backup(home.path(), dest.path()) else {
+        return;
+    };
+    let all = last.hashed;
+    let note = |r: &BackupReport| r.dir.join(checked::NOTE_NAME);
+    let damage: [&dyn Fn(&BackupReport); 4] = [
+        &|r| fs::remove_file(note(r)).unwrap(),
+        &|r| flip_byte(&note(r), 200),
+        &|r| {
+            let mut m = fs::read(r.dir.join(MANIFEST_NAME)).unwrap();
+            m.push(b'\n');
+            fs::write(r.dir.join(MANIFEST_NAME), m).unwrap();
+        },
+        &|r| fs::write(note(r), b"not a note").unwrap(),
+    ];
+    for hurt in damage {
+        hurt(&last);
+        last = take(home.path(), dest.path());
+        assert_eq!((last.hashed, last.reused), (all, 0));
+    }
+    // `--quick` notes nothing, so the backup after it reads all.
+    let quick = BackupOptions {
+        quick: true,
+        ..BackupOptions::default()
+    };
+    let quick = backup(home.path(), dest.path(), &quick).unwrap();
+    assert!(!note(&quick).exists());
+    assert_eq!(take(home.path(), dest.path()).reused, 0);
+
+    // Another home that backs up to the same place starts from nothing.
+    let (other, _store) = settled_home(4);
+    assert_eq!(take(other.path(), dest.path()).reused, 0);
+    assert!(take(home.path(), dest.path()).reused > 0);
+}
+
+#[test]
+fn a_log_that_does_not_start_as_noted_means_reading_all() {
+    let (home, _store) = settled_home(4);
+    let dest = tempfile::tempdir().unwrap();
+    let Some(first) = first_backup(home.path(), dest.path()) else {
+        return;
+    };
+    checked::forge(&first.dir, &live_blobs(home.path()), |p| p.logs[0].3 ^= 1);
+    assert_eq!(take(home.path(), dest.path()).reused, 0);
+}
+
+#[test]
+fn after_a_repack_only_the_new_pack_is_read() {
+    let (home, store) = settled_home(8);
+    let dest = tempfile::tempdir().unwrap();
+    if first_backup(home.path(), dest.path()).is_none() {
+        return;
+    }
+    repack(&store);
+    std::thread::sleep(Duration::from_millis(250));
+    let moved = take(home.path(), dest.path());
+    assert!(moved.hashed > 0, "the new pack");
+    let after = take(home.path(), dest.path());
+    assert_eq!((after.hashed, after.reused), (0, moved.hashed));
+
+    let pack = fs::read_dir(live_blobs(home.path()).join("packs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "pack"))
+        .unwrap();
+    flip_byte(&pack, 40);
+    assert!(backup(home.path(), dest.path(), &BackupOptions::default()).is_err());
+}
+
+#[test]
+fn a_noted_blob_that_went_away_is_missed() {
+    let (home, _store) = settled_home(6);
+    let dest = tempfile::tempdir().unwrap();
+    if first_backup(home.path(), dest.path()).is_none() {
+        return;
+    }
+    fs::remove_file(live_blob(home.path(), "readme 0")).unwrap();
+    assert!(backup(home.path(), dest.path(), &BackupOptions::default()).is_err());
+}
+
+/// The closure check, the long way and walking the changes: problems, contents and what it proved.
+fn both_closures(store: &Store, root: &Path) -> Vec<String> {
+    let records = store.records(1..).unwrap();
+    let view = BlobView::open(&root.join("blobs"));
+    crate::copy::LONG_WAY.set(true);
+    let mut long = Proven::new();
+    let old = check_closure(&view, &records, None, &mut long);
+    crate::copy::LONG_WAY.set(false);
+    let view = BlobView::open(&root.join("blobs"));
+    let mut walked = Proven::new();
+    let new = check_closure(&view, &records, None, &mut walked);
+    assert_eq!(old, new);
+    for (hash, len) in &long {
+        assert_eq!(walked.get(hash), Some(len), "not proven: {hash}");
+    }
+    old.0
+}
+
+#[test]
+fn the_closure_check_finds_the_same_walking_the_changes() {
+    let (_home, store) = make_home(12);
+    let root = store.dir().to_path_buf();
+    assert!(both_closures(&store, &root).is_empty());
+    let entry = |path: &str, n: u64| {
+        let m = store.manifest(TxId(n)).unwrap();
+        m.entries[&rel(path)]
+    };
+    // A content gone, one cut short, and the damaged record of a manifest.
+    let gone = entry("src/f5.rs", 5).hash;
+    fs::remove_file(store.get_path(&gone)).unwrap();
+    let short = store.get_path(&entry("src/f9.rs", 9).hash);
+    fs::remove_file(&short).unwrap();
+    fs::write(&short, b"x").unwrap();
+    let found = both_closures(&store, &root);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let record = manifests::record_path(
+        &root.join("blobs"),
+        &store.record(TxId(7)).unwrap().manifest,
+    );
+    let len = fs::metadata(&record).unwrap().len();
+    flip_byte(&record, len - 1);
+    assert!(both_closures(&store, &root).len() > 2);
+    fs::remove_file(&record).unwrap();
+    assert!(both_closures(&store, &root).len() > 2);
 }

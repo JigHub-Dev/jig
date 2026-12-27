@@ -2,6 +2,7 @@
 //! time: only the tree of the commit before and the records are kept, so the memory does not grow
 //! with the length of the history. All of it enters with one write, or none does.
 
+use jig_types::tr;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
@@ -105,6 +106,7 @@ impl Server {
                 && cfg.zone_list()?.iter().all(|z| z.command.is_none())))
     }
 
+    // lang:begin
     /// The same as [`Server::land_bundle`] for a history of several changes with no gate to run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn land_chain(
@@ -154,7 +156,7 @@ impl Server {
             }
         }
         Err(busy(
-            "el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentarlo",
+            tr!(es: "el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentarlo", en: "the trunk moved too fast to confirm the change; try again"),
         ))
     }
 
@@ -173,9 +175,9 @@ impl Server {
         let (_, tip_manifest, cfg) = project.tip_state()?;
         if responsible.is_none() && cfg.project.require_responsible {
             return Err(JigError::forbidden(
-                "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene",
+                tr!(es: "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene", en: "this project requires the agent to have a responsible ([project] require_responsible) and this identity has none"),
                 "responsible",
-                "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible",
+                &tr!(es: "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible", en: "declare JIG_RESPONSIBLE=<id> (or --responsible <id>), or come in with a token that carries the responsible claim"),
             ));
         }
         let declared = |key: &str| -> Result<Option<String>> {
@@ -284,9 +286,9 @@ impl Server {
                 return Err(wrap(
                     JigError::new(
                         ErrorCode::Conflict,
-                        "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land",
+                        tr!(es: "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land", en: "it touches something that needs a person’s approval and a history upload cannot wait for it: land that change with jig land"),
                     )
-                    .with_details(json!({"reason": "needs_approval"})),
+                    .with_details(json!({"reason": "needs_approval"})).with_next("jig land"),
                 ));
             }
             let manifest = store
@@ -345,6 +347,7 @@ impl Server {
         store.sync_blobs()?;
         Ok(chain)
     }
+    // lang:end
 }
 
 fn chain_reply(project: &Project, head: &str, chain: Chain) -> Value {

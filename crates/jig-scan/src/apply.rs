@@ -1,8 +1,10 @@
+// lang:file
+
+use jig_fs::os::OsStrExt;
+use jig_types::tr;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -186,6 +188,17 @@ pub fn write_ignored<'a>(
 
 /// Fails, naming both, when `to` holds two names that the disk of `folder` takes for one.
 pub fn check_writable(folder: &Path, to: &Manifest) -> Result<()> {
+    if cfg!(windows)
+        && let Some((path, why)) = to
+            .entries
+            .keys()
+            .find_map(|p| Some((p, jig_types::windows_name_problem(p.as_str())?)))
+    {
+        return Err(JigError::invalid(
+            tr!(es: "{path}: {why}; esta versión no se puede escribir en Windows (cambia el nombre desde otro sistema)", en: "{path}: {why}; this version cannot be written on Windows (change the name from another system)"
+            ),
+        ));
+    }
     let pairs = jig_types::same_key_pairs(to.entries.keys());
     match jig_fs::merged_by_disk(folder, pairs)? {
         Some((a, b)) => Err(jig_types::merged_on_disk(a, b)),
@@ -286,7 +299,7 @@ pub fn apply_with(
         }
         match &seen {
             None => {}
-            Some(st) if matches_entry(&target, st, entry)? => {
+            Some(st) if matches_entry(&target, st, entry, &mut None)? => {
                 if inspect(&target)? != seen {
                     out.skipped_dirty.push(path.clone());
                     continue;
@@ -355,13 +368,16 @@ pub fn apply_with(
             }
             continue;
         }
+        // The file is read once, however many of the two entries it is compared with. A write after
+        // that read changes what `write_entry` inspects before the rename.
+        let mut on_disk = None;
         if let Some(st) = &seen
-            && matches_entry(&target, st, entry)?
+            && matches_entry(&target, st, entry, &mut on_disk)?
         {
             continue;
         }
         let expected_present = match (from.entries.get(path), &seen) {
-            (Some(old), Some(st)) => matches_entry(&target, st, old)?,
+            (Some(old), Some(st)) => matches_entry(&target, st, old, &mut on_disk)?,
             (Some(_), None) => false,
             (None, seen) => seen.is_none(),
         };
@@ -468,21 +484,34 @@ impl PartialEq for Identity {
     }
 }
 
-/// Whether what is on disk at `path` (already inspected as `seen`) is `entry`.
-fn matches_entry(path: &Path, seen: &Identity, entry: &Entry) -> Result<bool> {
+/// Whether what is on disk at `path` (already inspected as `seen`) is `entry`. `hashed` keeps the
+/// hash of the file at `path` once it was read, for the next question about the same file.
+fn matches_entry(
+    path: &Path,
+    seen: &Identity,
+    entry: &Entry,
+    hashed: &mut Option<Hash>,
+) -> Result<bool> {
     let st = &seen.0;
     Ok(match (entry.kind, st.kind) {
         (EntryKind::File { executable }, FileKind::File) => {
             // A plain entry (no exact mode recorded) only cares about the executable bit, as before.
-            let same_mode = match entry.mode {
-                Some(exact) => st.mode & 0o1777 == u32::from(exact) & 0o1777,
-                None => st.executable == executable,
-            };
-            st.size == entry.size && same_mode && hash_file(path)? == entry.hash
+            // A disk with no permission bits cannot differ in them.
+            let same_mode = cfg!(windows)
+                || match entry.mode {
+                    Some(exact) => st.mode & 0o1777 == u32::from(exact) & 0o1777,
+                    None => st.executable == executable,
+                };
+            st.size == entry.size
+                && same_mode
+                && match *hashed {
+                    Some(held) => held,
+                    None => *hashed.insert(hash_file(path)?),
+                } == entry.hash
         }
         (EntryKind::Dir, FileKind::Dir) => true,
         (EntryKind::Symlink, FileKind::Symlink) => {
-            Hash::of(std::fs::read_link(path)?.as_os_str().as_bytes()) == entry.hash
+            Hash::of(jig_fs::os::read_link(path)?.as_os_str().as_bytes()) == entry.hash
         }
         _ => false,
     })
@@ -525,11 +554,12 @@ pub(crate) fn write_entry(
         let mut written_at = None;
         match entry.kind {
             EntryKind::File { .. } => {
-                let blob_mtime = (store.copy_blob_to(&entry.hash, &tmp))
+                // The mode and the time are set right below, once: the copy brings neither.
+                let blob_mtime = (store.blobs().copy_content_to(&entry.hash, &tmp))
                     .map_err(|e| e.in_file(&target.display().to_string()).server_path(target))?;
                 // Never set-user-ID or set-group-ID from a manifest.
                 let mode = entry.file_mode().unwrap_or(0o644) & 0o1777;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+                jig_fs::os::set_mode(&tmp, mode)?;
                 let when = if options.preserve_mtime {
                     blob_mtime
                 } else {
@@ -540,7 +570,7 @@ pub(crate) fn write_entry(
             }
             EntryKind::Symlink => {
                 let bytes = store.read(&entry.hash)?;
-                std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &tmp)?;
+                jig_fs::os::symlink(OsStr::from_bytes(&bytes), &tmp)?;
             }
             // Empty directories are created by `apply_with` itself, never through a temporary file.
             EntryKind::Dir => return Ok(None),
@@ -569,4 +599,80 @@ fn now_ns() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// What an apply leaves on disk is the content of the manifest, byte for byte, with its mode and
+    /// its time, whatever the way the bytes got there.
+    #[test]
+    fn written_files_have_the_content_the_mode_and_the_time_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::create(home.path(), "p").unwrap();
+        let cases: [(&str, &[u8], bool); 5] = [
+            ("empty", b"", false),
+            ("run.sh", b"#!/bin/sh\n", true),
+            ("sub/no-newline", b"last", false),
+            ("sub/crlf", b"a\r\nb\r\n", false),
+            ("sub/big", &[7u8; 300_000], false),
+        ];
+        let mut to = Manifest::new();
+        for (name, bytes, executable) in cases {
+            let entry = Entry {
+                kind: EntryKind::File { executable },
+                hash: store.put_bytes(bytes).unwrap(),
+                size: bytes.len() as u64,
+                mode: None,
+            };
+            to.entries.insert(RelPath::new(name).unwrap(), entry);
+        }
+        for preserve_mtime in [false, true] {
+            let folder = tmp.path().join(format!("folder-{preserve_mtime}"));
+            std::fs::create_dir(&folder).unwrap();
+            let before = now_ns();
+            let options = ApplyOptions { preserve_mtime };
+            let out = apply_with(&folder, &Manifest::new(), &to, &store, options).unwrap();
+            assert_eq!(out.written.len(), cases.len());
+            for (name, bytes, executable) in cases {
+                let path = folder.join(name);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}");
+                let st = lstat(&path).unwrap();
+                assert_eq!(st.executable, executable, "{name}");
+                if cfg!(unix) {
+                    let mode = if executable { 0o755 } else { 0o644 };
+                    assert_eq!(st.mode, mode, "{name}");
+                }
+                let hash = Hash::of(bytes);
+                if preserve_mtime {
+                    let stored = lstat(&store.get_path(&hash)).unwrap().mtime_ns;
+                    // Another apply of the same content may have touched the blob since.
+                    assert!(st.mtime_ns <= stored, "{name}");
+                } else {
+                    // The clock of a file system may lag the process's by a tick.
+                    assert!(st.mtime_ns >= before - 1_000_000_000, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_compared_with_two_entries_answers_for_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f");
+        std::fs::write(&path, "new").unwrap();
+        let entry = |content: &str| Entry {
+            kind: EntryKind::File { executable: false },
+            hash: Hash::of(content.as_bytes()),
+            size: content.len() as u64,
+            mode: None,
+        };
+        let seen = inspect(&path).unwrap().unwrap();
+        let mut hashed = None;
+        assert!(!matches_entry(&path, &seen, &entry("old"), &mut hashed).unwrap());
+        assert_eq!(hashed, Some(Hash::of(b"new")));
+        assert!(matches_entry(&path, &seen, &entry("new"), &mut hashed).unwrap());
+    }
 }

@@ -12,13 +12,16 @@
 //! An append tells whoever waits for news which diary it is for (see [`news`]). A diary nobody has read for a
 //! while lets its events go from memory and reads them again from its files when asked.
 
+// lang:file
+
+use jig_fs::os::OpenOptionsExt;
+use jig_fs::os::UnixStream;
+use jig_fs::os::{AsRawFd, RawFd};
+use jig_types::{msg, tr};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -582,7 +585,11 @@ impl EventLog {
             if !inner.warm(&self.path, self.retain, head) {
                 return Err(JigError::new(
                     ErrorCode::Unavailable,
-                    "el diario no se puede leer ahora: repite la misma petición",
+                    msg!(
+                        es: "el diario no se puede leer ahora: repite la misma petición",
+                        en: "the journal cannot be read right now: repeat the same request"
+                    )
+                    .get(),
                 ));
             }
             inner.used = Instant::now();
@@ -590,8 +597,9 @@ impl EventLog {
             if after > head || after + 1 < oldest {
                 return Err(JigError::new(
                     ErrorCode::Gone,
-                    format!(
-                        "el cursor {after} ya no sirve: el diario va de {oldest} a {head}; vuelve a leer el estado y sigue desde {head}"
+                    tr!(
+                            es: "el cursor {after} ya no sirve: el diario va de {oldest} a {head}; vuelve a leer el estado y sigue desde {head}",
+                            en: "cursor {after} is no longer valid: the journal goes from {oldest} to {head}; read the state again and continue from {head}"
                     ),
                 )
                 .with_details(json!({

@@ -2,9 +2,11 @@
 //! stay warm), run it with the shared executor, sign the result and send it, with heartbeats meanwhile.
 //! Every project of every server has a folder, a `HOME` and a content cache of its own (see `area`).
 
+// lang:file
+
+use jig_fs::os::OsStrExt;
+use jig_types::{msg, tr};
 use std::collections::BTreeSet;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -54,7 +56,10 @@ impl Limits {
     pub fn check(&self) -> Result<()> {
         if self.tasks && !self.tasks_unconfined && !job::sandbox_available() {
             return Err(JigError::invalid(
-                "--tasks necesita aislar las órdenes y este runner aún no puede: añade --tasks-unconfined solo si esta máquina o usuario son desechables",
+                msg!(
+                    es: "--tasks necesita aislar las órdenes y este runner aún no puede: añade --tasks-unconfined solo si esta máquina o usuario son desechables",
+                    en: "--tasks needs to isolate commands and this runner cannot yet: add --tasks-unconfined only if this machine or user is disposable"
+                ).get(),
             ));
         }
         Ok(())
@@ -158,7 +163,9 @@ fn plain_name(name: &str) -> Result<&str> {
     if ok {
         Ok(name)
     } else {
-        Err(JigError::invalid(format!("nombre no admitido: {name}")))
+        Err(JigError::invalid(
+            tr!(es: "nombre no admitido: {name}", en: "name not allowed: {name}"),
+        ))
     }
 }
 
@@ -171,10 +178,14 @@ fn say_group_mismatch(claimed: &serde_json::Value) {
     }
     let group = claimed["group"]
         .as_str()
-        .unwrap_or("(el token no trae group)");
+        .unwrap_or(msg!(es: "(el token no trae group)", en: "(the token has no group)").get());
     eprintln!(
-        "no_group_match: ningún proyecto del servidor es del grupo de este runner: {group}. Solo \
-         trabajará en los proyectos que lo admitan con `jig runner allow`."
+        "{}",
+        tr!(
+                es: "no_group_match: ningún proyecto del servidor es del grupo de este runner: {group}. Solo \
+             trabajará en los proyectos que lo admitan con `jig runner allow`.",
+                en: "no_group_match: no project on the server is in this runner's group: {group}. It will only work on projects that admit it with `jig runner allow`."
+        )
     );
 }
 
@@ -206,8 +217,9 @@ impl Worker {
             say_group_mismatch(&claimed);
             return Ok(None);
         }
-        let job: JobSpec = serde_json::from_value(claimed["job"].clone())
-            .map_err(|e| JigError::invalid(format!("trabajo ilegible: {e}")))?;
+        let job: JobSpec = serde_json::from_value(claimed["job"].clone()).map_err(|e| {
+            JigError::invalid(tr!(es: "trabajo ilegible: {e}", en: "unreadable job: {e}"))
+        })?;
         let lease = claimed["lease"].as_str().unwrap_or_default().to_string();
         let cancel = AtomicBool::new(false);
         let held = json!({"job_id": job.job_id, "lease": lease});
@@ -243,7 +255,9 @@ impl Worker {
             exit_code: -1,
             timed_out: false,
             duration_ms: 0,
-            output: format!("el runner no pudo correr el trabajo: {}", e.message),
+            output: tr!(
+                es: "el runner no pudo correr el trabajo: {}",
+                en: "the runner could not run the job: {}", e.message),
             command: String::new(),
             scope: Scope::Given,
             fallback: None,
@@ -294,7 +308,10 @@ impl Worker {
             && (!self.limits.tasks || task.secrets && !self.limits.secrets)
         {
             return Err(JigError::invalid(
-                "este runner no admite ese trabajo: arráncalo con --tasks (y --secrets)",
+                msg!(
+                    es: "este runner no admite ese trabajo: arráncalo con --tasks (y --secrets)",
+                    en: "this runner does not accept that job: start it with --tasks (and --secrets)"
+                ).get(),
             ));
         }
         // Secrets never run where something is kept afterwards.
@@ -402,8 +419,11 @@ impl Worker {
             return Ok(bytes);
         }
         self.fetch(job, lease, area, &[*hash])?;
-        area.cached(hash)?
-            .ok_or_else(|| JigError::invalid(format!("el contenido {hash} no llegó entero")))
+        area.cached(hash)?.ok_or_else(|| {
+            JigError::invalid(tr!(
+                es: "el contenido {hash} no llegó entero",
+                en: "content {hash} did not arrive whole"))
+        })
     }
 
     /// Downloads into the cache the contents it lacks.
@@ -421,12 +441,23 @@ impl Worker {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if blobs.is_empty() {
-                return Err(JigError::invalid("blob_get no devolvió contenido"));
+                return Err(JigError::invalid(
+                    msg!(es: "blob_get no devolvió contenido", en: "blob_get returned no content")
+                        .get(),
+                ));
             }
             for blob in blobs {
                 let data = STANDARD
                     .decode(blob["data"].as_str().unwrap_or_default())
-                    .map_err(|_| JigError::invalid("blob_get devolvió base64 ilegible"))?;
+                    .map_err(|_| {
+                        JigError::invalid(
+                            msg!(
+                                es: "blob_get devolvió base64 ilegible",
+                                en: "blob_get returned unreadable base64"
+                            )
+                            .get(),
+                        )
+                    })?;
                 partial.extend(data);
                 if !blob["next"].is_null() {
                     break;
@@ -453,11 +484,18 @@ impl Worker {
         let reply = self
             .client
             .call("job_tree", json!({"job_id": job.job_id, "lease": lease}))?;
-        let tree: Manifest = serde_json::from_value(reply["manifest"].clone())
-            .map_err(|e| JigError::invalid(format!("árbol ilegible: {e}")))?;
+        let tree: Manifest = serde_json::from_value(reply["manifest"].clone()).map_err(|e| {
+            JigError::invalid(tr!(es: "árbol ilegible: {e}", en: "unreadable tree: {e}"))
+        })?;
         for path in tree.entries.keys() {
             if path.as_str() == ".jig" || path.as_str().starts_with(".jig/") {
-                return Err(JigError::invalid("el árbol trae una ruta reservada (.jig)"));
+                return Err(JigError::invalid(
+                    msg!(
+                        es: "el árbol trae una ruta reservada (.jig)",
+                        en: "the tree carries a reserved path (.jig)"
+                    )
+                    .get(),
+                ));
             }
         }
         let pairs = jig_types::same_key_pairs(tree.entries.keys());
@@ -536,11 +574,11 @@ impl Worker {
                 EntryKind::Dir => std::fs::create_dir(&full)?,
                 EntryKind::Symlink => {
                     let target = self.content(job, lease, area, &entry.hash)?;
-                    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), &full)?;
+                    jig_fs::os::symlink(std::ffi::OsStr::from_bytes(&target), &full)?;
                 }
                 EntryKind::File { .. } => {
                     std::fs::write(&full, self.content(job, lease, area, &entry.hash)?)?;
-                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode(entry)))?;
+                    jig_fs::os::set_mode(&full, mode(entry))?;
                 }
             }
         }
@@ -574,7 +612,7 @@ fn up_to_date(full: &Path, entry: &Entry) -> bool {
         EntryKind::File { .. } => {
             meta.is_file()
                 && meta.len() == entry.size
-                && meta.permissions().mode() & 0o7777 == mode(entry)
+                && jig_fs::os::has_mode(&meta, mode(entry))
                 && std::fs::read(full).is_ok_and(|b| Hash::of(&b) == entry.hash)
         }
     }

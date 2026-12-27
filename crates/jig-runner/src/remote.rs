@@ -7,6 +7,9 @@
 //! working folders and `jigd`, apart from this machine's own projects. `JIG_TOKEN_FILE` uses a token issued some other way (bound to `dpop.key`) and
 //! `JIG_CA_FILE` trusts a private certificate authority.
 
+// lang:file
+
+use jig_types::tr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,10 +35,11 @@ pub fn server_url(text: &str) -> Result<String> {
         let hint = if url.is_empty() || url.contains("://") {
             String::new()
         } else {
-            format!(" (¿querías decir https://{url}?)")
+            tr!(es: " (¿querías decir https://{url}?)", en: " (did you mean https://{url}?)")
         };
-        return Err(JigError::invalid(format!(
-            "{text}: la URL del servidor es https://servidor[:puerto], sin ruta{hint}"
+        return Err(JigError::invalid(tr!(
+                es: "{text}: la URL del servidor es https://servidor[:puerto], sin ruta{hint}",
+                en: "{text}: the server URL is https://server[:port], without a path{hint}"
         )));
     }
     Ok(url.to_string())
@@ -119,8 +123,13 @@ impl Remote {
             None => Some(Session::open(dir)?.ok_or_else(|| {
                 JigError::new(
                     ErrorCode::Forbidden,
-                    format!("esta máquina no ha entrado en {url}: jig login {url}"),
+                    tr!(
+                        es: "esta máquina no ha entrado en {url}: jig login {url}",
+                        en: "this machine has not signed in to {url}: jig login {url}"),
                 )
+                .with_details(serde_json::json!({
+                    "reason": "not_signed_in", "next": format!("jig login {url}")
+                }))
             })?),
         };
         let ca_file =

@@ -7,6 +7,9 @@
 //! own way of running a shell line (the verifier's folder, the repair package) and its own policy (what to
 //! do on `ALL`, `NONE` or an `affected` that fails).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -55,15 +58,26 @@ pub fn parse_selection(words: &[&str]) -> Selection {
 pub fn parse_answer(raw: &str) -> std::result::Result<Picked, String> {
     let words: Vec<&str> = raw.split_whitespace().collect();
     match words.as_slice() {
-        [] => Err("el comando affected no devolvió nada".into()),
-        list if list.iter().any(|w| w.contains(STEP)) => {
-            Err("el comando affected escribió un byte nulo".into())
-        }
+        [] => Err(msg!(
+            es: "el comando affected no devolvió nada",
+            en: "the affected command returned nothing"
+        )
+        .get()
+        .into()),
+        list if list.iter().any(|w| w.contains(STEP)) => Err(msg!(
+            es: "el comando affected escribió un byte nulo",
+            en: "the affected command wrote a null byte"
+        )
+        .get()
+        .into()),
         ["ALL"] => Ok(Picked::Full),
         ["NONE"] => Ok(Picked::Nothing),
-        list if list.iter().any(|w| matches!(*w, "ALL" | "NONE")) => {
-            Err("el comando affected mezcla ALL o NONE con selectores".into())
-        }
+        list if list.iter().any(|w| matches!(*w, "ALL" | "NONE")) => Err(msg!(
+            es: "el comando affected mezcla ALL o NONE con selectores",
+            en: "the affected command mixes ALL or NONE with selectors"
+        )
+        .get()
+        .into()),
         list => Ok(Picked::Run(parse_selection(list))),
     }
 }
@@ -224,7 +238,9 @@ pub fn pick(
     run: impl FnOnce(&str, Duration) -> std::result::Result<CommandOutcome, String>,
 ) -> std::result::Result<Picked, String> {
     if ask.changed.len() > MAX_CHANGED {
-        return Err(format!("{} rutas cambiadas: demasiadas", ask.changed.len()));
+        return Err(
+            tr!(es: "{} rutas cambiadas: demasiadas", en: "{} changed paths: too many", ask.changed.len()),
+        );
     }
     let dir = ask.dir.join(".jig");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -245,11 +261,16 @@ pub fn pick(
     let out = run(&line, timeout)?;
     if !out.success() {
         return Err(if out.timed_out {
-            "el comando affected superó su plazo".to_string()
+            msg!(es: "el comando affected superó su plazo", en: "the affected command timed out")
+                .get()
+                .to_string()
         } else {
-            format!("el comando affected falló con código {}", out.exit_code)
+            tr!(
+                es: "el comando affected falló con código {}",
+                en: "the affected command failed with code {}", out.exit_code)
         });
     }
-    let raw = std::fs::read_to_string(&output).map_err(|e| format!("salida ilegible: {e}"))?;
+    let raw = std::fs::read_to_string(&output)
+        .map_err(|e| tr!(es: "salida ilegible: {e}", en: "unreadable output: {e}"))?;
     parse_answer(&raw)
 }

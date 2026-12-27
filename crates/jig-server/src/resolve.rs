@@ -2,6 +2,9 @@
 //! ends in a content conflict, a package is built in a folder of its own, the project's resolver
 //! command runs in it, and what it leaves is **accepted only if it passes** the project's checks.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
@@ -129,6 +132,8 @@ pub(crate) struct ResolutionNote {
 
 impl ResolutionNote {
     /// The line the transaction's motive gets (contract F3 §A.7).
+    // The line is stored with the change: always the same words.
+    // lang:end
     fn motive_line(&self) -> String {
         let at: Vec<String> = self
             .theirs
@@ -153,6 +158,7 @@ impl ResolutionNote {
     }
 
     fn response(&self) -> Value {
+        // lang:begin
         json!({
             "attempts": self.attempt,
             "max_attempts": self.max_attempts,
@@ -199,6 +205,13 @@ impl Drop for PackageDir {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+/// The report of an attempt as it is written down.
+fn kept(report: &AttemptReport) -> Value {
+    let mut report = json!(report);
+    crate::stored::report_to_spanish(&mut report);
+    report
 }
 
 fn rejected(
@@ -292,10 +305,11 @@ impl Project {
                         cancel: None,
                     })?;
                     if !out.success() {
-                        return Err(JigError::internal(format!(
-                            "el comando relocate falló en el paquete: {}",
-                            out.output
-                        )));
+                        return Err(JigError::internal(
+                            tr!(es: "el comando relocate falló en el paquete: {}", en: "the relocate command failed in the package: {}",
+                                out.output
+                            ),
+                        ));
                     }
                 }
             }
@@ -320,10 +334,11 @@ impl Project {
                 cancel: None,
             })?;
             if !out.success() {
-                return Err(JigError::internal(format!(
-                    "el comando setup falló en el paquete: {}",
-                    out.output
-                )));
+                return Err(JigError::internal(
+                    tr!(es: "el comando setup falló en el paquete: {}", en: "the setup command failed in the package: {}",
+                        out.output
+                    ),
+                ));
             }
             // Only what setup leaves in ignored paths stays: the rest goes back to the tree.
             let after = scan(dir, &self.store, &mut cache)?.manifest;
@@ -334,7 +349,7 @@ impl Project {
 
     /// Where the packages of this project live.
     pub(crate) fn packages_dir(&self) -> PathBuf {
-        self.work_default.join(&self.name).join(PACKAGES_DIR)
+        self.scratch_root().join(PACKAGES_DIR)
     }
 
     /// Kills what a dead server left running in packages and removes them; returns how many groups died.
@@ -673,13 +688,13 @@ impl FolderCtx<'_> {
                     &key,
                     "accepted",
                     r.verdict.as_deref(),
-                    json!(r),
+                    kept(r),
                     accepted_out,
                 );
             }
             // A copy that could not be built is not a try of this clash.
             Ok(Round::Rejected(r)) if reuse.is_none() && r.reason != INFRASTRUCTURE => {
-                let _ = project.brake_record(&key, &r.reason, r.verdict.as_deref(), json!(r), None);
+                let _ = project.brake_record(&key, &r.reason, r.verdict.as_deref(), kept(r), None);
             }
             Err(_) if accepted_out.is_some() => {
                 // Accepted, but the folder changed before it could be written: keep what was paid for.
@@ -935,8 +950,7 @@ impl FolderCtx<'_> {
             return Ok(Round::Rejected(refuse(
                 report,
                 "timeout",
-                format!(
-                    "el resolutor superó el límite de {} s y se detuvo",
+                tr!(es: "el resolutor superó el límite de {} s y se detuvo", en: "the resolver ran past the {} s limit and was stopped",
                     rs.timeout().as_secs()
                 ),
             )));
@@ -959,8 +973,7 @@ impl FolderCtx<'_> {
             return Ok(Round::Rejected(refuse(
                 report,
                 "command_failed",
-                format!(
-                    "el comando terminó con código {} ({diag_line}): {}",
+                tr!(es: "el comando terminó con código {} ({diag_line}): {}", en: "the command ended with code {} ({diag_line}): {}",
                     outcome.exit_code,
                     tail(&outcome.output)
                 ),
@@ -982,7 +995,7 @@ impl FolderCtx<'_> {
                 return Ok(Round::Rejected(refuse(
                     report,
                     "contradictory",
-                    "el resolutor declara que las intenciones de los dos cambios se contradicen"
+                    msg!(es: "el resolutor declara que las intenciones de los dos cambios se contradicen", en: "the resolver says the intentions of the two changes contradict each other").get()
                         .into(),
                 )));
             }
@@ -990,7 +1003,7 @@ impl FolderCtx<'_> {
                 return Ok(Round::Rejected(refuse(
                     report,
                     "cannot",
-                    "el resolutor declara que no puede resolverlo".into(),
+                    msg!(es: "el resolutor declara que no puede resolverlo", en: "the resolver says it cannot resolve it").get().into(),
                 )));
             }
             Verdict::Resolved => {}
@@ -1088,7 +1101,7 @@ impl FolderCtx<'_> {
         if !written.skipped_dirty.is_empty() || !written.skipped_ignored.is_empty() {
             let _ = std::fs::remove_file(&note_path);
             return Err(busy(
-                "no se pudo escribir la resolución en la carpeta (cambió mientras tanto); vuelve a intentarlo",
+                msg!(es: "no se pudo escribir la resolución en la carpeta (cambió mientras tanto); vuelve a intentarlo", en: "the resolution could not be written to the folder (it changed in the meantime); try again").get(),
             ));
         }
         report.outcome = "accepted".into();
@@ -1209,7 +1222,10 @@ impl FolderCtx<'_> {
             theirs: SideInput {
                 info: SideInfo {
                     folder: None,
+                    // A name the resolver receives.
+                    // lang:end
                     agent: latest.as_ref().map_or("tronco".into(), |c| c.agent.clone()),
+                    // lang:begin
                     task: latest.as_ref().map_or(String::new(), |c| c.task.clone()),
                     motive: latest.as_ref().map_or(String::new(), |c| c.motive.clone()),
                     changes: theirs_changes,
@@ -1240,7 +1256,7 @@ impl FolderCtx<'_> {
             .map_err(|e| {
                 fail(
                     "package_failed",
-                    format!("no se pudo leer el paquete: {}", e.message),
+                    tr!(es: "no se pudo leer el paquete: {}", en: "the package could not be read: {}", e.message),
                 )
             })?
             .manifest;
@@ -1256,8 +1272,7 @@ impl FolderCtx<'_> {
                 .collect();
             return Err(fail(
                 "package_failed",
-                format!(
-                    "el resolutor cambió archivos de reglas de ignorar: {}",
+                tr!(es: "el resolutor cambió archivos de reglas de ignorar: {}", en: "the resolver changed ignore rule files: {}",
                     changed.join(", ")
                 ),
             ));
@@ -1287,7 +1302,7 @@ impl FolderCtx<'_> {
             .map_err(|e| {
                 fail(
                     "package_failed",
-                    format!("no se pudo deshacer lo ignorado: {}", e.message),
+                    tr!(es: "no se pudo deshacer lo ignorado: {}", en: "what was ignored could not be undone: {}", e.message),
                 )
             })?;
             // A path the undo skipped is still what the resolver left: nothing that is not checked enters.
@@ -1300,8 +1315,7 @@ impl FolderCtx<'_> {
                     .collect();
                 return Err(fail(
                     "package_failed",
-                    format!(
-                        "no se pudo deshacer del todo lo ignorado: {}",
+                    tr!(es: "no se pudo deshacer del todo lo ignorado: {}", en: "what was ignored could not be fully undone: {}",
                         left.join(", ")
                     ),
                 ));
@@ -1311,14 +1325,14 @@ impl FolderCtx<'_> {
                 .map_err(|e| {
                     fail(
                         "package_failed",
-                        format!("no se pudo releer el paquete: {}", e.message),
+                        tr!(es: "no se pudo releer el paquete: {}", en: "the package could not be read again: {}", e.message),
                     )
                 })?
                 .manifest;
             if let Some(change) = diff(&expected, &again).first() {
                 return Err(fail(
                     "package_failed",
-                    format!("el paquete no quedó como se esperaba en {}", change.path),
+                    tr!(es: "el paquete no quedó como se esperaba en {}", en: "the package did not end up as expected at {}", change.path),
                 ));
             }
         }
@@ -1335,8 +1349,7 @@ impl FolderCtx<'_> {
                 None if c.mine.is_some() && c.theirs.is_some() => {
                     return Err(refuse(
                         "missing_path",
-                        format!(
-                            "{} fue borrado, y ninguno de los dos cambios lo borra",
+                        tr!(es: "{} fue borrado, y ninguno de los dos cambios lo borra", en: "{} was deleted, and neither change deletes it",
                             c.path
                         ),
                         None,
@@ -1350,8 +1363,7 @@ impl FolderCtx<'_> {
                     let EntryKind::File { executable } = e.kind else {
                         return Err(refuse(
                             "not_a_file",
-                            format!(
-                                "{} dejó de ser un archivo regular (enlace simbólico u otro)",
+                            tr!(es: "{} dejó de ser un archivo regular (enlace simbólico u otro)", en: "{} is no longer a regular file (a symlink or something else)",
                                 c.path
                             ),
                             None,
@@ -1363,8 +1375,7 @@ impl FolderCtx<'_> {
                     if !allowed {
                         return Err(refuse(
                             "mode_changed",
-                            format!(
-                                "{} cambió su bit de ejecución sin que ningún lado lo hiciera",
+                            tr!(es: "{} cambió su bit de ejecución sin que ningún lado lo hiciera", en: "{} changed its executable bit without either side doing so",
                                 c.path
                             ),
                             None,
@@ -1388,7 +1399,7 @@ impl FolderCtx<'_> {
         if !marked.is_empty() {
             return Err(refuse(
                 "markers",
-                format!("quedaron marcas de choque en: {}", marked.join(", ")),
+                tr!(es: "quedaron marcas de choque en: {}", en: "clash markers were left in: {}", marked.join(", ")),
                 None,
             ));
         }
@@ -1472,7 +1483,7 @@ impl FolderCtx<'_> {
                 None => {
                     return Err(refuse(
                         "no_tests",
-                        "ninguna prueba verifica la resolución: define [commands] test o [resolver] side_test".into(),
+                        msg!(es: "ninguna prueba verifica la resolución: define [commands] test o [resolver] side_test", en: "no test verifies the resolution: set [commands] test or [resolver] side_test").get().into(),
                         None,
                     ));
                 }
@@ -1496,10 +1507,11 @@ impl FolderCtx<'_> {
             if !out.success() {
                 return Err(refuse(
                     "tests_failed",
-                    said(format!(
-                        "fallaron las pruebas del lado {side}: {}",
-                        command_detail(command, &out)
-                    )),
+                    said(
+                        tr!(es: "fallaron las pruebas del lado {side}: {}", en: "the tests of side {side} failed: {}",
+                            command_detail(command, &out)
+                        ),
+                    ),
                     Some(side.clone()),
                 ));
             }
@@ -1513,9 +1525,10 @@ impl FolderCtx<'_> {
             if settled.get(path).copied() != *entry {
                 return Err(refuse(
                     "changed_during_tests",
-                    said(format!(
-                        "{path} cambió mientras corrían el check o las pruebas"
-                    )),
+                    said(
+                        tr!(es: "{path} cambió mientras corrían el check o las pruebas", en: "{path} changed while the check or the tests were running"
+                        ),
+                    ),
                     None,
                 ));
             }
@@ -1623,6 +1636,8 @@ struct AcceptArgs<'a> {
     model_ran: bool,
 }
 
+// Kept in the record of a repair: always the same words.
+// lang:end
 pub(crate) fn command_detail(command: &str, out: &crate::run::CommandOutcome) -> String {
     let how = if out.timed_out {
         "superó su plazo".to_string()
@@ -1630,6 +1645,7 @@ pub(crate) fn command_detail(command: &str, out: &crate::run::CommandOutcome) ->
         format!("terminó con código {}", out.exit_code)
     };
     let tail: String = out
+        // lang:begin
         .output
         .chars()
         .rev()
@@ -1714,8 +1730,11 @@ pub(crate) fn write_package_ignore(dir: &Path, cfg: &ProjectConfig, tip: &Manife
 
 /// What [`write_package_ignore`] writes for the trunk `tip` (a recheck needs it to know what a kept package's
 /// generated `.ignore` was before the repairer ran).
+// A file jig writes and compares.
+// lang:end
 pub(crate) fn package_ignore_text(cfg: &ProjectConfig, tip: &Manifest) -> Result<String> {
     let mut text = String::from("# Generado por jig; no entra al tronco.\n/.ignore\n");
+    // lang:begin
     for excluded in cfg.template_exclude()? {
         if !tip.entries.keys().any(|p| p.starts_with(&excluded)) {
             text.push_str(&format!("/{}\n", excluded.as_str()));
@@ -1723,3 +1742,4 @@ pub(crate) fn package_ignore_text(cfg: &ProjectConfig, tip: &Manifest) -> Result
     }
     Ok(text)
 }
+// lang:end

@@ -2,9 +2,11 @@
 //! mirror, and `git clone/fetch/push jig::<project>` through `git-remote-jig`. Real `jig`, `jigd`
 //! and `git` processes; skipped (with a notice) when `git` is not installed.
 
+use jig_fs::os::UnixStream;
+use jig_fs::os::symlink;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -253,7 +255,7 @@ fn history_repo(env: &Env) -> PathBuf {
     write(&repo, "a.txt", b"uno\ndos\ntres\n");
     write(&repo, "bin.dat", &bin);
     write(&repo, "run.sh", b"#!/bin/sh\necho hola\n");
-    std::fs::set_permissions(repo.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    jig_fs::os::set_mode(&repo.join("run.sh"), 0o755).unwrap();
     symlink("a.txt", repo.join("enlace")).unwrap();
     write(&repo, "dir/x.txt", b"x\n");
     commit(env, &repo, "A: primera", "2020-01-01T10:00:00+0000");
@@ -355,6 +357,7 @@ fn import_with_history_flattens_merges_and_keeps_content_modes_dates_and_authors
     );
     assert!(!out.join("a.txt").exists() && out.join("b.txt").is_file());
     assert!(!out.join("dir/x.txt").exists());
+    #[cfg(unix)]
     assert_ne!(
         std::fs::metadata(out.join("run.sh"))
             .unwrap()
@@ -525,7 +528,7 @@ fn clone_fetch_and_push_go_through_the_normal_land() {
     );
     write(&src, "a.txt", b"uno\n");
     write(&src, "privado", b"secreto\n");
-    std::fs::set_permissions(src.join("privado"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    jig_fs::os::set_mode(&src.join("privado"), 0o600).unwrap();
     std::fs::create_dir_all(src.join("vacio")).unwrap();
     let i = env.jig(&["import", src.to_str().unwrap(), "--project", "p"]);
     assert_eq!(i.code, 0, "{}{}", i.stdout, i.stderr);
@@ -569,14 +572,10 @@ fn clone_fetch_and_push_go_through_the_normal_land() {
     let tip = env.scratch.path().join("tip");
     env.jig(&["--project", "p", "export", tip.to_str().unwrap()]);
     assert!(tip.join("vacio").is_dir());
-    assert_eq!(
-        std::fs::metadata(tip.join("privado"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
+    assert!(jig_fs::os::has_mode(
+        &std::fs::metadata(tip.join("privado")).unwrap(),
         0o600
-    );
+    ));
     assert_eq!(
         std::fs::read(tip.join("nuevo/b.bin")).unwrap(),
         [0, 159, 146, 150]

@@ -56,6 +56,9 @@ struct Wake {
     forced: bool,
 }
 
+/// The manifest a `health` answer was worked out for, and the `(group, pattern)` pairs that name no file in it.
+pub(crate) type Unmatched = (jig_types::Hash, Vec<(String, String)>);
+
 /// The in-memory side of the verifier of one project.
 #[derive(Debug, Default)]
 pub(crate) struct Runtime {
@@ -63,6 +66,11 @@ pub(crate) struct Runtime {
     /// The last answer of `in_force` and what it was worked out from: it is asked for every few
     /// hundred milliseconds, and it reads records and configurations.
     pub(crate) in_force: Mutex<Option<(green::Asked, green::InForce)>>,
+    /// The `(group, unless_changed pattern)` that name no file of the tree of this manifest, for
+    /// `health`. One entry per project, replaced when the tip has another manifest and dropped with
+    /// the project. It cannot be stale: the hash is of the whole tree, `jig.toml` included, and is
+    /// read from the tip on every ask. Nobody sees more by it: it is what `health` already says.
+    pub(crate) unmatched: Mutex<Option<Unmatched>>,
     pub running: Mutex<Option<Running>>,
     /// The runner of the run about to be noted in the history (P16 R5); `None` for the embedded one.
     pub ran_by: Mutex<Option<serde_json::Value>>,
@@ -93,6 +101,10 @@ pub(crate) struct Runtime {
     pub nice: AtomicBool,
     /// The tip of the last verification round that ended (green or not).
     pub attempted: AtomicU64,
+    /// While the battery of a `full_when_idle` run goes, the tip it is about; 0 otherwise.
+    pub idle_full: AtomicU64,
+    /// Set with `cancel` when a new change takes over from that run.
+    pub preempted: AtomicBool,
     /// Consecutive errors of the loop (the wait between tries grows with it).
     pub errors: AtomicU32,
     pub last_end: Mutex<Option<Instant>>,

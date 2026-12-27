@@ -1,3 +1,4 @@
+// lang:file
 //! `jig clone https://server/project`: a replica of a server's project on this machine, to work on it
 //! with `start`, `sync`, `land` and `release` like any other.
 //!
@@ -8,14 +9,19 @@ use std::path::Path;
 
 use jig_runner::remote::{Remote, server_url, session_dir};
 use jig_store::validate_name;
-use jig_types::{ErrorCode, JigError, Result};
+use jig_types::lang::Text;
+use jig_types::{ErrorCode, JigError, Result, msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::{Client, SERVER_FILE, new_request_id};
 use crate::discover::default_home;
 
-const USAGE: &str = "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
-Con <carpeta>, la deja como enlace a una carpeta de trabajo lista; sin ella, ./<proyecto>, solo en una terminal y sin JIG_AGENT.";
+const USAGE: Text = msg!(
+    es: "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
+Con <carpeta>, la deja como enlace a una carpeta de trabajo lista; sin ella, ./<proyecto>, solo en una terminal y sin JIG_AGENT.",
+    en: "usage: jig clone <https://server/project> [<folder>] [--no-link]   (a private one needs this first: jig login https://server)
+With <folder>, leaves it as a link to a ready work folder; without it, ./<project>, only in a terminal and without JIG_AGENT."
+);
 /// Added to the path of a URL with several segments to ask which project it is.
 const DISCOVERY: &str = "/.well-known/jig-project";
 
@@ -23,22 +29,22 @@ const DISCOVERY: &str = "/.well-known/jig-project";
 fn refusal(server: &str, project: &str, anonymous: bool, error: &Value) -> String {
     let message = error["message"]
         .as_str()
-        .unwrap_or("el servicio local de jig no dijo por qué");
+        .unwrap_or(msg!(es: "el servicio local de jig no dijo por qué", en: "the local jig service did not say why").get());
     match error["details"]["reason"].as_str() {
-        Some("access") if anonymous => format!(
-            "sin sesión, {server} no deja leer {project}: no existe, no es público o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {server} y repite"
+        Some("access") if anonymous => tr!(
+            es: "sin sesión, {server} no deja leer {project}: no existe, no es público o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {server} y repite", en: "without a session, {server} does not let you read {project}: it does not exist, is not public, or the server does not allow reads without an account. If you have access, sign in with jig login {server} and repeat"
         ),
-        Some("access") if error["details"]["session"] == "refused" => format!(
-            "la sesión de esta máquina en {server} caducó o se revocó: entra de nuevo con jig login {server} y repite jig clone"
+        Some("access") if error["details"]["session"] == "refused" => tr!(
+            es: "la sesión de esta máquina en {server} caducó o se revocó: entra de nuevo con jig login {server} y repite jig clone", en: "this machine's session on {server} expired or was revoked: sign in again with jig login {server} and repeat jig clone"
         ),
-        Some("access") => format!(
-            "{server} no deja a esta máquina leer {project}: comprueba el nombre y que tengas acceso, entra con jig login {server} y repite"
+        Some("access") => tr!(
+            es: "{server} no deja a esta máquina leer {project}: comprueba el nombre y que tengas acceso, entra con jig login {server} y repite", en: "{server} does not let this machine read {project}: check the name and that you have access, sign in with jig login {server} and repeat"
         ),
         Some("offline") => {
-            format!("{message}. No ha quedado nada a medias: repite jig clone")
+            tr!(es: "{message}. No ha quedado nada a medias: repite jig clone", en: "{message}. Nothing was left half-done: repeat jig clone")
         }
         _ if error["code"] == "NotFound" => {
-            format!("{server} no tiene un proyecto {project}: comprueba el nombre")
+            tr!(es: "{server} no tiene un proyecto {project}: comprueba el nombre", en: "{server} has no project {project}: check the name")
         }
         _ => message.to_string(),
     }
@@ -74,7 +80,7 @@ pub fn run(args: &[String]) -> u8 {
         Err(e) => {
             // Ours is the usage, with lines of its own; the message may carry what another wrote.
             let usage = if e.details["usage"] == true {
-                format!("\n{USAGE}")
+                format!("\n{}", USAGE.get())
             } else {
                 String::new()
             };
@@ -95,7 +101,7 @@ fn start(args: &[String]) -> Result<()> {
             "--home" => home = rest.next().cloned(),
             "--no-link" => no_link = true,
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{}", USAGE.get());
                 return Ok(());
             }
             other if target.is_none() && !other.starts_with('-') => {
@@ -105,14 +111,18 @@ fn start(args: &[String]) -> Result<()> {
                 named = Some(other.to_string());
             }
             other => {
-                return Err(usage(format!("no se entiende {other}")));
+                return Err(usage(
+                    tr!(es: "no se entiende {other}", en: "cannot understand {other}"),
+                ));
             }
         }
     }
-    let target = target.ok_or_else(|| usage("faltan argumentos"))?;
+    let target = target
+        .ok_or_else(|| usage(msg!(es: "faltan argumentos", en: "missing arguments").get()))?;
     let (server, path) = split_target(&target)?;
     crate::discover::check_home_flag(home.as_deref()).map_err(JigError::invalid)?;
-    let home = default_home(home.as_deref()).ok_or_else(|| JigError::invalid("falta HOME"))?;
+    let home = default_home(home.as_deref())
+        .ok_or_else(|| JigError::invalid(msg!(es: "falta HOME", en: "HOME is not set").get()))?;
     let dir = session_dir(&home, &server);
     // Without a session the server is asked as anybody would: a public project needs no login.
     let remote = Remote::open_reader(&dir, &server)?;
@@ -131,17 +141,22 @@ fn start(args: &[String]) -> Result<()> {
         let name = named.as_deref().unwrap_or(&project);
         let link = std::env::current_dir()?.join(name);
         if link.symlink_metadata().is_ok() {
-            return Err(JigError::invalid(format!(
-                "{name} ya existe: no se ha creado nada. Bórralo o renómbralo, o di otro nombre: jig clone {target} <carpeta>"
+            return Err(JigError::invalid(tr!(
+                es: "{name} ya existe: no se ha creado nada. Bórralo o renómbralo, o di otro nombre: jig clone {target} <carpeta>", en: "{name} already exists: nothing was created. Delete or rename it, or give another name: jig clone {target} <folder>"
             )));
         }
         if !link.parent().is_some_and(Path::is_dir) {
-            return Err(JigError::invalid(format!(
-                "no existe la carpeta donde dejar {name}: no se ha creado nada"
+            return Err(JigError::invalid(tr!(
+                es: "no existe la carpeta donde dejar {name}: no se ha creado nada", en: "the folder to put {name} in does not exist: nothing was created"
             )));
         }
         Some((link, name.to_string()))
     };
+    if let Some(mount) = jig_fs::windows_mount(&dir) {
+        return Err(JigError::invalid(jig_fs::windows_mount_refusal(
+            &dir, &mount,
+        )));
+    }
     std::fs::create_dir_all(&dir)?;
     // Without it the clone's commands would not wait for approval: it must survive a power cut.
     jig_fs::write_atomic(
@@ -177,7 +192,7 @@ fn start(args: &[String]) -> Result<()> {
     let receive_only = reply["result"]["receive_only"] == true;
     let by_hand = match link {
         None if !receive_only => {
-            format!(" Para trabajar: jig --server {server} --project {project} start \"tarea\"")
+            tr!(es: " Para trabajar: jig --server {server} --project {project} start \"tarea\"", en: " To work: jig --server {server} --project {project} start \"task\"")
         }
         _ => String::new(),
     };
@@ -185,17 +200,17 @@ fn start(args: &[String]) -> Result<()> {
         .as_str()
         .filter(|s| s.eq_ignore_ascii_case(&project))
         .map_or(project.clone(), str::to_string);
-    crate::out(&format!(
-        "{project} de {server} en @{}.{by_hand}\n",
+    crate::out(&tr!(
+        es: "{project} de {server} en @{}.{by_hand}\n", en: "{project} from {server} at @{}.{by_hand}\n",
         reply["result"]["tx"]
     ));
     if receive_only {
-        crate::out(&format!(
-            "{project} solo recibe las subidas de otro servidor: aquí puedes leerlo (jig log, jig show, jig cat) y clonarlo, pero no entran cambios. Se cambia en el proyecto de origen.\n"
+        crate::out(&tr!(
+            es: "{project} solo recibe las subidas de otro servidor: aquí puedes leerlo (jig log, jig show, jig cat) y clonarlo, pero no entran cambios. Se cambia en el proyecto de origen.\n", en: "{project} only receives pushes from another server: here you can read it (jig log, jig show, jig cat) and clone it, but no changes land. Change it in the project it comes from.\n"
         ));
     } else if anonymous {
-        crate::out(&format!(
-            "Sin sesión: el clon es de solo lectura (start y sync funcionan). Para proponer cambios: jig login {server}\n"
+        crate::out(&tr!(
+            es: "Sin sesión: el clon es de solo lectura (start y sync funcionan). Para que tus cambios entren con jig land necesitas permiso de escritura en el proyecto e iniciar sesión: jig login {server}\n", en: "No session: the clone is read-only (start and sync work). For your changes to land with jig land you need write permission on the project and to sign in: jig login {server}\n"
         ));
     }
     crate::client_config::warn(&reply["result"]);
@@ -207,13 +222,13 @@ fn start(args: &[String]) -> Result<()> {
         name.clone_from(&project);
         link.set_file_name(&name);
         if link.symlink_metadata().is_ok() {
-            return Err(JigError::invalid(format!(
-                "{name} ya existe: el proyecto quedó clonado, sin enlace"
+            return Err(JigError::invalid(tr!(
+                es: "{name} ya existe: el proyecto quedó clonado, sin enlace", en: "{name} already exists: the project was cloned, without a link"
             )));
         }
     }
     let folder = crate::start_linked(client, &project).ok_or_else(|| {
-        JigError::invalid("el proyecto quedó clonado, pero sin carpeta ni enlace")
+        JigError::invalid(msg!(es: "el proyecto quedó clonado, pero sin carpeta ni enlace", en: "the project was cloned, but without a folder or a link").get())
     })?;
     let again = format!(
         "jig clone {server}/{project} {}",
@@ -221,9 +236,9 @@ fn start(args: &[String]) -> Result<()> {
     );
     crate::link::make(&dir, &link, &folder, &again)?;
     crate::out(&match receive_only {
-        true => format!("Sus archivos están en {name}.\n"),
-        false => format!(
-            "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n"
+        true => tr!(es: "Sus archivos están en {name}.\n", en: "Its files are in {name}.\n"),
+        false => tr!(
+            es: "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n", en: "To work:\n  cd {name}\n  (edit as usual)\n  jig land \"message\"\n"
         ),
     });
     Ok(())
@@ -234,11 +249,11 @@ fn split_target(target: &str) -> Result<(String, String)> {
     let (authority, path) = target
         .strip_prefix("https://")
         .and_then(|rest| rest.split_once('/'))
-        .ok_or_else(|| usage("faltan argumentos"))?;
+        .ok_or_else(|| usage(msg!(es: "faltan argumentos", en: "missing arguments").get()))?;
     let server = server_url(&format!("https://{authority}"))?;
     if path.contains(['?', '#']) || path.split('/').any(|s| matches!(s, "" | "." | "..")) {
-        return Err(usage(format!(
-            "{target}: la ruta del proyecto no es válida"
+        return Err(usage(tr!(
+            es: "{target}: la ruta del proyecto no es válida", en: "{target}: the project path is not valid"
         )));
     }
     Ok((server, path.to_string()))
@@ -258,33 +273,33 @@ fn discovered(server: &str, status: u16, body: &[u8]) -> Result<String> {
         401 | 403 => {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
-                format!("{server} no reconoce la sesión de esta máquina: jig login {server}"),
+                tr!(es: "{server} no reconoce la sesión de esta máquina: jig login {server}", en: "{server} does not recognize this machine's session: jig login {server}"),
             ));
         }
         404 => {
             return Err(JigError::new(
                 ErrorCode::NotFound,
-                format!("no existe o no tienes acceso (entra de nuevo con jig login {server})"),
+                tr!(es: "no existe o no tienes acceso (entra de nuevo con jig login {server})", en: "it does not exist or you have no access (sign in again with jig login {server})"),
             ));
         }
         other => {
             return Err(JigError::new(
                 ErrorCode::Io,
-                format!("{server} respondió {other} al preguntar qué proyecto es"),
+                tr!(es: "{server} respondió {other} al preguntar qué proyecto es", en: "{server} answered {other} when asked which project it is"),
             ));
         }
     }
     let unreadable = || {
-        JigError::invalid(format!(
-            "{server} no respondió {{\"server\", \"project\"}} al preguntar qué proyecto es"
+        JigError::invalid(tr!(
+            es: "{server} no respondió {{\"server\", \"project\"}} al preguntar qué proyecto es", en: "{server} did not answer {{\"server\", \"project\"}} when asked which project it is"
         ))
     };
     let answer: Value = serde_json::from_slice(body).map_err(|_| unreadable())?;
     let named = answer["server"].as_str().ok_or_else(unreadable)?;
     let project = answer["project"].as_str().ok_or_else(unreadable)?;
     if !server_url(named).is_ok_and(|url| origin(&url) == origin(server)) {
-        return Err(JigError::invalid(format!(
-            "{server} manda a otro servidor ({named:?}): no se sigue, para no enviar allí la sesión"
+        return Err(JigError::invalid(tr!(
+            es: "{server} manda a otro servidor ({named:?}): no se sigue, para no enviar allí la sesión", en: "{server} points to another server ({named:?}): not following it, so the session is not sent there"
         )));
     }
     validate_name(project)?;

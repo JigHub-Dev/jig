@@ -69,6 +69,7 @@ mod project;
 mod project_exec;
 mod queue;
 mod read;
+mod read_batch;
 pub mod redact;
 mod repair;
 mod repair_run;
@@ -85,6 +86,7 @@ mod server;
 mod settings;
 mod sources;
 mod stats;
+mod stored;
 mod subagent;
 mod tasks;
 mod token_revoke;
@@ -96,6 +98,7 @@ mod usage;
 mod util;
 mod verify;
 mod verify_copy;
+mod winmount;
 mod writer;
 
 use jig_runner::{capture, shell as run};
@@ -107,7 +110,8 @@ pub use card::{FolderCard, FolderState, PhotoRecord};
 pub use config::{CONFIG_FILE, ProjectConfig};
 pub use copy_slots::CopyCaps;
 pub use events::{
-    DELETED_KEPT, EventLog, Gone, Leave, NEWS_BUFFER, Page, Since, cut, deletions, news, news_past, stamp,
+    DELETED_KEPT, EventLog, Gone, Leave, NEWS_BUFFER, Page, Since, cut, deletions, news, news_past,
+    stamp,
 };
 pub use feed::CopyReadTurn;
 pub use lifecycle::DeleteBackups;

@@ -82,7 +82,16 @@ pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<CloneStats> {
         record(cloner.stats);
         Ok(cloner.stats)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let stats = CloneStats {
+            cloned: 0,
+            copied: crate::win::copy::dir(src, dst)?,
+        };
+        record(stats);
+        Ok(stats)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         clone_impl(src, dst, false)?;
         let stats = CloneStats {
@@ -107,7 +116,17 @@ pub fn clone_entry(src: &Path, dst: &Path) -> io::Result<CloneStats> {
         record(cloner.stats);
         Ok(cloner.stats)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::win::copy::entry(src, dst)?;
+        let stats = CloneStats {
+            cloned: 0,
+            copied: 1,
+        };
+        record(stats);
+        Ok(stats)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         clone_impl(src, dst, true)?;
         let stats = CloneStats {
@@ -144,7 +163,12 @@ fn clone_impl(src: &Path, dst: &Path, nofollow: bool) -> io::Result<()> {
     cloner.strict_file(src, dst)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn clone_impl(src: &Path, dst: &Path, _nofollow: bool) -> io::Result<()> {
+    crate::win::copy::entry(src, dst)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn clone_impl(_src: &Path, _dst: &Path, _nofollow: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -385,8 +409,10 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn clone_file_copies_content_mode_and_mtime() {
         let d = tempfile::tempdir().unwrap();
@@ -419,6 +445,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn clone_dir_keeps_modes_and_mtimes_and_reports_a_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -492,7 +519,7 @@ mod tests {
         let src = d.path().join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/f"), "1").unwrap();
-        std::os::unix::fs::symlink("sub/f", src.join("link")).unwrap();
+        crate::os::symlink("sub/f", src.join("link")).unwrap();
         let dst = d.path().join("dst");
         clone_dir(&src, &dst).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("sub/f")).unwrap(), "1");
@@ -512,7 +539,7 @@ mod tests {
         let target = d.path().join("t");
         std::fs::write(&target, "x").unwrap();
         let link = d.path().join("l");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        crate::os::symlink(&target, &link).unwrap();
         let out = d.path().join("o");
         clone_file(&link, &out).unwrap();
         assert!(

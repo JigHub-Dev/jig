@@ -1,9 +1,12 @@
 //! Folder operations: `start`, `photo`, `sync`, `resolve`, `undo`, `discard`, `release`, `test_result`, `status`, `folders`.
 
+// lang:file
+
 use jig_core::{FolderAction, Take, diff, draft, merge_files, resolve, sync_plan};
-use jig_scan::clone_tree;
+use jig_scan::{ApplyOutcome, clone_tree};
 use jig_types::limits::{AGENT_PART_MAX, AGENT_PATH_MAX};
 use jig_types::{ChangeOp, ErrorCode, JigError, Manifest, PhotoId, RelPath, TxId, name_key};
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
@@ -35,15 +38,14 @@ fn unlanded(
         .collect();
     let more = match held.len() - named.len() {
         0 => String::new(),
-        n => format!(" y {n} más"),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
     };
     JigError::new(
         ErrorCode::Unlanded,
-        format!(
-            "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard (con un jig anterior: jig discard --all y luego jig release)",
+        tr!(es: "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard (con un jig anterior: jig discard --all y luego jig release)", en: "{folder} was not released: it has {} not landed ({}{more}; kept in snapshot {photo}). Land them with jig land \"why\" or, if you no longer want them, jig release --discard (with an older jig: jig discard --all and then jig release)",
             match held.len() {
-                1 => "1 archivo".to_string(),
-                n => format!("{n} archivos"),
+                1 => msg!(es: "1 archivo", en: "1 file").get().to_string(),
+                n => tr!(es: "{n} archivos", en: "{n} files"),
             },
             named.join(", ")
         ),
@@ -53,7 +55,7 @@ fn unlanded(
         "folder": folder,
         "photo": photo,
         "unlanded": change_summary(draft, LIST_CAP),
-        "next": "jig land \"por qué\" o jig release --discard",
+        "next": msg!(es: "jig land \"por qué\" o jig release --discard", en: "jig land \"why\" or jig release --discard").get(),
     }))
 }
 
@@ -80,16 +82,18 @@ fn prepare_failure(
     limit: std::time::Duration,
 ) -> JigError {
     if out.timed_out {
-        JigError::internal(format!(
-            "el comando {name} superó el límite de {} s y se detuvo: {}",
-            limit.as_secs(),
-            out.output
-        ))
+        JigError::internal(
+            tr!(es: "el comando {name} superó el límite de {} s y se detuvo: {}", en: "the {name} command ran past the {} s limit and was stopped: {}",
+                limit.as_secs(),
+                out.output
+            ),
+        )
     } else {
-        JigError::internal(format!(
-            "el comando {name} falló con código {}: {}",
-            out.exit_code, out.output
-        ))
+        JigError::internal(
+            tr!(es: "el comando {name} falló con código {}: {}", en: "the {name} command failed with code {}: {}",
+                out.exit_code, out.output
+            ),
+        )
     }
 }
 
@@ -164,10 +168,10 @@ impl FolderCtx<'_> {
         if self.card.state == FolderState::Busy {
             Ok(())
         } else {
-            Err(JigError::invalid(format!(
-                "la carpeta {} no tiene una tarea activa; usa jig start",
+            Err(JigError::invalid(tr!(es: "la carpeta {} no tiene una tarea activa; usa jig start", en: "folder {} has no active task; use jig start",
                 self.card.id
-            )))
+            ))
+            .with_next(msg!(es: "jig start \"tarea\"", en: "jig start \"task\"").get()))
         }
     }
 
@@ -299,7 +303,7 @@ impl FolderCtx<'_> {
             self.reset_for()?;
             return Ok(json!({
                 "code": "folder_recreated",
-                "message": "la carpeta se había borrado y se creó de nuevo con la última versión; ninguna foto guarda trabajo sin entrar: lo que hubieras editado sin que jig lo fotografiara se perdió",
+                "message": msg!(es: "la carpeta se había borrado y se creó de nuevo con la última versión; ninguna foto guarda trabajo sin entrar: lo que hubieras editado sin que jig lo fotografiara se perdió", en: "the folder had been deleted and was created again with the latest version; no snapshot holds unlanded work: whatever you had edited without jig taking a snapshot of it was lost").get(),
                 "next": "jig status",
             }));
         };
@@ -316,11 +320,10 @@ impl FolderCtx<'_> {
         self.save()?;
         Ok(json!({
             "code": "folder_recreated",
-            "message": format!(
-                "la carpeta se había borrado y se creó de nuevo en tu base @{}; la foto {} guarda lo que no había entrado (archivos: {pending}); lo editado después de esa foto se perdió",
+            "message": tr!(es: "la carpeta se había borrado y se creó de nuevo en tu base @{}; la foto {} guarda lo que no había entrado (archivos: {pending}); lo editado después de esa foto se perdió", en: "the folder had been deleted and was created again at your base @{}; snapshot {} keeps what had not landed (files: {pending}); what was edited after that snapshot was lost",
                 base_tx.0, photo.id.0
             ),
-            "next": format!("jig undo {} lo recupera (después jig sync trae lo nuevo del tronco)", photo.id.0),
+            "next": tr!(es: "jig undo {} lo recupera (después jig sync trae lo nuevo del tronco)", en: "jig undo {} brings it back (then jig sync brings what is new on the trunk)", photo.id.0),
             "photo": photo.id.0,
         }))
     }
@@ -328,22 +331,23 @@ impl FolderCtx<'_> {
     /// `raw` (relative to the root of the folder, or absolute inside it) as a path of the project.
     fn inside(&self, raw: &str) -> Result<RelPath> {
         let outside = || {
-            JigError::invalid(format!(
-                "{raw} está fuera de la carpeta {} ({}): usa rutas relativas a su raíz",
-                self.card.id, self.card.path
-            ))
+            JigError::invalid(
+                tr!(es: "{raw} está fuera de la carpeta {} ({}): usa rutas relativas a su raíz", en: "{raw} is outside folder {} ({}): use paths relative to its root",
+                    self.card.id, self.card.path
+                ),
+            )
         };
-        let mut rest = raw.to_string();
-        if raw.starts_with('/') {
+        let mut rest = jig_types::slashed(raw).into_owned();
+        if raw.starts_with('/') || std::path::Path::new(raw).is_absolute() {
             let asked = std::path::Path::new(raw);
-            let real = std::fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
+            let real = jig_fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
             rest = asked
                 .strip_prefix(self.path())
                 .or_else(|_| asked.strip_prefix(&real))
                 .ok()
                 .and_then(std::path::Path::to_str)
-                .ok_or_else(outside)?
-                .to_string();
+                .map(|r| jig_types::slashed(r).into_owned())
+                .ok_or_else(outside)?;
         }
         if rest.split('/').any(|c| c == "..") {
             return Err(outside());
@@ -355,8 +359,9 @@ impl FolderCtx<'_> {
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() || rest == "." {
             return Err(JigError::invalid(
-                "esa ruta es la carpeta entera: para descartarlo todo usa jig discard --all",
-            ));
+                msg!(es: "esa ruta es la carpeta entera: para descartarlo todo usa jig discard --all", en: "that path is the whole folder: to discard everything use jig discard --all").get(),
+            )
+            .with_next("jig discard --all"));
         }
         RelPath::new(rest)
     }
@@ -388,10 +393,9 @@ impl FolderCtx<'_> {
                 continue;
             }
             if std::fs::symlink_metadata(name.to_fs_path(&self.path())).is_err() {
-                return Err(JigError::not_found(format!(
-                    "{name} no está en la carpeta ni en su base"
+                return Err(JigError::not_found(tr!(es: "{name} no está en la carpeta ni en su base", en: "{name} is neither in the folder nor in its base"
                 ))
-                .with_details(json!({"next": "jig status lista lo que llevas cambiado (rutas relativas a la raíz de la carpeta)"})));
+                .with_details(json!({"next": msg!(es: "jig status lista lo que llevas cambiado (rutas relativas a la raíz de la carpeta)", en: "jig status lists what you have changed (paths relative to the folder root)").get()})));
             }
             ignored.push(name.as_str().to_string());
         }
@@ -425,10 +429,9 @@ impl FolderCtx<'_> {
         }
         to.prune_dirs();
         if let Err(e) = to.validate() {
-            return Err(JigError::invalid(format!(
-                "no se puede descartar solo eso: una ruta es archivo en la base y carpeta en la tuya, o al revés ({}). Descarta también la ruta que la contiene, o jig discard --all",
+            return Err(JigError::invalid(tr!(es: "no se puede descartar solo eso: una ruta es archivo en la base y carpeta en la tuya, o al revés ({}). Descarta también la ruta que la contiene, o jig discard --all", en: "that cannot be discarded on its own: a path is a file in the base and a folder in yours, or the other way round ({}). Discard the path that contains it too, or jig discard --all",
                 e.message
-            )));
+            )).with_next("jig discard --all"));
         }
         self.p.store.sync_blobs()?;
         let mut out = self.apply(&photo.manifest, &to)?;
@@ -618,19 +621,32 @@ impl FolderCtx<'_> {
         } else {
             TxId(before)
         };
-        let out = self.rebase_apply(
-            &plan.to_apply_from,
-            &plan.to_apply_to,
-            &plan.new_base,
-            landed_tx,
-        )?;
+        // The base is the tip already and the join leaves the folder and the base as they are:
+        // writing it would end with the same card, after storing and applying whole trees. With the
+        // base behind, even a write of nothing is made: it moves what the card records.
+        let idle = before == tip.0
+            && plan.conflicts.is_empty()
+            && plan.to_apply_from == plan.to_apply_to
+            && plan.new_base == base;
+        let out = if idle {
+            // What a write does to the folder besides the trees.
+            self.make_way_for_trunk(&plan.to_apply_to)?;
+            ApplyOutcome::default()
+        } else {
+            self.rebase_apply(
+                &plan.to_apply_from,
+                &plan.to_apply_to,
+                &plan.new_base,
+                landed_tx,
+            )?
+        };
         let mut regenerated: Vec<String> = Vec::new();
         if !plan.regenerate.is_empty() {
             let done = self.regenerate(cfg, &plan.regenerate)?;
             regenerated.extend(done.iter().map(|(p, _)| p.as_str().to_string()));
             self.photo("regenerate")?;
         }
-        let new_base = self.base()?;
+        let new_base = self.p.store.manifest_shared(&self.card.base)?;
         let my_draft: Vec<String> = diff(&new_base, &plan.to_apply_to)
             .iter()
             .map(|c| c.path.as_str().to_string())
@@ -778,9 +794,10 @@ impl Project {
         if proposed.is_empty() {
             proposed = "agente".into();
         }
-        Err(JigError::invalid(format!(
-            "nombre de agente no válido: {name:?} (solo letras sin acento, números, «.», «_» y «-», hasta 64). Usa por ejemplo {proposed}"
-        )))
+        Err(JigError::invalid(
+            tr!(es: "nombre de agente no válido: {name:?} (solo letras sin acento, números, «.», «_» y «-», hasta 64). Usa por ejemplo {proposed}", en: "invalid agent name: {name:?} (only unaccented letters, digits, “.”, “_” and “-”, up to 64). Use for example {proposed}"
+            ),
+        ))
     }
 
     /// Like [`Project::start`], also declaring the person behind the agent (`human`). Both `model`
@@ -808,6 +825,13 @@ impl Project {
         for_request: bool,
     ) -> Result<Value> {
         self.ensure_open()?;
+        // Before anything is made. The server's own work on what exists goes on.
+        if let Some(mount) = jig_fs::windows_mount(&self.work_default).filter(|_| !for_request) {
+            return Err(JigError::invalid(jig_fs::windows_mount_refusal(
+                &self.work_default,
+                &mount,
+            )));
+        }
         let identity = agent.map(str::trim).filter(|a| !a.is_empty());
         if let Some(name) = identity {
             self.check_new_agent(name)?;
@@ -827,19 +851,18 @@ impl Project {
             .unwrap_or_else(|_| "warn".into());
         if !others.is_empty() && !same_task_exists && policy == "refuse" {
             let first = others[0]["folder"].as_str().unwrap_or("");
-            return Err(JigError::invalid(format!(
-                "ya tienes la carpeta {first} ocupada con otra tarea: entra o suelta ese trabajo (jig land / jig release) antes de empezar «{}»",
+            return Err(JigError::invalid(tr!(es: "ya tienes la carpeta {first} ocupada con otra tarea: entra o suelta ese trabajo (jig land / jig release) antes de empezar «{}»", en: "you already have folder {first} busy with another task: land or release that work (jig land / jig release) before starting “{}”",
                 task.trim()
             ))
-            .with_details(json!({"reason": "identity_busy", "other_busy_folders": others, "next": "jig land \"por qué\" o jig release en esa carpeta"})));
+            .with_details(json!({"reason": "identity_busy", "other_busy_folders": others, "next": msg!(es: "jig land \"por qué\" o jig release en esa carpeta", en: "jig land \"why\" or jig release in that folder").get()})));
         }
         let mut started = self.start_core(task, agent, model, human, responsible, for_request)?;
         if !others.is_empty() && started["status"] != "existing" && policy != "off" {
             started["other_busy_folders"] = Value::Array(others.clone());
             started["warnings"] = json!([{
                 "code": "identity_busy",
-                "message": "esta identidad ya tiene otra carpeta ocupada con otra tarea; no se mezclan: cada tarea tiene su carpeta",
-                "next": "entra o suelta el trabajo de la otra carpeta cuando termines",
+                "message": msg!(es: "esta identidad ya tiene otra carpeta ocupada con otra tarea; no se mezclan: cada tarea tiene su carpeta", en: "this identity already has another folder busy with another task; they do not mix: each task has its own folder").get(),
+                "next": msg!(es: "entra o suelta el trabajo de la otra carpeta cuando termines", en: "land or release the work in the other folder when you are done").get(),
             }]);
         }
         if started["status"] != "existing" {
@@ -870,8 +893,8 @@ impl Project {
             let mut warnings = started["warnings"].as_array().cloned().unwrap_or_default();
             warnings.push(json!({
                 "code": "responsible_required",
-                "message": "este proyecto exige un responsable del agente y no declaraste ninguno: jig land fallará con Forbidden",
-                "next": "exporta JIG_RESPONSIBLE=<id> (o pasa --responsible <id>) y repite jig start",
+                "message": msg!(es: "este proyecto exige un responsable del agente y no declaraste ninguno: jig land fallará con Forbidden", en: "this project requires someone responsible for the agent and you declared none: jig land will fail with Forbidden").get(),
+                "next": msg!(es: "exporta JIG_RESPONSIBLE=<id> (o pasa --responsible <id>) y repite jig start", en: "export JIG_RESPONSIBLE=<id> (or pass --responsible <id>) and run jig start again").get(),
             }));
             started["warnings"] = Value::Array(warnings);
         }
@@ -889,7 +912,9 @@ impl Project {
     ) -> Result<Value> {
         let task = task.trim();
         if task.is_empty() {
-            return Err(JigError::invalid("la tarea no puede estar vacía"));
+            return Err(JigError::invalid(
+                msg!(es: "la tarea no puede estar vacía", en: "the task cannot be empty").get(),
+            ));
         }
         let explicit = agent.map(str::trim).filter(|a| !a.is_empty());
         let who = Assignee {
@@ -963,9 +988,10 @@ impl Project {
                 }
             }
         }
-        Err(busy(
-            "no se pudo reservar una carpeta para la tarea; vuelve a intentar jig start",
-        ))
+        Err(
+            busy(msg!(es: "no se pudo reservar una carpeta para la tarea; vuelve a intentar jig start", en: "no folder could be reserved for the task; try jig start again").get())
+                .with_next(msg!(es: "jig start \"tarea\"", en: "jig start \"task\"").get()),
+        )
     }
 
     /// Chooses the folder for a `start` and records the choice in its card, under the allocation lock.
@@ -973,10 +999,11 @@ impl Project {
         let _family = lock(&self.family.alloc);
         let _alloc = lock(&self.alloc);
         if self.is_retired() {
-            return Err(JigError::not_found(format!(
-                "el proyecto {} no existe",
-                self.name
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "el proyecto {} no existe", en: "project {} does not exist",
+                    self.name
+                ),
+            ));
         }
         let cards = self.list_cards()?;
         if who.explicit
@@ -1025,16 +1052,17 @@ impl Project {
             .max(sibling_max)
             + 1;
         if slot > MAX_FOLDERS {
-            return Err(busy(format!(
-                "el proyecto ya tiene {MAX_FOLDERS} carpetas y todas están ocupadas"
-            )));
+            return Err(busy(
+                tr!(es: "el proyecto ya tiene {MAX_FOLDERS} carpetas y todas están ocupadas", en: "the project already has {MAX_FOLDERS} folders and all of them are busy"
+                ),
+            ));
         }
         let id = format!("{}-{slot:02}", self.name);
         let path = self.work_default.join(&self.name).join(&id);
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!("{} ya existe y no es una carpeta de jig", path.display()),
+                tr!(es: "{} ya existe y no es una carpeta de jig", en: "{} already exists and is not a jig folder", path.display()),
             )
             .server_path(&path));
         }
@@ -1136,9 +1164,10 @@ impl Project {
             "theirs" => (Take::Theirs, false),
             "edited" => (Take::Mine, true),
             other => {
-                return Err(JigError::invalid(format!(
-                    "take debe ser 'mine', 'theirs' o 'edited', no '{other}'"
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "take debe ser 'mine', 'theirs' o 'edited', no '{other}'", en: "take must be 'mine', 'theirs' or 'edited', not '{other}'"
+                    ),
+                ));
             }
         };
         let path = RelPath::new(path)?;
@@ -1167,28 +1196,24 @@ impl Project {
             let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
             let was_marked = ctx.card.marked.iter().any(|m| m.path == path.as_str());
             if !merged.conflicts.iter().any(|c| c.path == path) && !was_marked {
-                return Err(JigError::invalid(format!(
-                    "{path} no tiene un conflicto abierto en la carpeta {}",
+                return Err(JigError::invalid(tr!(es: "{path} no tiene un conflicto abierto en la carpeta {}", en: "{path} has no open conflict in folder {}",
                     ctx.card.id
                 )));
             }
             if edited && !was_marked {
-                return Err(JigError::invalid(format!(
-                    "{path} no tiene marcas de choque: elige jig resolve {path} --theirs (te quedas con el tronco) o --mine (con lo tuyo)"
+                return Err(JigError::invalid(tr!(es: "{path} no tiene marcas de choque: elige jig resolve {path} --theirs (te quedas con el tronco) o --mine (con lo tuyo)", en: "{path} has no clash markers: choose jig resolve {path} --theirs (you keep the trunk’s) or --mine (yours)"
                 ))
-                .with_details(json!({"reason": "not_marked", "path": path.as_str()})));
+                .with_details(json!({"reason": "not_marked", "path": path.as_str()})).with_next(format!("jig resolve {path} --theirs")));
             }
             if edited && seen.stale.contains(&path) && followed.is_none() {
-                return Err(JigError::invalid(format!(
-                    "el tronco volvió a cambiar en {path}, después de marcarlo, lo que resolviste: jig sync lo marca de nuevo contra lo último (tu edición queda dentro de las marcas)"
+                return Err(JigError::invalid(tr!(es: "el tronco volvió a cambiar en {path}, después de marcarlo, lo que resolviste: jig sync lo marca de nuevo contra lo último (tu edición queda dentro de las marcas)", en: "the trunk changed what you resolved in {path} again, after marking it: jig sync marks it again against the latest (your edit stays inside the markers)"
                 ))
-                .with_details(json!({"reason": "stale_marks", "path": path.as_str()})));
+                .with_details(json!({"reason": "stale_marks", "path": path.as_str()})).with_next("jig sync"));
             }
             if edited && seen.marked.contains(&path) {
-                return Err(JigError::invalid(format!(
-                    "{path} todavía tiene marcas de choque (líneas <<<<<<< mine, ||||||| base, =======, >>>>>>> theirs): edita cada tramo, deja solo el código final sin ninguna de esas líneas y repite jig resolve {path}"
+                return Err(JigError::invalid(tr!(es: "{path} todavía tiene marcas de choque (líneas <<<<<<< mine, ||||||| base, =======, >>>>>>> theirs): edita cada tramo, deja solo el código final sin ninguna de esas líneas y repite jig resolve {path}", en: "{path} still has clash markers (lines <<<<<<< mine, ||||||| base, =======, >>>>>>> theirs): edit each section, leave only the final code with none of those lines and run jig resolve {path} again"
                 ))
-                .with_details(json!({"reason": "marks_left", "path": path.as_str()})));
+                .with_details(json!({"reason": "marks_left", "path": path.as_str()})).with_next(format!("jig resolve {path}")));
             }
             // What the choice throws away, counted before anything is written.
             let content = |e: Option<&jig_types::Entry>| e.and_then(|e| self.store.read(&e.hash).ok());
@@ -1224,10 +1249,9 @@ impl Project {
                     .and_then(Value::as_str)
                     .zip(e.details.get("child").and_then(Value::as_str))
                     .map(|(file, child)| if path.as_str() == file { child } else { file })
-                    .unwrap_or("el otro archivo")
+                    .unwrap_or(msg!(es: "el otro archivo", en: "the other file").get())
                     .to_string();
-                return Err(JigError::invalid(format!(
-                    "{path} no se puede resolver todavía: choca como archivo y directorio con {other}; resuelve primero {other}"
+                return Err(JigError::invalid(tr!(es: "{path} no se puede resolver todavía: choca como archivo y directorio con {other}; resuelve primero {other}", en: "{path} cannot be resolved yet: it clashes as file and directory with {other}; resolve {other} first"
                 ))
                 .with_details(json!({"reason": "resolve_order", "path": path.as_str(), "first": other})));
             }
@@ -1276,7 +1300,7 @@ impl Project {
                 ledger::forget(&self.home, request_id);
                 return Err(JigError::new(
                     ErrorCode::Busy,
-                    format!("no se pudo escribir {path} en la carpeta; vuelve a intentarlo"),
+                    tr!(es: "no se pudo escribir {path} en la carpeta; vuelve a intentarlo", en: "{path} could not be written to the folder; try again"),
                 ));
             }
             Ok(response)
@@ -1309,11 +1333,10 @@ impl Project {
                 .find(|p| p.id == PhotoId(photo_id))
                 .cloned()
                 .ok_or_else(|| {
-                    JigError::not_found(format!(
-                        "la carpeta {} no tiene la foto {photo_id}",
+                    JigError::not_found(tr!(es: "la carpeta {} no tiene la foto {photo_id}", en: "folder {} has no snapshot {photo_id}",
                         ctx.card.id
                     ))
-                    .with_details(json!({"next": "jig photos lista las fotos de tu carpeta y jig undo <foto> vuelve a una"}))
+                    .with_details(json!({"next": msg!(es: "jig photos lista las fotos de tu carpeta y jig undo <foto> vuelve a una", en: "jig photos lists your folder’s snapshots and jig undo <snapshot> goes back to one").get()}))
                 })?;
             let wanted = self.store.read_manifest(&target.manifest)?;
             let safety = ctx.photo("undo")?;
@@ -1348,8 +1371,9 @@ impl Project {
     ) -> Result<Value> {
         if all != paths.is_empty() {
             return Err(JigError::invalid(
-                "di qué descartar: jig discard <ruta>... o jig discard --all (una de las dos)",
-            ));
+                msg!(es: "di qué descartar: jig discard <ruta>... o jig discard --all (una de las dos)", en: "say what to discard: jig discard <path>... or jig discard --all (one of the two)").get(),
+            )
+            .with_next("jig discard --all"));
         }
         self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
@@ -1370,11 +1394,10 @@ impl Project {
             let path = ctx.inside(path)?;
             let base = ctx.base()?;
             let entry = base.get(&path).ok_or_else(|| {
-                JigError::not_found(format!(
-                    "{path} no está en la base de la carpeta (@{}): es nuevo, está ignorado o la ruta no es esa",
+                JigError::not_found(tr!(es: "{path} no está en la base de la carpeta (@{}): es nuevo, está ignorado o la ruta no es esa", en: "{path} is not in the folder’s base (@{}): it is new, it is ignored or that is not the path",
                     ctx.card.base_tx
                 ))
-                .with_details(json!({"next": "jig status lista lo que llevas cambiado; jig tree lista los archivos del tronco"}))
+                .with_details(json!({"next": msg!(es: "jig status lista lo que llevas cambiado; jig tree lista los archivos del tronco", en: "jig status lists what you have changed; jig tree lists the trunk’s files").get()}))
             })?;
             self.entry_report(ctx.card.base_tx, &path, entry)
         })
@@ -1483,7 +1506,7 @@ impl Project {
                 .map(|(tx, e)| {
                     let said = json!({
                         "code": "folder_not_updated",
-                        "message": format!("la carpeta no se pudo poner al día con @{tx} (lo que ya entró sigue en el tronco) y se suelta igual: {}", e.message),
+                        "message": tr!(es: "la carpeta no se pudo poner al día con @{tx} (lo que ya entró sigue en el tronco) y se suelta igual: {}", en: "the folder could not be brought up to date with @{tx} (what already landed stays on the trunk) and is released anyway: {}", e.message),
                     });
                     crate::server::kept_error(said, &e)
                 })
@@ -1498,7 +1521,7 @@ impl Project {
                     "photo": null,
                     "unlanded": null,
                     "draft_saved": false,
-                    "warning": "el borrador no se guardó: no cabe en el proyecto. Sus archivos siguen en la carpeta hasta que se vuelva a usar; entonces se apartan junto a ella",
+                    "warning": msg!(es: "el borrador no se guardó: no cabe en el proyecto. Sus archivos siguen en la carpeta hasta que se vuelva a usar; entonces se apartan junto a ella", en: "the draft was not saved: it does not fit in the project. Its files stay in the folder until it is used again; then they are set aside next to it").get(),
                 }));
             };
             let mut released = json!({
@@ -1533,9 +1556,10 @@ impl Project {
         let hash_after = jig_types::Hash::from_hex(after)?;
         for hash in [&hash_before, &hash_after] {
             if !self.store.contains(hash) {
-                return Err(JigError::invalid(format!(
-                    "el manifiesto {hash} no existe en el almacén del proyecto"
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "el manifiesto {hash} no existe en el almacén del proyecto", en: "manifest {hash} does not exist in the project’s store"
+                    ),
+                ));
             }
         }
         if hash_before != hash_after {
@@ -1852,6 +1876,27 @@ pub(crate) mod tests {
         std::fs::write(s.dir.join("otro.txt"), "nuevo\n").unwrap();
         s.project.photo(&s.folder, Some("a1"), "t").unwrap();
         assert_eq!(s.project.folders().unwrap()["folders"][0]["draft_total"], 2);
+    }
+
+    #[test]
+    fn a_sync_writes_only_when_the_trunk_has_something_new() {
+        let s = setup();
+        let rebases = || crate::project::REBASES.with(std::cell::Cell::get);
+        let sync = || s.project.sync(&s.folder, Some("a1"), false).unwrap();
+        let before = rebases();
+        let quiet = sync();
+        assert_eq!(rebases(), before);
+        assert_eq!((&quiet["base_tx"], &quiet["draft"]), (&json!(1), &json!(1)));
+        assert_eq!(quiet["entered"]["total"], 0);
+        assert_eq!(sync(), quiet);
+        trunk_goes_to(&s.project, 2, &[("doc.txt", NINE), ("otro.txt", "x\n")]);
+        let brought = sync();
+        assert_eq!(rebases(), before + 1);
+        assert_eq!(brought["base_tx"], 2);
+        assert_eq!(
+            std::fs::read_to_string(s.dir.join("otro.txt")).unwrap(),
+            "x\n"
+        );
     }
 
     #[test]

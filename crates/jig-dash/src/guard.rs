@@ -1,6 +1,9 @@
 //! The request guards of the board (contract F5 §2.3): who may talk to it and who may decide.
 
+// lang:file
+
 use crate::http::{Request, Response, constant_time_eq};
+use jig_types::msg;
 
 /// Why a request was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,10 +22,23 @@ impl Rejection {
     /// The response for the refusal.
     pub fn response(&self) -> Response {
         match self {
-            Rejection::Host => Response::text(403, "Host no permitido"),
-            Rejection::Origin => Response::text(403, "origen no permitido"),
-            Rejection::Token => Response::text(401, "falta el token o no es válido"),
-            Rejection::ContentType => Response::text(415, "se espera application/json"),
+            Rejection::Host => Response::text(
+                403,
+                msg!(es: "Host no permitido", en: "host not allowed").get(),
+            ),
+            Rejection::Origin => Response::text(
+                403,
+                msg!(es: "origen no permitido", en: "origin not allowed").get(),
+            ),
+            Rejection::Token => Response::text(
+                401,
+                msg!(es: "falta el token o no es válido", en: "the token is missing or not valid")
+                    .get(),
+            ),
+            Rejection::ContentType => Response::text(
+                415,
+                msg!(es: "se espera application/json", en: "application/json expected").get(),
+            ),
         }
     }
 }

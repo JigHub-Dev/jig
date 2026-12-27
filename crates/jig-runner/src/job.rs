@@ -5,10 +5,13 @@
 //! between this machine and the job's outbox, never through `jigd`. Secrets live only in the memory of
 //! this process and in the environment of the command: they are not written, returned or put in an error.
 
+// lang:file
+
+use jig_fs::os::MetadataExt as _;
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -137,7 +140,10 @@ pub struct Target {
 pub fn parse_outbox(url: &str) -> Result<Target> {
     let bad = || {
         JigError::invalid(
-            "outbox.url es https://servidor[:puerto][/ruta] (http solo a este equipo), sin usuario, consulta ni fragmento",
+            msg!(
+                es: "outbox.url es https://servidor[:puerto][/ruta] (http solo a este equipo), sin usuario, consulta ni fragmento",
+                en: "outbox.url is https://server[:port][/path] (http only to this machine), with no user, query or fragment"
+            ).get(),
         )
     };
     if url.len() > 2048 || url.chars().any(|c| !c.is_ascii_graphic() || c == '\\') {
@@ -243,13 +249,22 @@ fn is_public(ip: IpAddr) -> bool {
 /// connected to, so a name that changes its answer gains nothing.
 pub(crate) fn check_addresses(tls: bool, addresses: &[SocketAddr], local: bool) -> Result<()> {
     if addresses.is_empty() {
-        return Err(JigError::invalid("el buzón del trabajo no tiene dirección"));
+        return Err(JigError::invalid(
+            msg!(
+                es: "el buzón del trabajo no tiene dirección",
+                en: "the job's outbox has no address"
+            )
+            .get(),
+        ));
     }
     if local || tls && addresses.iter().all(|a| is_public(a.ip())) {
         return Ok(());
     }
     Err(JigError::invalid(
-        "el buzón del trabajo es http o apunta a este equipo o a una red privada: este runner solo lo admite con --allow-local-outbox",
+        msg!(
+            es: "el buzón del trabajo es http o apunta a este equipo o a una red privada: este runner solo lo admite con --allow-local-outbox",
+            en: "the job's outbox is http or points to this machine or a private network: this runner only accepts it with --allow-local-outbox"
+        ).get(),
     ))
 }
 
@@ -503,11 +518,20 @@ impl<'a> Mailbox<'a> {
         let limit = Duration::from_secs(30);
         let (status, body) = self.call("GET", "/secrets", Vec::new(), limit)?;
         if status != 200 {
-            return Err(JigError::invalid(format!(
-                "el buzón del trabajo no entregó los secretos (código {status})"
+            return Err(JigError::invalid(tr!(
+                    es: "el buzón del trabajo no entregó los secretos (código {status})",
+                    en: "the job's outbox did not hand over the secrets (status {status})"
             )));
         }
-        let unreadable = || JigError::invalid("el buzón del trabajo respondió algo ilegible");
+        let unreadable = || {
+            JigError::invalid(
+                msg!(
+                    es: "el buzón del trabajo respondió algo ilegible",
+                    en: "the job's outbox answered something unreadable"
+                )
+                .get(),
+            )
+        };
         let reply: Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
         let env = reply["env"].as_object().ok_or_else(unreadable)?;
         env.iter()
@@ -515,7 +539,11 @@ impl<'a> Mailbox<'a> {
                 let value = value.as_str().ok_or_else(unreadable)?;
                 if !env_name_ok(name) || forbidden_env(name) || value.contains('\0') {
                     return Err(JigError::invalid(
-                        "el buzón del trabajo entregó una variable no admitida",
+                        msg!(
+                            es: "el buzón del trabajo entregó una variable no admitida",
+                            en: "the job's outbox handed over a variable that is not allowed"
+                        )
+                        .get(),
                     ));
                 }
                 Ok((name.clone(), value.to_string()))
@@ -672,21 +700,32 @@ fn send_files(
             return;
         }
         if sent == MAX_FILES {
-            log.note(&format!("no se guardan más de {MAX_FILES} archivos"));
+            log.note(&tr!(
+                es: "no se guardan más de {MAX_FILES} archivos",
+                en: "no more than {MAX_FILES} files are kept"));
             return;
         }
         if size > MAX_FILE_BYTES || total + size > MAX_FILES_BYTES {
-            log.note(&format!(
-                "{path} no se guarda: pasa de 25 MiB o el total de 100 MiB"
+            log.note(&tr!(
+                    es: "{path} no se guarda: pasa de 25 MiB o el total de 100 MiB",
+                    en: "{path} is not kept: over 25 MiB or the 100 MiB total"
             ));
             continue;
         }
         let Some(bytes) = read_plain(&root.join(&path)) else {
-            log.note(&format!("{path} no se guarda: cambió mientras se leía"));
+            log.note(&tr!(
+                es: "{path} no se guarda: cambió mientras se leía",
+                en: "{path} is not kept: it changed while being read"));
             continue;
         };
         if log.masker.contains(&bytes) || log.masker.contains(path.as_bytes()) {
-            log.note("un archivo no se guarda: contiene un secreto");
+            log.note(
+                msg!(
+                    es: "un archivo no se guarda: contiene un secreto",
+                    en: "a file is not kept: it contains a secret"
+                )
+                .get(),
+            );
             continue;
         }
         let length = bytes.len() as u64;
@@ -695,7 +734,7 @@ fn send_files(
                 sent += 1;
                 total += length;
             }
-            _ => log.note(&format!("{path} no se pudo enviar")),
+            _ => log.note(&tr!(es: "{path} no se pudo enviar", en: "{path} could not be sent")),
         }
     }
 }
@@ -728,7 +767,11 @@ pub(crate) fn run(place: Place<'_>, task: &JobTask) -> Result<CommandOutcome> {
         (Some(mailbox), true) => mailbox.secrets()?,
         (None, true) => {
             return Err(JigError::invalid(
-                "el trabajo pide secretos y no trae buzón",
+                msg!(
+                    es: "el trabajo pide secretos y no trae buzón",
+                    en: "the job asks for secrets and has no outbox"
+                )
+                .get(),
             ));
         }
         _ => BTreeMap::new(),
@@ -1109,9 +1152,9 @@ mod tests {
         std::fs::write(root.join("dist/a.tar.gz"), "a").unwrap();
         std::fs::write(root.join(".jig/b.tar.gz"), "b").unwrap();
         std::fs::write(out.path().join("private"), "p").unwrap();
-        std::os::unix::fs::symlink(out.path().join("private"), root.join("dist/c.tar.gz")).unwrap();
+        jig_fs::os::symlink(out.path().join("private"), root.join("dist/c.tar.gz")).unwrap();
         std::fs::hard_link(out.path().join("private"), root.join("dist/d.tar.gz")).unwrap();
-        std::os::unix::fs::symlink(out.path(), root.join("linked")).unwrap();
+        jig_fs::os::symlink(out.path(), root.join("linked")).unwrap();
         let found = matching_files(
             root,
             &[

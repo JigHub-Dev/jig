@@ -1,3 +1,5 @@
+// lang:file
+
 #![forbid(unsafe_code)]
 //! The network layer a person's `jigd`, its runners and a server share. It takes plain values: each
 //! program reads its own configuration and translates it.
@@ -15,6 +17,7 @@ pub mod runner;
 pub mod scope;
 pub mod serve;
 
+use jig_types::{msg, tr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -40,25 +43,33 @@ pub fn tls_connector(ca_file: Option<&Path>) -> std::result::Result<TlsConnector
             .iter()
             .map(Path::new)
             .find(|p| p.is_file())
-            .ok_or("no hay almacén de certificados del sistema: indica un archivo de CA")?,
+            .ok_or(
+                msg!(
+                    es: "no hay almacén de certificados del sistema: indica un archivo de CA",
+                    en: "there is no system certificate store: give a CA file"
+                )
+                .get(),
+            )?,
     };
     let mut added = 0;
-    for cert in CertificateDer::pem_file_iter(path)
-        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?
-    {
-        let cert = cert.map_err(|e| format!("{}: certificado ilegible: {e}", path.display()))?;
+    for cert in CertificateDer::pem_file_iter(path).map_err(
+        |e| tr!(es: "no se pudo leer {}: {e}", en: "could not read {}: {e}", path.display()),
+    )? {
+        let cert = cert.map_err(|e| tr!(es: "{}: certificado ilegible: {e}", en: "{}: unreadable certificate: {e}", path.display()))?;
         // A bundle may carry a certificate rustls does not like; the rest still count.
         if roots.add(cert).is_ok() {
             added += 1;
         }
     }
     if added == 0 {
-        return Err(format!("{} no trae ningún certificado", path.display()));
+        return Err(
+            tr!(es: "{} no trae ningún certificado", en: "{} has no certificate", path.display()),
+        );
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("versiones de TLS: {e}"))?
+        .map_err(|e| tr!(es: "versiones de TLS: {e}", en: "TLS versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

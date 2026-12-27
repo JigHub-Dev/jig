@@ -7,6 +7,9 @@
 //! files travel between the runner and the client's outbox; `jigd` only holds the outbox's address and
 //! token, in memory, to hand them to whoever takes the job.
 
+// lang:file
+// lang:file
+use jig_types::tr;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -50,21 +53,22 @@ fn read_tasks(store: &Store, manifest: &Manifest) -> Result<BTreeMap<String, tom
     else {
         return Ok(BTreeMap::new());
     };
-    let text = String::from_utf8(store.read(&entry.hash)?)
-        .map_err(|_| invalid("jig.toml no es texto UTF-8"))?;
-    let doc: toml::Value =
-        toml::from_str(&text).map_err(|e| invalid(format!("jig.toml inválido: {e}")))?;
+    let text = String::from_utf8(store.read(&entry.hash)?).map_err(|_| {
+        invalid(tr!(es: "jig.toml no es texto UTF-8", en: "jig.toml is not UTF-8 text"))
+    })?;
+    let doc: toml::Value = toml::from_str(&text)
+        .map_err(|e| invalid(tr!(es: "jig.toml inválido: {e}", en: "invalid jig.toml: {e}")))?;
     let Some(tasks) = doc.get("tasks") else {
         return Ok(BTreeMap::new());
     };
     let tasks = tasks
         .as_table()
-        .ok_or_else(|| invalid("jig.toml: [tasks] es una tabla de [tasks.<nombre>]"))?;
+        .ok_or_else(|| invalid(tr!(es: "jig.toml: [tasks] es una tabla de [tasks.<nombre>]", en: "jig.toml: [tasks] is a table of [tasks.<name>]")))?;
     tasks
         .iter()
         .map(|(name, table)| {
             if !table.is_table() {
-                return Err(invalid(format!("jig.toml: [tasks.{name}] no es una tabla")));
+                return Err(invalid(tr!(es: "jig.toml: [tasks.{name}] no es una tabla", en: "jig.toml: [tasks.{name}] is not a table")));
             }
             Ok((name.clone(), table.clone()))
         })
@@ -103,9 +107,9 @@ fn texts(value: Option<&toml::Value>, what: &str, most: usize) -> Result<Vec<Str
         return Ok(Vec::new());
     };
     let wrong = || {
-        invalid(format!(
-            "jig.toml: {what} es una lista de hasta {most} textos"
-        ))
+        invalid(
+            tr!(es: "jig.toml: {what} es una lista de hasta {most} textos", en: "jig.toml: {what} is a list of up to {most} texts"),
+        )
     };
     let list = value
         .as_array()
@@ -124,7 +128,7 @@ fn definition(name: &str, table: &toml::Value) -> Result<Definition> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if !plain {
         return Err(invalid(
-            "jig.toml: el nombre de una tarea son letras, cifras, - y _ (hasta 64)",
+            tr!(es: "jig.toml: el nombre de una tarea son letras, cifras, - y _ (hasta 64)", en: "jig.toml: the name of a task is letters, digits, - and _ (up to 64)"),
         ));
     }
     let at = |key: &str| format!("[tasks.{name}] {key}");
@@ -132,22 +136,25 @@ fn definition(name: &str, table: &toml::Value) -> Result<Definition> {
         .get("run")
         .and_then(toml::Value::as_str)
         .filter(|r| !r.trim().is_empty() && r.len() <= MAX_RUN && !r.contains('\0'))
-        .ok_or_else(|| invalid(format!("jig.toml: {} es obligatorio", at("run"))))?;
+        .ok_or_else(|| {
+            invalid(
+                tr!(es: "jig.toml: {} es obligatorio", en: "jig.toml: {} is required", at("run")),
+            )
+        })?;
     let timeout_s = match table.get("timeout_s") {
         None => DEFAULT_TIMEOUT_S,
         Some(v) => v
             .as_integer()
             .filter(|n| (1..=MAX_TIMEOUT_S).contains(n))
             .ok_or_else(|| {
-                invalid(format!(
-                    "jig.toml: {} va de 1 a {MAX_TIMEOUT_S}",
-                    at("timeout_s")
-                ))
+                invalid(tr!(es: "jig.toml: {} va de 1 a {MAX_TIMEOUT_S}", en: "jig.toml: {} goes from 1 to {MAX_TIMEOUT_S}", at("timeout_s")))
             })?,
     };
     let runs_on = texts(table.get("runs_on"), &at("runs_on"), MAX_LABELS)?;
     if !runs_on.iter().all(|l| label_ok(l)) {
-        return Err(invalid(format!("jig.toml: {} no es válido", at("runs_on"))));
+        return Err(invalid(
+            tr!(es: "jig.toml: {} no es válido", en: "jig.toml: {} is not valid", at("runs_on")),
+        ));
     }
     let files = texts(table.get("files"), &at("files"), MAX_FILES)?;
     for pattern in &files {
@@ -169,7 +176,11 @@ fn env_of(args: &Args<'_>) -> Result<Vec<(String, String)>> {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(v) => v,
     };
-    let wrong = || invalid("'env' es un objeto de textos, hasta 32 variables y 4 KiB");
+    let wrong = || {
+        invalid(
+            tr!(es: "'env' es un objeto de textos, hasta 32 variables y 4 KiB", en: "'env' is an object of texts, up to 32 variables and 4 KiB"),
+        )
+    };
     let map = value.as_object().ok_or_else(wrong)?;
     if map.len() > MAX_ENV {
         return Err(wrong());
@@ -179,7 +190,7 @@ fn env_of(args: &Args<'_>) -> Result<Vec<(String, String)>> {
     for (name, value) in map {
         let value = value.as_str().ok_or_else(wrong)?;
         if !env_name_ok(name) || forbidden_env(name) || value.contains('\0') {
-            return Err(invalid(format!("'env': la variable {name} no se admite"))
+            return Err(invalid(tr!(es: "'env': la variable {name} no se admite", en: "'env': the variable {name} is not allowed"))
                 .with_details(json!({"reason": "env_name"})));
         }
         bytes += name.len() + value.len();
@@ -196,7 +207,11 @@ fn needs_of(args: &Args<'_>) -> Result<Vec<String>> {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(v) => v,
     };
-    let wrong = || invalid("'needs' es una lista de hasta 16 etiquetas");
+    let wrong = || {
+        invalid(
+            tr!(es: "'needs' es una lista de hasta 16 etiquetas", en: "'needs' is a list of up to 16 labels"),
+        )
+    };
     let list = value
         .as_array()
         .filter(|a| a.len() <= MAX_LABELS)
@@ -222,7 +237,9 @@ fn outbox_of(args: &Args<'_>) -> Result<Option<Outbox>> {
         !t.is_empty() && t.len() <= MAX_TOKEN && t.chars().all(|c| c.is_ascii_graphic())
     });
     let (Some(url), Some(token)) = (text("url"), token) else {
-        return Err(invalid("'outbox' es {url, token}"));
+        return Err(invalid(
+            tr!(es: "'outbox' es {{url, token}}", en: "'outbox' is {{url, token}}"),
+        ));
     };
     parse_outbox(url)?;
     Ok(Some(Outbox {
@@ -284,7 +301,9 @@ impl Server {
         if let Some(trunk) = args.opt_str("trunk")?
             && trunk != crate::trunks::PRINCIPAL_NAME
         {
-            return Err(invalid("las tareas salen solo del tronco principal"));
+            return Err(invalid(
+                tr!(es: "las tareas salen solo del tronco principal", en: "tasks come only from the main trunk"),
+            ));
         }
         Ok((name.to_string(), self.project(name)?))
     }
@@ -304,7 +323,9 @@ impl Server {
         let (name, project) = self.jobs_project(args)?;
         let key = args.str("key")?;
         if key.is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
-            return Err(invalid("'key' es un texto de hasta 128 bytes"));
+            return Err(invalid(
+                tr!(es: "'key' es un texto de hasta 128 bytes", en: "'key' is a text of up to 128 bytes"),
+            ));
         }
         let (project_id, group_generation) = self.project_instance(&name)?;
         let by = submitter(args, key);
@@ -317,22 +338,24 @@ impl Server {
         let needs = needs_of(args)?;
         let fresh = match args.0.get("fresh") {
             None | Some(Value::Null) => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| invalid("'fresh' es true o false"))?,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                invalid(tr!(es: "'fresh' es true o false", en: "'fresh' is true or false"))
+            })?,
         };
         let outbox = outbox_of(args)?;
         let secrets = needs.iter().any(|n| n == SECRETS_LABEL);
         if secrets && outbox.is_none() {
-            return Err(invalid("pedir jig-secrets exige un 'outbox'"));
+            return Err(invalid(
+                tr!(es: "pedir jig-secrets exige un 'outbox'", en: "asking for jig-secrets needs an 'outbox'"),
+            ));
         }
         let tx = project.tx_id(asked_tx)?;
         let manifest = project.store.manifest(tx)?;
         let tasks = read_tasks(&project.store, &manifest)?;
         let Some(table) = tasks.get(task) else {
-            return Err(JigError::not_found(format!(
-                "no hay [tasks.{task}] en el jig.toml de {tx}"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "no hay [tasks.{task}] en el jig.toml de {tx}", en: "there is no [tasks.{task}] in the jig.toml of {tx}"),
+            ));
         };
         let definition = definition(task, table)?;
         let cfg = ProjectConfig::from_manifest(&project.store, &manifest)?;
@@ -405,8 +428,11 @@ impl Server {
         let (name, _) = self.jobs_project(args)?;
         let (project_id, _) = self.project_instance(&name)?;
         let unknown = || {
-            JigError::new(ErrorCode::NotFound, "jigd no conoce ese trabajo")
-                .with_details(json!({"reason": "unknown_job"}))
+            JigError::new(
+                ErrorCode::NotFound,
+                tr!(es: "jigd no conoce ese trabajo", en: "jigd does not know that job"),
+            )
+            .with_details(json!({"reason": "unknown_job"}))
         };
         // By its id, or by the key the same identity asked for it with.
         let by_key = matches!(args.0.get("job_id"), None | Some(Value::Null));

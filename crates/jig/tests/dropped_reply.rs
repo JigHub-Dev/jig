@@ -1,7 +1,7 @@
 //! What a person reads when `jigd` dies in the middle of their command.
 
+use jig_fs::os::UnixListener;
 use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixListener;
 use std::process::Command;
 
 #[test]

@@ -1,6 +1,9 @@
 //! `token_revoke`: refuses the tokens of a `sub` issued before a time, without waiting for them to
 //! expire. Kept with the revoked runners, so backups carry it and a restore only adds.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use jig_store::{read_revoked, write_revoked};
@@ -31,15 +34,29 @@ impl Server {
     pub(crate) fn token_revoke(&self, args: &Args<'_>) -> Result<Value> {
         let sub = args.str("sub")?.trim();
         if sub.is_empty() || sub.chars().any(char::is_control) {
-            return Err(JigError::invalid("'sub' inválido"));
+            return Err(JigError::invalid(
+                msg!(es: "'sub' inválido", en: "invalid 'sub'").get(),
+            ));
         }
         let before = (args.0.get("before"))
             .and_then(Value::as_u64)
-            .ok_or_else(|| JigError::invalid("falta 'before': segundos desde 1970"))?;
+            .ok_or_else(|| {
+                JigError::invalid(
+                    msg!(
+                        es: "falta 'before': segundos desde 1970",
+                        en: "'before' is missing: seconds since 1970"
+                    )
+                    .get(),
+                )
+            })?;
         let now_s = now_ms() / 1000;
         if before > now_s + AHEAD_S {
             return Err(JigError::invalid(
-                "'before' está en el futuro (¿milisegundos en vez de segundos?)",
+                msg!(
+                    es: "'before' está en el futuro (¿milisegundos en vez de segundos?)",
+                    en: "'before' is in the future (milliseconds instead of seconds?)"
+                )
+                .get(),
             ));
         }
         let _one = lock(&DENIED);
@@ -55,9 +72,10 @@ impl Server {
             write_revoked(self.home(), &denied)
         });
         saved.map_err(|e| {
-            let message = format!(
-                "los tokens quedaron revocados en este servidor, pero la revocación NO se guardó y no \
+            let message = tr!(
+                    es: "los tokens quedaron revocados en este servidor, pero la revocación NO se guardó y no \
                  sobrevivirá a un reinicio: {}. Arregla projects/.runners/denied y repite",
+                    en: "the tokens are revoked on this server, but the revocation was NOT saved and will not survive a restart: {}. Fix projects/.runners/denied and retry",
                 e.message
             );
             JigError::new(e.code, message)

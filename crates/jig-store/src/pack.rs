@@ -20,11 +20,11 @@
 //! directory flushed; the loose blobs and the old packs are deleted last. A crash at any point leaves
 //! every blob readable (at worst stored twice until the next repack).
 
+use jig_fs::os::{FileExt, OpenOptionsExt};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1091,6 +1091,20 @@ fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) -> Opti
     None
 }
 
+/// Copies the `size` bytes of `src` into the new file `dest`, which is removed on failure. The length
+/// is known, so no call is spent looking for the end.
+fn copy_bytes(src: &Path, dest: &Path, size: u64) -> std::io::Result<()> {
+    let mut input = std::io::Read::take(File::open(src)?, size);
+    let mut out = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    if let Err(e) = std::io::copy(&mut input, &mut out) {
+        drop(out);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    jig_fs::count_copied();
+    Ok(())
+}
+
 impl BlobStore {
     pub(crate) fn packs_dir(&self) -> PathBuf {
         self.root.join("packs")
@@ -1290,11 +1304,37 @@ impl BlobStore {
     /// A loose blob is cloned. A packed one is rebuilt and checked; where `dest` can share blocks with
     /// the store it gets a loose copy first, a cache the next folder clones too.
     pub fn copy_to(&self, hash: &Hash, dest: &Path) -> Result<i64> {
+        self.copy_blob(hash, dest, true)
+    }
+
+    /// Like [`BlobStore::copy_to`] for a caller that sets the mode and the times of `dest` itself:
+    /// where nothing can be shared, only the bytes are moved.
+    pub fn copy_content_to(&self, hash: &Hash, dest: &Path) -> Result<i64> {
+        self.copy_blob(hash, dest, false)
+    }
+
+    fn copy_blob(&self, hash: &Hash, dest: &Path, stamped: bool) -> Result<i64> {
         let loose = self.get_path(hash);
-        if self.sound_loose(hash)? {
-            let mtime = jig_fs::lstat(&loose)?.mtime_ns;
-            jig_fs::clone_or_copy_file(&loose, dest)?;
-            return Ok(mtime);
+        // One `lstat` tells both that there is a loose file and its time; `sound_loose` is asked
+        // only when the file is there and not whole.
+        let held = match jig_fs::lstat(&loose) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(st) if self.check_loose(hash).is_ok() => Some(st),
+            _ if self.sound_loose(hash)? => Some(jig_fs::lstat(&loose)?),
+            _ => None,
+        };
+        if let Some(st) = held {
+            // Linux only: elsewhere one `clonefile` (or the system's copy) does it all.
+            let bytes_only = cfg!(target_os = "linux")
+                && !stamped
+                && st.kind == jig_fs::FileKind::File
+                && !dest.parent().is_some_and(|dir| self.reflinks_into(dir));
+            if bytes_only {
+                copy_bytes(&loose, dest, st.size)?;
+            } else {
+                jig_fs::clone_or_copy_file(&loose, dest)?;
+            }
+            return Ok(st.mtime_ns);
         }
         let Some(bytes) = self.read_packed(hash)? else {
             return Err(JigError::not_found(format!("blob {hash} does not exist")));
@@ -1314,6 +1354,11 @@ impl BlobStore {
         f.write_all(&bytes)?;
         jig_fs::count_copied();
         Ok(mtime)
+    }
+
+    /// The file of the blob, when it is loose and whole: what reads it needs no copy.
+    pub fn loose_path(&self, hash: &Hash) -> Result<Option<PathBuf>> {
+        Ok(self.sound_loose(hash)?.then(|| self.get_path(hash)))
     }
 
     /// A path from which the blob can be read as a file: its own when loose, else a copy rebuilt in

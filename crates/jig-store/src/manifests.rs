@@ -4,14 +4,15 @@
 //!
 //! A manifest written whole as JSON (before format 4) stays as it is and can be the base of a record.
 
+use jig_fs::os::OpenOptionsExt;
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use jig_types::{Change, ChangeOp, Entry, Hash, JigError, Manifest, RelPath};
+use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, JigError, Manifest, RelPath};
 
 use crate::blobs::BlobStore;
 use crate::cache::ByteLru;
@@ -173,6 +174,90 @@ impl Source<'_> {
             )));
         }
         Ok(Some((tree, bytes)))
+    }
+}
+
+/// The entry at `path` in a manifest kept as its whole JSON, without building the others. The bytes
+/// are those of the manifest's name, the hash of its canonical JSON: compact, keys as serde writes
+/// them and every entry starting with its `kind`. A quote inside a string is always escaped, so
+/// `"<path>":{"kind":` after a `{` or a `,` can only be the key of that entry.
+fn entry_in_json(bytes: &[u8], path: &RelPath) -> Result<Option<Entry>> {
+    const TOP: &str = r#"{"entries":{"#;
+    const VALUE: &str = r#"{"kind":"#;
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) if text.starts_with(TOP) => text,
+        _ => return Ok(Manifest::from_bytes(bytes)?.entries.get(path).copied()),
+    };
+    let bad = |e: serde_json::Error| JigError::corrupt(format!("invalid manifest: {e}"));
+    let needle = format!(
+        "{}:{VALUE}",
+        serde_json::to_string(path.as_str()).map_err(bad)?
+    );
+    // Before `TOP.len()` the text is the envelope, not a path.
+    let found = text
+        .match_indices(&needle)
+        .find(|(at, _)| *at >= TOP.len() && matches!(bytes[at - 1], b'{' | b','));
+    let Some((at, _)) = found else {
+        return Ok(None);
+    };
+    let value = &bytes[at + needle.len() - VALUE.len()..];
+    match serde_json::Deserializer::from_slice(value)
+        .into_iter::<Entry>()
+        .next()
+    {
+        Some(entry) => entry.map(Some).map_err(bad),
+        None => Err(JigError::corrupt("invalid manifest: cut short")),
+    }
+}
+
+/// The last manifests asked for one path without their tree, to tell a single read of an old change
+/// from a walk over it. Ceiling: [`LOOKED_KEPT`] names (a folder path and a hash each), the oldest
+/// leaving first; it is never emptied otherwise. It holds no content and answers nothing: who reads
+/// is checked by the caller on every request, as before.
+static LOOKED: Mutex<VecDeque<(PathBuf, Hash)>> = Mutex::new(VecDeque::new());
+const LOOKED_KEPT: usize = 16;
+
+/// Whether `key` was looked into lately; it is from now on.
+fn looked_before(key: &(PathBuf, Hash)) -> bool {
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if looked.contains(key) {
+        return true;
+    }
+    if looked.len() >= LOOKED_KEPT {
+        looked.pop_front();
+    }
+    looked.push_back(key.clone());
+    false
+}
+
+impl crate::Store {
+    /// The entry at `path` of the manifest `hash`, as [`crate::Store::manifest_shared`] holds it.
+    /// A tree already built answers; else only the records down to the first that names the path are
+    /// read ([`crate::Store::manifest_entry`]). The second request on a manifest builds its tree, so
+    /// that reading many files of one change costs one tree and not one walk each.
+    pub fn manifest_lookup(&self, hash: &Hash, path: &RelPath) -> Result<Option<Entry>> {
+        let key = (self.root.clone(), *hash);
+        if crate::MANIFESTS.get(&key).is_none() && !looked_before(&key) {
+            let found = self.manifest_entry(hash, path)?;
+            // A tree drops an empty directory that has something inside: only it can tell.
+            if found.is_none_or(|e| e.kind != EntryKind::Dir) {
+                return Ok(found);
+            }
+        }
+        Ok(self.manifest_shared(hash)?.entries.get(path).copied())
+    }
+    /// As [`crate::Store::manifest_lookup`], for a reader that looks at one path of many manifests
+    /// (`jig.toml` of each version): a built tree answers, else the walk; it never builds a tree nor
+    /// counts towards building one, so a `cat` right after still takes the walk.
+    pub fn manifest_peek(&self, hash: &Hash, path: &RelPath) -> Result<Option<Entry>> {
+        if let Some(tree) = crate::MANIFESTS.get(&(self.root.clone(), *hash)) {
+            return Ok(tree.entries.get(path).copied());
+        }
+        let found = self.manifest_entry(hash, path)?;
+        if found.is_none_or(|e| e.kind != EntryKind::Dir) {
+            return Ok(found);
+        }
+        Ok(self.manifest_shared(hash)?.entries.get(path).copied())
     }
 }
 
@@ -418,8 +503,7 @@ impl BlobStore {
         let mut at = *hash;
         for _ in 0..=u8::MAX {
             let Some(record) = self.manifest_record(&at)? else {
-                let whole = Manifest::from_bytes(&self.read(&at)?)?;
-                return Ok(whole.entries.get(path).copied());
+                return entry_in_json(&self.read_verified(&at)?, path);
             };
             if let Some(found) = mlist::find(&record, path)? {
                 return Ok(found);
@@ -464,3 +548,7 @@ impl BlobStore {
         Ok(Some((contents, mlist::header(&record)?.base)))
     }
 }
+
+#[cfg(test)]
+#[path = "lookup_tests.rs"]
+mod lookup_tests;

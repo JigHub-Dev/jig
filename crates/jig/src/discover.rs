@@ -1,7 +1,9 @@
+// lang:file
 //! Finding the working folder and the jig home.
 
 use std::path::{Path, PathBuf};
 
+use jig_types::tr;
 use serde_json::Value;
 
 /// What `.jig/folder.json` says about the folder `jig` runs in.
@@ -74,7 +76,7 @@ pub fn member(named: &Path, base: &Path) -> Option<PathBuf> {
     if !named.is_absolute() {
         return None;
     }
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| jig_fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if named == base || real(named) == real(base) {
         return Some(base.to_path_buf());
     }
@@ -85,7 +87,7 @@ pub fn member(named: &Path, base: &Path) -> Option<PathBuf> {
     // A link there could lead anywhere: a clone's home is a directory of its own.
     ((parent == remotes || real(parent) == real(&remotes))
         && !inside.is_symlink()
-        && std::fs::canonicalize(&inside)
+        && jig_fs::canonicalize(&inside)
             .map_or(true, |p| p.parent() == Some(real(&remotes).as_path())))
     .then_some(inside)
 }
@@ -130,7 +132,7 @@ pub fn known_home(home: &Path) -> bool {
             // Also through a link that leads to one of them.
             home == base
                 || member(home, base).is_some()
-                || std::fs::canonicalize(home).is_ok_and(|real| member(&real, base).is_some())
+                || jig_fs::canonicalize(home).is_ok_and(|real| member(&real, base).is_some())
         })
 }
 
@@ -145,8 +147,7 @@ pub fn unknown_home(home: &Path) -> String {
     } else {
         format!("'{}'", path.replace('\'', "'\\''"))
     };
-    format!(
-        "{path} no es ~/.jig, JIG_HOME ni uno de sus remotes/: jig no arranca ni usa ahí un jigd, porque ejecutaría los comandos de sus proyectos. Si es un hogar tuyo: JIG_HOME={word} jig …  (no basta --home)."
+    tr!(es: "{path} no es ~/.jig, JIG_HOME ni uno de sus remotes/: jig no arranca ni usa ahí un jigd, porque ejecutaría los comandos de sus proyectos. Si es un hogar tuyo: JIG_HOME={word} jig …  (no basta --home).", en: "{path} is not ~/.jig, JIG_HOME or one of their remotes/: jig does not start or use a jigd there, because it would run the commands of its projects. If it is a home of yours: JIG_HOME={word} jig …  (--home is not enough)."
     )
 }
 
@@ -184,7 +185,7 @@ mod member_tests {
         let outside = tempfile::tempdir().unwrap();
         let remotes = base.path().join("remotes");
         std::fs::create_dir_all(remotes.join("host:1")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), remotes.join("link")).unwrap();
+        jig_fs::os::symlink(outside.path(), remotes.join("link")).unwrap();
         for name in ["host:1", "not-yet"] {
             let inside = remotes.join(name);
             assert_eq!(member(&inside, base.path()), Some(inside.clone()));

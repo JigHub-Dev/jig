@@ -224,7 +224,7 @@ fn utf16_contents_symlink_targets_and_marker_names_are_checked() {
     let mut wide = vec![0xff, 0xfe];
     wide.extend("un Secreto".encode_utf16().flat_map(u16::to_le_bytes));
     std::fs::write(p.path().join("ancho.txt"), wide).unwrap();
-    std::os::unix::fs::symlink("reservado/x", p.path().join("enlace")).unwrap();
+    jig_fs::os::symlink("reservado/x", p.path().join("enlace")).unwrap();
     let d = Daemon::launch();
     d.import("p", p.path(), true);
     forbid(&d, "secreto");

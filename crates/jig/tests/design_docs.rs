@@ -6,25 +6,70 @@ use std::path::{Path, PathBuf};
 /// The documents. `include_str!` also tells `jig-affected` that a change to one is a change to `jig`.
 const DOCS: &[(&str, &str)] = &[
     ("AGENTS.md", include_str!("../../../AGENTS.md")),
-    ("docs/design/README.md", include_str!("../../../docs/design/README.md")),
-    ("docs/design/01-overview.md", include_str!("../../../docs/design/01-overview.md")),
-    ("docs/design/02-architecture.md", include_str!("../../../docs/design/02-architecture.md")),
-    ("docs/design/03-concepts.md", include_str!("../../../docs/design/03-concepts.md")),
-    ("docs/design/04-storage.md", include_str!("../../../docs/design/04-storage.md")),
-    ("docs/design/05-flows.md", include_str!("../../../docs/design/05-flows.md")),
-    ("docs/design/06-protocol.md", include_str!("../../../docs/design/06-protocol.md")),
-    ("docs/design/07-security.md", include_str!("../../../docs/design/07-security.md")),
-    ("docs/design/08-performance.md", include_str!("../../../docs/design/08-performance.md")),
-    ("docs/design/09-testing.md", include_str!("../../../docs/design/09-testing.md")),
-    ("docs/design/10-decisions.md", include_str!("../../../docs/design/10-decisions.md")),
+    (
+        "docs/design/README.md",
+        include_str!("../../../docs/design/README.md"),
+    ),
+    (
+        "docs/design/01-overview.md",
+        include_str!("../../../docs/design/01-overview.md"),
+    ),
+    (
+        "docs/design/02-architecture.md",
+        include_str!("../../../docs/design/02-architecture.md"),
+    ),
+    (
+        "docs/design/03-concepts.md",
+        include_str!("../../../docs/design/03-concepts.md"),
+    ),
+    (
+        "docs/design/04-storage.md",
+        include_str!("../../../docs/design/04-storage.md"),
+    ),
+    (
+        "docs/design/05-flows.md",
+        include_str!("../../../docs/design/05-flows.md"),
+    ),
+    (
+        "docs/design/06-protocol.md",
+        include_str!("../../../docs/design/06-protocol.md"),
+    ),
+    (
+        "docs/design/07-security.md",
+        include_str!("../../../docs/design/07-security.md"),
+    ),
+    (
+        "docs/design/08-performance.md",
+        include_str!("../../../docs/design/08-performance.md"),
+    ),
+    (
+        "docs/design/09-testing.md",
+        include_str!("../../../docs/design/09-testing.md"),
+    ),
+    (
+        "docs/design/10-decisions.md",
+        include_str!("../../../docs/design/10-decisions.md"),
+    ),
 ];
 
 /// A backticked word that starts like this is a path of the repository.
 const DIRS: &[&str] = &[
-    "crates/", "docs/", "resolvers/", "agent-kit/", "editors/", "embed/", "tools/",
+    "crates/",
+    "docs/",
+    "resolvers/",
+    "agent-kit/",
+    "editors/",
+    "embed/",
+    "tools/",
 ];
 const FILES: &[&str] = &[
-    "AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock", "jig.toml", "rust-toolchain.toml",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE",
+    "Cargo.toml",
+    "Cargo.lock",
+    "jig.toml",
+    "rust-toolchain.toml",
 ];
 /// Names the documents cite that are not files of this repository, each with its reason.
 const NOT_IN_REPO: &[&str] = &[
@@ -85,7 +130,11 @@ fn every_path_the_documents_cite_exists() {
             }
         }
     }
-    assert!(missing.is_empty(), "paths that do not exist:\n{}", missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "paths that do not exist:\n{}",
+        missing.join("\n")
+    );
 }
 
 #[test]

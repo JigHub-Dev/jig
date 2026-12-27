@@ -1,3 +1,4 @@
+// lang:file
 //! Agent-facing text of the change cards (contract F6 §2): `jig show`, `jig why`, `jig note`, the open
 //! review notes in `jig status` and `jig board`, and how `jig land` reads its notes file.
 //!
@@ -5,8 +6,9 @@
 //! neutralizes control characters; line breaks of the short fields are flattened by `flatten_agent_text`.
 //! The notes are long text: they are indented under a heading so they cannot pass for a line of the report.
 
+use jig_fs::os::{MetadataExt, OpenOptionsExt};
+use jig_types::{msg, tr};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use serde_json::Value;
 
@@ -39,12 +41,13 @@ fn person_line(agent: &str, person: &Value) -> Option<String> {
     let name = person["name"].as_str()?;
     let by_an_agent =
         !person["act"].is_null() || (person["id"].as_str() != Some(agent) && name != agent);
-    Some(format!(
-        "{} [emisor: {}]: {}",
+    Some(tr!(
+        es: "{} [emisor: {}]: {}",
+        en: "{} [issuer: {}]: {}",
         if by_an_agent {
-            "en nombre de"
+            msg!(es: "en nombre de", en: "on behalf of").get()
         } else {
-            "persona"
+            msg!(es: "persona", en: "person").get()
         },
         flat(person["issuer"].as_str().unwrap_or("local")),
         flat(name)
@@ -59,49 +62,67 @@ pub fn read_notes(source: &str) -> Result<String, String> {
             .lock()
             .take(NOTES_MAX as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("No se pudo leer la entrada estándar: {e}"))?;
+            .map_err(|e| {
+                tr!(es: "No se pudo leer la entrada estándar: {e}", en: "Could not read standard input: {e}")
+            })?;
     } else {
         // A named pipe must not hang the command, and a file with a second name may be any file.
         let mut f = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(jig_fs::os::flags::O_NONBLOCK)
             .open(source)
-            .map_err(|e| format!("No se pudo abrir el archivo de notas {source}: {e}"))?;
+            .map_err(|e| {
+                tr!(es: "No se pudo abrir el archivo de notas {source}: {e}", en: "Could not open the notes file {source}: {e}")
+            })?;
         if !f.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
-            return Err(format!(
-                "{source} no es un archivo normal con un solo nombre: pasa las notas por la entrada estándar con --notes -."
+            return Err(tr!(
+                es: "{source} no es un archivo normal con un solo nombre: pasa las notas por la entrada estándar con --notes -.",
+                en: "{source} is not a regular file with a single name: pass the notes on standard input with --notes -."
             ));
         }
         f.by_ref()
             .take(NOTES_MAX as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("No se pudo leer {source}: {e}"))?;
+            .map_err(
+                |e| tr!(es: "No se pudo leer {source}: {e}", en: "Could not read {source}: {e}"),
+            )?;
     }
     if bytes.len() > NOTES_MAX {
-        return Err(format!(
-            "Las notas pesan más de {NOTES_MAX} bytes (el tope). Resume el texto o déjalo en un archivo del proyecto."
+        return Err(tr!(
+            es: "Las notas pesan más de {NOTES_MAX} bytes (el tope). Resume el texto o déjalo en un archivo del proyecto.",
+            en: "The notes are larger than {NOTES_MAX} bytes (the limit). Summarize the text or leave it in a file of the project."
         ));
     }
-    String::from_utf8(bytes).map_err(|_| "Las notas no son texto UTF-8.".to_string())
+    String::from_utf8(bytes).map_err(|_| {
+        msg!(es: "Las notas no son texto UTF-8.", en: "The notes are not UTF-8 text.")
+            .get()
+            .to_string()
+    })
 }
 
 fn link_phrase(kind: &str, outgoing: bool) -> &'static str {
     match (kind, outgoing) {
-        ("follows", true) => "da seguimiento a",
-        ("follows", false) => "seguido por",
-        ("fixes", true) => "corrige a",
-        ("fixes", false) => "corregido por",
-        ("relates", _) => "relacionado con",
-        ("reverts", true) => "revierte a",
-        ("reverts", false) => "revertido por",
-        ("reapplies", true) => "reaplica a",
-        ("reapplies", false) => "reaplicado por",
-        ("repairs", true) => "repara la reversión",
-        ("repairs", false) => "reparada por",
-        ("resolves_conflict_with", true) => "resolvió el choque con",
-        ("resolves_conflict_with", false) => "su choque lo resolvió",
-        ("batch_with", _) => "entró en el mismo lote que",
-        _ => "enlazado con",
+        ("follows", true) => msg!(es: "da seguimiento a", en: "follows up").get(),
+        ("follows", false) => msg!(es: "seguido por", en: "followed up by").get(),
+        ("fixes", true) => msg!(es: "corrige a", en: "fixes").get(),
+        ("fixes", false) => msg!(es: "corregido por", en: "fixed by").get(),
+        ("relates", _) => msg!(es: "relacionado con", en: "related to").get(),
+        ("reverts", true) => msg!(es: "revierte a", en: "reverts").get(),
+        ("reverts", false) => msg!(es: "revertido por", en: "reverted by").get(),
+        ("reapplies", true) => msg!(es: "reaplica a", en: "reapplies").get(),
+        ("reapplies", false) => msg!(es: "reaplicado por", en: "reapplied by").get(),
+        ("repairs", true) => msg!(es: "repara la reversión", en: "repairs the revert").get(),
+        ("repairs", false) => msg!(es: "reparada por", en: "repaired by").get(),
+        ("resolves_conflict_with", true) => {
+            msg!(es: "resolvió el choque con", en: "resolved the clash with").get()
+        }
+        ("resolves_conflict_with", false) => {
+            msg!(es: "su choque lo resolvió", en: "its clash was resolved by").get()
+        }
+        ("batch_with", _) => {
+            msg!(es: "entró en el mismo lote que", en: "landed in the same batch as").get()
+        }
+        _ => msg!(es: "enlazado con", en: "linked to").get(),
     }
 }
 
@@ -116,7 +137,7 @@ fn link_line(l: &Value, outgoing: bool) -> String {
     let tail = if motive.is_empty() {
         String::new()
     } else {
-        format!(" «{}» ({who})", flat(motive))
+        tr!(es: " «{}» ({who})", en: " “{}” ({who})", flat(motive))
     };
     format!("  {} @{other}{tail}\n", link_phrase(s(l, "kind"), outgoing))
 }
@@ -133,31 +154,34 @@ pub fn show(r: &Value, full: bool) -> String {
     let mut out = crate::render_verify::show(r);
     let says = &r["agent_says"];
     if says.is_object() {
-        out.push_str("\n== Lo que dice el agente (su palabra, no verificada) ==\n");
-        out.push_str(&format!("Motivo: {}\n", flat(s(says, "motive"))));
+        out.push_str(msg!(es: "\n== Lo que dice el agente (su palabra, no verificada) ==\n", en: "\n== What the agent says (its word, not verified) ==\n").get());
+        out.push_str(&tr!(es: "Motivo: {}\n", en: "Reason: {}\n", flat(s(says, "motive"))));
         let notes = &says["notes"];
         if notes.is_object() {
             let text = s(notes, "text");
-            out.push_str(&format!("Notas ({} bytes):\n", n(notes, "bytes")));
+            out.push_str(
+                &tr!(es: "Notas ({} bytes):\n", en: "Notes ({} bytes):\n", n(notes, "bytes")),
+            );
             let total = text.lines().count();
             let shown = if full { total } else { NOTES_LINES };
             for line in text.lines().take(shown) {
                 out.push_str(&format!("  | {line}\n"));
             }
             if total > shown {
-                out.push_str(&format!(
-                    "  | … {} líneas más (jig show @{} --full)\n",
+                out.push_str(&tr!(
+                    es: "  | … {} líneas más (jig show @{} --full)\n",
+                    en: "  | … {} more lines (jig show @{} --full)\n",
                     total - shown,
                     n(r, "tx")
                 ));
             }
         } else {
-            out.push_str("Sin notas largas.\n");
+            out.push_str(msg!(es: "Sin notas largas.\n", en: "No long notes.\n").get());
         }
     }
     let links = &r["links"];
     if list(links, "out").next().is_some() || list(links, "in").next().is_some() {
-        out.push_str("\n== Enlaces ==\n");
+        out.push_str(msg!(es: "\n== Enlaces ==\n", en: "\n== Links ==\n").get());
         for l in list(links, "out") {
             out.push_str(&link_line(l, true));
         }
@@ -167,9 +191,10 @@ pub fn show(r: &Value, full: bool) -> String {
     }
     let origin = &r["declared_origin"];
     if origin.is_object() {
-        out.push_str("\n== Declarado por el servidor de origen, no comprobado aquí ==\n");
-        out.push_str(&format!(
-            "proyecto de origen: {}\n",
+        out.push_str(msg!(es: "\n== Declarado por el servidor de origen, no comprobado aquí ==\n", en: "\n== Declared by the source server, not checked here ==\n").get());
+        out.push_str(&tr!(
+            es: "proyecto de origen: {}\n",
+            en: "source project: {}\n",
             flat(s(origin, "project_id"))
         ));
         if origin["check"].is_object() {
@@ -180,91 +205,104 @@ pub fn show(r: &Value, full: bool) -> String {
             ));
         }
         if let Some(green) = origin["green"].as_str() {
-            out.push_str(&format!("verde: {}\n", flat(green)));
+            out.push_str(&tr!(es: "verde: {}\n", en: "green: {}\n", flat(green)));
         }
     }
     let omitted: Vec<String> = list(r, "omitted")
         .map(|f| flat(f.as_str().unwrap_or_default()))
         .collect();
     if !omitted.is_empty() {
-        out.push_str(&format!(
-            "No publicado por el origen: {}.\n",
+        out.push_str(&tr!(
+            es: "No publicado por el origen: {}.\n",
+            en: "Not published by the source: {}.\n",
             omitted.join(", ")
         ));
     }
     let seen = &r["server_saw"];
     if seen.is_object() && r["public_view"] == true {
-        out.push_str("\n== Lo que comprobó el servidor ==\n");
-        for field in ["check", "aprobado por", "unido por", "verificado"] {
-            out.push_str(&format!("{field}: «(oculto)»\n"));
+        out.push_str(msg!(es: "\n== Lo que comprobó el servidor ==\n", en: "\n== What the server checked ==\n").get());
+        for field in [
+            "check",
+            msg!(es: "aprobado por", en: "approved by").get(),
+            msg!(es: "unido por", en: "merged by").get(),
+            msg!(es: "verificado", en: "verified").get(),
+        ] {
+            out.push_str(&tr!(es: "{field}: «(oculto)»\n", en: "{field}: “(hidden)”\n"));
         }
         if let Some(by) = seen["reverted_by"].as_u64() {
-            out.push_str(&format!("revertido por @{by}.\n"));
+            out.push_str(&tr!(es: "revertido por @{by}.\n", en: "reverted by @{by}.\n"));
         }
     } else if seen.is_object() {
-        out.push_str("\n== Lo que comprobó el servidor ==\n");
+        out.push_str(msg!(es: "\n== Lo que comprobó el servidor ==\n", en: "\n== What the server checked ==\n").get());
         let check = &seen["check"];
         if check.is_object() {
-            out.push_str(&format!(
-                "check: pasó ({}, {}; el servidor lo corrió sobre el tronco más el cambio{})\n",
+            out.push_str(&tr!(
+                es: "check: pasó ({}, {}; el servidor lo corrió sobre el tronco más el cambio{})\n",
+                en: "check: passed ({}, {}; the server ran it on the trunk plus the change{})\n",
                 flat(s(check, "command")),
                 ms(&check["duration_ms"]),
                 if n(seen, "batch_size") > 1 {
-                    format!(", en un lote de {}", n(seen, "batch_size"))
+                    tr!(es: ", en un lote de {}", en: ", in a batch of {}", n(seen, "batch_size"))
                 } else {
                     String::new()
                 }
             ));
         } else {
-            out.push_str("check: el servidor no lo corrió para este cambio.\n");
+            out.push_str(msg!(es: "check: el servidor no lo corrió para este cambio.\n", en: "check: the server did not run it for this change.\n").get());
         }
         for z in list(seen, "zones") {
-            out.push_str(&format!(
-                "zona delicada {}: pasó ({})\n",
+            out.push_str(&tr!(
+                es: "zona delicada {}: pasó ({})\n",
+                en: "protected zone {}: passed ({})\n",
                 flat(s(z, "command")),
                 ms(&z["duration_ms"])
             ));
         }
         let t = &seen["agent_test"];
         if t.is_object() {
-            out.push_str(&format!(
-                "jig test del agente: código {} ({}, {}). Lo corrió el cliente: es lo que el agente reporta, no una verificación del servidor.\n",
+            out.push_str(&tr!(
+                es: "jig test del agente: código {} ({}, {}). Lo corrió el cliente: es lo que el agente reporta, no una verificación del servidor.\n",
+                en: "agent’s jig test: exit code {} ({}, {}). The client ran it: it is what the agent reports, not a server verification.\n",
                 t["exit_code"],
                 flat(s(t, "command")),
                 ms(&t["duration_ms"])
             ));
         }
         for w in list(seen, "warnings") {
-            out.push_str(&format!(
-                "aviso: {}\n",
+            out.push_str(&tr!(
+                es: "aviso: {}\n",
+                en: "warning: {}\n",
                 flat(w.as_str().unwrap_or_default())
             ));
         }
         if let Some(by) = seen["approved_by"].as_str() {
-            out.push_str(&format!("aprobado por: {}\n", flat(by)));
+            out.push_str(&tr!(es: "aprobado por: {}\n", en: "approved by: {}\n", flat(by)));
         }
         if let Some(by) = seen["merged_by"].as_str() {
-            out.push_str(&format!(
-                "unido por: {} (identidad que el servidor comprobó; el autor «{}» es lo que ese llamador declaró)\n",
+            out.push_str(&tr!(
+                es: "unido por: {} (identidad que el servidor comprobó; el autor «{}» es lo que ese llamador declaró)\n",
+                en: "merged by: {} (identity checked by the server; the author “{}” is what that caller declared)\n",
                 flat(by),
                 flat(says["author"].as_str().unwrap_or("-"))
             ));
         }
         let res = &seen["resolver"];
         if res.is_object() {
-            out.push_str(&format!(
-                "resuelto por el resolutor ({}): {}\n",
+            out.push_str(&tr!(
+                es: "resuelto por el resolutor ({}): {}\n",
+                en: "resolved by the resolver ({}): {}\n",
                 flat(s(res, "resolver")),
                 flat(s(res, "explanation"))
             ));
             if res["clean_copy"] == true {
-                out.push_str("  el resultado del resolutor se verificó en una copia limpia\n");
+                out.push_str(msg!(es: "  el resultado del resolutor se verificó en una copia limpia\n", en: "  the resolver’s result was verified in a clean copy\n").get());
             }
         }
         let rep = &seen["repair"];
         if rep.is_object() {
-            out.push_str(&format!(
-                "reparación automática de @{} (revertido en @{}): la hizo el reparador ({}), intento {} de {}; veredicto «{}».\n",
+            out.push_str(&tr!(
+                es: "reparación automática de @{} (revertido en @{}): la hizo el reparador ({}), intento {} de {}; veredicto «{}».\n",
+                en: "automatic repair of @{} (reverted at @{}): made by the repairer ({}), attempt {} of {}; verdict “{}”.\n",
                 n(rep, "of"),
                 n(rep, "revert_tx"),
                 flat(s(rep, "repairer")),
@@ -272,17 +310,17 @@ pub fn show(r: &Value, full: bool) -> String {
                 n(rep, "max_attempts"),
                 flat(s(rep, "verdict"))
             ));
-            out.push_str("  lo que el servidor comprobó él mismo sobre el resultado:\n");
+            out.push_str(msg!(es: "  lo que el servidor comprobó él mismo sobre el resultado:\n", en: "  what the server itself checked about the result:\n").get());
             if rep["clean_copy"] == true {
-                out.push_str("  - el resultado del reparador se verificó en una copia limpia\n");
+                out.push_str(msg!(es: "  - el resultado del reparador se verificó en una copia limpia\n", en: "  - the repairer’s result was verified in a clean copy\n").get());
             }
             for c in list(rep, "checks") {
                 let how = if c["skipped"] == true {
-                    format!("no se corrió: {}", flat(s(c, "note")))
+                    tr!(es: "no se corrió: {}", en: "not run: {}", flat(s(c, "note")))
                 } else if c["ok"] == true {
-                    format!("pasó ({})", ms(&c["duration_ms"]))
+                    tr!(es: "pasó ({})", en: "passed ({})", ms(&c["duration_ms"]))
                 } else {
-                    format!("falló ({})", ms(&c["duration_ms"]))
+                    tr!(es: "falló ({})", en: "failed ({})", ms(&c["duration_ms"]))
                 };
                 out.push_str(&format!(
                     "  - {}: {how} · {}\n",
@@ -290,61 +328,68 @@ pub fn show(r: &Value, full: bool) -> String {
                     flat(s(c, "command"))
                 ));
             }
-            out.push_str(&format!(
-                "  - repetición de las pruebas que fallaron: {} ({})\n",
+            out.push_str(&tr!(
+                es: "  - repetición de las pruebas que fallaron: {} ({})\n",
+                en: "  - rerun of the tests that failed: {} ({})\n",
                 flat(s(&rep["rerun"], "command")),
                 if s(&rep["rerun"], "scope") == "narrow" {
-                    "solo esas pruebas"
+                    msg!(es: "solo esas pruebas", en: "only those tests").get()
                 } else {
-                    "la batería completa: no se pudo acotar"
+                    msg!(es: "la batería completa: no se pudo acotar", en: "the full suite: it could not be narrowed").get()
                 }
             ));
             if rep["allow_test_changes"] == true {
-                out.push_str("  - el proyecto permite cambiar las pruebas (allow_test_changes = true): no se exigió que siguieran intactas.\n");
+                out.push_str(msg!(es: "  - el proyecto permite cambiar las pruebas (allow_test_changes = true): no se exigió que siguieran intactas.\n", en: "  - the project allows changing tests (allow_test_changes = true): they were not required to stay untouched.\n").get());
             } else {
-                out.push_str("  - no se borró ni se saltó ninguna de las pruebas que fallaron.\n");
+                out.push_str(msg!(es: "  - no se borró ni se saltó ninguna de las pruebas que fallaron.\n", en: "  - none of the tests that failed was deleted or skipped.\n").get());
             }
             let touched: Vec<&str> = list(rep, "test_files_touched")
                 .filter_map(Value::as_str)
                 .collect();
             if !touched.is_empty() {
-                out.push_str(&format!(
-                    "  - OJO: el reparador editó archivos con las pruebas que fallaron: {} (revísalo).\n",
+                out.push_str(&tr!(
+                    es: "  - OJO: el reparador editó archivos con las pruebas que fallaron: {} (revísalo).\n",
+                    en: "  - CAREFUL: the repairer edited files with the tests that failed: {} (review it).\n",
                     touched.join(", ")
                 ));
             }
             let why = s(rep, "explanation");
             if !why.is_empty() {
-                out.push_str(&format!(
-                    "  - lo que dice el reparador (texto de un agente, no verificado): {}\n",
+                out.push_str(&tr!(
+                    es: "  - lo que dice el reparador (texto de un agente, no verificado): {}\n",
+                    en: "  - what the repairer says (text from an agent, not verified): {}\n",
                     flat(why)
                 ));
             }
         }
         let v = &seen["verified"];
         if v.is_object() {
-            out.push_str(&format!(
-                "verificado: @verde está en @{} ({}), que lo incluye.\n",
+            out.push_str(&tr!(
+                es: "verificado: @verde está en @{} ({}), que lo incluye.\n",
+                en: "verified: @verde is at @{} ({}), which includes it.\n",
                 n(v, "green_tx"),
                 s(v, "scope")
             ));
         } else {
-            out.push_str("verificado: todavía no (@verde no llega a este cambio).\n");
+            out.push_str(msg!(es: "verificado: todavía no (@verde no llega a este cambio).\n", en: "verified: not yet (@verde does not reach this change).\n").get());
         }
         if let Some(by) = seen["reverted_by"].as_u64() {
-            out.push_str(&format!(
-                "revertido por @{by}: jig reapply @{} lo trae de vuelta.\n",
+            out.push_str(&tr!(
+                es: "revertido por @{by}: jig reapply @{} lo trae de vuelta.\n",
+                en: "reverted by @{by}: jig reapply @{} brings it back.\n",
                 n(r, "tx")
             ));
         }
     }
     let post: Vec<&Value> = list(r, "post_notes").collect();
     if !post.is_empty() {
-        out.push_str("\n== Notas posteriores (después de entrar) ==\n");
+        out.push_str(msg!(es: "\n== Notas posteriores (después de entrar) ==\n", en: "\n== Later notes (after landing) ==\n").get());
         for p in post {
             let state = match (s(p, "kind"), p["closed_by"].as_str()) {
-                ("review-concern", Some(by)) => format!("cerrada por {}", flat(by)),
-                ("review-concern", None) => "ABIERTA".to_string(),
+                ("review-concern", Some(by)) => {
+                    tr!(es: "cerrada por {}", en: "closed by {}", flat(by))
+                }
+                ("review-concern", None) => msg!(es: "ABIERTA", en: "OPEN").get().to_string(),
                 _ => String::new(),
             };
             out.push_str(&format!(
@@ -362,15 +407,16 @@ pub fn show(r: &Value, full: bool) -> String {
                 .as_str()
                 .and_then(|by| person_line(by, &p["closed_by_person"]))
             {
-                out.push_str(&format!("  cierre {line}\n"));
+                out.push_str(&tr!(es: "  cierre {line}\n", en: "  closing {line}\n"));
             }
             for line in s(p, "text").lines().take(NOTES_LINES) {
                 out.push_str(&format!("  | {line}\n"));
             }
         }
     }
-    out.push_str(&format!(
-        "\nSiguiente paso posible: jig why <ruta>[:línea] para ver por qué una línea es como es; jig note @{} \"texto\" para dejar una observación.\n",
+    out.push_str(&tr!(
+        es: "\nSiguiente paso posible: jig why <ruta>[:línea] para ver por qué una línea es como es; jig note @{} \"texto\" para dejar una observación.\n",
+        en: "\nPossible next step: jig why <path>[:line] to see why a line is the way it is; jig note @{} \"text\" to leave an observation.\n",
         n(r, "tx")
     ));
     out
@@ -380,22 +426,23 @@ pub fn show(r: &Value, full: bool) -> String {
 pub fn log_marks(t: &Value) -> String {
     let mut marks = Vec::new();
     if t["has_notes"] == true {
-        marks.push("con notas".to_string());
+        marks.push(msg!(es: "con notas", en: "with notes").get().to_string());
     }
     let links = n(t, "links");
     if links > 0 {
-        marks.push(format!(
-            "{links} enlace{}",
+        marks.push(tr!(
+            es: "{links} enlace{}",
+            en: "{links} link{}",
             if links == 1 { "" } else { "s" }
         ));
     }
     let post = n(t, "post_notes");
     if post > 0 {
-        marks.push(format!(
-            "{post} nota{} posterior{}",
-            if post == 1 { "" } else { "s" },
-            if post == 1 { "" } else { "es" }
-        ));
+        marks.push(if post == 1 {
+            tr!(es: "{post} nota posterior", en: "{post} later note")
+        } else {
+            tr!(es: "{post} notas posteriores", en: "{post} later notes")
+        });
     }
     if marks.is_empty() {
         String::new()
@@ -406,8 +453,9 @@ pub fn log_marks(t: &Value) -> String {
 
 /// `jig why`.
 pub fn why(r: &Value) -> String {
-    let mut out = format!(
-        "{}: {} cambio{} del tronco (hoy @{}).\n",
+    let mut out = tr!(
+        es: "{}: {} cambio{} del tronco (hoy @{}).\n",
+        en: "{}: {} trunk change{} (now @{}).\n",
         s(r, "path"),
         n(r, "touched_by"),
         if n(r, "touched_by") == 1 { "" } else { "s" },
@@ -416,19 +464,22 @@ pub fn why(r: &Value) -> String {
     let line = &r["line"];
     if line.is_object() {
         if line["draft"] == true {
-            out.push_str(&format!(
-                "Línea {} («{}»): sin entrar todavía (es de tu borrador).\n",
+            out.push_str(&tr!(
+                es: "Línea {} («{}»): sin entrar todavía (es de tu borrador).\n",
+                en: "Line {} (“{}”): not landed yet (it is in your draft).\n",
                 n(line, "line"),
                 flat(s(line, "text"))
             ));
         } else if line["tx"].is_null() {
-            out.push_str(&format!(
-                "Línea {}: no se pudo atribuir a un cambio.\n",
+            out.push_str(&tr!(
+                es: "Línea {}: no se pudo atribuir a un cambio.\n",
+                en: "Line {}: could not be attributed to a change.\n",
                 n(line, "line")
             ));
         } else {
-            out.push_str(&format!(
-                "Línea {} («{}») la introdujo @{} el {}: «{}» (agente {}, tarea «{}»).\n",
+            out.push_str(&tr!(
+                es: "Línea {} («{}») la introdujo @{} el {}: «{}» (agente {}, tarea «{}»).\n",
+                en: "Line {} (“{}”) was introduced by @{} on {}: “{}” (agent {}, task “{}”).\n",
                 n(line, "line"),
                 flat(s(line, "text")),
                 n(line, "tx"),
@@ -443,21 +494,22 @@ pub fn why(r: &Value) -> String {
             }
             out.push_str(&links_text(line));
             if let Some(note) = line["note"].as_str() {
-                out.push_str(&format!("  nota: {}\n", flat(note)));
+                out.push_str(&tr!(es: "  nota: {}\n", en: "  note: {}\n", flat(note)));
             }
         }
     }
-    out.push_str("Cambios que lo tocaron, del más reciente al más antiguo:\n");
+    out.push_str(msg!(es: "Cambios que lo tocaron, del más reciente al más antiguo:\n", en: "Changes that touched it, newest first:\n").get());
     for c in list(r, "changes") {
-        out.push_str(&format!(
-            "  @{}  {}  {}  {} «{}»\n",
+        out.push_str(&tr!(
+            es: "  @{}  {}  {}  {} «{}»\n",
+            en: "  @{}  {}  {}  {} “{}”\n",
             n(c, "tx"),
             format_time(n(c, "time_unix_ms")),
             flat(s(c, "agent")),
             match s(c, "op") {
-                "add" => "creó",
-                "delete" => "borró",
-                _ => "modificó",
+                "add" => msg!(es: "creó", en: "created").get(),
+                "delete" => msg!(es: "borró", en: "deleted").get(),
+                _ => msg!(es: "modificó", en: "modified").get(),
             },
             flat(s(c, "motive"))
         ));
@@ -467,10 +519,10 @@ pub fn why(r: &Value) -> String {
         }
         out.push_str(&links_text(c));
         if let Some(note) = c["note"].as_str() {
-            out.push_str(&format!("      nota: {}\n", flat(note)));
+            out.push_str(&tr!(es: "      nota: {}\n", en: "      note: {}\n", flat(note)));
         }
     }
-    out.push_str("Siguiente paso posible: jig show @N abre la ficha completa de un cambio.\n");
+    out.push_str(msg!(es: "Siguiente paso posible: jig show @N abre la ficha completa de un cambio.\n", en: "Possible next step: jig show @N opens the full record of a change.\n").get());
     out
 }
 
@@ -481,7 +533,7 @@ fn links_text(c: &Value) -> String {
     if links.is_empty() {
         String::new()
     } else {
-        format!("      enlaces: {}\n", links.join("; "))
+        tr!(es: "      enlaces: {}\n", en: "      links: {}\n", links.join("; "))
     }
 }
 
@@ -489,19 +541,20 @@ fn links_text(c: &Value) -> String {
 pub fn note(r: &Value) -> String {
     if let Some(id) = r["resolved"].as_str() {
         return if r["already_closed"] == true {
-            format!("La nota {id} ya estaba cerrada.\n")
+            tr!(es: "La nota {id} ya estaba cerrada.\n", en: "Note {id} was already closed.\n")
         } else {
-            format!("Nota {id} cerrada (cambio @{}).\n", n(r, "tx"))
+            tr!(es: "Nota {id} cerrada (cambio @{}).\n", en: "Note {id} closed (change @{}).\n", n(r, "tx"))
         };
     }
-    format!(
-        "Nota {} añadida a @{} ({}). No cambia el cambio: solo se añade a su ficha (jig show @{}).{}\n",
+    tr!(
+        es: "Nota {} añadida a @{} ({}). No cambia el cambio: solo se añade a su ficha (jig show @{}).{}\n",
+        en: "Note {} added to @{} ({}). It does not alter the change: it is only added to its record (jig show @{}).{}\n",
         s(r, "id"),
         n(r, "tx"),
         s(r, "kind"),
         n(r, "tx"),
         if s(r, "kind") == "review-concern" {
-            " Aparece en jig status del autor y en el tablero hasta que alguien la cierre con --resolve."
+            msg!(es: " Aparece en jig status del autor y en el tablero hasta que alguien la cierre con --resolve.", en: " It shows in the author’s jig status and on the board until someone closes it with --resolve.").get()
         } else {
             ""
         }
@@ -512,8 +565,9 @@ pub fn note(r: &Value) -> String {
 pub fn concerns(r: &Value) -> String {
     let mut out = String::new();
     for c in list(r, "concerns") {
-        out.push_str(&format!(
-            "Nota de revisión abierta {} sobre @{} (de {}): «{}». Cuando lo atiendas: jig note @{} --resolve {}\n",
+        out.push_str(&tr!(
+            es: "Nota de revisión abierta {} sobre @{} (de {}): «{}». Cuando lo atiendas: jig note @{} --resolve {}\n",
+            en: "Open review note {} on @{} (from {}): “{}”. When you have dealt with it: jig note @{} --resolve {}\n",
             s(c, "id"),
             n(c, "tx"),
             flat(s(c, "by")),

@@ -1,3 +1,4 @@
+// lang:file
 //! The link `jig clone` leaves for a person: `./<project>` leads to the working folder it started.
 //! Each one is recorded under `<home>/links/`, outside the folder, so that `release` can take it away
 //! and a link left pointing at nothing can be explained.
@@ -5,6 +6,7 @@
 use std::io::IsTerminal as _;
 use std::path::{Component, Path, PathBuf};
 
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 /// Links are for people: no agent declared, and a terminal to read the output.
@@ -49,7 +51,7 @@ fn as_the_shell_reads(name: &str) -> std::io::Result<PathBuf> {
     let real = std::env::current_dir()?;
     let mut at = std::env::var_os("PWD")
         .map(PathBuf::from)
-        .filter(|p| std::fs::canonicalize(p).is_ok_and(|p| p == real))
+        .filter(|p| jig_fs::canonicalize(p).is_ok_and(|p| p == real))
         .unwrap_or(real);
     for part in Path::new(name).components() {
         match part {
@@ -67,17 +69,19 @@ fn as_the_shell_reads(name: &str) -> std::io::Result<PathBuf> {
 /// scripts, over anything that is already there and without a directory to put it in.
 pub fn place(dir: &str) -> Result<(PathBuf, String), String> {
     if !for_people() {
-        return Err("--link es para personas en una terminal (sin JIG_AGENT)".into());
+        return Err(msg!(es: "--link es para personas en una terminal (sin JIG_AGENT)", en: "--link is for people in a terminal (without JIG_AGENT)").get().into());
     }
     let name = dir.trim_end_matches('/');
     let path = as_the_shell_reads(name).map_err(|e| e.to_string())?;
     let shown = crate::term::line(name);
     if path.symlink_metadata().is_ok() {
-        return Err(format!("{shown} ya existe: no se ha creado nada"));
+        return Err(
+            tr!(es: "{shown} ya existe: no se ha creado nada", en: "{shown} already exists: nothing was created"),
+        );
     }
     if !path.parent().is_some_and(Path::is_dir) {
-        return Err(format!(
-            "no existe la carpeta donde dejar {shown}: no se ha creado nada"
+        return Err(tr!(
+            es: "no existe la carpeta donde dejar {shown}: no se ha creado nada", en: "the folder to put {shown} in does not exist: nothing was created"
         ));
     }
     Ok((path, name.to_string()))
@@ -85,8 +89,8 @@ pub fn place(dir: &str) -> Result<(PathBuf, String), String> {
 
 /// Makes `link` lead to the folder `target`; `again` is what would make both anew.
 pub fn make(home: &Path, link: &Path, target: &Path, again: &str) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(target)?;
-    std::os::unix::fs::symlink(&target, link)?;
+    let target = jig_fs::canonicalize(target)?;
+    jig_fs::os::link_folder(&target, link)?;
     let dir = home.join("links");
     std::fs::create_dir_all(&dir)?;
     let name = jig_types::Hash::of(link.as_os_str().as_encoded_bytes()).to_hex();
@@ -100,7 +104,7 @@ pub fn drop_to(home: &Path, id: &str) -> Vec<PathBuf> {
     let mut gone = Vec::new();
     let released = |r: &Record| r.target.file_name().is_some_and(|n| n == id);
     for r in records(home).into_iter().filter(released) {
-        if ours(&r) && std::fs::remove_file(&r.link).is_ok() {
+        if ours(&r) && jig_fs::os::unlink_folder(&r.link).is_ok() {
             gone.push(r.link.clone());
         }
         let _ = std::fs::remove_file(&r.file);
@@ -136,8 +140,8 @@ pub fn broken(base: &Path, at: Option<&Path>, beside: Option<&Path>) -> Option<S
             && !r.target.join(".jig").join("folder.json").is_file()
     })?;
     let (parent, name) = (r.link.parent()?, Path::new(r.link.file_name()?));
-    Some(format!(
-        "{}: la carpeta de jig a la que apunta ({}) ya no existe. Para recrearla:\n  cd {} && rm {} && {}",
+    Some(tr!(
+        es: "{}: la carpeta de jig a la que apunta ({}) ya no existe. Para recrearla:\n  cd {} && rm {} && {}", en: "{}: the jig folder it points to ({}) no longer exists. To create it again:\n  cd {} && rm {} && {}",
         quoted(&r.link),
         quoted(&r.target),
         quoted(parent),

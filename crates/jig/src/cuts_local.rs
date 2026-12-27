@@ -94,7 +94,7 @@ pub fn record(home: &Path, op: &str, args: &Value, code: &str, message: &str) {
     let event = json!({
         "op": clip(op, 40),
         "code": code,
-        "message": clip(message, MESSAGE_CHARS),
+        "message": clip(&crate::stored::to_spanish(message), MESSAGE_CHARS),
         "project": project,
         "agent": agent,
         "version": env!("CARGO_PKG_VERSION"),

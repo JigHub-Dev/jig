@@ -4,7 +4,7 @@ Comandos `jig backup`, `jig restore`, `jig service` y `jig health` (ayuda: `jig 
 
 ## Respaldo consistente sin parar `jigd`
 
-`jig backup [<destino>] [--project P] [--keep N] [--quick] [--list]`. Destino por omisión: `$JIG_BACKUPS` o `~/.jig-backups`. Crea
+`jig backup [<destino>] [--project P] [--keep N] [--quick] [--full] [--list]`. Destino por omisión: `$JIG_BACKUPS` o `~/.jig-backups`. Crea
 `<destino>/jig-backup-<UTC>` (por ejemplo `jig-backup-20261221T065418Z`).
 
 **Por qué es consistente.** El registro del tronco es solo-añadir y los blobs son inmutables. El respaldo (1) copia primero el estado
@@ -23,6 +23,13 @@ Sí `resolvers/` si existe. Un solo respaldo a la vez por destino (candado `.jig
 **Verificación.** Registro por registro (CRC-32 y cadena de ids), contra el largo, el CRC y la punta que anotó `MANIFEST.json`; clausura del
 tronco; y cada blob por su hash BLAKE3 (4 hilos). `--quick` se salta el hash de cada blob (queda el resto). `jig restore --check <respaldo>`
 repite la verificación completa cuando quieras (por ejemplo desde un cron semanal sobre el respaldo más viejo: bit rot).
+
+**Lo ya comprobado.** Cada respaldo (salvo con `--quick`) deja `CHECKED.json`: qué archivos de `blobs/` verificó y cómo estaban en el
+hogar. El siguiente al mismo destino no relee los que clona y siguen igual (tamaño, inodo, mtime y ctime), y comprueba el cierre del
+tronco solo para los registros nuevos. Lo ya comprobado no se vuelve a leer, pase el tiempo que pase. Se lee ENTERO si el apunte
+falta, no cuadra o es de otro hogar, si falta o cambió algo de lo apuntado, y con `jig backup --full`. Lo que un disco dañe sin que
+el archivo parezca cambiado `backup` no lo ve: lo ven `--full`, `restore` y `restore --check`, que no usan el apunte. Donde no se
+puede clonar, todo blob copiado se lee.
 
 **Retención.** `--keep N` conserva los N respaldos completos más nuevos del destino y borra los demás después de crear el nuevo (nunca
 borra el recién hecho; un `.partial` de más de 24 h se limpia solo). `jig backup <destino> --list` los muestra.

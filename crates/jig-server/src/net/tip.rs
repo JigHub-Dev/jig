@@ -2,6 +2,10 @@
 //! de cambios nuevos»): the `Jig-Tip` header of every answer about a project, and the cheap conditional
 //! read `GET /v1/tip`.
 
+// lang:file
+
+use jig_types::lang::Lang;
+use jig_types::{msg, tr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,7 +15,7 @@ use jig_types::{ErrorCode, JigError};
 use serde_json::{Value, json};
 
 use super::auth::Principal;
-use super::http::{Audit, Body, Shared, body_of, json_reply, refuse};
+use super::http::{Audit, Body, Shared, body_of, json_reply, refuse, said_in};
 use super::policy::Refusal;
 use super::scope::{self, Class, Where};
 use crate::project::Project;
@@ -69,17 +73,29 @@ pub(super) fn unavailable(name: &str, trunk: Option<&str>, e: &JigError) -> Refu
         (ErrorCode::NotFound, Some(trunk)) => Refusal::new(
             404,
             "NotFound",
-            format!("el tronco {trunk} no existe en {name}"),
-        ),
-        (ErrorCode::NotFound, None) => {
-            Refusal::new(404, "NotFound", format!("el proyecto {name} no existe"))
+            tr!(
+                es: "el tronco {trunk} no existe en {name}",
+                en: "trunk {trunk} does not exist in {name}"),
+        )
+        .with_details(json!({"reason": "no_trunk"})),
+        (ErrorCode::NotFound, None) => Refusal::new(
+            404,
+            "NotFound",
+            tr!(es: "el proyecto {name} no existe", en: "project {name} does not exist"),
+        )
+        .with_details(json!({"reason": "no_project"})),
+        (ErrorCode::InvalidArgument, _) => {
+            Refusal::invalid(msg!(es: "nombre de tronco no válido", en: "invalid trunk name").get())
+                .with_details(json!({"reason": "invalid_trunk"}))
         }
-        (ErrorCode::InvalidArgument, _) => Refusal::invalid("nombre de tronco no válido"),
         _ => Refusal::new(
             500,
             "Internal",
-            format!("el proyecto {name} no está disponible"),
-        ),
+            tr!(
+                es: "el proyecto {name} no está disponible",
+                en: "project {name} is not available"),
+        )
+        .with_details(json!({"reason": "project_unavailable"})),
     }
 }
 
@@ -120,7 +136,9 @@ pub(super) async fn serve(
     params: Vec<(String, String)>,
     if_none_match: Option<HeaderValue>,
     address: Option<String>,
+    asked: Lang,
 ) -> Response<Body> {
+    // A `GET` has no body to say its language: every refusal here follows the header.
     let param = |name: &str| {
         params
             .iter()
@@ -143,13 +161,23 @@ pub(super) async fn serve(
     };
     let Some(name) = param("project") else {
         audit("InvalidArgument", 400, None);
-        return refuse(&Refusal::invalid("falta el parámetro project"), Value::Null);
+        let why = msg!(es: "falta el parámetro project", en: "the project parameter is missing");
+        return refuse(
+            &Refusal::invalid(said_in(asked, || why.get()))
+                .with_details(json!({"reason": "missing_argument", "argument": "project"})),
+            Value::Null,
+        );
     };
     let at = Where::Project(name);
     let since = match param("since").map(str::parse::<u64>) {
         Some(Err(_)) => {
             audit("InvalidArgument", 400, None);
-            return refuse(&Refusal::invalid("since debe ser un número"), Value::Null);
+            let why = msg!(es: "since debe ser un número", en: "since must be a number");
+            return refuse(
+                &Refusal::invalid(said_in(asked, || why.get()))
+                    .with_details(json!({"reason": "invalid_since"})),
+                Value::Null,
+            );
         }
         since => since.and_then(Result::ok),
     };
@@ -160,17 +188,21 @@ pub(super) async fn serve(
         // Without the project: its diary must not hear of who was turned away.
         audit("Forbidden", 403, None);
         let needed = scope::needed(Class::Read, at);
+        let why = said_in(asked, || {
+            tr!(
+                es: "el token no tiene el alcance {needed}",
+                en: "the token does not have the {needed} scope")
+        });
         return refuse(
-            &Refusal::new(
-                403,
-                "Forbidden",
-                format!("el token no tiene el alcance {needed}"),
-            )
-            .with_details(json!({"reason": "scope", "needed": needed})),
+            &Refusal::new(403, "Forbidden", why)
+                .with_details(json!({"reason": "scope", "needed": needed})),
             Value::Null,
         );
     }
-    let _place = match super::http::take_place(&sh, &who, "tip", false, address) {
+    let taken = said_in(asked, || {
+        super::http::take_place(&sh, &who, "tip", false, address)
+    });
+    let _place = match taken {
         Ok(place) => place,
         Err(response) => return response,
     };
@@ -185,9 +217,10 @@ pub(super) async fn serve(
             Ok(pass) => Some(pass),
             Err(_) => {
                 audit("TooBusy", 429, None);
+                let why = msg!(es: "demasiadas lecturas a la vez", en: "too many reads at once");
                 return super::http::too_busy(
                     "reads",
-                    "demasiadas lecturas a la vez",
+                    said_in(asked, || why.get()),
                     super::http::RETRY_REQUEST_S,
                     Value::Null,
                 );
@@ -202,11 +235,16 @@ pub(super) async fn serve(
         Ok(p) if !p.is_retired() => p,
         Ok(_) => {
             audit("NotFound", 404, Some(name));
-            let why = format!("el proyecto {name} no existe");
-            return refuse(&Refusal::new(404, "NotFound", why), Value::Null);
+            let why = said_in(
+                asked,
+                || tr!(es: "el proyecto {name} no existe", en: "project {name} does not exist"),
+            );
+            let refusal =
+                Refusal::new(404, "NotFound", why).with_details(json!({"reason": "no_project"}));
+            return refuse(&refusal, Value::Null);
         }
         Err(e) => {
-            let refusal = unavailable(name, param("trunk"), &e);
+            let refusal = said_in(asked, || unavailable(name, param("trunk"), &e));
             audit(refusal.code, refusal.status, Some(name));
             return refuse(&refusal, Value::Null);
         }
@@ -233,8 +271,10 @@ pub(super) async fn serve(
             let Ok(Some((changes, truncated))) =
                 tokio::task::spawn_blocking(move || changes_after(&reader, since, tip)).await
             else {
+                let why = msg!(es: "error interno al leer el tronco", en: "internal error while reading trunk");
                 return refuse(
-                    &Refusal::new(500, "Internal", "error interno al leer el tronco"),
+                    &Refusal::new(500, "Internal", said_in(asked, || why.get()))
+                        .with_details(json!({"reason": "trunk_unreadable"})),
                     Value::Null,
                 );
             };

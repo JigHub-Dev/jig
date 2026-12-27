@@ -5,6 +5,7 @@
 //! the verifier then falls back to the full battery. `go test` (text and `-json`) and `cargo test`
 //! are the supported formats; the others are documented best effort.
 
+use jig_types::tr;
 use std::collections::BTreeSet;
 
 use regex_automata::meta::Regex;
@@ -211,8 +212,7 @@ impl Format {
             "junit" => Format::Junit,
             other => {
                 let re = Regex::new(other).map_err(|e| {
-                    format!(
-                        "failure_format no es un nombre conocido ni un patrón válido: {}",
+                    tr!(es: "failure_format no es un nombre conocido ni un patrón válido: {}", en: "failure_format is neither a known name nor a valid pattern: {}",
                         e.to_string().lines().last().unwrap_or("")
                     )
                 })?;
@@ -226,8 +226,7 @@ impl Format {
                         .collect();
                 if !names.iter().any(|n| n == "test" || n == "file") {
                     return Err(
-                        "failure_format como patrón necesita un grupo con nombre (?P<test>…) o (?P<file>…)"
-                            .into(),
+                        tr!(es: "failure_format como patrón necesita un grupo con nombre (?P<test>…) o (?P<file>…)", en: "failure_format as a pattern needs a named group (?P<test>…) or (?P<file>…)"),
                     );
                 }
                 Format::Pattern(Box::new(re))

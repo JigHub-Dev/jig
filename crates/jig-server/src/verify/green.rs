@@ -1,6 +1,7 @@
 //! What a green means (D114): the rules in force for a verification, and how each green is told apart so
 //! that nobody takes "compiled" or "only what was touched" for "everything passed".
 
+use jig_types::tr;
 use jig_types::{ErrorCode, JigError, TxId, TxKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,10 +90,12 @@ pub(crate) fn kind_text(scope: &str, info: &RoundInfo) -> String {
     text
 }
 
+// lang:begin
 /// The command only a person can run to stop the rules from before `@tx` applying.
 pub(crate) fn accept_command(tx: u64) -> String {
-    format!("jig verify --accept-rules @{tx} --reason \"motivo\"")
+    tr!(es: "jig verify --accept-rules @{tx} --reason \"motivo\"", en: "jig verify --accept-rules @{tx} --reason \"reason\"")
 }
+// lang:end
 
 /// What [`InForce`] comes from: the tip and what the verifier remembers.
 #[derive(Debug, PartialEq)]
@@ -124,7 +127,7 @@ const SHOWN_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
     let mut list = Vec::new();
     if old.mode > new.mode {
-        list.push("el verificador (enabled/mode): correría menos o nada".to_string());
+        list.push(tr!(es: "el verificador (enabled/mode): correría menos o nada", en: "the verifier (enabled/mode): it would run less or nothing"));
     }
     if old.auto_revert > new.auto_revert {
         list.push("auto_revert = true".to_string());
@@ -145,8 +148,9 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
         }
     }
     if old.green > new.green {
-        list.push(format!(
-            "green = \"{}\" (ahora \"{}\")",
+        list.push(tr!(
+            es: "green = \"{}\" (ahora \"{}\")",
+            en: "green = \"{}\" (now \"{}\")",
             old.green.name(),
             new.green.name()
         ));
@@ -161,7 +165,13 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
         ];
         for (name, of) in pairs {
             if of(a) != of(b) {
-                let was = of(a).as_deref().unwrap_or("sin poner");
+                let unset = tr!(es: "sin poner", en: "not set");
+                let was = of(a).as_deref().unwrap_or(&unset);
+                let name = if name == "la batería" {
+                    tr!(es: "la batería", en: "the test suite")
+                } else {
+                    name.to_string()
+                };
                 list.push(format!("{name}: {}", clip(was, 200)));
             }
         }
@@ -172,14 +182,15 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
             .iter()
             .any(|n| n.name == g.name && n.command == g.command)
         {
-            list.push(format!("grupo {}: {}", g.name, clip(&g.command, 200)));
+            list.push(tr!(es: "grupo {}: {}", en: "group {}: {}", g.name, clip(&g.command, 200)));
         } else if !new.groups.iter().any(|n| {
             n.name == g.name
                 && n.command == g.command
                 && (n.unless_changed.is_none() || n.unless_changed == g.unless_changed)
         }) {
-            list.push(format!(
-                "grupo {}: se podría saltar (unless_changed)",
+            list.push(tr!(
+                es: "grupo {}: se podría saltar (unless_changed)",
+                en: "group {}: it could be skipped (unless_changed)",
                 g.name
             ));
         }
@@ -311,6 +322,7 @@ impl Project {
         Ok(())
     }
 
+    // lang:begin
     /// The rules of `@tx` and what of the ones in force they would stop asking.
     fn waiving(&self, tx: u64) -> Result<(Rules, Vec<String>)> {
         let touches = tx > 0
@@ -323,18 +335,66 @@ impl Project {
                 .any(|c| c.path.as_str() == CONFIG_FILE);
         let new = self.config_at(tx).filter(|_| touches).map(|c| c.rules());
         let Some(new) = new else {
-            return Err(JigError::invalid(format!(
-                "@{tx} no es un cambio de jig.toml: da el @N del cambio de reglas que aceptas"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "@{tx} no es un cambio de jig.toml: da el @N del cambio de reglas que aceptas", en: "@{tx} is not a change to jig.toml: give the @N of the rules change you accept"),
+            ));
         };
         let old = self.rules_in_force();
         let waived = old.map(|old| waived(&old, &new)).unwrap_or_default();
         if waived.is_empty() {
-            return Err(JigError::invalid(format!(
-                "nada que aceptar en @{tx}: no quita ni cambia ninguna regla en vigor"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "nada que aceptar en @{tx}: no quita ni cambia ninguna regla en vigor", en: "nothing to accept in @{tx}: it does not remove or change any rule in force"),
+            ));
         }
         Ok((new, waived))
+    }
+
+    /// The `(group, pattern)` of the tip's `jig.toml` whose `unless_changed` pattern names no file.
+    /// The tree is only built when there is a pattern to look for, and once for each manifest.
+    fn unmatched_patterns(&self) -> Vec<(String, String)> {
+        let tip = self.store.tip();
+        if tip.0 == 0 {
+            return Vec::new();
+        }
+        let Ok(head) = self.store.record_head(tip) else {
+            return Vec::new();
+        };
+        if let Some((of, kept)) = lock(&self.ext.verify.unmatched).as_ref()
+            && *of == head.manifest
+        {
+            return kept.clone();
+        }
+        let Ok(cfg) = ProjectConfig::from_stored(&self.store, &head.manifest) else {
+            return Vec::new();
+        };
+        let patterns: Vec<(&String, &String)> = cfg
+            .verify
+            .group
+            .iter()
+            .flat_map(|g| {
+                let patterns = g.unless_changed.iter().flatten();
+                patterns.map(move |p| (&g.name, p))
+            })
+            .collect();
+        let mut unmatched = Vec::new();
+        if !patterns.is_empty() {
+            // What could not be read is asked again next time.
+            let Ok(manifest) = self.store.manifest_at(tip) else {
+                return Vec::new();
+            };
+            for (group, pattern) in patterns {
+                let globs = super::runner::group_globs(std::slice::from_ref(pattern));
+                if !manifest
+                    .entries
+                    .iter()
+                    .any(|(p, _)| super::runner::under(&globs, p.as_str()))
+                {
+                    unmatched.push((group.clone(), pattern.clone()));
+                }
+            }
+        }
+        *lock(&self.ext.verify.unmatched) = Some((head.manifest, unmatched.clone()));
+        unmatched
     }
 
     /// What the green in force left out, and the `unless_changed` patterns that name no file.
@@ -343,36 +403,23 @@ impl Project {
             let left = s.green.iter().flat_map(|g| g.not_run.iter());
             left.filter(|n| n.what.starts_with("grupo "))
                 .map(|n| {
+                    let group = n.what.strip_prefix("grupo ").unwrap_or(&n.what);
                     (
-                        format!("el último verde no corrió el {}", n.what),
+                        tr!(es: "el último verde no corrió el {}", en: "the last green did not run group {}", if jig_types::lang::current() == jig_types::lang::Lang::Es { n.what.as_str() } else { group }),
                         n.why.clone(),
                     )
                 })
                 .collect()
         });
-        let Ok(manifest) = self.store.manifest_at(self.store.tip()) else {
-            return gaps;
-        };
-        let Ok(cfg) = ProjectConfig::from_manifest(&self.store, &manifest) else {
-            return gaps;
-        };
-        for group in &cfg.verify.group {
-            for pattern in group.unless_changed.iter().flatten() {
-                let globs = super::runner::group_globs(std::slice::from_ref(pattern));
-                if !manifest
-                    .entries
-                    .iter()
-                    .any(|(p, _)| super::runner::under(&globs, p.as_str()))
-                {
-                    gaps.push((
-                        format!("[[verify.group]] {}", group.name),
-                        format!("el patrón {pattern} no coincide con ningún archivo"),
-                    ));
-                }
-            }
+        for (group, pattern) in self.unmatched_patterns() {
+            gaps.push((
+                format!("[[verify.group]] {group}"),
+                tr!(es: "el patrón {pattern} no coincide con ningún archivo", en: "the pattern {pattern} matches no file"),
+            ));
         }
         gaps
     }
+    // lang:end
 
     /// What a person is shown before saying yes.
     pub(crate) fn accept_preview(&self, tx: u64) -> Result<Value> {
@@ -380,6 +427,7 @@ impl Project {
         Ok(json!({"tx": tx, "waived": waived}))
     }
 
+    // lang:begin
     /// A person accepts that `@tx`'s rules replace the ones in force (`jig verify --accept-rules`).
     pub(crate) fn accept_rules(
         &self,
@@ -393,17 +441,23 @@ impl Project {
         if person.is_none() && (agent.is_some() || self.ext.policy.rules_need_person) {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
-                "aceptar reglas de verde lo decide una persona, nunca un agente: pídeselo",
+                tr!(es: "aceptar reglas de verde lo decide una persona, nunca un agente: pídeselo", en: "a person decides to accept green rules, never an agent: ask them"),
             )
             .with_details(json!({"reason": "human_required"})));
         }
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(JigError::invalid(
-                "falta el motivo: jig verify --accept-rules @N --reason \"motivo\"",
-            ));
+                tr!(es: "falta el motivo: jig verify --accept-rules @N --reason \"motivo\"", en: "the reason is missing: jig verify --accept-rules @N --reason \"reason\""),
+            )
+            .with_next(tr!(es: "jig verify --accept-rules @N --reason \"motivo\"", en: "jig verify --accept-rules @N --reason \"reason\"")));
         }
-        let (new, waived) = self.waiving(tx)?;
+        let (new, shown) = self.waiving(tx)?;
+        // What is stored does not depend on who asked.
+        let waived = {
+            let _spanish = jig_types::lang::enter(Some(jig_types::lang::Lang::Es));
+            self.waiving(tx)?.1
+        };
         let accepted = Acceptance {
             tx,
             reason: clip(reason, 500),
@@ -432,8 +486,9 @@ impl Project {
             .attempted
             .store(0, std::sync::atomic::Ordering::SeqCst);
         self.verify_notify();
-        Ok(json!({"accepted": tx, "waived": waived, "human_verified": person.is_some()}))
+        Ok(json!({"accepted": tx, "waived": shown, "human_verified": person.is_some()}))
     }
+    // lang:end
 
     /// The rules a verification (or an export) of a tip asking for `asked` goes by.
     /// Rules replaced in the last week with no verified person behind it.
@@ -512,6 +567,46 @@ mod tests {
 
         let accepted = project.accept_rules(2, None, Some("ana"), "r").unwrap();
         assert_eq!(accepted["human_verified"], true, "{accepted}");
+    }
+
+    /// `health` asks again and again: the answer is kept for the tip's manifest, and a change that
+    /// moves the tip is seen at once.
+    #[test]
+    fn a_pattern_that_names_no_file_is_looked_for_once_for_each_tip() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let config = "[[verify.group]]\nname = \"web\"\ncommand = \"true\"\n\
+                      unless_changed = [\"web/**\"]\n";
+        std::fs::write(src.path().join("jig.toml"), config).unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let ask = |op: &str, args: Value| {
+            let line = json!({"id": op, "op": op, "args": args}).to_string();
+            server.handle_line(line.as_bytes())
+        };
+        let imported = ask("import", json!({"project": "demo", "dir": src.path()}));
+        assert_eq!(imported["ok"], true, "{imported}");
+        let project = server.project("demo").unwrap();
+
+        let first = project.green_gaps();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, "[[verify.group]] web");
+        assert!(first[0].1.contains("web/**"), "{first:?}");
+        let kept = lock(&project.ext.verify.unmatched).clone().unwrap();
+        assert_eq!(kept.1, [("web".to_string(), "web/**".to_string())]);
+        assert_eq!(project.green_gaps(), first);
+
+        let files = json!([{"path": "web/a.js", "content": "1\n"}]);
+        let landed = ask(
+            "land",
+            json!({"project": "demo", "motive": "la web", "agent": "a", "files": files}),
+        );
+        assert_eq!(landed["result"]["tx"], 2, "{landed}");
+        assert_eq!(project.green_gaps(), []);
+        assert_ne!(
+            lock(&project.ext.verify.unmatched).clone().unwrap().0,
+            kept.0
+        );
     }
 
     #[test]

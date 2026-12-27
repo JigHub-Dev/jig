@@ -4,6 +4,9 @@
 //! approves that exact set. The approval is kept beside the replica's store, never in a working folder,
 //! and lasts while the set of the trunk's tip stays the same. Projects of this machine are not asked.
 
+// lang:file
+
+use jig_types::tr;
 use std::path::PathBuf;
 
 use jig_types::{ErrorCode, Hash, JigError};
@@ -170,8 +173,9 @@ impl Project {
             });
         // The whole refusal, in one line: an agent that reads it asks its person and stops.
         let run = format!("jig --server {server} --project {} trust", self.name);
-        let ask = format!(
-            "esperando aprobación humana: pide a tu persona que corra en su terminal «{run} --hash {hash}»; no reintentes"
+        let ask = tr!(
+                es: "esperando aprobación humana: pide a tu persona que corra en su terminal «{run} --hash {hash}»; no reintentes",
+                en: "waiting for human approval: ask your person to run “{run} --hash {hash}” in their terminal; do not retry"
         );
         Ok(json!({
             "server": server,
@@ -224,8 +228,9 @@ impl Project {
 
     fn record_approval(&self, cfg: &ProjectConfig, wanted: &str, always: bool) -> Result<()> {
         let Some(server) = self.config_origin() else {
-            return Err(JigError::invalid(format!(
-                "{} es un proyecto de esta máquina: no hay nada que aprobar",
+            return Err(JigError::invalid(tr!(
+                    es: "{} es un proyecto de esta máquina: no hay nada que aprobar",
+                    en: "{} is a project of this machine: there is nothing to approve",
                 self.name
             )));
         };
@@ -234,10 +239,11 @@ impl Project {
         if wanted != hash {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "la huella {wanted} no es la de las órdenes actuales ({hash}): revísalas de nuevo con jig trust"
+                tr!(
+                        es: "la huella {wanted} no es la de las órdenes actuales ({hash}): revísalas de nuevo con jig trust",
+                        en: "fingerprint {wanted} is not that of the current commands ({hash}): review them again with jig trust"
                 ),
-            ));
+            ).with_next("jig trust"));
         }
         let always = always || self.approved(&server).is_some_and(|a| a.always);
         let bytes = serde_json::to_vec_pretty(&Approval {

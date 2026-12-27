@@ -2,6 +2,9 @@
 //! alive with heartbeats, and a lease that goes silent puts the job back. In memory: after a restart the
 //! round starts again. Time is always passed in, so the rules are tested on a simulated clock.
 
+// lang:file
+
+use jig_types::msg;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -363,10 +366,11 @@ impl State {
         if !self.denies(runner) {
             return Ok(());
         }
-        Err(
-            JigError::new(ErrorCode::Forbidden, "este runner está revocado")
-                .with_details(serde_json::json!({"reason": "runner_revoked"})),
+        Err(JigError::new(
+            ErrorCode::Forbidden,
+            msg!(es: "este runner está revocado", en: "this runner is revoked").get(),
         )
+        .with_details(serde_json::json!({"reason": "runner_revoked"})))
     }
 
     fn touch(&mut self, runner: &str, now_ms: u64) {
@@ -407,7 +411,11 @@ fn is_named(holder: &str, key: &str) -> bool {
 fn lease_lost() -> JigError {
     JigError::new(
         ErrorCode::Gone,
-        "el arrendamiento de este trabajo ya no vale",
+        msg!(
+            es: "el arrendamiento de este trabajo ya no vale",
+            en: "the lease on this job is no longer valid"
+        )
+        .get(),
     )
     .with_details(serde_json::json!({"reason": "lease_lost"}))
 }
@@ -786,14 +794,22 @@ impl Queue {
         if !result.ran && !may_run_nothing(&entry.job.spec.task, result.scope) {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
-                "este trabajo pide correr la batería: un resultado sin ejecución no vale",
+                msg!(
+                    es: "este trabajo pide correr la batería: un resultado sin ejecución no vale",
+                    en: "this job asks to run the test suite: a result without a run is not valid"
+                )
+                .get(),
             )
             .with_details(serde_json::json!({"reason": "nothing_run"})));
         }
         if entry.job.spec.manifest != result.manifest {
             return Err(JigError::new(
                 ErrorCode::Forbidden,
-                "el resultado es de un árbol distinto del trabajo",
+                msg!(
+                    es: "el resultado es de un árbol distinto del trabajo",
+                    en: "the result is for a different tree than the job's"
+                )
+                .get(),
             )
             .with_details(serde_json::json!({"reason": "tree_mismatch"})));
         }

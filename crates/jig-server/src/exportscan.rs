@@ -23,6 +23,9 @@
 //! searched as raw bytes, so what it compresses or encodes is not seen: the export lists those paths.
 //! A word split across lines or files is not found either.
 
+// lang:file
+
+use jig_types::msg;
 use std::borrow::Cow;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -136,17 +139,17 @@ impl ExportScan {
         self.words
             .iter()
             .any(|w| folded.contains(w.as_str()))
-            .then_some("palabra prohibida")
+            .then_some(msg!(es: "palabra prohibida", en: "forbidden word").get())
     }
 
     fn built_in(&self, text: &str) -> Option<&'static str> {
         let text = self.without_allowed(text);
         if text.contains(HOMES) {
-            Some("ruta de una carpeta personal")
+            Some(msg!(es: "ruta de una carpeta personal", en: "path of a personal folder").get())
         } else if has_email(&text) {
-            Some("correo")
+            Some(msg!(es: "correo", en: "email").get())
         } else if has_address(&text) {
-            Some("dirección IP")
+            Some(msg!(es: "dirección IP", en: "IP address").get())
         } else {
             None
         }
@@ -162,7 +165,7 @@ impl ExportScan {
                 }
                 stem = rest;
                 if has_address(stem) {
-                    return Some("dirección IP");
+                    return Some(msg!(es: "dirección IP", en: "IP address").get());
                 }
             }
             None

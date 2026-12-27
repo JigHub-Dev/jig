@@ -576,9 +576,9 @@ fn every_way_of_writing_ones_own_home_is_accepted() {
     let own = user.path().join(".jig");
     std::fs::create_dir_all(own.join("remotes/host:1")).unwrap();
     let link = user.path().join("enlace");
-    std::os::unix::fs::symlink(&own, &link).unwrap();
+    jig_fs::os::symlink(&own, &link).unwrap();
     let to_clone = user.path().join("enlace-clon");
-    std::os::unix::fs::symlink(own.join("remotes/host:1"), &to_clone).unwrap();
+    jig_fs::os::symlink(own.join("remotes/host:1"), &to_clone).unwrap();
     let text = |p: &Path| p.to_str().unwrap().to_string();
     for home in [
         text(&own),
@@ -724,7 +724,7 @@ fn in_a_folder_the_working_commands_keep_its_server_and_read_its_files() {
 
     let secret = other.path().join("secret");
     std::fs::write(&secret, "no").unwrap();
-    std::os::unix::fs::symlink(&secret, folder.join("link.md")).unwrap();
+    jig_fs::os::symlink(&secret, folder.join("link.md")).unwrap();
     write(&folder, "nuevo.txt", "hola\n");
     for source in [
         secret.to_str().unwrap(),
@@ -774,6 +774,79 @@ fn hooks_never_break_the_session() {
     let (out, took) = env.hook("pre-tool-use", &pre(&huge, &folder), false);
     assert_eq!((out.code, out.stdout.as_str()), (0, ""));
     assert!(took < Duration::from_millis(2000), "{took:?}");
+}
+
+/// What an agent reads from a hook follows the project's kit, not what the client speaks.
+#[test]
+fn hook_notices_are_in_the_language_of_the_kit_whatever_the_client_speaks() {
+    for (kit, client, said) in [
+        (
+            "en",
+            "es",
+            [
+                "You are in jig folder",
+                "Draft: 1 files not entered yet.",
+                "files are not entered in",
+            ],
+        ),
+        (
+            "es",
+            "en",
+            [
+                "Estás en la carpeta de jig",
+                "Borrador: 1 archivos sin entrar.",
+                "archivos sin entrar en",
+            ],
+        ),
+    ] {
+        let env = Env::new();
+        let toml = format!("[agent_kit]\nlanguage = \"{kit}\"\n");
+        let (_p, folder) = env.folder(&[("jig.toml", &toml)], "task");
+        write(&folder, "src/new.txt", "x\n");
+        let hook = |event: &str, input: &str| -> String {
+            let mut child = env
+                .command(Path::new("/"), &["hook", event], Some("agente"))
+                .env("JIG_LANG", client)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+        };
+        let start = hook(
+            "session-start",
+            &json!({"hook_event_name": "SessionStart", "cwd": folder}).to_string(),
+        );
+        let stop = hook(
+            "stop",
+            &json!({"hook_event_name": "Stop", "cwd": folder}).to_string(),
+        );
+        let git = hook("pre-tool-use", &pre("git commit -m x", &folder));
+        assert!(start.contains(said[0]), "{start}");
+        assert!(start.contains(said[1]), "{start}");
+        assert!(stop.contains(said[2]), "{stop}");
+        assert!(git.contains("jig land"), "{git}");
+        if kit == "en" {
+            for text in [&start, &stop, &git] {
+                assert!(
+                    !text.contains(['á', 'é', 'í', 'ó', 'ú', 'ñ', '«']),
+                    "{text}"
+                );
+            }
+        } else {
+            assert!(
+                !start.contains("Draft:") && !start.contains("Notice:"),
+                "{start}"
+            );
+            assert!(!stop.contains("not entered"), "{stop}");
+        }
+    }
 }
 
 #[test]
@@ -1164,6 +1237,38 @@ fn verification_modes_and_the_export_gate() {
         refused.stderr
     );
     let _ = p;
+}
+
+#[test]
+fn a_red_trunk_shows_the_stretch_of_the_log_that_matters() {
+    let env = Env::new();
+    let toml = "[commands]\ntest = \"sh t.sh\"\n[verify]\nauto_revert = false\n";
+    let script = r#"i=0; while [ $i -lt 200 ]; do echo "relleno-$i."; i=$((i+1)); done
+echo "test x::roto ... FAILED"
+echo "thread 'x::roto' panicked at src/x.rs:1:1:"
+printf 'rojo \033[31m brillante\n'
+while [ $i -lt 400 ]; do echo "relleno-$i."; i=$((i+1)); done
+echo FIN-DEL-REGISTRO
+exit 1
+"#;
+    let (_p, folder) = env.folder(&[("jig.toml", toml), ("t.sh", script)], "algo");
+    let waited = env.jig(&folder, &["verify", "--now", "--wait"]);
+    let shown = env.jig(&folder, &["verify"]);
+    for out in [&waited.stdout, &shown.stdout] {
+        assert!(out.contains("incidente #1"), "{out}");
+        assert!(out.contains("│ thread 'x::roto' panicked at"), "{out}");
+        assert!(out.contains("│ FIN-DEL-REGISTRO"), "{out}");
+        assert!(!out.contains("relleno-100."), "only what matters: {out}");
+        let log = out
+            .lines()
+            .filter(|l| l.trim_start().starts_with('│'))
+            .count();
+        assert!((10..=40).contains(&log), "{log} lines: {out}");
+        assert!(
+            !out.contains('\u{1b}') && out.contains("\\u{1b}[31m"),
+            "control characters are shown, never sent: {out:?}"
+        );
+    }
 }
 
 #[test]

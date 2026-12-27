@@ -2,6 +2,9 @@
 //! program that owns the queue implements [`RunnerHost`]; [`answer`] is the one reading of the requests and
 //! the one writing of the answers, for the socket and for the network.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +59,10 @@ impl RunnerId {
             .ok_or_else(|| {
                 JigError::new(
                     ErrorCode::Forbidden,
-                    "esta operación es de runners: exige un token con el alcance run, por la red",
+                    msg!(
+                        es: "esta operación es de runners: exige un token con el alcance run, por la red",
+                        en: "this operation is for runners: it requires a token with the run scope, over the network"
+                    ).get(),
                 )
             })?;
         // `responsible` is an object with `id` and `kind`, or just the id.
@@ -195,7 +201,7 @@ fn strings(value: &Value) -> Vec<String> {
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, JigError> {
     args[key]
         .as_str()
-        .ok_or_else(|| JigError::invalid(format!("falta el argumento '{key}'")))
+        .ok_or_else(|| JigError::missing_argument(key))
 }
 
 fn lease(args: &Value) -> Result<Lease<'_>, JigError> {
@@ -210,12 +216,23 @@ fn lease(args: &Value) -> Result<Lease<'_>, JigError> {
 pub fn signed_payload(signed: &str, jkt: &str) -> Result<Value, String> {
     let parts = jwt::split(signed, MAX_SIGNED_BYTES).map_err(|e| e.0)?;
     if parts.header.get("alg").and_then(Value::as_str) != Some("Ed25519") {
-        return Err("se firma con Ed25519".into());
+        return Err(
+            msg!(es: "se firma con Ed25519", en: "signatures use Ed25519")
+                .get()
+                .into(),
+        );
     }
-    let jwk = parts.header.get("jwk").ok_or("falta jwk en la cabecera")?;
+    let jwk = parts
+        .header
+        .get("jwk")
+        .ok_or(msg!(es: "falta jwk en la cabecera", en: "jwk is missing from the header").get())?;
     let key = jwt::Jwk::parse(jwk).map_err(|e| e.0)?.key;
     if key.thumbprint != jkt {
-        return Err("la clave no es la del token".into());
+        return Err(
+            msg!(es: "la clave no es la del token", en: "the key is not the token's")
+                .get()
+                .into(),
+        );
     }
     jwt::verify(
         jwt::Alg::Ed25519,
@@ -277,19 +294,28 @@ pub fn answer<H: RunnerHost>(
         "runner_result" => {
             let signed = text(args, "signed")?;
             let bad = |why: String| {
-                JigError::new(ErrorCode::Forbidden, format!("firma del resultado: {why}"))
-                    .with_details(json!({"reason": "bad_signature"}))
+                JigError::new(
+                    ErrorCode::Forbidden,
+                    tr!(es: "firma del resultado: {why}", en: "result signature: {why}"),
+                )
+                .with_details(json!({"reason": "bad_signature"}))
             };
-            let jkt = who
-                .jkt
-                .as_deref()
-                .ok_or_else(|| bad("el token no trae cnf.jkt".into()))?;
+            let jkt = who.jkt.as_deref().ok_or_else(|| {
+                bad(
+                    msg!(es: "el token no trae cnf.jkt", en: "the token has no cnf.jkt")
+                        .get()
+                        .into(),
+                )
+            })?;
             let payload = signed_payload(signed, jkt).map_err(bad)?;
-            let report: H::Report = serde_json::from_value(payload)
-                .map_err(|e| JigError::invalid(format!("resultado ilegible: {e}")))?;
+            let report: H::Report = serde_json::from_value(payload).map_err(|e| {
+                JigError::invalid(tr!(es: "resultado ilegible: {e}", en: "unreadable result: {e}"))
+            })?;
             host.report(who, text(args, "lease")?, report, signed)?;
             Ok(json!({"accepted": true}))
         }
-        _ => Err(JigError::invalid(format!("'{op}' no es de runners"))),
+        _ => Err(JigError::invalid(
+            tr!(es: "'{op}' no es de runners", en: "'{op}' is not a runner operation"),
+        )),
     }
 }

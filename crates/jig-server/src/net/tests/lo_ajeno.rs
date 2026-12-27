@@ -373,6 +373,10 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ("trunk_tree", vec![json!({"tx": 1})]),
         ("trunk_records", vec![json!({"from": 1})]),
         ("trunk_blobs", vec![json!({"tx": 1, "hashes": ["{H}"]})]),
+        (
+            "read_batch",
+            vec![json!({"contents": [[1, "a.txt"]], "shows": [1]})],
+        ),
         ("start", vec![json!({"task": "t"})]),
         ("photo", vec![f.clone()]),
         ("photos", vec![f.clone()]),

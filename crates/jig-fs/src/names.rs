@@ -1,13 +1,18 @@
 //! Whether what was asked for on disk is what the disk holds: a filesystem that folds names opens or
 //! overwrites an entry stored under another one without saying so.
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_normalization::UnicodeNormalization;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 /// The directory listings looked at, so that each is read once unless a name turns up later.
 #[derive(Default)]
@@ -79,8 +84,7 @@ impl Names {
             None => Ok(()),
             Some(prefix) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!(
-                    "{prefix:?}: el disco lo toma por {}, ya guardada con otro nombre",
+                tr!(es: "{prefix:?}: el disco lo toma por {}, ya guardada con otro nombre", en: "{prefix:?}: the disk takes it for {}, already stored under another name",
                     stored_as(&root.join(&prefix))
                 ),
             )),
@@ -104,7 +108,27 @@ impl Names {
     }
 }
 
+/// The name, as listed, of the entry `at` resolves to: the one that differs in letter case only,
+/// as this disk folds nothing else.
+#[cfg(windows)]
+fn stored_as(at: &Path) -> String {
+    let wanted = at.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let found = at
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .and_then(|entries| {
+            entries
+                .flatten()
+                .find(|e| Some(e.file_name().to_string_lossy().to_lowercase()) == wanted)
+        });
+    found.map_or_else(
+        || tr!(es: "otra entrada", en: "another entry"),
+        |e| format!("{:?}", e.file_name()),
+    )
+}
+
 /// The name, as listed, of the entry `at` resolves to.
+#[cfg(unix)]
 fn stored_as(at: &Path) -> String {
     let found = std::fs::symlink_metadata(at).ok().and_then(|wanted| {
         let entries = std::fs::read_dir(at.parent()?).ok()?;
@@ -113,7 +137,10 @@ fn stored_as(at: &Path) -> String {
                 .is_ok_and(|m| m.ino() == wanted.ino() && m.dev() == wanted.dev())
         })
     });
-    found.map_or_else(|| "otra entrada".into(), |e| format!("{:?}", e.file_name()))
+    found.map_or_else(
+        || tr!(es: "otra entrada", en: "another entry"),
+        |e| format!("{:?}", e.file_name()),
+    )
 }
 
 /// The first of `pairs` of relative paths that the disk holding `dir` takes for one, tried in a
@@ -191,7 +218,7 @@ mod tests {
             assert_eq!(names.aliased(root, other).unwrap(), want, "{other:?}");
         }
         verify_names(root, ["Dir", "Dir/e\u{301}"]).unwrap();
-        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        crate::os::symlink("loop", root.join("loop")).unwrap();
         assert_eq!(names.aliased(root, "loop/a/b").unwrap(), None);
     }
 }

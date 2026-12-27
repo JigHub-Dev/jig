@@ -132,6 +132,23 @@ finished the next time the folder is used (`finish_pending`).
 The stat cache (`jig-scan`, `StatCache`) remembers mtime, ctime, inode, size and hash of each file, so a scan reads only
 what changed. It is a cache: losing it only makes the next scan slower.
 
+## Held changes
+
+A change held for approval is one JSON file, `approvals/A<n>.json`, per trunk. It keeps the card of the change and,
+besides, where it comes from, as the engine knows it when it holds it (never taken from the motive or from the caller):
+
+- `provenance_v` (`1`): written on every record by an engine that knows the two fields below.
+- `grafted_from`: `{trunk, from, to, squash, exact}` of a graft; left out otherwise.
+- `reverts`: the `@N` a revert undoes; left out otherwise.
+
+Reclaimed changes keep where they come from. `reclaim` notes on the record the folder and time (`reclaimed_into`), and
+a change that comes out of a recovered one takes its `grafted_from` or `reverts`. When the engine cannot establish them it
+writes `provenance_unknown: true` and leaves both out.
+
+So, with `provenance_v` and without `provenance_unknown`, a field left out means the change is not that. Without it the record says nothing about it: it
+was written by an earlier engine, and it is read as it is, never rewritten to add them. An earlier engine ignores the
+three fields; if it decides on such a record it writes it back without them, and the record then reads as an earlier one.
+
 ## The event diary
 
 `events/events.log` is one JSON object per line, each with a `seq` that only grows (`events.rs`). It keeps between 25,000
@@ -154,12 +171,15 @@ recently searched; the next search builds what it needs.
 
 ## Backups
 
-`jig backup [<dest>] [--project P] [--keep N] [--quick]` runs while `jigd` serves (`backup.rs`). This works because the log
+`jig backup [<dest>] [--project P] [--keep N] [--quick] [--full]` runs while `jigd` serves (`backup.rs`). This works because the log
 is append-only and blobs never change:
 
 1. read the log without the server's lock and pin the end of its last complete record;
 2. copy the log up to there, then the blobs (cloned when the volume can);
-3. prove it: every manifest and content of every pinned record is in the copy; unless `--quick`, hash every blob;
+3. prove it: every manifest and content of every pinned record is in the copy; unless `--quick`, hash every blob. What the
+   last backup here verified (`CHECKED.json`) and the home has not touched since is not read again, however long ago that
+   was. It all is when the note is missing, does not hold or is of another home, when something noted is gone or changed, and
+   with `--full`; `restore` always reads everything;
 4. rename `.jig-backup-<time>.partial` to `jig-backup-<time>`.
 
 Each backup has a `MANIFEST.json`. It includes small project state (receipts, verify, dossier, repair, folder cards) and

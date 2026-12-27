@@ -1,7 +1,9 @@
+// lang:file
 //! `<project>.paths` of `jig push`: the list of what goes out, in the syntax of `permitido.txt`.
 //! `+ pattern` publishes, `- pattern` keeps, the first that matches wins and what matches none stays
 //! here, named. `*` does not cross `/`, `**` does and `**/` may be nothing. `+ from -> to`
 //! publishes under another name.
+use jig_types::{msg, tr};
 
 /// What the list says of one path.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,22 +43,26 @@ impl PathRules {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let wrong = |why: &str| format!("línea {}: {why}", n + 1);
+            let wrong = |why: &str| tr!(es: "línea {}: {why}", en: "line {}: {why}", n + 1);
             let (sign, rest) = line
                 .split_once(' ')
-                .ok_or_else(|| wrong("la regla es «+ patrón» o «- patrón»"))?;
-            let publish = match sign {
-                "+" => true,
-                "-" => false,
-                _ => return Err(wrong("la regla empieza por + o -")),
-            };
+                .ok_or_else(|| wrong(msg!(es: "la regla es «+ patrón» o «- patrón»", en: "the rule is “+ pattern” or “- pattern”").get()))?;
+            let publish =
+                match sign {
+                    "+" => true,
+                    "-" => false,
+                    _ => return Err(wrong(
+                        msg!(es: "la regla empieza por + o -", en: "the rule starts with + or -")
+                            .get(),
+                    )),
+                };
             let (from, rename) = match rest.split_once(" -> ") {
                 Some((from, to)) => (from, Some(to)),
                 None => (rest, None),
             };
             if let Some(to) = rename {
                 if !publish || from.contains('*') {
-                    return Err(wrong("solo se renombra una ruta concreta con +"));
+                    return Err(wrong(msg!(es: "solo se renombra una ruta concreta con +", en: "only a specific path can be renamed with +").get()));
                 }
                 jig_types::RelPath::new(to).map_err(|e| wrong(&e.message))?;
             }

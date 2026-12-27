@@ -1,5 +1,8 @@
 //! The hooks of `jigd`, which works on folders of this machine and runs commands in them.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -243,8 +246,9 @@ impl FolderCtx<'_> {
             .take(LIST_CAP)
             .map(RelPath::as_str)
             .collect();
-        Err(JigError::internal(format!(
-            "la carpeta del lote no quedó igual al árbol que entra ({total} ruta(s) distintas, por ejemplo {}); no entra nada. Si las reglas de ignorado de la carpeta ocultan archivos que el tronco sí tiene, corrige esas reglas",
+        Err(JigError::internal(tr!(
+                es: "la carpeta del lote no quedó igual al árbol que entra ({total} ruta(s) distintas, por ejemplo {}); no entra nada. Si las reglas de ignorado de la carpeta ocultan archivos que el tronco sí tiene, corrige esas reglas",
+                en: "the batch folder did not end up equal to the tree being landed ({total} different path(s), for example {}); nothing lands. If the folder's ignore rules hide files that trunk does have, fix those rules",
             shown.iter().take(3).copied().collect::<Vec<_>>().join(", ")
         ))
         .with_details(json!({
@@ -274,8 +278,8 @@ impl Project {
             project: self.base_name().to_string(),
             path: path.to_string_lossy().into_owned(),
             state: FolderState::Creating,
-            task: Some("verificación".into()),
-            agent: Some("verificación".into()),
+            task: Some(msg!(es: "verificación", en: "verification").es.into()),
+            agent: Some(msg!(es: "verificación", en: "verification").es.into()),
             model: None,
             human: None,
             responsible: None,
@@ -318,7 +322,7 @@ impl Project {
         if ready {
             return Ok(());
         }
-        let path = self.work_default.join(&self.name).join(BATCH_DIR);
+        let path = self.scratch_root().join(BATCH_DIR);
         // Whatever an interrupted creation left is ours to remove.
         let _ = std::fs::remove_dir_all(&path);
         let card = FolderCard {
@@ -391,7 +395,11 @@ impl LandRoute for LocalLand {
         )?;
         let folder = started["folder"]
             .as_str()
-            .ok_or_else(|| JigError::internal("start sin carpeta"))?
+            .ok_or_else(|| {
+                JigError::internal(
+                    msg!(es: "start sin carpeta", en: "start without a folder").get(),
+                )
+            })?
             .to_string();
         // `release` announces the folder; its start is announced too, for whoever follows the diary.
         project.emit(
@@ -595,8 +603,9 @@ fn write_files(
         if lost.is_empty() {
             return Ok(Sides { old, mine: next });
         }
-        Err(JigError::invalid(format!(
-            "{} no puede entrar: el proyecto ignora esa ruta",
+        Err(JigError::invalid(tr!(
+                es: "{} no puede entrar: el proyecto ignora esa ruta",
+                en: "{} cannot land: the project ignores that path",
             lost.join(", ")
         ))
         .with_details(json!({"reason": "ignored_path", "paths": lost})))

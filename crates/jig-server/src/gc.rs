@@ -7,6 +7,9 @@
 //! few hundred files at a time, after marking again what changed meanwhile. Only the gates of this
 //! project (and its trunks) are ever closed.
 
+// lang:file
+
+use jig_types::msg;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -123,7 +126,7 @@ pub(crate) struct Memory {
 type FileSign = (u64, i64, i64, u64);
 
 fn sign(m: &std::fs::Metadata) -> FileSign {
-    use std::os::unix::fs::MetadataExt;
+    use jig_fs::os::MetadataExt;
     (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
 }
 
@@ -162,7 +165,7 @@ struct Marks {
 
 /// Whether the file changed (content, or its place: a rename changes the ctime) since `since`.
 fn changed_since(path: &Path, since: SystemTime) -> bool {
-    use std::os::unix::fs::MetadataExt;
+    use jig_fs::os::MetadataExt;
     let Ok(m) = std::fs::metadata(path) else {
         return false;
     };
@@ -231,6 +234,13 @@ impl Project {
             hashes.extend(tree.entries.values().map(|e| e.hash));
         }
         Ok(self.pin(hashes))
+    }
+
+    /// [`Project::pin_trees`] of trees stored already under these names.
+    pub(crate) fn pin_stored(&self, trees: &[(Hash, &Manifest)]) -> Pinned {
+        self.pin(trees.iter().flat_map(|(hash, tree)| {
+            std::iter::once(*hash).chain(tree.entries.values().map(|e| e.hash))
+        }))
     }
 }
 
@@ -618,13 +628,25 @@ impl Project {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(busy("hay una limpieza de este proyecto en marcha"));
+                    return Err(busy(
+                        msg!(
+                            es: "hay una limpieza de este proyecto en marcha",
+                            en: "a cleanup of this project is running"
+                        )
+                        .get(),
+                    ));
                 }
             }
         };
         let siblings = self.other_trunks();
         let Some(_closed) = self.close_gates(&siblings, wait) else {
-            return Err(busy("hay operaciones en curso en el proyecto"));
+            return Err(busy(
+                msg!(
+                    es: "hay operaciones en curso en el proyecto",
+                    en: "there are operations in progress on the project"
+                )
+                .get(),
+            ));
         };
         jig_scan::bump_epoch();
         let mut marks = Marks::default();
@@ -692,8 +714,11 @@ impl Project {
             Err(TryLockError::Poisoned(one)) => one.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 return Err(busy(
-                    "ya hay una limpieza de este proyecto en marcha; vuelve a intentar jig gc en un momento",
-                ));
+                    msg!(
+                        es: "ya hay una limpieza de este proyecto en marcha; vuelve a intentar jig gc en un momento",
+                        en: "a cleanup of this project is already running; try jig gc again in a moment"
+                    ).get(),
+                ).with_next("jig gc"));
             }
         };
         // The other trunks of the project make references to the same contents (P1): their gates close too.
@@ -833,8 +858,11 @@ impl Project {
             loop {
                 let Some(closed) = self.close_gates(&siblings, o.wait) else {
                     return Err(busy(
-                        "hay operaciones en curso en el proyecto; vuelve a intentar jig gc en un momento",
-                    ));
+                        msg!(
+                            es: "hay operaciones en curso en el proyecto; vuelve a intentar jig gc en un momento",
+                            en: "there are operations in progress on the project; try jig gc again in a moment"
+                        ).get(),
+                    ).with_next("jig gc"));
                 };
                 let held = Instant::now();
                 probe(Stage::Closed);

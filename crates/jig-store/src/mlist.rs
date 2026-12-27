@@ -429,19 +429,31 @@ pub(crate) fn check(record: &[u8]) -> Result<Header> {
     body(record).map(|(h, _)| h)
 }
 
-/// What a record says of `path`: `None` nothing (ask its base), `Some(None)` removed.
+/// What a record says of `path`: `None` nothing (ask its base), `Some(None)` removed. As [`apply`]
+/// does, the last operation on the path is the one that counts, in whatever order they come.
 pub(crate) fn find(record: &[u8], path: &RelPath) -> Result<Option<Option<Entry>>> {
     let (_, body) = body(record)?;
     let wanted = path.as_str().as_bytes();
     let mut found = None;
-    // Operations are in path order, which is the order of their bytes.
     each_op(&body, |at, entry| {
-        if at == wanted {
+        // `apply` takes a path in NFC: a record that came spelled otherwise names the same one.
+        if at == wanted || (!at.is_ascii() && rel_path(at)? == *path) {
             found = Some(entry);
         }
-        Ok(at < wanted)
+        Ok(true)
     })?;
     Ok(found)
+}
+
+/// The operations of a record, in the order they apply; `None` removes the path.
+pub(crate) fn changes(record: &[u8]) -> Result<Vec<(RelPath, Option<Entry>)>> {
+    let (_, body) = body(record)?;
+    let mut out = Vec::new();
+    each_op(&body, |path, entry| {
+        out.push((rel_path(path)?, entry));
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 /// The content hashes a record names (those of the entries it sets).

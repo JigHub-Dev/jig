@@ -5,6 +5,8 @@
 //! through the [`Backend`] trait, so this crate knows nothing about the store; the page is one HTML
 //! file with its own CSS and JS, embedded in the binary.
 
+// lang:file
+
 mod guard;
 mod http;
 mod state;
@@ -14,14 +16,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jig_types::JigError;
+use jig_types::lang::{self, Lang};
+use jig_types::{JigError, msg};
 use serde_json::{Value, json};
 
 pub use guard::{Rejection, check_headers, check_post};
 pub use http::{Request, Response};
 pub use state::{build_state, random_hex};
 
-/// The page, with `__NONCE__` where the per-response nonce goes.
+/// The page, with `__NONCE__` where the per-response nonce goes and `__LANG__` where its language does.
 const PAGE: &str = include_str!("page.html");
 /// Connections served at once; the next one is answered `503`.
 const MAX_CONNECTIONS: usize = 32;
@@ -49,21 +52,27 @@ impl Dash {
 }
 
 /// Starts the board on `127.0.0.1:port` (0 picks a free port). The listener thread lives as long as the process.
+/// The board speaks the language in force here, that of who started it, unless a request says another.
 pub fn start(backend: Arc<dyn Backend>, port: u16, token: String) -> std::io::Result<Dash> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
     let port = listener.local_addr()?.port();
     let active = Arc::new(AtomicUsize::new(0));
     let token: Arc<str> = Arc::from(token);
+    let board = lang::current();
     std::thread::Builder::new()
         .name("jig-dash".into())
         .spawn(move || {
+            let _board = lang::enter(Some(board));
             for stream in listener.incoming().flatten() {
                 if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     active.fetch_sub(1, Ordering::SeqCst);
                     let mut stream = stream;
                     http::write_response(
                         &mut stream,
-                        &Response::text(503, "demasiadas conexiones"),
+                        &Response::text(
+                            503,
+                            msg!(es: "demasiadas conexiones", en: "too many connections").get(),
+                        ),
                     );
                     continue;
                 }
@@ -73,6 +82,7 @@ pub fn start(backend: Arc<dyn Backend>, port: u16, token: String) -> std::io::Re
                     Arc::clone(&active),
                 );
                 let spawned = std::thread::Builder::new().spawn(move || {
+                    let _board = lang::enter(Some(board));
                     handle(stream, port, &*backend, &token);
                     active_done.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -94,6 +104,8 @@ fn handle(mut stream: TcpStream, port: u16, backend: &dyn Backend, token: &str) 
 
 /// Answers one request (the whole policy of the board lives here and in [`guard`]).
 pub fn route(request: &Request, port: u16, backend: &dyn Backend, token: &str) -> Response {
+    // The `lang` of the protocol, here in the address: the server's answers follow it too.
+    let _asked = lang::enter(request.param("lang").and_then(Lang::parse));
     if let Err(rejection) = check_headers(request, port) {
         return rejection.response();
     }
@@ -107,7 +119,7 @@ pub fn route(request: &Request, port: u16, backend: &dyn Backend, token: &str) -
             // or user on this machine cannot read it, nor make the board spend CPU for nothing.
             match request.header("x-jig-token") {
                 Some(given) if !token.is_empty() && http::constant_time_eq(given, token) => {}
-                _ => return Response::text(401, "falta el token del tablero: abre «jig dash»"),
+                _ => return Response::text(401, msg!(es: "falta el token del tablero: abre «jig dash»", en: "the board token is missing: open “jig dash”").get()),
             }
             let value = build_state(backend, request.param("project"));
             Response::json(200, &value)
@@ -116,21 +128,36 @@ pub fn route(request: &Request, port: u16, backend: &dyn Backend, token: &str) -
             // The card of one change (contract F6 §2): agent-written text, so it needs the token too.
             match request.header("x-jig-token") {
                 Some(given) if !token.is_empty() && http::constant_time_eq(given, token) => {}
-                _ => return Response::text(401, "falta el token del tablero: abre «jig dash»"),
+                _ => return Response::text(401, msg!(es: "falta el token del tablero: abre «jig dash»", en: "the board token is missing: open “jig dash”").get()),
             }
             let Ok(tx) = path["/api/tx/".len()..].parse::<u64>() else {
-                return Response::text(400, "cambio inválido");
+                return Response::text(
+                    400,
+                    msg!(es: "cambio inválido", en: "invalid change").get(),
+                );
             };
             let project = match request.param("project").filter(|p| !p.is_empty()) {
                 Some(p) => p.to_string(),
-                None => return Response::text(400, "falta el proyecto"),
+                None => {
+                    return Response::text(
+                        400,
+                        msg!(es: "falta el proyecto", en: "the project is missing").get(),
+                    );
+                }
             };
             match backend.call("show", serde_json::json!({"project": project, "tx": tx})) {
-                Ok(card) => Response::json(200, &card),
-                Err(e) if e.code == jig_types::ErrorCode::NotFound => {
-                    Response::text(404, "ese cambio no existe")
+                Ok(mut card) => {
+                    state::read_stored(&mut card);
+                    Response::json(200, &card)
                 }
-                Err(_) => Response::text(503, "jigd no pudo dar la ficha"),
+                Err(e) if e.code == jig_types::ErrorCode::NotFound => Response::text(
+                    404,
+                    msg!(es: "ese cambio no existe", en: "that change does not exist").get(),
+                ),
+                Err(_) => Response::text(
+                    503,
+                    msg!(es: "jigd no pudo dar la ficha", en: "jigd could not give the card").get(),
+                ),
             }
         }
         ("POST", "/api/approve") | ("POST", "/api/reject") => {
@@ -139,10 +166,11 @@ pub fn route(request: &Request, port: u16, backend: &dyn Backend, token: &str) -
             }
             decide(request, backend)
         }
-        (_, "/" | "/healthz" | "/api/state" | "/api/approve" | "/api/reject") => {
-            Response::text(405, "método no permitido")
-        }
-        _ => Response::text(404, "no existe"),
+        (_, "/" | "/healthz" | "/api/state" | "/api/approve" | "/api/reject") => Response::text(
+            405,
+            msg!(es: "método no permitido", en: "method not allowed").get(),
+        ),
+        _ => Response::text(404, msg!(es: "no existe", en: "not found").get()),
     }
 }
 
@@ -166,7 +194,10 @@ fn page() -> Response {
         status: 200,
         content_type: "text/html; charset=utf-8",
         headers: vec![("Content-Security-Policy", csp)],
-        body: PAGE.replace("__NONCE__", &nonce).into_bytes(),
+        body: PAGE
+            .replace("__NONCE__", &nonce)
+            .replace("__LANG__", lang::current().code())
+            .into_bytes(),
     }
 }
 
@@ -179,11 +210,19 @@ fn nonce() -> String {
 fn decide(request: &Request, backend: &dyn Backend) -> Response {
     let body: Value = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
-        Err(_) => return Response::text(400, "cuerpo JSON no válido"),
+        Err(_) => {
+            return Response::text(
+                400,
+                msg!(es: "cuerpo JSON no válido", en: "invalid JSON body").get(),
+            );
+        }
     };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::trim);
     let (Some(project), Some(id)) = (text("project"), text("id")) else {
-        return Response::text(400, "faltan project e id");
+        return Response::text(
+            400,
+            msg!(es: "faltan project e id", en: "project and id are missing").get(),
+        );
     };
     let by = clean_name(text("by").unwrap_or(""));
     let (op, mut args) = if request.path == "/api/approve" {
@@ -263,6 +302,11 @@ mod tests {
         let b = route(&get("/"), 9, &Fake, "t");
         let body = String::from_utf8(a.body).unwrap();
         assert!(!body.contains("__NONCE__"));
+        assert!(body.contains("<html lang=\"es\">"));
+        let mut english = get("/");
+        english.query.push(("lang".into(), "en".into()));
+        let english = String::from_utf8(route(&english, 9, &Fake, "t").body).unwrap();
+        assert!(english.contains("<html lang=\"en\">"));
         let csp = &a
             .headers
             .iter()

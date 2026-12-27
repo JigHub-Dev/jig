@@ -1,3 +1,4 @@
+// lang:file
 //! `jig hook <evento>`: the commands Claude Code runs (contract F6 §1.3). They must never hang, never
 //! start `jigd` and never break the session: any failure ends in exit code 0 with no output.
 
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use jig_agentkit::Lang;
 use jig_agentkit::hooks::{self, PreCtx};
 use jig_agentkit::scope::{self, ScopeCtx};
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::discover::{FolderInfo, find_folder};
@@ -43,6 +45,8 @@ struct Subagents {
     inject: bool,
     /// Shared mode: what to do when an agent edits a file another one claimed (`allow`, `warn`, `block`).
     on_foreign_edit: String,
+    /// The project asked for clash notices (`[clash] notices`).
+    clash: bool,
 }
 
 fn subagent_settings(root: &Path) -> Subagents {
@@ -63,6 +67,7 @@ fn subagent_settings(root: &Path) -> Subagents {
             .collect(),
         inject: v["inject_identity"] == true,
         on_foreign_edit: s["on_foreign_edit"].as_str().unwrap_or("warn").to_string(),
+        clash: v["clash_notices"] == true,
     }
 }
 
@@ -85,8 +90,32 @@ fn kit_info(root: &Path) -> (Lang, Vec<String>) {
     (lang, patterns)
 }
 
+/// Speaks the language of the project's kit on this thread: what an agent reads from a hook is all in
+/// it, whatever the client speaks, and the server is asked in it.
+fn speak(lang: Lang) -> jig_types::lang::Entered {
+    jig_types::lang::enter(Some(match lang {
+        Lang::Es => jig_types::lang::Lang::Es,
+        Lang::En => jig_types::lang::Lang::En,
+    }))
+}
+
 /// One request to the server, one attempt, bounded by `deadline`; `None` on any failure.
-fn ask(folder: &FolderInfo, op: &str, args: Value, deadline: Instant) -> Option<Value> {
+pub(crate) fn ask(folder: &FolderInfo, op: &str, args: Value, deadline: Instant) -> Option<Value> {
+    let v = reply(folder, op, args, deadline)?;
+    (v["ok"] == true).then(|| {
+        let mut result = v["result"].clone();
+        crate::term::flatten(&mut result);
+        result
+    })
+}
+
+/// The whole answer of one request, as the server wrote it.
+pub(crate) fn reply(
+    folder: &FolderInfo,
+    op: &str,
+    args: Value,
+    deadline: Instant,
+) -> Option<Value> {
     let left = deadline.checked_duration_since(Instant::now())?;
     let mut args = args;
     if args["folder"] == json!(folder.folder) {
@@ -96,19 +125,14 @@ fn ask(folder: &FolderInfo, op: &str, args: Value, deadline: Instant) -> Option<
     stream.set_write_timeout(Some(left)).ok()?;
     stream.set_read_timeout(Some(left)).ok()?;
     let mut writer = stream.try_clone().ok()?;
-    let line = format!(
-        "{}\n",
-        json!({"id": format!("hook-{}-{op}", std::process::id()), "op": op, "args": args})
-    );
+    let mut request =
+        json!({"id": format!("hook-{}-{op}", std::process::id()), "op": op, "args": args});
+    jig_types::lang::stamp(&mut request);
+    let line = format!("{request}\n");
     writer.write_all(line.as_bytes()).ok()?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).ok()?;
-    let v: Value = serde_json::from_str(&reply).ok()?;
-    (v["ok"] == true).then(|| {
-        let mut result = v["result"].clone();
-        crate::term::flatten(&mut result);
-        result
-    })
+    serde_json::from_str(&reply).ok()
 }
 
 pub(crate) fn status_of(folder: &FolderInfo, deadline: Instant) -> Option<Value> {
@@ -233,7 +257,6 @@ fn shared_claim(
     input: &Value,
     folder: &FolderInfo,
     sub: &Subagents,
-    lang: Lang,
     deadline: Instant,
 ) -> Option<String> {
     if sub.on_foreign_edit == "allow" {
@@ -249,14 +272,10 @@ fn shared_claim(
     )?;
     let first = checked["foreign"].as_array()?.first()?;
     let owner = first["owner"].as_str().unwrap_or("?");
-    let text = match lang {
-        Lang::Es => format!(
-            "jig: {rel} ya lo tocó {owner} en esta carpeta compartida. Si sigues, tu cambio y el suyo irán juntos en ese archivo: usa `jig land --mine --with-shared` para entrarlos, o edita otro archivo."
-        ),
-        Lang::En => format!(
-            "jig: {rel} was already touched by {owner} in this shared folder. If you go on, your change and theirs share that file: use `jig land --mine --with-shared` to enter them, or edit another file."
-        ),
-    };
+    let text = tr!(
+        es: "jig: {rel} ya lo tocó {owner} en esta carpeta compartida. Si sigues, tu cambio y el suyo irán juntos en ese archivo: usa `jig land --mine --with-shared` para entrarlos, o edita otro archivo.",
+        en: "jig: {rel} was already touched by {owner} in this shared folder. If you go on, your change and theirs share that file: use `jig land --mine --with-shared` to enter them, or edit another file."
+    );
     if sub.on_foreign_edit == "block" {
         return Some(hooks::deny_output(&text));
     }
@@ -403,16 +422,11 @@ fn isolation(
         (_, Some(f), _) => scope::edit_violation(f, cwd, &ctx),
         _ => None,
     }?;
-    let text = match lang {
-        Lang::Es => format!(
-            "Bloqueado por jig: {} es la carpeta de un subagente en curso. No escribas ahí: espera a que termine, o usa `jig adopt <carpeta>` para tomar su borrador.",
-            foreign.display()
-        ),
-        Lang::En => format!(
-            "Blocked by jig: {} is the folder of a running sub-agent. Do not write there: wait for it to finish, or use `jig adopt <folder>` to take its draft.",
-            foreign.display()
-        ),
-    };
+    let text = tr!(
+        es: "Bloqueado por jig: {} es la carpeta de un subagente en curso. No escribas ahí: espera a que termine, o usa `jig adopt <carpeta>` para tomar su borrador.",
+        en: "Blocked by jig: {} is the folder of a running sub-agent. Do not write there: wait for it to finish, or use `jig adopt <folder>` to take its draft.",
+        foreign.display()
+    );
     Some(hooks::deny_output(&text))
 }
 
@@ -489,6 +503,34 @@ fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The answer of a tool hook that only adds to the agent's context.
+fn context(event: &str, text: &str) -> String {
+    json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}).to_string()
+}
+
+/// Shared mode: the edit is done, so the file is now this agent's (or shared with whoever had it).
+fn record_authorship(input: &Value, cwd: &Path, deadline: Instant) -> Option<()> {
+    let folder = trusted_folder(cwd)?;
+    let sub = subagent_settings(&folder.root);
+    if !sub.enabled || sub.isolated {
+        return None;
+    }
+    if let Some(agent_type) = input["agent_type"].as_str()
+        && sub.read_only.iter().any(|t| t == agent_type)
+    {
+        return None;
+    }
+    let rel = edited_file(input, &folder)?;
+    let me = caller_path(input, &folder, deadline);
+    ask(
+        &folder,
+        "authorship",
+        json!({"folder": folder.folder, "action": "record", "agent_path": me, "paths": [rel]}),
+        deadline,
+    );
+    Some(())
+}
+
 /// Runs the hook `event`; always returns 0.
 pub fn run(event: &str) -> u8 {
     crate::term::speak_json();
@@ -530,6 +572,12 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
             let (lang, patterns) = folder
                 .as_ref()
                 .map_or((Lang::Es, Vec::new()), |f| kit_info(&f.root));
+            // A command that goes into a folder from outside one speaks that folder's language.
+            let lang = match &folder {
+                Some(_) => lang,
+                None => crate::clash::folder_of(&input, &cwd).map_or(lang, |f| kit_info(&f.root).0),
+            };
+            let _spoken = speak(lang);
             if let Some(command) = input["tool_input"]["command"].as_str()
                 && input["tool_name"].as_str().is_none_or(|t| t == "Bash")
             {
@@ -544,45 +592,35 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                     return Some(hooks::deny_output(&r));
                 }
             }
-            let folder = folder.filter(|f| !f.refused)?;
+            let clash = || crate::clash::hook(&input, &cwd, "PreToolUse");
+            // A command that goes into a folder from outside one is that folder's work.
+            let Some(folder) = folder.filter(|f| !f.refused) else {
+                return clash().map(|text| context("PreToolUse", &text));
+            };
             let sub = subagent_settings(&folder.root);
             let verdict = if !sub.enabled {
                 None
             } else if !sub.isolated {
-                shared_claim(&input, &folder, &sub, lang, deadline)
+                shared_claim(&input, &folder, &sub, deadline)
             } else {
                 isolation(&input, &cwd, &folder, &sub, lang, home.as_deref(), deadline)
             };
-            // With nothing else to say: new changes on the server of a clone, if any.
+            // With nothing else to say: new changes on the server of a clone, if any, and whoever
+            // is changing the same function.
             verdict.or_else(|| {
-                let text = crate::notice::for_hook(&folder)?;
-                Some(
-                    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": format!("jig: {}", text.trim_end())}})
-                        .to_string(),
-                )
+                let news = crate::notice::for_hook(&folder)
+                    .map(|text| format!("jig: {}", text.trim_end()));
+                // Switched off, nothing more is read or run.
+                let card = crate::file_card::for_hook(&input, &cwd, &folder);
+                let clashes = sub.clash.then(clash).flatten();
+                let said: Vec<String> = news.into_iter().chain(card).chain(clashes).collect();
+                (!said.is_empty()).then(|| context("PreToolUse", &said.join("\n")))
             })
         }
         "post-tool-use" => {
-            // Shared mode: the edit is done, so the file is now this agent's (or shared with whoever had it).
-            let folder = trusted_folder(&cwd)?;
-            let sub = subagent_settings(&folder.root);
-            if !sub.enabled || sub.isolated {
-                return None;
-            }
-            if let Some(agent_type) = input["agent_type"].as_str()
-                && sub.read_only.iter().any(|t| t == agent_type)
-            {
-                return None;
-            }
-            let rel = edited_file(&input, &folder)?;
-            let me = caller_path(&input, &folder, deadline);
-            ask(
-                &folder,
-                "authorship",
-                json!({"folder": folder.folder, "action": "record", "agent_path": me, "paths": [rel]}),
-                deadline,
-            );
-            None
+            record_authorship(&input, &cwd, deadline);
+            let text = crate::clash::hook(&input, &cwd, "PostToolUse")?;
+            Some(context("PostToolUse", &text))
         }
         "subagent-start" => {
             let folder = trusted_folder(&cwd)?;
@@ -591,6 +629,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 return None;
             }
             let (lang, _) = kit_info(&folder.root);
+            let _spoken = speak(lang);
             let (agent_type, agent_id) =
                 (input["agent_type"].as_str()?, input["agent_id"].as_str()?);
             if sub.read_only.iter().any(|t| t == agent_type) {
@@ -599,18 +638,11 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
             if !sub.isolated {
                 // Shared mode: one folder for everyone; what each agent edits is recorded, and each lands its own.
                 let path = agent_path_of(&input, &folder, agent_type, agent_id, deadline);
-                let text = match lang {
-                    Lang::Es => format!(
-                        "jig (carpeta compartida): trabajas en {} junto con otros agentes. Tu identidad es {path}. Lo que editas con Edit/Write queda anotado a tu nombre. Cuando termines: `cd {} && jig land --mine --as {path} \"por qué\"` (entra solo lo tuyo; `--dry-run` muestra qué entraría). Lo que escribas con comandos Bash no se atribuye: pásalo con `jig land --paths <ruta>`.",
-                        folder.root.display(),
-                        folder.root.display()
-                    ),
-                    Lang::En => format!(
-                        "jig (shared folder): you work in {} together with other agents. Your identity is {path}. What you edit with Edit/Write is recorded under your name. When you finish: `cd {} && jig land --mine --as {path} \"why\"` (only your files enter; `--dry-run` shows what would). What Bash commands write is not attributed: enter it with `jig land --paths <path>`.",
-                        folder.root.display(),
-                        folder.root.display()
-                    ),
-                };
+                let root = folder.root.display();
+                let text = tr!(
+                    es: "jig (carpeta compartida): trabajas en {root} junto con otros agentes. Tu identidad es {path}. Lo que editas con Edit/Write queda anotado a tu nombre. Cuando termines: `cd {root} && jig land --mine --as {path} \"por qué\"` (entra solo lo tuyo; `--dry-run` muestra qué entraría). Lo que escribas con comandos Bash no se atribuye: pásalo con `jig land --paths <ruta>`.",
+                    en: "jig (shared folder): you work in {root} together with other agents. Your identity is {path}. What you edit with Edit/Write is recorded under your name. When you finish: `cd {root} && jig land --mine --as {path} \"why\"` (only your files enter; `--dry-run` shows what would). What Bash commands write is not attributed: enter it with `jig land --paths <path>`."
+                );
                 return Some(
                     json!({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}})
                         .to_string(),
@@ -637,6 +669,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 return None;
             }
             let (lang, _) = kit_info(&folder.root);
+            let _spoken = speak(lang);
             let (agent_type, agent_id) =
                 (input["agent_type"].as_str()?, input["agent_id"].as_str()?);
             let path = agent_path_of(&input, &folder, agent_type, agent_id, deadline);
@@ -668,6 +701,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
         "session-start" => {
             let folder = trusted_folder(&cwd)?;
             let (lang, _) = kit_info(&folder.root);
+            let _spoken = speak(lang);
             if subagent_settings(&folder.root).enabled {
                 export_identity(input["session_id"].as_str());
             }
@@ -677,23 +711,17 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                     // One notice per session (this hook runs once per session); it never blocks.
                     let declared = std::env::var("JIG_MODEL").is_ok_and(|m| !m.trim().is_empty());
                     if status.get("model").is_some_and(Value::is_null) && !declared {
-                        text.push_str(match lang {
-                            Lang::Es => "\nAviso: tu cambio no dirá qué modelo lo escribió. Declara JIG_MODEL=<modelo> (y JIG_HUMAN=<persona> si lo conoces) antes de jig start, o pasa --model/--human; quedan registrados como declarados.",
-                            Lang::En => "\nNotice: your change will not say which model wrote it. Declare JIG_MODEL=<model> (and JIG_HUMAN=<person> when you know it) before jig start, or pass --model/--human; they are recorded as declared.",
-                        });
+                        text.push_str(
+                            msg!(es: "\nAviso: tu cambio no dirá qué modelo lo escribió. Declara JIG_MODEL=<modelo> (y JIG_HUMAN=<persona> si lo conoces) antes de jig start, o pasa --model/--human; quedan registrados como declarados.", en: "\nNotice: your change will not say which model wrote it. Declare JIG_MODEL=<model> (and JIG_HUMAN=<person> when you know it) before jig start, or pass --model/--human; they are recorded as declared.").get(),
+                        );
                     }
                     text
                 }
-                None => match lang {
-                    Lang::Es => format!(
-                        "Estás en la carpeta de jig {} (proyecto {}). Aquí no hay Git: el ciclo es jig start / editar / jig land \"por qué\". jigd no respondió ahora: jig status dará el estado.",
-                        folder.folder, folder.project
-                    ),
-                    Lang::En => format!(
-                        "You are in jig folder {} (project {}). There is no Git here: the cycle is jig start / edit / jig land \"why\". jigd did not answer just now: jig status will give the state.",
-                        folder.folder, folder.project
-                    ),
-                },
+                None => tr!(
+                    es: "Estás en la carpeta de jig {} (proyecto {}). Aquí no hay Git: el ciclo es jig start / editar / jig land \"por qué\". jigd no respondió ahora: jig status dará el estado.",
+                    en: "You are in jig folder {} (project {}). There is no Git here: the cycle is jig start / edit / jig land \"why\". jigd did not answer just now: jig status will give the state.",
+                    folder.folder, folder.project
+                ),
             };
             Some(if from_cursor {
                 jig_agentkit::cursor::context_output(&text)
@@ -704,6 +732,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
         "stop" => {
             let folder = trusted_folder(&cwd)?;
             let (lang, _) = kit_info(&folder.root);
+            let _spoken = speak(lang);
             let status = status_of(&folder, deadline)?;
             hooks::stop_message(&status, lang).map(|m| hooks::warn_output(&m))
         }

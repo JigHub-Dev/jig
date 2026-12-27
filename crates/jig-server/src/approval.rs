@@ -1,6 +1,9 @@
 //! Approvals by zone (contract F5 §1): a `land` that touches a zone a person must approve, or that
 //! changes a sensitive command, waits as a durable record until a person approves or rejects it.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
@@ -10,7 +13,7 @@ use std::time::Instant;
 use jig_core::{Glob, draft, merge_files};
 use jig_fs::{WriteOptions, write_atomic};
 use jig_types::{
-    Author, Change, ChangeOp, Dossier, ErrorCode, Hash, JigError, Manifest, RelPath, TxId,
+    Author, Change, ChangeOp, Dossier, ErrorCode, Graft, Hash, JigError, Manifest, RelPath, TxId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,7 +93,9 @@ pub struct ApprovalZoneSetting {
 }
 
 fn bad(message: String) -> JigError {
-    JigError::invalid(format!("jig.toml inválido: [approval] {message}"))
+    JigError::invalid(
+        tr!(es: "jig.toml inválido: [approval] {message}", en: "invalid jig.toml: [approval] {message}"),
+    )
 }
 
 impl ApprovalSettings {
@@ -103,12 +108,16 @@ impl ApprovalSettings {
     pub fn compiled(&self) -> Result<Vec<(String, Vec<Glob>)>> {
         let mut out = Vec::new();
         for (i, z) in self.zones.iter().enumerate() {
-            let at = format!("[[approval.zones]] n.º {}", i + 1);
+            let at = tr!(es: "[[approval.zones]] n.º {}", en: "[[approval.zones]] #{}", i + 1);
             if z.name.trim().is_empty() {
-                return Err(bad(format!("{at}: name no puede estar vacío")));
+                return Err(bad(
+                    tr!(es: "{at}: name no puede estar vacío", en: "{at}: name cannot be empty"),
+                ));
             }
             if z.paths.is_empty() {
-                return Err(bad(format!("{at}: paths no puede estar vacío")));
+                return Err(bad(
+                    tr!(es: "{at}: paths no puede estar vacío", en: "{at}: paths cannot be empty"),
+                ));
             }
             let globs = z
                 .paths
@@ -125,18 +134,26 @@ impl ApprovalSettings {
         let mut seen = BTreeSet::new();
         for name in &self.commands {
             if !COMMAND_NAMES.contains(&name.as_str()) {
-                return Err(bad(format!(
-                    "commands: «{name}» no es un comando conocido ({})",
-                    COMMAND_NAMES.join(", ")
-                )));
+                return Err(bad(
+                    tr!(es: "commands: «{name}» no es un comando conocido ({})", en: "commands: “{name}” is not a known command ({})",
+                        COMMAND_NAMES.join(", ")
+                    ),
+                ));
             }
             if !seen.insert(name) {
-                return Err(bad(format!("commands: «{name}» está repetido")));
+                return Err(bad(
+                    tr!(es: "commands: «{name}» está repetido", en: "commands: “{name}” is repeated"),
+                ));
             }
         }
         self.compiled().map(|_| ())
     }
 }
+
+mod provenance;
+
+/// Version of what a record says about where its change comes from (`provenance_v`).
+const PROVENANCE: u32 = 1;
 
 /// Where an approval is in its life (contract F5 §1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +274,30 @@ pub struct Approval {
     /// The card the agent wrote for the change (contract F6): kept so the approved change enters with it.
     #[serde(default, skip_serializing_if = "Dossier::is_empty")]
     dossier: Dossier,
+    /// Set by every engine that records `grafted_from` and `reverts`: with it, their absence means the
+    /// change is neither. A record without it was written before they existed and says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance_v: Option<u32>,
+    /// The change of another trunk a held graft carries over, as `show` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grafted_from: Option<Graft>,
+    /// The `@N` a held revert undoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverts: Option<u64>,
+    /// With `provenance_v`: the change may carry a recovered graft or revert that cannot be told for
+    /// sure, so the two fields above are left out and say nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provenance_unknown: bool,
+    /// The folders that reclaimed this record, and when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reclaimed_into: Vec<Reclaimed>,
+}
+
+/// One `reclaim` of a record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Reclaimed {
+    folder: String,
+    at_ms: u64,
 }
 
 impl Approval {
@@ -280,7 +321,7 @@ impl Approval {
     }
 
     fn summary(&self) -> Value {
-        json!({
+        let mut v = json!({
             "id": self.id,
             "state": self.state.name(),
             "motive": self.motive,
@@ -300,7 +341,17 @@ impl Approval {
             "report": self.report,
             "reclaimed_unix_ms": self.reclaimed_unix_ms,
             "acked_unix_ms": self.acked_unix_ms,
-        })
+        });
+        if let Some(version) = self.provenance_v {
+            v["provenance_v"] = json!(version);
+            if self.provenance_unknown {
+                v["provenance_unknown"] = json!(true);
+            } else {
+                v["grafted_from"] = json!(self.grafted_from);
+                v["reverts"] = json!(self.reverts);
+            }
+        }
+        v
     }
 
     fn full(&self) -> Value {
@@ -356,12 +407,15 @@ fn command_view(cfg: &ProjectConfig, name: &str) -> String {
         "test" => {
             let mut lines = vec![opt(&cfg.commands.test)];
             lines.extend(cfg.zones.iter().map(|z| {
+                // Compared between two states and kept in the approval: always the same words.
+                // lang:end
                 let gate = if z.gate == Some(false) {
                     " (sin compuerta)"
                 } else {
                     ""
                 };
                 format!("zona {}: {}{gate}", z.name, opt(&z.command))
+                // lang:begin
             }));
             lines.join("\n")
         }
@@ -490,7 +544,7 @@ impl Project {
     fn save_approval(&self, a: &Approval) -> Result<()> {
         let dir = self.approvals_dir();
         std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        jig_fs::os::set_mode(&dir, 0o700)?;
         write_atomic(
             &self.approval_path(&a.id),
             &serde_json::to_vec_pretty(a)?,
@@ -505,14 +559,16 @@ impl Project {
     fn load_approval(&self, id: &str) -> Result<Approval> {
         let id = normalize_id(id)?;
         let raw = std::fs::read(self.approval_path(&id)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => JigError::not_found(format!(
-                "el cambio {id} no existe en el proyecto {}",
+            std::io::ErrorKind::NotFound => JigError::not_found(tr!(es: "el cambio {id} no existe en el proyecto {}", en: "change {id} does not exist in project {}",
                 self.name
             )),
             _ => e.into(),
         })?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| JigError::corrupt(format!("el registro de aprobación {id}: {e}")))
+        serde_json::from_slice(&raw).map_err(|e| {
+            JigError::corrupt(
+                tr!(es: "el registro de aprobación {id}: {e}", en: "the approval record {id}: {e}"),
+            )
+        })
     }
 
     /// Every approval, newest first. A record that cannot be read is skipped (never hides the others).
@@ -550,8 +606,7 @@ impl Project {
                 };
                 Some(Stuck {
                     number: a.number(),
-                    summary: clip(&format!(
-                        "«{}» se aprobó y ya no une con el tronco",
+                    summary: clip(&tr!(es: "«{}» se aprobó y ya no une con el tronco", en: "“{}” was approved and no longer merges with the trunk",
                         a.motive
                     )),
                     output: a
@@ -698,7 +753,7 @@ impl Project {
         let creating = self.approval_turn();
         let _turn = lock(&creating);
         if self.is_retired() {
-            return Err(busy("el proyecto se está borrando: no se retiene nada"));
+            return Err(busy(msg!(es: "el proyecto se está borrando: no se retiene nada", en: "the project is being deleted: nothing is held").get()));
         }
         let existing = self.list_approvals();
         if let Some(found) = existing.iter().find(|a| {
@@ -718,6 +773,7 @@ impl Project {
             .max()
             .unwrap_or(0)
             + 1;
+        let origin = self.origin_of_held(&new, &existing);
         let mut a = Approval {
             id: format!("A{next}"),
             project: self.name.clone(),
@@ -750,6 +806,11 @@ impl Project {
             reclaimed_unix_ms: None,
             acked_unix_ms: None,
             dossier: new.dossier.clone(),
+            provenance_v: Some(PROVENANCE),
+            grafted_from: origin.grafted_from,
+            reverts: origin.reverts,
+            provenance_unknown: origin.unknown,
+            reclaimed_into: Vec::new(),
         };
         a.push("held", new.agent.unwrap_or("agent"), None);
         self.save_approval(&a)?;
@@ -903,9 +964,10 @@ impl Project {
             return Ok(self.decision_result(&a));
         }
         if a.state == ApprovalState::Rejected {
-            return Err(JigError::invalid(format!(
-                "el cambio {id} fue rechazado; el autor puede traerlo de vuelta con jig reclaim y volver a entrarlo"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "el cambio {id} fue rechazado; el autor puede traerlo de vuelta con jig reclaim y volver a entrarlo", en: "change {id} was rejected; its author can bring it back with jig reclaim and land it again"
+                ),
+            ));
         }
         // A trunk that closed while the change waited takes it no more.
         self.ensure_open()?;
@@ -956,7 +1018,10 @@ impl Project {
             a.state = ApprovalState::Landed;
             a.tx = Some(tx);
             a.landed_unix_ms = Some(now_ms());
+            // Kept in the history of the approval.
+            // lang:end
             a.push("landed", "jigd", Some("ya estaba en el tronco"));
+            // lang:begin
             return self.save_approval(a);
         }
         let base = self.store.read_manifest(&a.base)?;
@@ -992,6 +1057,7 @@ impl Project {
             // A held `graft` without folder is judged against the tree it enters on.
             judge_exact: a.folder.is_empty() && a.dossier.graft.is_some(),
             writer: crate::writer::Writer::current(),
+            lang: jig_types::lang::current(),
             enqueued: Instant::now(),
             reply,
         };
@@ -1007,7 +1073,10 @@ impl Project {
             Ok(Outcome::Empty) => {
                 a.state = ApprovalState::Landed;
                 a.landed_unix_ms = Some(now_ms());
+                // Kept in the history of the approval.
+                // lang:end
                 a.push("landed", "jigd", Some("el tronco ya tenía este contenido"));
+                // lang:begin
                 self.save_approval(a)
             }
             // Nothing was judged: the same approval enters it when asked again.
@@ -1024,7 +1093,10 @@ impl Project {
                             a.tx = landed["tx"].as_u64();
                             a.report = None;
                             a.landed_unix_ms = Some(now_ms());
+                            // Kept in the history of the approval.
+                            // lang:end
                             a.push("landed", "jigd", Some("el resolutor resolvió el choque"));
+                            // lang:begin
                             return self.save_approval(a);
                         }
                         Err(again) => e = again,
@@ -1036,8 +1108,14 @@ impl Project {
                     "message": e.message,
                     "details": e.details,
                 });
+                let mut said = said;
+                crate::stored::report_to_spanish(&mut said);
                 a.report = Some(crate::server::kept_error(said, &e));
-                a.push("blocked", "jigd", Some(&e.message));
+                a.push(
+                    "blocked",
+                    "jigd",
+                    Some(&crate::stored::to_spanish(&e.message)),
+                );
                 self.save_approval(a)
             }
         }
@@ -1109,7 +1187,9 @@ impl Project {
         let by = clean_by(by)?;
         let reason = reason.trim();
         if reason.is_empty() {
-            return Err(JigError::invalid("rechazar necesita un motivo"));
+            return Err(JigError::invalid(
+                msg!(es: "rechazar necesita un motivo", en: "rejecting needs a reason").get(),
+            ));
         }
         let id = normalize_id(id)?;
         let turn = lock_for(format!("{}|{}|{id}", self.home.display(), self.name));
@@ -1119,10 +1199,11 @@ impl Project {
             ApprovalState::Rejected => return Ok(self.decision_result(&a)),
             ApprovalState::Pending | ApprovalState::Blocked => {}
             other => {
-                return Err(JigError::invalid(format!(
-                    "el cambio {id} está «{}»: ya no se puede rechazar",
-                    other.name()
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "el cambio {id} está «{}»: ya no se puede rechazar", en: "change {id} is “{}”: it can no longer be rejected",
+                        other.name()
+                    ),
+                ));
             }
         }
         a.state = ApprovalState::Rejected;
@@ -1232,18 +1313,23 @@ pub(crate) struct NewApproval<'a> {
     pub(crate) mine: &'a [Change],
     pub(crate) expect: &'a [(RelPath, u64)],
     pub(crate) dossier: &'a Dossier,
+    /// When the task of the folder that lands it began; `None` without a folder.
+    pub(crate) task_started_ms: Option<u64>,
 }
 
 fn normalize_id(id: &str) -> Result<String> {
     let digits = id.trim().trim_start_matches(['A', 'a']);
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits.len() > 9 {
-        return Err(JigError::invalid(format!(
-            "identificador de cambio inválido: «{id}» (se espera A<número>)"
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "identificador de cambio inválido: «{id}» (se espera A<número>)", en: "invalid change id: “{id}” (expected A<number>)"
+            ),
+        ));
     }
-    let n: u64 = digits
-        .parse()
-        .map_err(|_| JigError::invalid(format!("identificador de cambio inválido: «{id}»")))?;
+    let n: u64 = digits.parse().map_err(|_| {
+        JigError::invalid(
+            tr!(es: "identificador de cambio inválido: «{id}»", en: "invalid change id: “{id}”"),
+        )
+    })?;
     Ok(format!("A{n}"))
 }
 
@@ -1273,15 +1359,14 @@ fn refuse_own_change(
     });
     if own {
         return Err(JigError::invalid(
-            "nadie aprueba su propio cambio (ni el agente, ni su sesión, ni el autor declarado): lo decide otra identidad",
+            msg!(es: "nadie aprueba su propio cambio (ni el agente, ni su sesión, ni el autor declarado): lo decide otra identidad", en: "nobody approves their own change (not the agent, its session or the declared author): another identity decides it").get(),
         )
         .with_details(json!({"reason": "self_approval"})));
     }
     if let Some(theirs) = a.responsible.as_ref() {
         let id = norm(&theirs.id);
         if claims.contains(&id) || answers_for.is_some_and(|m| norm(m) == id) {
-            return Err(JigError::invalid(format!(
-                "quien decide responde por el mismo responsable que el autor del cambio ({}): lo decide otra identidad",
+            return Err(JigError::invalid(tr!(es: "quien decide responde por el mismo responsable que el autor del cambio ({}): lo decide otra identidad", en: "whoever decides is answerable to the same responsible party as the change’s author ({}): another identity decides it",
                 theirs.id
             ))
             .with_details(json!({"reason": "same_responsible", "responsible": theirs.id})));
@@ -1299,7 +1384,9 @@ fn clean_by(by: &str) -> Result<String> {
         .trim()
         .to_string();
     if cleaned.is_empty() {
-        return Err(JigError::invalid("falta quién decide (by)"));
+        return Err(JigError::invalid(
+            msg!(es: "falta quién decide (by)", en: "missing who decides (by)").get(),
+        ));
     }
     // Checked on what is kept: cutting it short may leave the daemon's name.
     if crate::caller::names_the_daemon(&cleaned) {
@@ -1352,6 +1439,7 @@ impl FolderCtx<'_> {
             mine,
             expect,
             dossier,
+            task_started_ms: self.card.task_started_ms,
         })?;
         let response = json!({
             "landed": false,
@@ -1388,17 +1476,19 @@ impl FolderCtx<'_> {
         let _turn = lock(&turn);
         let mut a = self.p.load_approval(&id)?;
         if !matches!(a.state, ApprovalState::Rejected | ApprovalState::Blocked) {
-            return Err(JigError::invalid(format!(
-                "el cambio {id} está «{}»: solo se trae uno rechazado o que no pudo entrar",
-                a.state.name()
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "el cambio {id} está «{}»: solo se trae uno rechazado o que no pudo entrar", en: "change {id} is “{}”: only a rejected one, or one that could not land, can be brought back",
+                    a.state.name()
+                ),
+            ));
         }
         if let (Some(me), Some(author)) = (caller, a.agent.as_deref())
             && me != author
         {
-            return Err(JigError::invalid(format!(
-                "el cambio {id} es de otro agente"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "el cambio {id} es de otro agente", en: "change {id} belongs to another agent"
+                ),
+            ));
         }
         let photo = self.photo("reclaim")?;
         let base = self.p.store.read_manifest(&a.base)?;
@@ -1409,7 +1499,12 @@ impl FolderCtx<'_> {
         let applied = self.apply(&photo.manifest, &merged.merged)?;
         self.photo("reclaim")?;
         self.save()?;
-        a.reclaimed_unix_ms = Some(now_ms());
+        let at_ms = now_ms();
+        a.reclaimed_unix_ms = Some(at_ms);
+        a.reclaimed_into.push(Reclaimed {
+            folder: self.card.id.clone(),
+            at_ms,
+        });
         a.push(
             "reclaimed",
             a.agent.clone().as_deref().unwrap_or("agent"),
@@ -1450,6 +1545,7 @@ fn change_rows(a: &Approval) -> Vec<Value> {
         .map(|f| json!({"path": f.path, "op": f.op}))
         .collect()
 }
+// lang:end
 
 #[cfg(test)]
 mod idle_tests {

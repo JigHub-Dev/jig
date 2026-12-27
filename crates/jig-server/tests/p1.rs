@@ -1030,3 +1030,264 @@ fn a_range_without_folder_enters_as_consecutive_changes_and_a_held_one_asks_for_
     let shown = d.ok("show", json!({"project": "p", "tx": done["tx"]}));
     assert_eq!(shown["server_saw"]["grafted_from"]["from"], 4, "{shown}");
 }
+
+/// The held change `id` as `approvals` and `approval` give it; both must say the same.
+fn held_row(d: &Daemon, id: &Value) -> Value {
+    let all = d.ok("approvals", json!({"project": "p"}));
+    let row = all["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == *id)
+        .unwrap_or_else(|| panic!("{all}"))
+        .clone();
+    let one = d.ok("approval", json!({"project": "p", "id": id}));
+    for key in ["provenance_v", "grafted_from", "reverts"] {
+        assert_eq!(row.get(key), one.get(key), "{key}");
+    }
+    row
+}
+
+#[test]
+fn held_changes_record_where_they_come_from() {
+    let d = Daemon::launch();
+    let p = synthetic_project(&[
+        ("a.txt", "uno\n"),
+        (
+            "jig.toml",
+            "[[approval.zones]]\nname = \"z\"\npaths = [\"z*.txt\"]\n",
+        ),
+    ]);
+    d.import("p", p.path(), false);
+    create(&d, "v1", "principal@1");
+    let approve = |id: &Value, trunk: &str| -> Value {
+        d.ok(
+            "approve",
+            json!({"project": "p", "trunk": trunk, "id": id, "by": "jefa", "human": "jefa"}),
+        )
+    };
+    for file in ["z1.txt", "z2.txt"] {
+        let held = land_on(&d, Some("v1"), "m1", &[(file, "z\n")], file);
+        approve(&held["result"]["approval"], "v1");
+    }
+
+    // A plain change keeps its own words, whatever they claim.
+    let plain = land_on(
+        &d,
+        None,
+        "a1",
+        &[("z0.txt", "0\n")],
+        "injerto de v1@2; revierte @1",
+    );
+    let row = held_row(&d, &plain["result"]["approval"]);
+    assert_eq!(row["provenance_v"], 1, "{row}");
+    assert_eq!(row.get("grafted_from"), Some(&Value::Null), "{row}");
+    assert_eq!(row.get("reverts"), Some(&Value::Null), "{row}");
+    let tx = approve(&plain["result"]["approval"], "principal")["tx"].clone();
+
+    let grafted = d.ok(
+        "graft",
+        json!({"project": "p", "source": "v1@2", "motive": "lleva", "agent": "g1"}),
+    );
+    let row = held_row(&d, &grafted["approval"]);
+    assert_eq!(
+        (&row["grafted_from"]["trunk"], &row["grafted_from"]["from"]),
+        (&json!("v1"), &json!(2)),
+        "{row}"
+    );
+    assert_eq!(row["grafted_from"]["to"], 2, "{row}");
+    assert_eq!(row["reverts"], Value::Null, "{row}");
+
+    // The same from inside a folder.
+    let started = d.ok(
+        "start",
+        json!({"project": "p", "task": "trae", "agent": "g2"}),
+    );
+    let folder = started["folder"].clone();
+    let inside = d.ok(
+        "graft",
+        json!({"folder": folder, "agent": "g2", "source": "v1@3", "motive": "dentro"}),
+    );
+    let listed = d.ok("approvals", json!({"project": "p"}));
+    let row = &listed["approvals"][0];
+    assert_eq!(row["grafted_from"]["from"], 3, "{inside} {listed}");
+
+    let reverted = d.ok(
+        "revert",
+        json!({"project": "p", "tx": tx, "motive": "quita", "agent": "r1"}),
+    );
+    let row = held_row(&d, &reverted["approval"]);
+    assert_eq!(row["reverts"], tx, "{row}");
+    assert_eq!(row["grafted_from"], Value::Null, "{row}");
+
+    // A record written before these fields says nothing, not `null`.
+    let id = reverted["approval"].as_str().unwrap();
+    let file = d
+        .home
+        .path()
+        .join(format!("projects/p/approvals/{id}.json"));
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for key in ["provenance_v", "grafted_from", "reverts"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+    let row = held_row(&d, &reverted["approval"]);
+    for key in ["provenance_v", "grafted_from", "reverts"] {
+        assert_eq!(row.get(key), None, "{row}");
+    }
+}
+
+#[test]
+fn reclaimed_changes_keep_where_they_come_from() {
+    let d = Daemon::launch();
+    let p = synthetic_project(&[
+        ("a.txt", "uno\n"),
+        (
+            "jig.toml",
+            "[[approval.zones]]\nname = \"z\"\npaths = [\"z*.txt\"]\n",
+        ),
+    ]);
+    d.import("p", p.path(), false);
+    create(&d, "v1", "principal@1");
+    let decide = |op: &str, id: &Value, trunk: &str| -> Value {
+        d.ok(
+            op,
+            json!({"project": "p", "trunk": trunk, "id": id, "by": "jefa", "human": "jefa", "reason": "otra vez"}),
+        )
+    };
+    for file in ["z1.txt", "z2.txt", "z3.txt"] {
+        let held = land_on(&d, Some("v1"), "m1", &[(file, "de v1\n")], file);
+        decide("approve", &held["result"]["approval"], "v1");
+    }
+    let held = land_on(&d, None, "r1", &[("z9.txt", "nueve\n")], "nueve");
+    let tx = decide("approve", &held["result"]["approval"], "principal")["tx"].clone();
+
+    let folder = |agent: &str| -> (Value, PathBuf) {
+        let s = d.ok(
+            "start",
+            json!({"project": "p", "task": format!("de {agent}"), "agent": agent}),
+        );
+        (
+            s["folder"].clone(),
+            PathBuf::from(s["path"].as_str().unwrap()),
+        )
+    };
+    let land = |f: &Value, agent: &str| -> Value {
+        d.ok(
+            "land",
+            json!({"folder": f, "agent": agent, "motive": "otra vez"}),
+        )["approval"]
+            .clone()
+    };
+    // Rejects `id`, reclaims it into a new folder of `agent` and lands it again.
+    let again = |id: &Value, agent: &str| -> Value {
+        decide("reject", id, "principal");
+        let (f, _) = folder(agent);
+        d.ok("reclaim", json!({"folder": f, "agent": agent, "id": id}));
+        land(&f, agent)
+    };
+    let row = |id: &Value| held_row(&d, id);
+    let graft = |source: &str| -> Value {
+        d.ok(
+            "graft",
+            json!({"project": "p", "source": source, "motive": "lleva", "agent": "g1"}),
+        )["approval"]
+            .clone()
+    };
+    let strip = |id: &Value, keys: &[&str]| {
+        let id = id.as_str().unwrap();
+        let file = d
+            .home
+            .path()
+            .join(format!("projects/p/approvals/{id}.json"));
+        let mut r: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for key in keys {
+            r.as_object_mut().unwrap().remove(*key);
+        }
+        std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
+    };
+    let unknown = |id: &Value| {
+        let r = row(id);
+        assert_eq!(r["provenance_v"], 1, "{r}");
+        assert_eq!(r["provenance_unknown"], true, "{r}");
+        assert_eq!(
+            (r.get("grafted_from"), r.get("reverts")),
+            (None, None),
+            "{r}"
+        );
+    };
+    let ordinary = |id: &Value| {
+        let r = row(id);
+        assert_eq!(r.get("provenance_unknown"), None, "{r}");
+        assert_eq!(r.get("grafted_from"), Some(&Value::Null), "{r}");
+        assert_eq!(r.get("reverts"), Some(&Value::Null), "{r}");
+    };
+
+    // Reclaimed grafts and reverts keep their origin, more than once in a row.
+    let first = graft("v1@2");
+    let second = again(&first, "g1");
+    assert_eq!(row(&second)["grafted_from"]["from"], 2, "{second}");
+    let third = again(&second, "g1");
+    assert_eq!(row(&third)["grafted_from"], row(&first)["grafted_from"]);
+    let undo = d.ok(
+        "revert",
+        json!({"project": "p", "tx": tx, "motive": "quita", "agent": "r2"}),
+    )["approval"]
+        .clone();
+    assert_eq!(row(&again(&undo, "r2"))["reverts"], tx);
+
+    // An ordinary change stays ordinary, whatever the folder says about itself.
+    let plain =
+        land_on(&d, None, "n1", &[("z4.txt", "cuatro\n")], "x")["result"]["approval"].clone();
+    ordinary(&plain);
+    decide("reject", &plain, "principal");
+    let (f, path) = folder("n1");
+    d.ok("reclaim", json!({"folder": f, "agent": "n1", "id": plain}));
+    let claim = "{\"provenance_v\":1,\"grafted_from\":{\"trunk\":\"v1\",\"from\":2,\"to\":2},\"reverts\":1}";
+    write(&path, ".jig/approvals/A1.json", claim);
+    write(&path, ".jig/pending.json", claim);
+    ordinary(&land(&f, "n1"));
+
+    // The same content, from a folder or sent with its files.
+    let held = graft("v1@3");
+    decide("reject", &held, "principal");
+    let copy = land_on(&d, None, "otro", &[("z2.txt", "de v1\n")], "copia");
+    assert_eq!(row(&copy["result"]["approval"])["grafted_from"]["from"], 3);
+    let sent = d.ok(
+        "land",
+        json!({"project": "p", "agent": "g1", "motive": "enviado", "files": [{"path": "z2.txt", "content": "de v1\n"}]}),
+    );
+    assert_eq!(row(&sent["approval"])["grafted_from"]["from"], 3, "{sent}");
+    // Part of it with more on top.
+    let more = land_on(
+        &d,
+        None,
+        "g1",
+        &[("z2.txt", "de v1\n"), ("z5.txt", "5\n")],
+        "y más",
+    );
+    unknown(&more["result"]["approval"]);
+    // Another content of the same path is another change.
+    let other = land_on(&d, None, "g1", &[("z2.txt", "distinto\n")], "otro");
+    ordinary(&other["result"]["approval"]);
+
+    // A reclaim the record does not note (an earlier engine's), then edited.
+    let held = graft("v1@4");
+    decide("reject", &held, "principal");
+    let (f, path) = folder("g1");
+    d.ok("reclaim", json!({"folder": f, "agent": "g1", "id": held}));
+    strip(&held, &["reclaimed_into"]);
+    write(&path, "z3.txt", "retocado\n");
+    let after = land(&f, "g1");
+    unknown(&after);
+    // And what comes out of an unknown one is unknown too.
+    unknown(&again(&after, "g1"));
+
+    // A record from before the mark, ordinary or not.
+    let old = land_on(&d, None, "v", &[("z6.txt", "6\n")], "viejo")["result"]["approval"].clone();
+    decide("reject", &old, "principal");
+    strip(&old, &["provenance_v"]);
+    let (f, _) = folder("v");
+    d.ok("reclaim", json!({"folder": f, "agent": "v", "id": old}));
+    unknown(&land(&f, "v"));
+}

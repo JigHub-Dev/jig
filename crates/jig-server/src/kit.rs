@@ -4,12 +4,15 @@
 //! files are never photographed, never "new files" and never enter the trunk. A path the trunk tracks is
 //! never written. Anything that goes wrong is reported in the activity log and never fails `start`.
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use jig_agentkit::{
     AgentKitSettings, cursor,
-    hooks::{merge_settings, merge_settings_with},
+    hooks::{merge_settings, merge_settings_for},
     texts,
 };
 use jig_fs::{WriteOptions, write_atomic};
@@ -117,10 +120,7 @@ impl FolderCtx<'_> {
             } else {
                 line.as_str()
             };
-            if OWNED.contains(&rel)
-                && !through_link(&root, rel)
-                && !still_kits(&root, rel)
-            {
+            if OWNED.contains(&rel) && !through_link(&root, rel) && !still_kits(&root, rel) {
                 if let Ok(text) = std::fs::read_to_string(root.join(rel))
                     && let Some(clean) = texts::unmarked(&text)
                 {
@@ -209,7 +209,11 @@ impl FolderCtx<'_> {
         let root: PathBuf = self.path();
         let list_path = root.join(".jig").join(GENERATED_LIST);
         let previous: BTreeSet<String> = listed(&root).into_iter().collect();
-        let kit = &cfg.agent_kit;
+        let mut kit = cfg.agent_kit.clone();
+        if kit.language.is_none() && self.p.born_english() {
+            kit.language = Some("en".to_string());
+        }
+        let kit = &kit;
         let agents = texts::Agents {
             may_test: cfg.verify.agents_test(),
             check: cfg.commands.check.as_deref(),
@@ -227,7 +231,7 @@ impl FolderCtx<'_> {
             files.push((if own_exists { AGENTS_SIDE } else { AGENTS_OWN }, block));
         }
         if kit.has("skill") && !tracked(tip, SKILL_DIR) {
-            files.push((SKILL_FILE, texts::skill_file(agents)));
+            files.push((SKILL_FILE, texts::skill_file_in(lang, agents)));
         }
         // Skip what the trunk tracks (that path belongs to the project) and what is somebody's.
         files.retain(|(rel, _)| {
@@ -248,7 +252,9 @@ impl FolderCtx<'_> {
         let existing = std::fs::read_to_string(&settings_path).ok();
         let settings_tracked = tracked(tip, SETTINGS_FILE) || through_link(&root, SETTINGS_FILE);
         let hooks_text = if kit.has("hooks") && !settings_tracked {
-            match merge_settings_with(existing.as_deref(), &bin, true, cfg.subagents.on()) {
+            let (extended, clash) = (cfg.subagents.on(), cfg.clash.notices == Some(true));
+            let card = cfg.memory.file_card == Some(true);
+            match merge_settings_for(existing.as_deref(), &bin, true, extended, clash, card) {
                 Ok(text) => text,
                 Err(message) => {
                     self.p.ext.event(json!({
@@ -346,6 +352,8 @@ impl FolderCtx<'_> {
             "block_test_commands": kit.block_test_commands,
             "subagents": cfg.subagents.for_hooks(),
             "inject_identity": kit.injects_identity(),
+            "file_card": cfg.memory.file_card == Some(true),
+            "clash_notices": cfg.clash.notices == Some(true),
         });
         let info_text = serde_json::to_string_pretty(&info).map_err(jig_types::JigError::from)?;
         write_if_changed(&root.join(".jig").join("agent-kit.json"), &info_text)?;
@@ -384,7 +392,13 @@ impl FolderCtx<'_> {
             };
             // `Some(None)`: the whole file goes; `Some(Some(rest))`: only jig's part.
             let change: Option<Option<String>> = match rel {
-                SKILL_FILE => (text == texts::skill(agents) || text == texts::skill_file(agents))
+                // Either language: the kit may have been installed in the other one.
+                SKILL_FILE => [jig_agentkit::Lang::Es, jig_agentkit::Lang::En]
+                    .into_iter()
+                    .any(|l| {
+                        text == texts::skill_in(l, agents)
+                            || text == texts::skill_file_in(l, agents)
+                    })
                     .then_some(None),
                 cursor::RULE_FILE => cursor::is_untouched(&text).then_some(None),
                 SETTINGS_FILE => merge_settings(Some(&text), &bin, false)
@@ -465,8 +479,9 @@ fn cursor_plan(
                 plan.listed.push(cursor::RULE_FILE);
             }
             if wanted && kit.has("instructions") {
-                plan.refused.push(format!(
-                    "{}: editado o sin la marca de jig; no se sobrescribe (bórralo para que jig lo genere de nuevo)",
+                plan.refused.push(tr!(
+                        es: "{}: editado o sin la marca de jig; no se sobrescribe (bórralo para que jig lo genere de nuevo)",
+                        en: "{}: edited or without jig's mark; not overwritten (delete it so jig generates it again)",
                     cursor::RULE_FILE
                 ));
             }
@@ -487,8 +502,9 @@ fn cursor_plan(
         let install = wanted && kit.has("hooks");
         if install && !listed && root.join(cursor::HOOKS_FILE).exists() {
             if !existing.as_deref().is_some_and(cursor::has_hook) {
-                plan.refused.push(format!(
-                    "{}: ya existe y no es de jig; no se toca (puedes añadir a mano un hook sessionStart con «{bin} hook session-start»)",
+                plan.refused.push(tr!(
+                        es: "{}: ya existe y no es de jig; no se toca (puedes añadir a mano un hook sessionStart con «{bin} hook session-start»)",
+                        en: "{}: already exists and is not jig's; left alone (you can add a sessionStart hook by hand with “{bin} hook session-start”)",
                     cursor::HOOKS_FILE
                 ));
             }

@@ -1,5 +1,8 @@
 //! DPoP proofs (RFC 9449 §4.3) and the cache that stops one from being used twice.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -56,7 +59,11 @@ fn text<'a>(claims: &'a Value, name: &str) -> Check<&'a str> {
         .get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| Denied::new(format!("la prueba DPoP no trae '{name}'")))
+        .ok_or_else(|| {
+            Denied::new(
+                tr!(es: "la prueba DPoP no trae '{name}'", en: "the DPoP proof has no '{name}'"),
+            )
+        })
 }
 
 /// Checks a proof's shape, signature and claims against the request. It does not remember the `jti`:
@@ -64,7 +71,13 @@ fn text<'a>(claims: &'a Value, name: &str) -> Check<&'a str> {
 pub fn verify_proof(proof: &str, want: &Expected<'_>) -> Check<Proof> {
     let parts = split(proof, MAX_PROOF_BYTES)?;
     if parts.header.get("typ").and_then(Value::as_str) != Some("dpop+jwt") {
-        return Err(Denied::new("la prueba DPoP no tiene typ dpop+jwt"));
+        return Err(Denied::new(
+            msg!(
+                es: "la prueba DPoP no tiene typ dpop+jwt",
+                en: "the DPoP proof does not have typ dpop+jwt"
+            )
+            .get(),
+        ));
     }
     let alg = parts
         .header
@@ -72,34 +85,69 @@ pub fn verify_proof(proof: &str, want: &Expected<'_>) -> Check<Proof> {
         .and_then(Value::as_str)
         .and_then(Alg::from_name)
         .filter(|a| want.algs.contains(a))
-        .ok_or_else(|| Denied::new("algoritmo de la prueba DPoP no admitido"))?;
+        .ok_or_else(|| {
+            Denied::new(
+                msg!(
+                    es: "algoritmo de la prueba DPoP no admitido",
+                    en: "unsupported algorithm in the DPoP proof"
+                )
+                .get(),
+            )
+        })?;
     let jwk = parts
         .header
         .get("jwk")
         .filter(|j| j.is_object())
-        .ok_or_else(|| Denied::new("la prueba DPoP no trae jwk"))?;
+        .ok_or_else(|| {
+            Denied::new(
+                msg!(es: "la prueba DPoP no trae jwk", en: "the DPoP proof has no jwk").get(),
+            )
+        })?;
     let jwk = Jwk::parse(jwk)?;
     verify(alg, &jwk.key, parts.signing_input, &parts.signature)?;
 
     let claims = &parts.payload;
     let jti = text(claims, "jti")?.to_string();
     if text(claims, "htm")? != want.method {
-        return Err(Denied::new("htm de la prueba DPoP no coincide"));
+        return Err(Denied::new(
+            msg!(
+                es: "htm de la prueba DPoP no coincide",
+                en: "the DPoP proof's htm does not match"
+            )
+            .get(),
+        ));
     }
     let htu = text(claims, "htu")?;
     let htu = htu.split(['?', '#']).next().unwrap_or(htu);
     if htu != want.htu {
-        return Err(Denied::new("htu de la prueba DPoP no coincide"));
+        return Err(Denied::new(
+            msg!(
+                es: "htu de la prueba DPoP no coincide",
+                en: "the DPoP proof's htu does not match"
+            )
+            .get(),
+        ));
     }
-    let iat = claims
-        .get("iat")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| Denied::new("la prueba DPoP no trae iat"))?;
+    let iat = claims.get("iat").and_then(Value::as_u64).ok_or_else(|| {
+        Denied::new(msg!(es: "la prueba DPoP no trae iat", en: "the DPoP proof has no iat").get())
+    })?;
     if iat.abs_diff(want.now_s) > want.window_s {
-        return Err(Denied::new("iat de la prueba DPoP fuera de la ventana"));
+        return Err(Denied::new(
+            msg!(
+                es: "iat de la prueba DPoP fuera de la ventana",
+                en: "the DPoP proof's iat is outside the window"
+            )
+            .get(),
+        ));
     }
     if text(claims, "ath")? != b64(&sha256(want.token.as_bytes())) {
-        return Err(Denied::new("ath de la prueba DPoP no corresponde al token"));
+        return Err(Denied::new(
+            msg!(
+                es: "ath de la prueba DPoP no corresponde al token",
+                en: "the DPoP proof's ath does not match the token"
+            )
+            .get(),
+        ));
     }
     Ok(Proof {
         jkt: jwk.key.thumbprint,
@@ -144,13 +192,21 @@ pub fn clock_warning(notice: &ClockNotice, now: Instant) -> Option<String> {
     let set = notice.as_ref().filter(|set| now < set.said_until)?;
     let left = set.refusing_until.saturating_duration_since(now).as_secs();
     let state = if left > 0 {
-        format!("rechaza con 401 las pruebas DPoP durante {left} s más")
+        tr!(
+            es: "rechaza con 401 las pruebas DPoP durante {left} s más",
+            en: "rejects DPoP proofs with 401 for {left} s more")
     } else {
-        "rechazó con 401 las pruebas DPoP durante cerca de un minuto".to_string()
+        msg!(
+            es: "rechazó con 401 las pruebas DPoP durante cerca de un minuto",
+            en: "rejected DPoP proofs with 401 for about a minute"
+        )
+        .get()
+        .to_string()
     };
-    Some(format!(
-        "el reloj del servidor retrocedió {} s: para que no se repita una prueba ya olvidada, \
+    Some(tr!(
+            es: "el reloj del servidor retrocedió {} s: para que no se repita una prueba ya olvidada, \
          jigd {state}",
+            en: "the server clock went back {} s: so that a forgotten proof cannot be replayed, jigd {state}",
         set.back_s
     ))
 }
@@ -245,11 +301,13 @@ impl Seen {
             0
         };
         self.barred_s = now_s + wait_s;
+        // lang:end
         eprintln!(
             "jigd: aviso: el reloj saltó ({expected_s} esperado, {now_s} leído); \
              se rechazan las pruebas DPoP con iat anterior a {}",
             self.barred_s
         );
+        // lang:begin
         if back_s > 0 {
             let refusing_until = mono + Duration::from_secs(wait_s);
             *lock(&self.notice) = Some(SetBack {
@@ -399,10 +457,22 @@ impl Replay {
         seen.tick(now_s, mono);
         seen.forget_expired();
         if seen.proofs.contains(&key) {
-            return Err(Denied::new("prueba DPoP repetida (jti ya usado)"));
+            return Err(Denied::new(
+                msg!(
+                    es: "prueba DPoP repetida (jti ya usado)",
+                    en: "repeated DPoP proof (jti already used)"
+                )
+                .get(),
+            ));
         }
         if until <= seen.latest_s() || proof.iat < seen.barred_s {
-            return Err(Denied::new("iat de la prueba DPoP fuera de la ventana"));
+            return Err(Denied::new(
+                msg!(
+                    es: "iat de la prueba DPoP fuera de la ventana",
+                    en: "the DPoP proof's iat is outside the window"
+                )
+                .get(),
+            ));
         }
         let holds = seen.held.get(&person).map_or(0, |n| *n as usize);
         let total = seen.proofs.len();
@@ -431,11 +501,23 @@ impl Replay {
         if holds >= room || crowded {
             let full = total >= end;
             let why = if full {
-                "la memoria de pruebas DPoP está en su máximo (max_dpop_proofs)"
+                msg!(
+                    es: "la memoria de pruebas DPoP está en su máximo (max_dpop_proofs)",
+                    en: "the DPoP proof memory is full (max_dpop_proofs)"
+                )
+                .get()
             } else if holds >= room {
-                "no queda sitio para más pruebas DPoP de esta persona"
+                msg!(
+                    es: "no queda sitio para más pruebas DPoP de esta persona",
+                    en: "no room for more DPoP proofs from this person"
+                )
+                .get()
             } else {
-                "no queda sitio para más pruebas DPoP desde esta dirección"
+                msg!(
+                    es: "no queda sitio para más pruebas DPoP desde esta dirección",
+                    en: "no room for more DPoP proofs from this address"
+                )
+                .get()
             };
             // Every request past a cap would be one more line: one now and then says it.
             let noted = if full {
@@ -474,6 +556,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+// lang:end
 #[cfg(test)]
 mod tests {
     use super::*;

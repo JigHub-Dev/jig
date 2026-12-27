@@ -1,6 +1,8 @@
+// lang:file
 //! Commands of contract F5: `jig approvals`, `approve`, `reject`, `reclaim` and `dash`, plus the
 //! text of a `land` that waits for a person.
 
+use jig_types::{msg, tr};
 use std::process::{Command as Process, Stdio};
 
 use serde_json::{Value, json};
@@ -65,17 +67,17 @@ impl Flags {
             "--print-token" => self.print_token = true,
             "--no-open" => self.no_open = true,
             "--by" => {
-                self.by = Some(
-                    rest.next()
-                        .cloned()
-                        .ok_or_else(|| "--by necesita un nombre".to_string())?,
-                );
+                self.by = Some(rest.next().cloned().ok_or_else(|| {
+                    msg!(es: "--by necesita un nombre", en: "--by needs a name")
+                        .get()
+                        .to_string()
+                })?);
             }
             "--port" => {
                 self.port = Some(
                     rest.next()
                         .and_then(|v| v.parse().ok())
-                        .ok_or_else(|| "--port necesita un número de puerto".to_string())?,
+                        .ok_or_else(|| msg!(es: "--port necesita un número de puerto", en: "--port needs a port number").get().to_string())?,
                 );
             }
             _ => return Ok(false),
@@ -111,13 +113,13 @@ pub fn parse(name: &str, rest: &[String], flags: &Flags) -> Result<ApprovalCmd, 
             print_token: flags.print_token,
             no_open: flags.no_open,
         }),
-        ("approvals", _) => Err("uso: jig approvals [--all]".into()),
-        ("approve", _) => Err("uso: jig approve <A3> [--by nombre]".into()),
+        ("approvals", _) => Err(msg!(es: "uso: jig approvals [--all]", en: "usage: jig approvals [--all]").get().into()),
+        ("approve", _) => Err(msg!(es: "uso: jig approve <A3> [--by nombre]", en: "usage: jig approve <A3> [--by name]").get().into()),
         ("reject", _) => {
-            Err("uso: jig reject <A3> \"motivo\" [--by nombre] (el motivo es obligatorio)".into())
+            Err(msg!(es: "uso: jig reject <A3> \"motivo\" [--by nombre] (el motivo es obligatorio)", en: "usage: jig reject <A3> \"reason\" [--by name] (the reason is required)").get().into())
         }
-        ("reclaim", _) => Err("uso: jig reclaim <A3>".into()),
-        _ => Err("uso: jig dash [--port N] [--print-token] [--no-open]".into()),
+        ("reclaim", _) => Err(msg!(es: "uso: jig reclaim <A3>", en: "usage: jig reclaim <A3>").get().into()),
+        _ => Err(msg!(es: "uso: jig dash [--port N] [--print-token] [--no-open]", en: "usage: jig dash [--port N] [--print-token] [--no-open]").get().into()),
     }
 }
 
@@ -131,11 +133,13 @@ fn n(v: &Value, key: &str) -> u64 {
 
 fn state_name(state: &str) -> &str {
     match state {
-        "pending" => "espera a una persona",
-        "approved" => "aprobado, entrando",
-        "landed" => "entró",
-        "rejected" => "rechazado",
-        "blocked" => "aprobado pero no pudo entrar",
+        "pending" => msg!(es: "espera a una persona", en: "waiting for a person").get(),
+        "approved" => msg!(es: "aprobado, entrando", en: "approved, landing").get(),
+        "landed" => msg!(es: "entró", en: "landed").get(),
+        "rejected" => msg!(es: "rechazado", en: "rejected").get(),
+        "blocked" => {
+            msg!(es: "aprobado pero no pudo entrar", en: "approved but could not land").get()
+        }
         other => other,
     }
 }
@@ -150,16 +154,22 @@ fn reason_line(r: &Value) -> String {
                 .filter_map(Value::as_str)
                 .take(4)
                 .collect();
-            format!("toca la zona «{}» ({})", s(r, "zone"), paths.join(", "))
+            tr!(
+                es: "toca la zona «{}» ({})",
+                en: "touches the zone “{}” ({})",
+                s(r, "zone"),
+                paths.join(", ")
+            )
         }
-        "command" => format!(
-            "cambia el comando {}: «{}» pasa a «{}»",
+        "command" => tr!(
+            es: "cambia el comando {}: «{}» pasa a «{}»",
+            en: "changes the command {}: “{}” becomes “{}”",
             s(r, "what"),
             s(r, "from"),
             s(r, "to")
         ),
-        "policy" => "cambia las reglas de aprobación del proyecto".into(),
-        "review" => format!("el autor pidió revisión: «{}»", s(r, "reason")),
+        "policy" => msg!(es: "cambia las reglas de aprobación del proyecto", en: "changes the approval rules of the project").get().into(),
+        "review" => tr!(es: "el autor pidió revisión: «{}»", en: "the author asked for review: “{}”", s(r, "reason")),
         "config" => {
             let keys: Vec<&str> = r["keys"]
                 .as_array()
@@ -168,8 +178,9 @@ fn reason_line(r: &Value) -> String {
                 .filter_map(Value::as_str)
                 .take(6)
                 .collect();
-            format!(
-                "cambia ajustes de jig.toml que ejecutan algo o relajan una protección ({})",
+            tr!(
+                es: "cambia ajustes de jig.toml que ejecutan algo o relajan una protección ({})",
+                en: "changes jig.toml settings that run something or relax a protection ({})",
                 keys.join(", ")
             )
         }
@@ -180,20 +191,24 @@ fn reason_line(r: &Value) -> String {
 /// The answer of a `land` that waits for a person.
 pub fn render_pending(r: &Value) -> String {
     let id = s(r, "approval");
-    let mut text = format!(
-        "Pendiente de aprobación de una persona ({id}); tu cambio no entró y sigue guardado.\n"
+    let mut text = tr!(
+        es: "Pendiente de aprobación de una persona ({id}); tu cambio no entró y sigue guardado.\n",
+        en: "Waiting for a person’s approval ({id}); your change did not land and is still saved.\n"
     );
     for reason in r["reasons"].as_array().into_iter().flatten() {
         text.push_str(&format!("  - {}\n", reason_line(reason)));
     }
-    text.push_str(&format!(
-        "Tu carpeta {} quedó libre: sigue con otra cosa (jig start \"otra tarea\"). \
+    text.push_str(&tr!(
+        es: "Tu carpeta {} quedó libre: sigue con otra cosa (jig start \"otra tarea\"). \
 Cuando una persona decida, `jig approvals` te lo dice; si lo rechaza, `jig reclaim {id}` lo trae de vuelta.\n",
+        en: "Your folder {} is free: carry on with something else (jig start \"another task\"). \
+When a person decides, `jig approvals` tells you; if they reject it, `jig reclaim {id}` brings it back.\n",
         s(r, "folder")
     ));
     if r["requested_by_author"] == true {
-        text.push_str(&format!(
-            "Para retirarlo: `jig reject {id} \"lo retiro\"` y, si quieres seguir con él, `jig reclaim {id}`.\n"
+        text.push_str(&tr!(
+            es: "Para retirarlo: `jig reject {id} \"lo retiro\"` y, si quieres seguir con él, `jig reclaim {id}`.\n",
+            en: "To withdraw it: `jig reject {id} \"withdrawn\"` and, if you want to keep working on it, `jig reclaim {id}`.\n"
         ));
     }
     text
@@ -213,28 +228,32 @@ pub fn notices(r: &Value) -> String {
         let id = s(a, "id");
         let note = a.get("note").and_then(Value::as_str).unwrap_or("");
         let line = match s(a, "state") {
-            "rejected" => format!(
-                "Una persona rechazó tu cambio {id} («{}»): {note}. `jig reclaim {id}` lo trae a tu carpeta.\n",
+            "rejected" => tr!(
+                es: "Una persona rechazó tu cambio {id} («{}»): {note}. `jig reclaim {id}` lo trae a tu carpeta.\n",
+                en: "A person rejected your change {id} (“{}”): {note}. `jig reclaim {id}` brings it to your folder.\n",
                 s(a, "motive")
             ),
-            "blocked" => format!(
-                "Tu cambio {id} («{}») fue aprobado pero no pudo entrar: {}. `jig reclaim {id}` lo trae a tu carpeta.\n",
+            "blocked" => tr!(
+                es: "Tu cambio {id} («{}») fue aprobado pero no pudo entrar: {}. `jig reclaim {id}` lo trae a tu carpeta.\n",
+                en: "Your change {id} (“{}”) was approved but could not land: {}. `jig reclaim {id}` brings it to your folder.\n",
                 s(a, "motive"),
-                a["report"].as_str().unwrap_or("mira jig approvals")
+                a["report"].as_str().unwrap_or(msg!(es: "mira jig approvals", en: "see jig approvals").get())
             ),
-            "landed" => format!(
-                "Una persona aprobó tu cambio {id} («{}») y entró como @{}.\n",
+            "landed" => tr!(
+                es: "Una persona aprobó tu cambio {id} («{}») y entró como @{}.\n",
+                en: "A person approved your change {id} (“{}”) and it landed as @{}.\n",
                 s(a, "motive"),
                 n(a, "tx")
             ),
             "pending" => {
                 let asked = if a["requested_by_author"] == true {
-                    " (pediste revisión)"
+                    msg!(es: " (pediste revisión)", en: " (you asked for review)").get()
                 } else {
                     ""
                 };
-                text.push_str(&format!(
-                    "Tu cambio {id} («{}») sigue esperando a una persona{asked}.\n",
+                text.push_str(&tr!(
+                    es: "Tu cambio {id} («{}») sigue esperando a una persona{asked}.\n",
+                    en: "Your change {id} (“{}”) is still waiting for a person{asked}.\n",
                     s(a, "motive")
                 ));
                 continue;
@@ -245,7 +264,7 @@ pub fn notices(r: &Value) -> String {
         text.push_str(&line);
     }
     if decided {
-        text.push_str("(`jig approvals` los marca como leídos.)\n");
+        text.push_str(msg!(es: "(`jig approvals` los marca como leídos.)\n", en: "(`jig approvals` marks them as read.)\n").get());
     }
     text
 }
@@ -253,16 +272,19 @@ pub fn notices(r: &Value) -> String {
 fn list_text(r: &Value) -> String {
     let list = r["approvals"].as_array().map_or(&[][..], Vec::as_slice);
     if list.is_empty() {
-        return "No hay cambios con aprobación.\n".into();
+        return msg!(es: "No hay cambios con aprobación.\n", en: "No changes with approval.\n")
+            .get()
+            .into();
     }
     let mut text = String::new();
     for a in list {
-        text.push_str(&format!(
-            "{} [{}] «{}» · {} · {} archivos\n",
+        text.push_str(&tr!(
+            es: "{} [{}] «{}» · {} · {} archivos\n",
+            en: "{} [{}] “{}” · {} · {} files\n",
             s(a, "id"),
             state_name(s(a, "state")),
             s(a, "motive"),
-            a["agent"].as_str().unwrap_or("agente"),
+            a["agent"].as_str().unwrap_or(msg!(es: "agente", en: "agent").get()),
             n(a, "files_total")
         ));
         for reason in a["reasons"].as_array().into_iter().flatten() {
@@ -272,8 +294,9 @@ fn list_text(r: &Value) -> String {
             && let Some(by) = d.get("by").and_then(Value::as_str)
         {
             let note = d.get("reason").and_then(Value::as_str).unwrap_or("");
-            text.push_str(&format!(
-                "    decidió {by}{}\n",
+            text.push_str(&tr!(
+                es: "    decidió {by}{}\n",
+                en: "    decided by {by}{}\n",
                 if note.is_empty() {
                     String::new()
                 } else {
@@ -282,10 +305,12 @@ fn list_text(r: &Value) -> String {
             ));
         }
         if let Some(tx) = a["tx"].as_u64() {
-            text.push_str(&format!("    entró como @{tx}\n"));
+            text.push_str(&tr!(es: "    entró como @{tx}\n", en: "    landed as @{tx}\n"));
         }
         if let Some(report) = a["report"]["message"].as_str() {
-            text.push_str(&format!("    no pudo entrar: {report}\n"));
+            text.push_str(
+                &tr!(es: "    no pudo entrar: {report}\n", en: "    could not land: {report}\n"),
+            );
         }
     }
     text
@@ -357,9 +382,11 @@ impl App {
             }
             ApprovalCmd::Reclaim { id } => {
                 let Some(folder) = self.folder.as_ref() else {
-                    err(
-                        "Esta carpeta no es de trabajo de jig: usa jig start \"tarea\" y desde ahí jig reclaim.\n",
-                    );
+                    err(msg!(
+                        es: "Esta carpeta no es de trabajo de jig: usa jig start \"tarea\" y desde ahí jig reclaim.\n",
+                        en: "This folder is not a jig work folder: use jig start \"task\" and run jig reclaim from there.\n"
+                    )
+                    .get());
                     return EXIT_USAGE;
                 };
                 let r = self.request(
@@ -383,7 +410,12 @@ impl App {
         };
         let result = &r["result"];
         let url = s(result, "url").to_string();
-        let full = format!("{url}#token={}", s(result, "token"));
+        // The page speaks the language of whoever opens it, not of whoever started the board first.
+        let full = format!(
+            "{url}#token={}&lang={}",
+            s(result, "token"),
+            jig_types::lang::current().code()
+        );
         if self.cli.json {
             out(&format!("{r}\n"));
             return 0;
@@ -403,12 +435,14 @@ impl App {
         if print_token {
             out(&format!("{full}\n"));
         } else if opened {
-            out(&format!(
-                "Tablero abierto en el navegador: {url} (solo en esta máquina).\n"
+            out(&tr!(
+                es: "Tablero abierto en el navegador: {url} (solo en esta máquina).\n",
+                en: "Dashboard opened in the browser: {url} (on this machine only).\n"
             ));
         } else {
-            out(&format!(
-                "Tablero en {url} (solo en esta máquina). Para decidir cambios hace falta el token: `jig dash --print-token` imprime la dirección que lo lleva.\n"
+            out(&tr!(
+                es: "Tablero en {url} (solo en esta máquina). Para decidir cambios hace falta el token: `jig dash --print-token` imprime la dirección que lo lleva.\n",
+                en: "Dashboard at {url} (on this machine only). Deciding changes needs the token: `jig dash --print-token` prints the address that carries it.\n"
             ));
         }
         0
@@ -418,11 +452,16 @@ impl App {
 fn decision_text(r: &Value) -> String {
     let id = s(r, "id");
     match s(r, "state") {
-        "landed" => format!("{id}: aprobado y entró como @{}.\n", n(r, "tx")),
-        "rejected" => format!("{id}: rechazado; el autor lo verá con su motivo.\n"),
-        "blocked" => format!(
-            "{id}: aprobado, pero no pudo entrar ({}). Volvió a su autor con el informe.\n",
-            r["report"]["message"].as_str().unwrap_or("sin detalle")
+        "landed" => {
+            tr!(es: "{id}: aprobado y entró como @{}.\n", en: "{id}: approved and landed as @{}.\n", n(r, "tx"))
+        }
+        "rejected" => {
+            tr!(es: "{id}: rechazado; el autor lo verá con su motivo.\n", en: "{id}: rejected; the author will see it with your reason.\n")
+        }
+        "blocked" => tr!(
+            es: "{id}: aprobado, pero no pudo entrar ({}). Volvió a su autor con el informe.\n",
+            en: "{id}: approved, but it could not land ({}). It went back to its author with the report.\n",
+            r["report"]["message"].as_str().unwrap_or(msg!(es: "sin detalle", en: "no details").get())
         ),
         other => format!("{id}: {}.\n", state_name(other)),
     }
@@ -438,15 +477,17 @@ fn reclaim_text(r: &Value) -> String {
             .collect()
     };
     let (written, skipped) = (list("written"), list("skipped"));
-    let mut text = format!(
-        "Traído {} («{}»): {} archivos escritos en tu carpeta como borrador.\n",
+    let mut text = tr!(
+        es: "Traído {} («{}»): {} archivos escritos en tu carpeta como borrador.\n",
+        en: "Brought back {} (“{}”): {} files written to your folder as a draft.\n",
         s(r, "id"),
         s(r, "motive"),
         written.len()
     );
     if !skipped.is_empty() {
-        text.push_str(&format!(
-            "No se pisó (tu carpeta tiene otra versión): {}.\n",
+        text.push_str(&tr!(
+            es: "No se pisó (tu carpeta tiene otra versión): {}.\n",
+            en: "Not overwritten (your folder has another version): {}.\n",
             skipped.join(", ")
         ));
     }

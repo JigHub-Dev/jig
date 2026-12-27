@@ -5,6 +5,9 @@
 //! through the queue of `land`: zones, approvals, `check`, the mass delete brake and the ledger are
 //! those of any other change. The record is a `TxKind::Revert`, like the verifier's.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
@@ -43,12 +46,12 @@ impl Server {
         let motive = args.opt_str("motive")?.unwrap_or("").trim().to_string();
         if motive.is_empty() && !dry_run {
             return Err(JigError::invalid(
-                "el motivo de la reversión no puede estar vacío",
+                msg!(es: "el motivo de la reversión no puede estar vacío", en: "the revert reason cannot be empty").get(),
             ));
         }
         let of = tx_arg(args)?
             .filter(|n| *n > 0)
-            .ok_or_else(|| JigError::invalid("'tx' es el @N del cambio que se revierte"))?;
+            .ok_or_else(|| JigError::invalid(msg!(es: "'tx' es el @N del cambio que se revierte", en: "'tx' is the @N of the change to revert").get()))?;
         // A retry answers what the first try did, even if the trunk closed meanwhile.
         if let Some(entry) = ledger::lookup(&self.home, request_id)?
             && entry.op == "revert"
@@ -59,15 +62,15 @@ impl Server {
         let extras = land_extras(args)?;
         if extras.review.is_some() {
             return Err(JigError::invalid(
-                "revert no pide revisión: 'review' va con land y graft",
+                msg!(es: "revert no pide revisión: 'review' va con land y graft", en: "revert does not ask for review: 'review' goes with land and graft").get(),
             ));
         }
         let responsible = crate::caller::responsible_of(args)?;
         if responsible.is_none() && project.tip_config()?.project.require_responsible {
             return Err(JigError::forbidden(
-                "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene",
+                msg!(es: "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene", en: "this project requires someone responsible for the agent ([project] require_responsible) and this identity has none").get(),
                 "responsible",
-                "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible",
+                msg!(es: "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible", en: "set JIG_RESPONSIBLE=<id> (or --responsible <id>), or land with a token that carries the responsible claim").get(),
             ));
         }
         let req = RevertRequest {
@@ -122,18 +125,20 @@ impl Project {
     fn revert_sides(&self, of: TxId) -> Result<(Manifest, Manifest)> {
         let tip = self.store.tip();
         if of > tip {
-            return Err(JigError::not_found(format!(
-                "@{} no existe: el tronco {} llega a @{}",
-                of.0,
-                self.trunk(),
-                tip.0
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "@{} no existe: el tronco {} llega a @{}", en: "@{} does not exist: trunk {} goes up to @{}",
+                    of.0,
+                    self.trunk(),
+                    tip.0
+                ),
+            ));
         }
         if matches!(self.store.record(of)?.kind, TxKind::Import | TxKind::Origin) {
-            return Err(JigError::invalid(format!(
-                "@{} es el primer cambio del tronco (importación o nacimiento): no se revierte",
-                of.0
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "@{} es el primer cambio del tronco (importación o nacimiento): no se revierte", en: "@{} is the first change of the trunk (import or birth): it cannot be reverted",
+                    of.0
+                ),
+            ));
         }
         Ok((
             self.store.manifest(TxId(of.0 - 1))?,
@@ -247,8 +252,7 @@ impl Project {
             if !conflicts.is_empty() {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "revertir {} choca con lo que entró después: no se guardó nada",
+                    tr!(es: "revertir {} choca con lo que entró después: no se guardó nada", en: "reverting {} clashes with what landed later: nothing was saved",
                         trunk::label(self.trunk(), of.0)
                     ),
                 )
@@ -289,7 +293,7 @@ impl Project {
             }
         }
         Err(crate::util::busy(
-            "el tronco avanzó demasiado rápido; vuelve a intentar la reversión",
+            msg!(es: "el tronco avanzó demasiado rápido; vuelve a intentar la reversión", en: "the trunk moved too fast; try the revert again").get(),
         ))
     }
 
@@ -356,6 +360,7 @@ impl Project {
             mine: net,
             expect: &[],
             dossier: &dossier,
+            task_started_ms: None,
         })?;
         let mut response = change_rows_of(&a);
         response["landed"] = json!(false);
@@ -391,6 +396,7 @@ impl Project {
             group: None,
             judge_exact: false,
             writer: crate::writer::Writer::current(),
+            lang: jig_types::lang::current(),
             enqueued: Instant::now(),
             reply,
         };

@@ -116,6 +116,33 @@ declared under `[workspace.metadata.jig-affected.implicit]` in `Cargo.toml`.
 `embed` and `resolvers/bench` are outside the workspace, so their dependencies never enter the build of `jig` or
 `jigd`.
 
+## Adding a text
+
+jig speaks Spanish and English. Every text a person reads is written in both, with the macros of
+`crates/jig-types/src/lang.rs`; one that misses a language does not compile.
+
+```rust
+use jig_types::{msg, tr};
+let text = tr!(es: "Entró @{tx}.\n", en: "Landed @{tx}.\n");   // a `format!`: a String
+const HINT: jig_types::lang::Text = msg!(es: "líneas", en: "lines");   // fixed; `HINT.get()`
+```
+
+- Both strings take the same arguments. The Spanish one is what it was before: tests and the hosting
+  server read it.
+- The language is the one in force in the thread: `jig` sets it for its process (`JIG_LANG`, then
+  `jig config lang`, then the locale, then English); `jigd` takes it from the `lang` of each request,
+  Spanish when there is none. A thread started for a request enters it again with `lang::enter`.
+- Never translate what is stored (a motive and its suffixes, records, approvals, the ledger), codes,
+  `details` fields, JSON keys, command names, the line of `--version` or the logs of `jigd`. Nor a
+  text that code compares with: give it a `details.reason` first.
+- A file, or a part of one, that is already in both languages is marked with `// lang:file`, or
+  `// lang:begin` and `// lang:end`. `crates/jig-types/tests/lang_texts.rs` fails on a Spanish text
+  there that is outside the macros. Mark what you translate.
+- Tests run in Spanish (`.cargo/config.toml`). To test English, use `lang::enter(Some(Lang::En))`,
+  never `lang::set_process`, or `"lang": "en"` in the request.
+- English: plain and short, sentence case, “quotes”, no «please». Words: trunk (tronco), land,
+  change (`@N`), reason (motivo), task, work folder, snapshot (foto), clash, approval, review.
+
 ## Adding a command
 
 For a new `jig` command:

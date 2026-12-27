@@ -2,6 +2,9 @@
 //! operations `markers`, `mark_create`, `mark_move` and `mark_delete`, and the rules of `[markers]`
 //! in `jig.toml` that move a marker by themselves (`follow`, `min_age`, `forward_only`).
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -47,51 +50,64 @@ impl MarkerRule {
 
 /// The `[markers]` tables, checked as part of `jig.toml`.
 pub(crate) fn validate(rules: &BTreeMap<String, MarkerRule>) -> Result<()> {
-    let bad = |m: String| JigError::invalid(format!("jig.toml inválido: [markers] {m}"));
+    let bad = |m: String| {
+        JigError::invalid(
+            tr!(es: "jig.toml inválido: [markers] {m}", en: "invalid jig.toml: [markers] {m}"),
+        )
+    };
     for (name, r) in rules {
         if RESERVED.contains(&name.as_str()) || !markers::valid_name(name) {
-            return Err(bad(format!(
-                "'{name}' no es un nombre de marcador que se pueda configurar (minúsculas, dígitos, '.', '_', '-'; no verde, verde-completo ni punta)"
-            )));
+            return Err(bad(
+                tr!(es: "'{name}' no es un nombre de marcador que se pueda configurar (minúsculas, dígitos, '.', '_', '-'; no verde, verde-completo ni punta)", en: "'{name}' is not a marker name that can be configured (lowercase letters, digits, '.', '_', '-'; not verde, verde-completo or punta)"
+                ),
+            ));
         }
         if let Some(k) = &r.kind
             && k != "moving"
         {
-            return Err(bad(format!(
-                "[markers.{name}] kind solo puede ser \"moving\": un marcador fijo se crea con jig mark create --fixed"
-            )));
+            return Err(bad(
+                tr!(es: "[markers.{name}] kind solo puede ser \"moving\": un marcador fijo se crea con jig mark create --fixed", en: "[markers.{name}] kind can only be \"moving\": a fixed marker is created with jig mark create --fixed"
+                ),
+            ));
         }
         if let Some(f) = &r.follow {
             if f == name {
-                return Err(bad(format!(
-                    "[markers.{name}] no puede seguirse a sí mismo"
-                )));
+                return Err(bad(
+                    tr!(es: "[markers.{name}] no puede seguirse a sí mismo", en: "[markers.{name}] cannot follow itself"
+                    ),
+                ));
             }
             if !RESERVED.contains(&f.as_str()) && !markers::valid_name(f) {
-                return Err(bad(format!(
-                    "[markers.{name}] follow: '{f}' no es un marcador"
-                )));
+                return Err(bad(
+                    tr!(es: "[markers.{name}] follow: '{f}' no es un marcador", en: "[markers.{name}] follow: '{f}' is not a marker"
+                    ),
+                ));
             }
             if f == "punta" && r.min_age.is_some() {
-                return Err(bad(format!(
-                    "[markers.{name}] min_age no vale con follow = \"punta\" (la punta no guarda historia)"
-                )));
+                return Err(bad(
+                    tr!(es: "[markers.{name}] min_age no vale con follow = \"punta\" (la punta no guarda historia)", en: "[markers.{name}] min_age does not work with follow = \"punta\" (the tip keeps no history)"
+                    ),
+                ));
             }
         }
         if let Some(a) = &r.min_age {
             if r.follow.is_none() {
-                return Err(bad(format!("[markers.{name}] min_age necesita follow")));
+                return Err(bad(
+                    tr!(es: "[markers.{name}] min_age necesita follow", en: "[markers.{name}] min_age needs follow"),
+                ));
             }
             if markers::parse_age(a).is_none() {
-                return Err(bad(format!(
-                    "[markers.{name}] min_age '{a}' no es una duración (30s, 90m, 24h, 7d)"
-                )));
+                return Err(bad(
+                    tr!(es: "[markers.{name}] min_age '{a}' no es una duración (30s, 90m, 24h, 7d)", en: "[markers.{name}] min_age '{a}' is not a duration (30s, 90m, 24h, 7d)"
+                    ),
+                ));
             }
         }
         if r.follow.is_none() && r.forward_only.is_some() {
-            return Err(bad(format!(
-                "[markers.{name}] forward_only necesita follow"
-            )));
+            return Err(bad(
+                tr!(es: "[markers.{name}] forward_only necesita follow", en: "[markers.{name}] forward_only needs follow"
+                ),
+            ));
         }
     }
     // A chain of rules must not loop.
@@ -100,9 +116,10 @@ pub(crate) fn validate(rules: &BTreeMap<String, MarkerRule>) -> Result<()> {
         for _ in 0..=rules.len() {
             match rules.get(at).and_then(|r| r.follow.as_deref()) {
                 Some(next) if next == start => {
-                    return Err(bad(format!(
-                        "[markers.{start}] se sigue a sí mismo dando vueltas"
-                    )));
+                    return Err(bad(
+                        tr!(es: "[markers.{start}] se sigue a sí mismo dando vueltas", en: "[markers.{start}] follows itself in a loop"
+                        ),
+                    ));
                 }
                 Some(next) => at = next,
                 None => break,
@@ -169,12 +186,14 @@ pub(crate) fn run_rules(
                 continue;
             };
             let by = format!("regla:{name}");
+            // Stored with the move of the marker: always the same words.
+            // lang:end
             let reason = format!(
                 "sigue a @{follow}{}",
                 rule.min_age
                     .as_deref()
                     .map(|a| format!(" con al menos {a}"))
-                    .unwrap_or_default()
+                    .unwrap_or_default() // lang:begin
             );
             let state = markers.state();
             match state.live.get(name) {
@@ -237,14 +256,14 @@ impl Project {
             "punta" => Ok(self.store.tip().0),
             "verde" => self.vstate(|s| s.green.as_ref().map(|g| g.tx)).ok_or_else(|| {
                 JigError::not_found(
-                    "todavía no hay @verde: el servidor aún no probó ningún estado del tronco (jig verify --now --wait lo pide)",
+                    msg!(es: "todavía no hay @verde: el servidor aún no probó ningún estado del tronco (jig verify --now --wait lo pide)", en: "there is no @verde yet: the server has not tested any state of the trunk (jig verify --now --wait asks for it)").get(),
                 )
             }),
             "verde-completo" => self
                 .vstate(|s| s.green_full.as_ref().map(|g| g.tx))
                 .ok_or_else(|| {
                     JigError::not_found(
-                        "todavía no hay @verde-completo: ninguna prueba completa pasó (jig verify --now --full --wait la pide)",
+                        msg!(es: "todavía no hay @verde-completo: ninguna prueba completa pasó (jig verify --now --full --wait la pide)", en: "there is no @verde-completo yet: no full test has passed (jig verify --now --full --wait asks for it)").get(),
                     )
                 }),
             _ => {
@@ -367,10 +386,11 @@ impl Project {
             "reverted_by": reverted_by,
         });
         if let Some(by) = reverted_by {
-            v["warning"] = json!(format!(
-                "apunta a un cambio revertido por @{by}: no se mueve solo; muévelo con jig mark move {} @N \"motivo\"",
-                m.name
-            ));
+            v["warning"] = json!(
+                tr!(es: "apunta a un cambio revertido por @{by}: no se mueve solo; muévelo con jig mark move {} @N \"motivo\"", en: "points to a change reverted by @{by}: it does not move by itself; move it with jig mark move {} @N \"reason\"",
+                    m.name
+                )
+            );
         }
         if with_history {
             v["history"] = json!(m.history);
@@ -430,8 +450,7 @@ impl Project {
         if tx == 0 || tx > tip {
             return Err(JigError::new(
                 ErrorCode::NotFound,
-                format!(
-                    "@{tx} no existe en el tronco (la punta es @{tip}): un marcador solo apunta a un cambio que existe"
+                tr!(es: "@{tx} no existe en el tronco (la punta es @{tip}): un marcador solo apunta a un cambio que existe", en: "@{tx} does not exist on the trunk (the tip is @{tip}): a marker only points to a change that exists"
                 ),
             ));
         }
@@ -443,14 +462,14 @@ impl Project {
             .opt_str("agent")?
             .or(args.opt_str("by")?)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| JigError::invalid("falta quién crea o mueve el marcador ('agent')"))?
+            .ok_or_else(|| JigError::invalid(msg!(es: "falta quién crea o mueve el marcador ('agent')", en: "missing who creates or moves the marker ('agent')").get()))?
             .to_string())
     }
 
     fn mark_reason(args: &Args<'_>) -> Result<String> {
         let reason = args.str("reason")?.trim();
         if reason.is_empty() {
-            return Err(JigError::invalid("el motivo es obligatorio: di por qué"));
+            return Err(JigError::invalid(msg!(es: "el motivo es obligatorio: di por qué", en: "the reason is required: say why").get()));
         }
         Ok(reason.to_string())
     }
@@ -470,8 +489,7 @@ impl Project {
         if protected && !Self::permit_protected(args) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "@{name} está protegido ([markers.{name}] protected = true): {what} exige el permiso mark_protected (alcance project:{}:mark_protected, o admin). Por el socket local, --allow-protected lo declara quien ya lo tiene",
+                tr!(es: "@{name} está protegido ([markers.{name}] protected = true): {what} exige el permiso mark_protected (alcance project:{}:mark_protected, o admin). Por el socket local, --allow-protected lo declara quien ya lo tiene", en: "@{name} is protected ([markers.{name}] protected = true): {what} requires the mark_protected permission (scope project:{}:mark_protected, or admin). Over the local socket, --allow-protected is how someone who already has it declares it",
                     self.name
                 ),
             )
@@ -513,7 +531,11 @@ impl Project {
         let reason = Self::mark_reason(args)?;
         let by = Self::mark_by(args)?;
         if !RESERVED.contains(&name) {
-            self.protected_gate(name, args, "moverlo a mano")?;
+            self.protected_gate(
+                name,
+                args,
+                msg!(es: "moverlo a mano", en: "moving it by hand").get(),
+            )?;
         }
         let before = self.markers().state().live.get(name).map(|m| m.tx);
         let m = self.markers().move_to(name, tx, &by, &reason, now_ms())?;
@@ -533,7 +555,7 @@ impl Project {
         let reason = Self::mark_reason(args)?;
         let by = Self::mark_by(args)?;
         if !RESERVED.contains(&name) {
-            self.protected_gate(name, args, "borrarlo")?;
+            self.protected_gate(name, args, msg!(es: "borrarlo", en: "deleting it").get())?;
         }
         let m = self.markers().delete(name, &by, &reason, now_ms())?;
         self.emit(
@@ -541,7 +563,7 @@ impl Project {
             json!({"name": name, "tx": m.tx, "by": by}),
         );
         Ok(
-            json!({"project": self.name, "deleted": name, "tx": m.tx, "note": "la historia queda y el nombre no se reutiliza"}),
+            json!({"project": self.name, "deleted": name, "tx": m.tx, "note": msg!(es: "la historia queda y el nombre no se reutiliza", en: "the history stays and the name is not reused").get()}),
         )
     }
 
@@ -607,6 +629,7 @@ impl Project {
         moves.len()
     }
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {

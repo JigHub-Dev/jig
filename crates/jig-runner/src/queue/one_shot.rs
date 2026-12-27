@@ -3,6 +3,9 @@
 //! half done, so they never run again), nobody in the server waits for them, and how they ended is kept
 //! for a while to be asked for.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::sync::Arc;
 
 use jig_types::{ErrorCode, JigError, Result};
@@ -285,8 +288,9 @@ impl Queue {
         if of_mine.count() >= caps.per_identity {
             return Err(full(
                 "jobs_waiting_per_identity",
-                format!(
-                    "tu identidad ya tiene {} tareas esperando en {project} (jobs_waiting_per_identity)",
+                tr!(
+                        es: "tu identidad ya tiene {} tareas esperando en {project} (jobs_waiting_per_identity)",
+                        en: "your identity already has {} tasks waiting in {project} (jobs_waiting_per_identity)",
                     caps.per_identity
                 ),
             ));
@@ -294,8 +298,9 @@ impl Queue {
         if s.jobs.values().filter(waiting).filter(here).count() >= caps.per_project {
             return Err(full(
                 "jobs_waiting_per_project",
-                format!(
-                    "{project} ya tiene {} tareas esperando (jobs_waiting_per_project)",
+                tr!(
+                        es: "{project} ya tiene {} tareas esperando (jobs_waiting_per_project)",
+                        en: "{project} already has {} tasks waiting (jobs_waiting_per_project)",
                     caps.per_project
                 ),
             ));
@@ -303,7 +308,10 @@ impl Queue {
         if s.jobs.values().filter(waiting).count() >= caps.total {
             return Err(full(
                 "jobs_waiting_total",
-                "este servidor no admite más tareas esperando (jobs_waiting_total): prueba más tarde"
+                msg!(
+                    es: "este servidor no admite más tareas esperando (jobs_waiting_total): prueba más tarde",
+                    en: "this server accepts no more waiting tasks (jobs_waiting_total): try later"
+                ).get()
                     .into(),
             ));
         }
@@ -316,7 +324,10 @@ impl Queue {
         if bytes + held(&job.spec.task) > caps.bytes_total {
             return Err(full(
                 "jobs_waiting_bytes_total",
-                "este servidor no admite más datos de tareas en espera (jobs_waiting_bytes_total): prueba más tarde"
+                msg!(
+                    es: "este servidor no admite más datos de tareas en espera (jobs_waiting_bytes_total): prueba más tarde",
+                    en: "this server accepts no more data of waiting tasks (jobs_waiting_bytes_total): try later"
+                ).get()
                     .into(),
             ));
         }
@@ -324,13 +335,20 @@ impl Queue {
         if s.jobs.values().filter(ended).filter(here).count() >= MAX_ENDED_JOBS {
             return Err(full(
                 "jobs_ended_per_project",
-                format!("{project} lleva demasiadas tareas en la última hora: espera"),
+                tr!(
+                    es: "{project} lleva demasiadas tareas en la última hora: espera",
+                    en: "{project} has had too many tasks in the last hour: wait"),
             ));
         }
         if s.jobs.values().filter(ended).count() >= MAX_ENDED_JOBS_TOTAL {
             return Err(full(
                 "jobs_ended_total",
-                "este servidor no admite más tareas por ahora: prueba más tarde".into(),
+                msg!(
+                    es: "este servidor no admite más tareas por ahora: prueba más tarde",
+                    en: "this server accepts no more tasks for now: try later"
+                )
+                .get()
+                .into(),
             ));
         }
         // Jobs of one tree share it: thousands may wait.

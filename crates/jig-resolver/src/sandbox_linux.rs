@@ -18,6 +18,9 @@
 //! `JIG_SANDBOX_BACKEND=bwrap|landlock` forces one (for tests); a forced backend that does not work
 //! means no sandbox, and forcing Landlock does not replace the owner's setting.
 
+// lang:file
+
+use jig_types::tr;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -71,11 +74,13 @@ pub fn warning(backend: &Backend) -> Option<&'static str> {
 
 /// Why no resolver can run, in words for the person who has to fix it.
 pub fn unavailable_reason() -> String {
-    "Linux: el resolutor necesita bubblewrap. Instálalo (apt install bubblewrap; en Ubuntu 24.04 hace falta \
+    tr!(es: "Linux: el resolutor necesita bubblewrap. Instálalo (apt install bubblewrap; en Ubuntu 24.04 hace falta \
      además que el kernel permita a bwrap crear espacios de nombres de usuario sin privilegios). Solo si \
      aceptas un aislamiento más débil, pon allow_landlock_only = true en [resolver] de jigd.toml y reinicia \
-     jigd (ver docs/LINUX.md)."
-        .to_string()
+     jigd (ver docs/LINUX.md).", en: "Linux: the resolver needs bubblewrap. Install it (apt install bubblewrap; on Ubuntu 24.04 the \
+     kernel must also let bwrap create unprivileged user namespaces). Only if you accept a weaker \
+     sandbox, set allow_landlock_only = true in [resolver] of jigd.toml and restart jigd (see \
+     docs/LINUX.md).")
 }
 
 fn find_bwrap() -> Option<PathBuf> {

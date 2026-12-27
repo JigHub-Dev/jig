@@ -740,11 +740,10 @@ fn the_board_is_off_unless_asked_and_listens_on_loopback_only() {
     let token = on["token"].as_str().unwrap();
     let file = d.home.path().join("dash.token");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), token);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+    assert!(jig_fs::os::has_mode(
+        &std::fs::metadata(&file).unwrap(),
         0o600
-    );
+    ));
     let log = std::fs::read_to_string(d.home.path().join("activity.log")).unwrap();
     assert!(!log.contains(token));
 }
@@ -756,7 +755,10 @@ fn the_board_flag_turns_it_on_at_start() {
     let on = d.ok("dash", json!({}));
     let (status, head, body) = http(on["port"].as_u64().unwrap() as u16, "GET", "/", &[], "");
     assert_eq!(status, 200);
-    assert!(body.contains("<title>jig"), "{body}");
+    assert!(
+        body.contains("<title") && body.contains(">jig · "),
+        "{body}"
+    );
     assert!(head.contains("Content-Security-Policy"));
     assert!(head.contains("nonce-"));
 }

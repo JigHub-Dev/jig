@@ -1,6 +1,10 @@
+// lang:file
 //! `jig stats` (reversion rate by agent and by model) and `jig cuts` (the stumbles agents had with jig).
 
+use crate::ops_cmd::decimal;
 use jig_runner::remote::Remote;
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::new_request_id;
@@ -67,23 +71,37 @@ impl Flags {
         let mut value = |what: &str| {
             rest.next()
                 .cloned()
-                .ok_or_else(|| format!("{flag} necesita {what}"))
+                .ok_or_else(|| tr!(es: "{flag} necesita {what}", en: "{flag} needs {what}"))
         };
         match flag {
-            "--recent" => self.recent = Some(value("una duración, por ejemplo 7d")?),
-            "--previous" => self.previous = Some(value("una duración, por ejemplo 30d")?),
+            "--recent" => {
+                self.recent = Some(value(
+                    msg!(es: "una duración, por ejemplo 7d", en: "a duration, for example 7d")
+                        .get(),
+                )?)
+            }
+            "--previous" => {
+                self.previous = Some(value(
+                    msg!(es: "una duración, por ejemplo 30d", en: "a duration, for example 30d")
+                        .get(),
+                )?)
+            }
             "--every" => {
                 self.every = Some(
-                    value("un número de cambios")?
+                    value(msg!(es: "un número de cambios", en: "a number of changes").get())?
                         .parse::<u64>()
                         .ok()
                         .filter(|n| *n >= 1)
-                        .ok_or("--every necesita un número de cambios (1 o más)")?,
+                        .ok_or(msg!(es: "--every necesita un número de cambios (1 o más)", en: "--every needs a number of changes (1 or more)").get())?,
                 );
             }
             "--resolved" => self.resolved = true,
-            "--note" => self.note = Some(value("un texto")?),
-            "--op" => self.op = Some(value("el nombre de una operación")?),
+            "--note" => self.note = Some(value(msg!(es: "un texto", en: "a text").get())?),
+            "--op" => {
+                self.op = Some(value(
+                    msg!(es: "el nombre de una operación", en: "the name of an operation").get(),
+                )?)
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -119,15 +137,25 @@ fn is_tx(s: &str) -> bool {
 
 /// Parses one of our commands.
 pub fn parse(name: &str, rest: &[String], i: Inputs) -> Result<MetricsCmd, String> {
-    const STATS_USAGE: &str = "uso: jig stats [@A..@B] [--since 30d] [--by agent,model|human|task] [--detail] [--agent A] [--model M] [--human H] [--task T] [--recent 7d --previous 30d | --every N] [-n N] [--json]";
-    const CUTS_USAGE: &str = "uso: jig cuts [<id>] [--all | --resolved] [--order recent] [--since 7d] [--op OP] [-n N] [--detail] | jig cuts resolve <id> @N [--note \"texto\"] | jig cuts reopen <id>";
+    const STATS_USAGE: Text = msg!(
+        es: "uso: jig stats [@A..@B] [--since 30d] [--by agent,model|human|task] [--detail] [--agent A] [--model M] [--human H] [--task T] [--recent 7d --previous 30d | --every N] [-n N] [--json]",
+        en: "usage: jig stats [@A..@B] [--since 30d] [--by agent,model|human|task] [--detail] [--agent A] [--model M] [--human H] [--task T] [--recent 7d --previous 30d | --every N] [-n N] [--json]"
+    );
+    const CUTS_USAGE: Text = msg!(
+        es: "uso: jig cuts [<id>] [--all | --resolved] [--order recent] [--since 7d] [--op OP] [-n N] [--detail] | jig cuts resolve <id> @N [--note \"texto\"] | jig cuts reopen <id>",
+        en: "usage: jig cuts [<id>] [--all | --resolved] [--order recent] [--since 7d] [--op OP] [-n N] [--detail] | jig cuts resolve <id> @N [--note \"text\"] | jig cuts reopen <id>"
+    );
     if name == "stats" {
         let (mut from, mut to) = (i.from.clone(), i.to.clone());
         match rest {
             [] => {}
             [range] => {
                 let (a, b) = range.split_once("..").ok_or_else(|| {
-                    format!("«{range}» no es un tramo; usa @A..@B. {STATS_USAGE}")
+                    tr!(
+                        es: "«{range}» no es un tramo; usa @A..@B. {}",
+                        en: "“{range}” is not a range; use @A..@B. {}",
+                        STATS_USAGE.get()
+                    )
                 })?;
                 if !a.is_empty() {
                     from = Some(a.to_string());
@@ -136,10 +164,10 @@ pub fn parse(name: &str, rest: &[String], i: Inputs) -> Result<MetricsCmd, Strin
                     to = Some(b.to_string());
                 }
             }
-            _ => return Err(STATS_USAGE.into()),
+            _ => return Err(STATS_USAGE.get().into()),
         }
         if i.flags.every.is_some() && (i.flags.recent.is_some() || i.flags.previous.is_some()) {
-            return Err("--every y --recent/--previous se excluyen: o bloques de N cambios, o ventanas de tiempo".into());
+            return Err(msg!(es: "--every y --recent/--previous se excluyen: o bloques de N cambios, o ventanas de tiempo", en: "--every and --recent/--previous exclude each other: either blocks of N changes or time windows").get().into());
         }
         return Ok(MetricsCmd::Stats {
             from,
@@ -165,9 +193,9 @@ pub fn parse(name: &str, rest: &[String], i: Inputs) -> Result<MetricsCmd, Strin
             note: i.flags.note,
         }),
         [verb, id] if verb == "reopen" => Ok(MetricsCmd::CutsReopen { id: id.clone() }),
-        [verb, ..] if verb == "resolve" || verb == "reopen" => Err(CUTS_USAGE.into()),
+        [verb, ..] if verb == "resolve" || verb == "reopen" => Err(CUTS_USAGE.get().into()),
         [id] => Ok(cuts(&i, Some(id.clone()))),
-        _ => Err(CUTS_USAGE.into()),
+        _ => Err(CUTS_USAGE.get().into()),
     }
 }
 
@@ -204,7 +232,7 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 /// `7,6 %`; `–` when there is no rate.
 fn pct(rate: &Value) -> String {
     match rate.as_f64() {
-        Some(r) => format!("{:.1} %", r * 100.0).replace('.', ","),
+        Some(r) => decimal(tr!(es: "{:.1} %", en: "{:.1}%", r * 100.0)),
         None => "–".into(),
     }
 }
@@ -231,20 +259,20 @@ fn pad_left(text: &str, width: usize) -> String {
 
 fn table_title(by: &str, detail: bool) -> &'static str {
     match (by, detail) {
-        ("agent", true) => "Por agente (ruta entera sesión/subagente)",
-        ("agent", false) => "Por agente (la sesión; --detail separa los subagentes)",
-        ("model", _) => "Por modelo",
-        ("human", _) => "Por persona",
-        _ => "Por tarea",
+        ("agent", true) => msg!(es: "Por agente (ruta entera sesión/subagente)", en: "By agent (full session/subagent path)").get(),
+        ("agent", false) => msg!(es: "Por agente (la sesión; --detail separa los subagentes)", en: "By agent (the session; --detail splits out subagents)").get(),
+        ("model", _) => msg!(es: "Por modelo", en: "By model").get(),
+        ("human", _) => msg!(es: "Por persona", en: "By person").get(),
+        _ => msg!(es: "Por tarea", en: "By task").get(),
     }
 }
 
 fn trend_word(t: &Value) -> &'static str {
     match s(t, "direction") {
-        "up" => "sube",
-        "down" => "baja",
-        "flat" => "igual",
-        _ => "pocos datos",
+        "up" => msg!(es: "sube", en: "up").get(),
+        "down" => msg!(es: "baja", en: "down").get(),
+        "flat" => msg!(es: "igual", en: "flat").get(),
+        _ => msg!(es: "pocos datos", en: "too little data").get(),
     }
 }
 
@@ -258,7 +286,7 @@ pub(crate) fn size_text(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit]).replace('.', ",")
+    decimal(format!("{value:.1} {}", UNITS[unit]))
 }
 
 /// The disk a project takes against its quota, from what `usage` answered.
@@ -271,35 +299,44 @@ fn space_text(u: &Value) -> String {
             + n(u, "entry_bytes")
     });
     let place = match s(u, "server") {
-        "" => "este equipo".to_string(),
-        url => format!("el servidor {url}"),
+        "" => msg!(es: "este equipo", en: "this computer")
+            .get()
+            .to_string(),
+        url => tr!(es: "el servidor {url}", en: "server {url}"),
     };
     let quota = u["quota_bytes"].as_u64();
     let mut out = match quota {
-        Some(q) => format!(
-            "Espacio en {place}: {} de {} ({} %).\n",
+        Some(q) => tr!(
+            es: "Espacio en {place}: {} de {} ({} %).\n",
+            en: "Space on {place}: {} of {} ({}%).\n",
             size_text(used),
             size_text(q),
             used.saturating_mul(100) / q.max(1)
         ),
-        None => format!("Espacio en {place}: {} (sin tope).\n", size_text(used)),
+        None => {
+            tr!(es: "Espacio en {place}: {} (sin tope).\n", en: "Space on {place}: {} (no limit).\n", size_text(used))
+        }
     };
     if n(u, "upload_bytes") > 0 {
-        out.push_str(&format!(
-            "  Incluye {} de subidas a medias, que caducan al cabo de una hora.\n",
+        out.push_str(&tr!(
+            es: "  Incluye {} de subidas a medias, que caducan al cabo de una hora.\n",
+            en: "  Includes {} of unfinished uploads, which expire after an hour.\n",
             size_text(n(u, "upload_bytes"))
         ));
     }
     if n(u, "unreferenced_bytes") > 0 {
-        out.push_str(&format!(
-            "  Hay además {} sin referencias pendientes de recoger (ya no cuentan).\n",
+        out.push_str(&tr!(
+            es: "  Hay además {} sin referencias pendientes de recoger (ya no cuentan).\n",
+            en: "  There are also {} unreferenced, waiting to be collected (they no longer count).\n",
             size_text(n(u, "unreferenced_bytes"))
         ));
     }
     if quota.is_some_and(|q| used >= q - q / 10) {
-        out.push_str(
-            "  Lo que dejó una subida que falló cuenta hasta que el servidor lo recoge (unos minutos).\n",
-        );
+        out.push_str(msg!(
+            es: "  Lo que dejó una subida que falló cuenta hasta que el servidor lo recoge (unos minutos).\n",
+            en: "  What a failed upload left behind counts until the server collects it (a few minutes).\n"
+        )
+        .get());
     }
     out
 }
@@ -307,8 +344,9 @@ fn space_text(u: &Value) -> String {
 /// The text of `jig stats`.
 pub fn stats_text(r: &Value) -> String {
     let t = &r["totals"];
-    let mut out = format!(
-        "Reversiones en {} (@{}..@{}): {} cambios entrados, {} revertidos ({}), {} incidentes con culpable, {} reaplicados.\n",
+    let mut out = tr!(
+        es: "Reversiones en {} (@{}..@{}): {} cambios entrados, {} revertidos ({}), {} incidentes con culpable, {} reaplicados.\n",
+        en: "Reverts in {} (@{}..@{}): {} changes landed, {} reverted ({}), {} incidents with a culprit, {} reapplied.\n",
         s(r, "project"),
         n(&r["range"], "from"),
         n(&r["range"], "to"),
@@ -321,19 +359,21 @@ pub fn stats_text(r: &Value) -> String {
     let w = &r["window"];
     let every = s(w, "mode") == "every";
     if every {
-        out.push_str(&format!(
-            "Tendencia: bloques de {} cambios, el más nuevo primero.\n",
+        out.push_str(&tr!(
+            es: "Tendencia: bloques de {} cambios, el más nuevo primero.\n",
+            en: "Trend: blocks of {} changes, newest first.\n",
             n(w, "every")
         ));
     } else {
-        out.push_str(&format!(
-            "Tendencia: los últimos {} contra los {} anteriores.\n",
+        out.push_str(&tr!(
+            es: "Tendencia: los últimos {} contra los {} anteriores.\n",
+            en: "Trend: the last {} against the previous {}.\n",
             span_text(n(w, "recent_s")),
             span_text(n(w, "previous_s"))
         ));
     }
     if n(r, "incidents_known") == 0 {
-        out.push_str("(Aún no hay incidentes anotados con culpable: el verificador los anota desde esta versión.)\n");
+        out.push_str(msg!(es: "(Aún no hay incidentes anotados con culpable: el verificador los anota desde esta versión.)\n", en: "(No incidents with a culprit recorded yet: the verifier records them from this version on.)\n").get());
     }
     let detail = r["detail"] == true;
     let by: Vec<&str> = r["by"]
@@ -347,7 +387,7 @@ pub fn stats_text(r: &Value) -> String {
         let groups = table["groups"].as_array().cloned().unwrap_or_default();
         out.push_str(&format!("\n{}\n", table_title(dim, detail)));
         if groups.is_empty() {
-            out.push_str("  (ningún cambio entrado en ese tramo)\n");
+            out.push_str(msg!(es: "  (ningún cambio entrado en ese tramo)\n", en: "  (no change landed in that range)\n").get());
             continue;
         }
         let key_w = groups
@@ -359,19 +399,23 @@ pub fn stats_text(r: &Value) -> String {
         let mut header = format!(
             "  {}  {}  {}  {}  {}  {}",
             pad("", key_w),
-            pad_left("entrados", 8),
-            pad_left("revert.", 7),
-            pad_left("tasa", 7),
-            pad_left("incid.", 6),
-            pad_left("reaplic.", 8)
+            pad_left(msg!(es: "entrados", en: "landed").get(), 8),
+            pad_left(msg!(es: "revert.", en: "revert.").get(), 7),
+            pad_left(msg!(es: "tasa", en: "rate").get(), 7),
+            pad_left(msg!(es: "incid.", en: "incid.").get(), 6),
+            pad_left(msg!(es: "reaplic.", en: "reapp.").get(), 8)
         );
         if every {
-            header.push_str("  por bloque (revertidos/entrados)");
+            header.push_str(
+                msg!(es: "  por bloque (revertidos/entrados)", en: "  per block (reverted/landed)")
+                    .get(),
+            );
         } else {
-            header.push_str(&format!(
-                "  {}  {}  tendencia",
-                pad_left("reciente", 14),
-                pad_left("anterior", 14)
+            header.push_str(&tr!(
+                es: "  {}  {}  tendencia",
+                en: "  {}  {}  trend",
+                pad_left(msg!(es: "reciente", en: "recent").get(), 14),
+                pad_left(msg!(es: "anterior", en: "previous").get(), 14)
             ));
         }
         out.push_str(&header);
@@ -409,7 +453,7 @@ pub fn stats_text(r: &Value) -> String {
         }
         let hidden = n(table, "total_groups").saturating_sub(n(table, "shown"));
         if hidden > 0 {
-            out.push_str(&format!("  … y {hidden} más (sube -n)\n"));
+            out.push_str(&tr!(es: "  … y {hidden} más (sube -n)\n", en: "  … and {hidden} more (raise -n)\n"));
         }
     }
     if r["space"].is_object() {
@@ -428,10 +472,10 @@ fn now_ms() -> u64 {
 fn ago(ms: u64) -> String {
     let secs = now_ms().saturating_sub(ms) / 1000;
     match secs {
-        0..=59 => "hace un momento".into(),
-        60..=3599 => format!("hace {} min", secs / 60),
-        3600..=86_399 => format!("hace {} h", secs / 3600),
-        _ => format!("hace {} d", secs / 86_400),
+        0..=59 => msg!(es: "hace un momento", en: "just now").get().into(),
+        60..=3599 => tr!(es: "hace {} min", en: "{} min ago", secs / 60),
+        3600..=86_399 => tr!(es: "hace {} h", en: "{} h ago", secs / 3600),
+        _ => tr!(es: "hace {} d", en: "{} d ago", secs / 86_400),
     }
 }
 
@@ -439,48 +483,53 @@ fn ago(ms: u64) -> String {
 pub fn cuts_text(r: &Value) -> String {
     let list = r["cuts"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
-        return "No hay tropiezos en este filtro.\n".into();
+        return msg!(es: "No hay tropiezos en este filtro.\n", en: "No stumbles match this filter.\n").get().into();
     }
     let single = list.len() == 1 && r["total"] == 1 && r["open"].is_null();
     let mut out = String::new();
     if !single {
-        out.push_str(&format!(
-            "Tropiezos ({}): {} abiertos, {} resueltos; mostrando {} de {}, {}.\n",
+        out.push_str(&tr!(
+            es: "Tropiezos ({}): {} abiertos, {} resueltos; mostrando {} de {}, {}.\n",
+            en: "Stumbles ({}): {} open, {} resolved; showing {} of {}, {}.\n",
             s(r, "state"),
             n(r, "open"),
             n(r, "resolved"),
             list.len(),
             n(r, "total"),
             if s(r, "order") == "recent" {
-                "los más recientes"
+                msg!(es: "los más recientes", en: "most recent").get()
             } else {
-                "los más frecuentes"
+                msg!(es: "los más frecuentes", en: "most frequent").get()
             }
         ));
     }
     for c in &list {
         let state = match s(c, "state") {
-            "resuelto" => format!(
-                " [resuelto por @{}{}]",
+            "resuelto" => tr!(
+                es: " [resuelto por @{}{}]",
+                en: " [resolved by @{}{}]",
                 n(&c["resolved"], "tx"),
                 if n(c, "since_resolved") > 0 {
-                    format!(
-                        ", {} veces desde entonces en builds sin el arreglo",
+                    tr!(
+                        es: ", {} veces desde entonces en builds sin el arreglo",
+                        en: ", {} times since then in builds without the fix",
                         n(c, "since_resolved")
                     )
                 } else {
                     String::new()
                 }
             ),
-            "reabierto" => format!(
-                " [REABIERTO {} vez(es); el arreglo de @{} no bastó]",
+            "reabierto" => tr!(
+                es: " [REABIERTO {} vez(es); el arreglo de @{} no bastó]",
+                en: " [REOPENED {} time(s); the fix in @{} was not enough]",
                 n(c, "reopened"),
                 n(c, "failed_fix")
             ),
             _ => String::new(),
         };
-        out.push_str(&format!(
-            "{}  ×{}  {} {}  «{}»{}\n",
+        out.push_str(&tr!(
+            es: "{}  ×{}  {} {}  «{}»{}\n",
+            en: "{}  ×{}  {} {}  “{}”{}\n",
             s(c, "id"),
             n(c, "count"),
             s(c, "code"),
@@ -495,8 +544,9 @@ pub fn cuts_text(r: &Value) -> String {
             .take(3)
             .map(|a| format!("{} ({})", s(a, "agent"), n(a, "count")))
             .collect();
-        out.push_str(&format!(
-            "          primera {}, última {}; agentes: {}\n",
+        out.push_str(&tr!(
+            es: "          primera {}, última {}; agentes: {}\n",
+            en: "          first {}, last {}; agents: {}\n",
             ago(n(c, "first_ms")),
             ago(n(c, "last_ms")),
             if agents.is_empty() {
@@ -506,23 +556,24 @@ pub fn cuts_text(r: &Value) -> String {
             }
         ));
         for e in c["examples"].as_array().into_iter().flatten() {
-            out.push_str(&format!(
-                "          ej. {}: {}{}\n",
+            out.push_str(&tr!(
+                es: "          ej. {}: {}{}\n",
+                en: "          e.g. {}: {}{}\n",
                 ago(n(e, "ms")),
                 s(e, "message"),
                 if s(e, "source") == "client" {
-                    "  (visto por el cliente)"
+                    msg!(es: "  (visto por el cliente)", en: "  (seen by the client)").get()
                 } else {
                     ""
                 }
             ));
         }
         if let Some(note) = c["resolved"]["note"].as_str() {
-            out.push_str(&format!("          nota del arreglo: {note}\n"));
+            out.push_str(&tr!(es: "          nota del arreglo: {note}\n", en: "          fix note: {note}\n"));
         }
     }
     if !single {
-        out.push_str("Para marcar uno arreglado: jig cuts resolve <id> @N (el @N que lo arregló). Detalle: jig cuts <id>.\n");
+        out.push_str(msg!(es: "Para marcar uno arreglado: jig cuts resolve <id> @N (el @N que lo arregló). Detalle: jig cuts <id>.\n", en: "To mark one fixed: jig cuts resolve <id> @N (the @N that fixed it). Detail: jig cuts <id>.\n").get());
     }
     out
 }
@@ -616,9 +667,11 @@ impl App {
                     .clone()
                     .or_else(|| self.folder.as_ref().map(|f| f.project.clone()));
                 if project.is_none() {
-                    err(
-                        "jig cuts resolve necesita saber en qué proyecto está el @N: usa --project o corre el comando dentro de una carpeta de jig.\n",
-                    );
+                    err(msg!(
+                        es: "jig cuts resolve necesita saber en qué proyecto está el @N: usa --project o corre el comando dentro de una carpeta de jig.\n",
+                        en: "jig cuts resolve needs to know which project the @N is in: use --project or run the command inside a jig folder.\n"
+                    )
+                    .get());
                     return EXIT_USAGE;
                 }
                 let r = self.request(

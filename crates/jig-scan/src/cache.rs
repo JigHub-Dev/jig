@@ -342,8 +342,15 @@ impl StatCache {
     pub(crate) fn replace(&mut self, files: BTreeMap<String, CacheEntry>) {
         if self.files != files {
             self.clean = Clean(false);
-            let changed = files.iter().filter(|(p, e)| self.files.get(*p) != Some(e)).count();
-            let gone = self.files.keys().filter(|p| !files.contains_key(*p)).count();
+            let changed = files
+                .iter()
+                .filter(|(p, e)| self.files.get(*p) != Some(e))
+                .count();
+            let gone = self
+                .files
+                .keys()
+                .filter(|p| !files.contains_key(*p))
+                .count();
             self.unsaved.0 += changed + gone;
         }
         self.files = files;

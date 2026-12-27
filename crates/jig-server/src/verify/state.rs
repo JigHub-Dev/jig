@@ -364,6 +364,9 @@ pub struct State {
     pub next_incident: u64,
     /// Affected-only verifications since the last full one.
     pub since_full: u32,
+    /// The last tip the full battery was run on, whatever came of it: `full_when_idle` does not run it
+    /// there again.
+    pub full_tried: Option<u64>,
     /// Recent flaky failures.
     pub flaky: Vec<Flaky>,
     /// Recent closed incidents.

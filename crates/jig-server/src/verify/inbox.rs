@@ -6,6 +6,9 @@
 //! that was approved and no longer joins (`C<approval>`). Outside `principal` the id ends in
 //! `.<trunk>`. A change that could not be reverted opens an incident, not a notice (not done yet).
 
+// lang:file
+// lang:file
+use jig_types::tr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
 
@@ -367,7 +370,9 @@ impl Server {
     pub(crate) fn notices_op(&self, args: &Args<'_>) -> Result<Value> {
         let wanted = args.opt_str("state")?.unwrap_or("open");
         if !matches!(wanted, "open" | "closed" | "all") {
-            return Err(JigError::invalid("'state' es open, closed o all"));
+            return Err(JigError::invalid(
+                tr!(es: "'state' es open, closed o all", en: "'state' is open, closed or all"),
+            ));
         }
         let limit = args.0["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
         let mine = args.flag("mine");
@@ -423,7 +428,7 @@ impl Server {
         let agent = asker
             .agent
             .clone()
-            .ok_or_else(|| JigError::invalid("falta 'agent'"))?;
+            .ok_or_else(|| JigError::invalid(tr!(es: "falta 'agent'", en: "'agent' is missing")))?;
         let lease_s = args.0["lease_s"]
             .as_u64()
             .unwrap_or(LEASE_MAX_S)
@@ -441,7 +446,7 @@ impl Server {
             (None, Some(c)) => {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!("el aviso {id} ya lo tiene {}", c.agent),
+                    tr!(es: "el aviso {id} ya lo tiene {}", en: "notice {id} is already taken by {}", c.agent),
                 )
                 .with_details(json!({
                     "reason": "claimed",
@@ -454,7 +459,7 @@ impl Server {
                     let until = source.created_ms + AUTHOR_MS;
                     return Err(JigError::new(
                         ErrorCode::Forbidden,
-                        format!("el aviso {id} no es tuyo: es de {}", source.agent),
+                        tr!(es: "el aviso {id} no es tuyo: es de {}", en: "notice {id} is not yours: it belongs to {}", source.agent),
                     )
                     .with_details(json!({"reason": "not_yours", "author_until_ms": until})));
                 }
@@ -504,11 +509,13 @@ impl Server {
         });
         if dismissed == tx.is_some() || (dismissed && reason.is_none()) {
             return Err(JigError::invalid(
-                "cierra con tx: @N (el cambio que lo arregla) o con dismissed: true y reason",
+                tr!(es: "cierra con tx: @N (el cambio que lo arregla) o con dismissed: true y reason", en: "close with tx: @N (the change that fixes it) or with dismissed: true and reason"),
             ));
         }
         if tx.is_some_and(|t| t == 0 || t > project.store.tip().0) {
-            return Err(JigError::not_found("ese @N no existe en el tronco"));
+            return Err(JigError::not_found(
+                tr!(es: "ese @N no existe en el tronco", en: "that @N does not exist on the trunk"),
+            ));
         }
         let now = now_ms();
         project.sweep_notices(now)?;
@@ -563,12 +570,14 @@ impl Project {
             .notice_sources()?
             .into_iter()
             .find(|s| s.id == id)
-            .ok_or_else(|| JigError::not_found(format!("no hay un aviso {id}")))?;
+            .ok_or_else(|| {
+                JigError::not_found(tr!(es: "no hay un aviso {id}", en: "there is no notice {id}"))
+            })?;
         let state = state_of(&source, &self.notice_book(), now);
         if !is_open(state) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!("el aviso {id} ya está {state}"),
+                tr!(es: "el aviso {id} ya está {state}", en: "notice {id} is already {state}"),
             )
             .with_details(json!({"reason": "notice_closed", "state": state})));
         }
@@ -577,7 +586,7 @@ impl Project {
 }
 
 fn lease_lost() -> JigError {
-    JigError::new(ErrorCode::Gone, "el arrendamiento de este aviso ya no vale")
+    JigError::new(ErrorCode::Gone, tr!(es: "el arrendamiento de este aviso ya no vale", en: "the lease on this notice is no longer valid"))
         .with_details(json!({"reason": "lease_lost"}))
 }
 

@@ -1,6 +1,6 @@
 //! Over a real socket closed half way: what was being computed for it stops.
 
-use std::os::unix::net::UnixStream;
+use jig_fs::os::UnixStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 

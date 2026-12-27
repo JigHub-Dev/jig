@@ -2,12 +2,16 @@
 //! runners. A program adds its own routes with a [`Mount`] on the same port; the reserved ones are answered
 //! here before the mount is asked, so nothing can shadow them.
 
+// lang:file
+
+use jig_fs::os::AsFd;
+use jig_types::lang::{Lang, Text};
+use jig_types::{msg, tr};
 use std::any::Any;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +39,27 @@ use crate::auth::{Authenticator, Credentials, Principal};
 use crate::jwt::Denied;
 use crate::runner::{self, RunnerHost, RunnerId};
 use crate::scope::{self, At};
+
+/// The language of what is refused before the body of a request is read: the first of `es` and `en`
+/// that `Accept-Language` lists, else English.
+pub fn asked_lang(headers: &HeaderMap) -> Lang {
+    headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.split(',').find_map(|one| {
+                let tag = one.split([';', '-']).next().unwrap_or("").trim();
+                Lang::parse(&tag.to_ascii_lowercase())
+            })
+        })
+        .unwrap_or(Lang::En)
+}
+
+/// `text` as it is said in `lang`. What is written down is asked in [`Lang::Es`].
+pub fn said_in<T>(lang: Lang, text: impl FnOnce() -> T) -> T {
+    let _asked = jig_types::lang::enter(Some(lang));
+    text()
+}
 
 /// The largest body of a runner's request.
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -385,9 +410,10 @@ impl Mount for NoMount {
     fn route<'a>(
         &'a self,
         _conn: &'a Conn,
-        _req: Request<Incoming>,
+        req: Request<Incoming>,
     ) -> Pin<Box<dyn Future<Output = Response<Body>> + Send + 'a>> {
-        Box::pin(async { not_found() })
+        let asked = asked_lang(req.headers());
+        Box::pin(async move { not_found(asked) })
     }
 }
 
@@ -476,8 +502,9 @@ fn check_paths(paths: &[&str]) -> Result<(), JigError> {
             None => *path != "/v1/health" && reserved(None, path),
         };
         if shadows {
-            return Err(JigError::invalid(format!(
-                "una ruta montada pisa una reservada: {path}"
+            return Err(JigError::invalid(tr!(
+                    es: "una ruta montada pisa una reservada: {path}",
+                    en: "a mounted route overlaps a reserved one: {path}"
             )));
         }
     }
@@ -493,34 +520,43 @@ fn mounted(paths: &[&str], path: &str) -> bool {
 
 fn tls_acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, JigError> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
-        JigError::invalid(format!("configuración de red inválida: {what}: {e}"))
+        JigError::invalid(tr!(
+            es: "configuración de red inválida: {what}: {e}",
+            en: "invalid network configuration: {what}: {e}"))
     };
     let certs = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| fail(&format!("no se pudo leer {}", cert.display()), &e))?
+        .map_err(|e| fail(&tr!(es: "no se pudo leer {}", en: "could not read {}", cert.display()), &e))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| fail(&format!("certificado ilegible en {}", cert.display()), &e))?;
+        .map_err(|e| fail(&tr!(es: "certificado ilegible en {}", en: "unreadable certificate in {}", cert.display()), &e))?;
     if certs.is_empty() {
         return Err(fail(
-            &format!("{} no trae ningún certificado", cert.display()),
-            &"vacío",
+            &tr!(es: "{} no trae ningún certificado", en: "{} has no certificate", cert.display()),
+            &msg!(es: "vacío", en: "empty").get(),
         ));
     }
-    let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|e| fail(&format!("no se pudo leer la clave {}", key.display()), &e))?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| {
+        fail(
+            &tr!(es: "no se pudo leer la clave {}", en: "could not read the key {}", key.display()),
+            &e,
+        )
+    })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| fail("versiones de TLS", &e))?
+        .map_err(|e| fail(msg!(es: "versiones de TLS", en: "TLS versions").get(), &e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| fail("certificado y clave no coinciden", &e))?;
+        .map_err(|e| fail(msg!(es: "certificado y clave no coinciden", en: "certificate and key do not match").get(), &e))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 fn bind(addr: SocketAddr, what: &str) -> Result<TcpListener, JigError> {
-    let fail =
-        |e: std::io::Error| JigError::invalid(format!("no se pudo escuchar en {what} {addr}: {e}"));
+    let fail = |e: std::io::Error| {
+        JigError::invalid(tr!(
+            es: "no se pudo escuchar en {what} {addr}: {e}",
+            en: "could not listen on {what} {addr}: {e}"))
+    };
     let listener = TcpListener::bind(addr).map_err(fail)?;
     listener.set_nonblocking(true).map_err(fail)?;
     Ok(listener)
@@ -559,7 +595,11 @@ pub fn serve<H: RunnerHost>(
         .thread_name("jig-net")
         .enable_all()
         .build()
-        .map_err(|e| JigError::internal(format!("no se pudo crear el motor de red: {e}")))?;
+        .map_err(|e| {
+            JigError::internal(tr!(
+            es: "no se pudo crear el motor de red: {e}",
+            en: "could not create the network runtime: {e}"))
+        })?;
     let core = Arc::new(Core {
         requests: Arc::new(Semaphore::new(cfg.runner_requests)),
         per_runner: Mutex::new(HashMap::new()),
@@ -593,7 +633,11 @@ pub fn serve<H: RunnerHost>(
             });
             runtime.shutdown_timeout(drain);
         })
-        .map_err(|e| JigError::internal(format!("no se pudo arrancar la red: {e}")))?;
+        .map_err(|e| {
+            JigError::internal(
+                tr!(es: "no se pudo arrancar la red: {e}", en: "could not start the network: {e}"),
+            )
+        })?;
     Ok(handle)
 }
 
@@ -744,10 +788,16 @@ where
                 let mut req: Request<Incoming> = req;
                 req.extensions_mut().insert(gone);
                 req.extensions_mut().insert(sending);
+                let asked = asked_lang(req.headers());
                 let served = tokio::spawn(handle(core, conn, req)).await;
                 let response = served.unwrap_or_else(|_| {
-                    let why = "error interno al atender la petición";
-                    error_reply(500, "Internal", why, Value::Null, Value::Null)
+                    let why = msg!(
+                        es: "error interno al atender la petición",
+                        en: "internal error while serving the request"
+                    );
+                    let details = json!({"reason": "internal_error"});
+                    let why = said_in(asked, || why.get());
+                    error_reply(500, "Internal", why, details, Value::Null)
                 });
                 let busy = state.guard();
                 Ok::<_, Infallible>(response.map(|inner| Busy {
@@ -797,20 +847,21 @@ async fn handle<H: RunnerHost>(
     req: Request<Incoming>,
 ) -> Response<Body> {
     let path = req.uri().path().to_string();
+    let asked = asked_lang(req.headers());
     if !reserved(Some(req.method()), &path) {
         if mounted(core.mount.paths(), &path) {
             return core.mount.route(&conn, req).await;
         }
         if path.starts_with("/v1/") {
-            return method_not_allowed();
+            return method_not_allowed(asked);
         }
-        return not_found();
+        return not_found(asked);
     }
     if path == "/v1/health" {
         return json_reply(200, &json!({"ok": true, "result": {"status": "ok"}}));
     }
     if req.method() != Method::POST {
-        return method_not_allowed();
+        return method_not_allowed(asked);
     }
     runner_request(core, conn, req, path).await
 }
@@ -888,10 +939,18 @@ fn authenticate<H>(
             reason: Some(&said),
             address,
         });
-        unauthenticated(&core.auth.algs_hint())
+        said_in(asked_lang(headers), || {
+            unauthenticated(&core.auth.algs_hint())
+        })
     };
     if extra {
-        return Err(denied("más de una cabecera Authorization"));
+        return Err(denied(
+            msg!(
+                es: "más de una cabecera Authorization",
+                en: "more than one Authorization header"
+            )
+            .get(),
+        ));
     }
     let creds = Credentials {
         authorization: first.and_then(|v| v.to_str().ok()),
@@ -924,7 +983,11 @@ fn authenticate<H>(
                     address,
                 });
             }
-            let why = "demasiadas pruebas DPoP recientes; espera y reintenta";
+            let why = msg!(
+                es: "demasiadas pruebas DPoP recientes; espera y reintenta",
+                en: "too many recent DPoP proofs; wait and retry"
+            );
+            let why = said_in(asked_lang(headers), || why.get());
             Err(too_busy("dpop_proofs", why, busy.after_s, Value::Null))
         }
         Err(reason) => Err(denied(&reason.0)),
@@ -961,40 +1024,78 @@ async fn runner_request<H: RunnerHost>(
         record(status, code, Some(why));
         error_reply(status, code, why, details, id)
     };
+    let asked = asked_lang(&parts.headers);
     let Some(_place) = place(&core, &who) else {
-        let why = "demasiadas peticiones a la vez";
-        record(429, "TooBusy", Some(why));
-        return too_busy("requests", why, 1, Value::Null);
+        let why = msg!(es: "demasiadas peticiones a la vez", en: "too many requests at once");
+        record(429, "TooBusy", Some(why.es));
+        return too_busy("requests", said_in(asked, || why.get()), 1, Value::Null);
     };
     let collected = tokio::time::timeout(
         core.cfg.request_timeout,
         Limited::new(body, MAX_BODY).collect(),
     )
     .await;
-    let invalid =
-        |status: u16, why: &str| refuse(status, "InvalidArgument", why, Value::Null, Value::Null);
+    // Refused before the body is read: said as the header asks, written down in Spanish.
+    let early = |status: u16, reason: &str, why: Text| {
+        record(status, "InvalidArgument", Some(why.es));
+        let said = said_in(asked, || why.get());
+        let details = json!({"reason": reason});
+        error_reply(status, "InvalidArgument", said, details, Value::Null)
+    };
     let bytes = match collected {
-        Err(_) => return invalid(408, "el cuerpo tardó demasiado"),
-        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
-            return invalid(413, "la petición supera el tamaño máximo");
+        Err(_) => {
+            return early(
+                408,
+                "body_timeout",
+                msg!(es: "el cuerpo tardó demasiado", en: "the body took too long"),
+            );
         }
-        Ok(Err(_)) => return invalid(400, "no se pudo leer el cuerpo"),
+        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            return early(
+                413,
+                "body_too_large",
+                msg!(
+                    es: "la petición supera el tamaño máximo",
+                    en: "the request is over the size limit"
+                ),
+            );
+        }
+        Ok(Err(_)) => {
+            return early(
+                400,
+                "body_unreadable",
+                msg!(es: "no se pudo leer el cuerpo", en: "could not read the body"),
+            );
+        }
         Ok(Ok(collected)) => collected.to_bytes(),
     };
     let request: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return invalid(400, &format!("JSON inválido: {e}")),
+        Err(e) => {
+            let why = || tr!(es: "JSON inválido: {e}", en: "invalid JSON: {e}");
+            record(400, "InvalidArgument", Some(&said_in(Lang::Es, why)));
+            let details = json!({"reason": "invalid_json"});
+            let said = said_in(asked, why);
+            return error_reply(400, "InvalidArgument", &said, details, Value::Null);
+        }
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
+    // Dropped before the await below: the language is the thread's.
+    let lang = jig_types::lang::of_request(&request);
+    let said_in = jig_types::lang::enter(lang);
     let bad = |why: &str| refuse(400, "InvalidArgument", why, Value::Null, id.clone());
     if !request.is_object() {
-        return bad("el cuerpo debe ser un objeto JSON");
+        return bad(
+            msg!(es: "el cuerpo debe ser un objeto JSON", en: "the body must be a JSON object")
+                .get(),
+        );
     }
     match request["op"].as_str() {
-        None => return bad("falta 'op'"),
+        None => return bad(msg!(es: "falta 'op'", en: "'op' is missing").get()),
         Some(said) if said != op => {
-            return bad(&format!(
-                "la operación del cuerpo ({said}) no es la de la ruta ({op})"
+            return bad(&tr!(
+                    es: "la operación del cuerpo ({said}) no es la de la ruta ({op})",
+                    en: "the operation in the body ({said}) is not the route's ({op})"
             ));
         }
         Some(_) => {}
@@ -1002,10 +1103,18 @@ async fn runner_request<H: RunnerHost>(
     let args = match &request["args"] {
         Value::Null => json!({}),
         v if v.is_object() => v.clone(),
-        _ => return bad("'args' debe ser un objeto"),
+        _ => {
+            return bad(
+                msg!(es: "'args' debe ser un objeto", en: "'args' must be an object").get(),
+            );
+        }
     };
     if !scope::permits(&who.scopes, &["run", &op], At::Any) {
-        let why = "el token no tiene el alcance all:run";
+        let why = msg!(
+            es: "el token no tiene el alcance all:run",
+            en: "the token does not have the all:run scope"
+        )
+        .get();
         let details = json!({"reason": "scope", "needed": "all:run"});
         return refuse(403, "Forbidden", why, details, id.clone());
     }
@@ -1023,12 +1132,21 @@ async fn runner_request<H: RunnerHost>(
     };
     let host = Arc::clone(&core.host);
     let (asked, said) = (op.clone(), id.clone());
-    let response = tokio::task::spawn_blocking(move || host.run(&runner, &asked, &args, &said))
-        .await
-        .unwrap_or_else(|_| {
-            let why = "error interno al atender la petición";
-            envelope_error(id, "Internal", why, Value::Null)
-        });
+    drop(said_in);
+    let response = tokio::task::spawn_blocking(move || {
+        let _lang = jig_types::lang::enter(lang);
+        host.run(&runner, &asked, &args, &said)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let _lang = jig_types::lang::enter(lang);
+        let why = msg!(
+            es: "error interno al atender la petición",
+            en: "internal error while serving the request"
+        )
+        .get();
+        envelope_error(id, "Internal", why, Value::Null)
+    });
     let ok = response["ok"].as_bool() == Some(true);
     let code = response
         .pointer("/error/code")
@@ -1108,8 +1226,9 @@ pub fn too_busy(reason: &str, why: &str, after_s: u64, id: Value) -> Response<Bo
 
 /// The 401 of bad or missing credentials, naming the schemes that are taken.
 pub fn unauthenticated(algs: &str) -> Response<Body> {
-    let why = "no autenticado";
-    let mut response = error_reply(401, "Unauthenticated", why, Value::Null, Value::Null);
+    let why = msg!(es: "no autenticado", en: "not authenticated").get();
+    let details = json!({"reason": "unauthenticated"});
+    let mut response = error_reply(401, "Unauthenticated", why, details, Value::Null);
     let headers = response.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&format!("DPoP algs=\"{algs}\"")) {
         headers.append(header::WWW_AUTHENTICATE, v);
@@ -1118,21 +1237,24 @@ pub fn unauthenticated(algs: &str) -> Response<Body> {
     response
 }
 
-fn method_not_allowed() -> Response<Body> {
-    let why = "método no permitido";
-    let mut response = error_reply(405, "InvalidArgument", why, Value::Null, Value::Null);
+fn method_not_allowed(asked: Lang) -> Response<Body> {
+    let why = msg!(es: "método no permitido", en: "method not allowed");
+    let why = said_in(asked, || why.get());
+    let details = json!({"reason": "method_not_allowed"});
+    let mut response = error_reply(405, "InvalidArgument", why, details, Value::Null);
     response
         .headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static("POST, GET"));
     response
 }
 
-fn not_found() -> Response<Body> {
+fn not_found(asked: Lang) -> Response<Body> {
+    let why = msg!(es: "ruta desconocida", en: "unknown route");
     error_reply(
         404,
         "NotFound",
-        "ruta desconocida",
-        Value::Null,
+        said_in(asked, || why.get()),
+        json!({"reason": "unknown_route"}),
         Value::Null,
     )
 }
@@ -1140,6 +1262,24 @@ fn not_found() -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_picks_the_language_and_english_is_the_default() {
+        let asked = |value: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(v));
+            }
+            asked_lang(&headers)
+        };
+        for es in ["es", "es-ES,es;q=0.9,en", "fr, ES;q=0.5"] {
+            assert_eq!(asked(Some(es)), Lang::Es, "{es}");
+        }
+        for en in ["en", "en-US,es;q=0.9", "fr", "*", ""] {
+            assert_eq!(asked(Some(en)), Lang::En, "{en}");
+        }
+        assert_eq!(asked(None), Lang::En);
+    }
 
     #[test]
     fn a_mount_cannot_take_a_reserved_path() {

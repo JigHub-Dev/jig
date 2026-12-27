@@ -3,7 +3,6 @@
 mod common;
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -104,7 +103,7 @@ fn deleting_removes_everything_under_the_work_folder_without_following_links() {
         std::fs::create_dir_all(d.work.path().join(name).join(".resolve/paquete")).unwrap();
     }
     let work = d.work.path().join("borrame");
-    std::os::unix::fs::symlink(outside.path(), work.join(".resolve/enlace")).unwrap();
+    jig_fs::os::symlink(outside.path(), work.join(".resolve/enlace")).unwrap();
 
     let gone = d.ok(
         "project_delete",
@@ -120,7 +119,7 @@ fn deleting_removes_everything_under_the_work_folder_without_following_links() {
 
     // A link in the place of the work folder is left alone and reported.
     std::fs::remove_dir_all(d.work.path().join("vecino")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), d.work.path().join("vecino")).unwrap();
+    jig_fs::os::symlink(outside.path(), d.work.path().join("vecino")).unwrap();
     let gone = d.ok(
         "project_delete",
         json!({"project": "vecino", "confirm": "vecino"}),
@@ -246,8 +245,8 @@ impl Trap {
             "a.txt filter=trap diff=trap merge=trap\n",
         );
         common::write(tmp.path(), "outside", "fuera del repositorio\n");
-        std::os::unix::fs::symlink(tmp.path().join("outside"), work.join("abs")).unwrap();
-        std::os::unix::fs::symlink("../../../../outside", work.join("up")).unwrap();
+        jig_fs::os::symlink(tmp.path().join("outside"), work.join("abs")).unwrap();
+        jig_fs::os::symlink("../../../../outside", work.join("up")).unwrap();
         // A submodule whose configuration asks to run a script.
         let modules = format!(
             "[submodule \"sub\"]\n\tpath = sub\n\turl = {0}\n\tupdate = !{0}\n",
@@ -294,7 +293,7 @@ impl Trap {
             };
             let text = format!("#!/bin/sh\n: > '{}'\n{then}", mark.display());
             std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            jig_fs::os::set_mode(&path, 0o755).unwrap();
             path
         };
         std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
@@ -577,8 +576,8 @@ fn over_the_network_only_the_import_roots_are_read() {
     common::write(elsewhere.path(), "secret", "s\n");
     let leaking = root.path().join("leaking");
     std::fs::create_dir(&leaking).unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), leaking.join("out")).unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("linked")).unwrap();
+    jig_fs::os::symlink(elsewhere.path(), leaking.join("out")).unwrap();
+    jig_fs::os::symlink(elsewhere.path(), root.path().join("linked")).unwrap();
     let sound = root.path().join("sound");
     std::fs::create_dir(&sound).unwrap();
     common::write(&sound, "a.txt", "a\n");
@@ -629,7 +628,7 @@ fn over_the_network_only_the_import_roots_are_read() {
     std::fs::create_dir(&linked).unwrap();
     git(&linked, &["init", "-q", "--bare"]);
     std::fs::remove_dir_all(linked.join("objects")).unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), linked.join("objects")).unwrap();
+    jig_fs::os::symlink(elsewhere.path(), linked.join("objects")).unwrap();
     let args = json!({"project": "y", "repo": linked, "over_network": true});
     assert_eq!(
         d.err("git_import", args)["details"]["reason"],

@@ -3,8 +3,10 @@
 //! cannot be forgotten, and a binary whose filter is the same goes on from what is kept.
 
 include!("filter_print.rs");
+include!("../jig-types/messages_table.rs");
 
 fn main() {
+    messages_table::write();
     let root = Path::new(".");
     // A directory is watched with everything under it, a new file too.
     for path in ["src", "filter_print.rs", LOCK]
@@ -14,7 +16,10 @@ fn main() {
     {
         println!("cargo:rerun-if-changed={path}");
     }
-    let lock = std::fs::read_to_string(root.join(LOCK)).unwrap_or_else(|e| panic!("{LOCK}: {e}"));
-    let name = print(&sources(root), &dependencies(&lock));
+    let lock = std::fs::read(root.join(LOCK)).unwrap_or_else(|e| panic!("{LOCK}: {e}"));
+    let name = print(
+        &sources(root),
+        &dependencies(&String::from_utf8_lossy(&lock)),
+    );
     println!("cargo:rustc-env=JIG_PUSH_FILTER={name}");
 }

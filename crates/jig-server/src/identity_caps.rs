@@ -4,6 +4,9 @@
 //! thread that serves it, and every change that thread queues or holds for a person is charged here.
 //! Changes are counted per identity and project, in memory: a restart starts the hour again.
 
+// lang:file
+
+use jig_types::tr;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -60,9 +63,13 @@ pub(crate) fn enter(counts: &Arc<Counts>, caps: Option<&Value>) -> Entered {
 fn refused(limit: &str, max: u64, count: u64, retry_after_s: Option<u64>) -> JigError {
     let message = match limit {
         "max_changes_per_hour" => {
-            format!("tu token admite {max} cambios por hora en este proyecto y ya llevas {count}")
+            tr!(
+                es: "tu token admite {max} cambios por hora en este proyecto y ya llevas {count}",
+                en: "your token allows {max} changes an hour in this project and you already have {count}")
         }
-        _ => format!("tu token admite {max} archivos por cambio y este lleva {count}"),
+        _ => tr!(
+            es: "tu token admite {max} archivos por cambio y este lleva {count}",
+            en: "your token allows {max} files per change and this one has {count}"),
     };
     let mut details =
         json!({"reason": "identity_limit", "limit": limit, "max": max, "count": count});

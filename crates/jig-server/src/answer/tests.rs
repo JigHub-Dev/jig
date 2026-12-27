@@ -1,8 +1,8 @@
 //! Over a real socket: a caller that keeps taking a piece of a bundle gets all of it however long
 //! that takes, one that stalls is cut, and full places keep nothing else waiting.
 
+use jig_fs::os::{UnixListener, UnixStream};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

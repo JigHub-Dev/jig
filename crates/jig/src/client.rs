@@ -1,8 +1,8 @@
 //! Talking to `jigd`: connection, retries with the same request id, auto-start.
 
+use jig_fs::os::CommandExt;
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,10 @@ use jig_runner::retry;
 use serde_json::{Value, json};
 
 use crate::service::Turn;
+use jig_types::lang::{self, Lang};
+use jig_types::{msg, tr};
+
+// lang:begin
 
 /// The file that marks a jig home as the one of a server's clones, with the server's URL.
 pub const SERVER_FILE: &str = "server.url";
@@ -46,6 +50,8 @@ pub struct Unavailable(pub String);
 /// An attempt without an answer.
 struct Failed {
     why: String,
+    /// `why` in Spanish: what is written down about it must not depend on who asked.
+    kept: String,
     /// The connection was open and was lost: a server that restarts.
     dropped: bool,
     /// The wait for the server was already made: asking again only repeats it.
@@ -53,21 +59,31 @@ struct Failed {
 }
 
 impl Failed {
-    fn unreached(why: String) -> Failed {
+    fn unreached(why: impl Fn() -> String) -> Failed {
+        let (why, kept) = both(why);
         Failed {
             why,
+            kept,
             dropped: false,
             last: false,
         }
     }
 
-    fn dropped(why: String) -> Failed {
+    fn dropped(why: impl Fn() -> String) -> Failed {
         Failed {
-            why,
             dropped: true,
-            last: false,
+            ..Failed::unreached(why)
         }
     }
+}
+
+/// `text` as it is said now, and in Spanish.
+pub(crate) fn both(text: impl Fn() -> String) -> (String, String) {
+    let kept = {
+        let _spanish = lang::enter(Some(Lang::Es));
+        text()
+    };
+    (text(), kept)
 }
 
 /// A server's refusal of this machine's session, said with the server, the project and what to do.
@@ -90,21 +106,30 @@ fn readable(mut reply: Value, url: &str, project: Option<&str>) -> Value {
     if reply["ok"] == true || !(error["code"] == "Unauthenticated" || scope) {
         return reply;
     }
-    let what = project.map_or_else(String::new, |p| format!(" en {p}"));
-    let message = format!(
-        "{url} no deja a esta máquina trabajar{what} ({}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {url} y repite; nada de lo tuyo se ha borrado",
-        error["message"].as_str().unwrap_or("no autenticado")
+    let what = project.map_or_else(String::new, |p| tr!(es: " en {p}", en: " in {p}"));
+    let message = tr!(es: "{url} no deja a esta máquina trabajar{what} ({}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {url} y repite; nada de lo tuyo se ha borrado", en: "{url} does not let this machine work{what} ({}): the session expired, was revoked or has no permission. Sign in again with jig login {url} and retry; nothing of yours was deleted",
+        error["message"].as_str().unwrap_or(msg!(es: "no autenticado", en: "not authenticated").get())
     );
     let message = match unreached {
-        Some(p) => format!(
-            "no existe el proyecto {p} en {} o tu cuenta no tiene acceso; si es nuevo, créalo antes en la web",
-            url.trim_start_matches("https://")
-        ),
+        Some(p) => {
+            tr!(es: "no existe el proyecto {p} en {} o tu cuenta no tiene acceso; si es nuevo, créalo antes en la web", en: "project {p} does not exist at {} or your account has no access; if it is new, create it on the web first",
+                url.trim_start_matches("https://")
+            )
+        }
         None => message,
     };
-    reply["error"] =
-        json!({"code": "Forbidden", "message": message, "details": {"reason": "access"}});
+    // Which of the two refusals it was, as data: the message alone says it only in words.
+    let cause = if scope { "scope" } else { "unauthenticated" };
+    reply["error"] = json!({"code": "Forbidden", "message": message,
+        "details": {"reason": "access", "cause": cause}});
     reply
+}
+
+/// The line of one request to `jigd`, in the language of this client.
+fn request_line(id: &str, op: &str, args: &Value) -> String {
+    let mut request = json!({"id": id, "op": op, "args": args});
+    jig_types::lang::stamp(&mut request);
+    format!("{request}\n")
 }
 
 /// A new request id, unique per invocation.
@@ -153,11 +178,14 @@ impl Client {
         if let Some(remote) = &self.remote {
             // Working folders are on this machine: a server never makes one for a remote client.
             if matches!(op, "start" | "child") {
-                let project = args["project"].as_str().unwrap_or("<proyecto>");
-                return Err(Unavailable(format!(
-                    "{op} trabaja en una carpeta de este equipo: clona antes el proyecto con jig clone {}/{project} y repite este comando",
-                    remote.url()
-                )));
+                let project = args["project"]
+                    .as_str()
+                    .unwrap_or(msg!(es: "<proyecto>", en: "<project>").get());
+                return Err(Unavailable(
+                    tr!(es: "{op} trabaja en una carpeta de este equipo: clona antes el proyecto con jig clone {}/{project} y repite este comando", en: "{op} works on a folder of this computer: clone the project first with jig clone {}/{project} and run this command again",
+                        remote.url()
+                    ),
+                ));
             }
             let project = args["project"].as_str();
             return match remote.request(id, op, &args) {
@@ -167,14 +195,15 @@ impl Client {
                     remote.url(),
                     project,
                 )),
-                Err(e) => Err(Unavailable(format!(
-                    "no hay respuesta de {}: {}. Vuelve a intentarlo cuando haya conexión",
-                    remote.url(),
-                    e.message
-                ))),
+                Err(e) => Err(Unavailable(
+                    tr!(es: "no hay respuesta de {}: {}. Vuelve a intentarlo cuando haya conexión", en: "no answer from {}: {}. Try again when you have a connection",
+                        remote.url(),
+                        e.message
+                    ),
+                )),
             };
         }
-        let line = format!("{}\n", json!({"id": id, "op": op, "args": &args}));
+        let line = request_line(id, op, &args);
         let mut attempt = 0u32;
         // Set once `jigd` shows it is restarting: then it is waited for much longer.
         let mut wait = retry::Wait::default();
@@ -196,14 +225,15 @@ impl Client {
                 },
                 Err(e) => {
                     last = e.last;
-                    (Err(e.why), None, e.dropped)
+                    (Err((e.why, e.kept)), None, e.dropped)
                 }
             };
             if restarting && let Some(budget) = wait.restarting(grace) {
-                crate::err(&format!(
-                    "jigd se está reiniciando: se repite la petición hasta {} s (JIG_RETRY_S).\n",
-                    budget.as_secs()
-                ));
+                crate::err(
+                    &tr!(es: "jigd se está reiniciando: se repite la petición hasta {} s (JIG_RETRY_S).\n", en: "jigd is restarting: the request is repeated for up to {} s (JIG_RETRY_S).\n",
+                        budget.as_secs()
+                    ),
+                );
             }
             let (pause, more) = match wait.until() {
                 Some(until) => {
@@ -217,9 +247,9 @@ impl Client {
             };
             // During a restart the server's own budget rules.
             if !more || (last && wait.until().is_none()) {
-                return outcome.map_err(|last| {
-                    crate::cuts_local::record(&self.home, op, &args, "Unavailable", &last);
-                    Unavailable(last)
+                return outcome.map_err(|(why, kept)| {
+                    crate::cuts_local::record(&self.home, op, &args, "Unavailable", &kept);
+                    Unavailable(why)
                 });
             }
             std::thread::sleep(pause);
@@ -228,7 +258,7 @@ impl Client {
 
     /// One attempt, no retries and no bookkeeping: for what the client sends about itself.
     pub fn call_once(&self, id: &str, op: &str, args: Value) -> Result<Value, String> {
-        self.try_once(&format!("{}\n", json!({"id": id, "op": op, "args": args})))
+        self.try_once(&request_line(id, op, &args))
             .map_err(|e| e.why)
     }
 
@@ -238,27 +268,30 @@ impl Client {
         let mut writer = &stream;
         writer
             .write_all(line.as_bytes())
-            .map_err(|e| Failed::dropped(format!("no se pudo enviar la petición: {e}")))?;
+            .map_err(|e| Failed::dropped(|| tr!(es: "no se pudo enviar la petición: {e}", en: "could not send the request: {e}")))?;
         let mut reply = String::new();
-        let n = BufReader::new(&stream)
-            .read_line(&mut reply)
-            .map_err(|e| Failed::dropped(format!("se perdió la conexión: {e}")))?;
+        let n = BufReader::new(&stream).read_line(&mut reply).map_err(|e| {
+            Failed::dropped(
+                || tr!(es: "se perdió la conexión: {e}", en: "the connection was lost: {e}"),
+            )
+        })?;
         if n == 0 {
-            return Err(Failed::dropped(
-                "jigd cerró la conexión sin responder".into(),
-            ));
+            return Err(Failed::dropped(|| {
+                msg!(es: "jigd cerró la conexión sin responder", en: "jigd closed the connection without answering").get().into()
+            }));
         }
         // Half a line is what a server that ended while answering leaves.
-        let response: Value = serde_json::from_str(&reply)
-            .map_err(|e| Failed::dropped(format!("respuesta ilegible: {e}")))?;
+        let response: Value = serde_json::from_str(&reply).map_err(|e| {
+            Failed::dropped(|| tr!(es: "respuesta ilegible: {e}", en: "unreadable answer: {e}"))
+        })?;
         // A refusal at the door (too many connections) has no request id: try again shortly.
         if response["id"].is_null() && response["error"]["code"] == "Busy" {
-            return Err(Failed::unreached(
+            return Err(Failed::unreached(|| {
                 response["error"]["message"]
                     .as_str()
-                    .unwrap_or("jigd está ocupado")
-                    .to_string(),
-            ));
+                    .unwrap_or(msg!(es: "jigd está ocupado", en: "jigd is busy").get())
+                    .to_string()
+            }));
         }
         Ok(response)
     }
@@ -266,22 +299,26 @@ impl Client {
     fn connect(&self) -> Result<UnixStream, Failed> {
         // Here, so that no command can leave it out.
         if !crate::discover::known_home(&self.home) {
-            return Err(Failed::unreached(crate::discover::unknown_home(&self.home)));
+            return Err(Failed::unreached(|| {
+                crate::discover::unknown_home(&self.home)
+            }));
         }
-        jig_fs::check_socket_len(&self.socket).map_err(Failed::unreached)?;
+        jig_fs::check_socket_len(&self.socket)
+            .map_err(|why| Failed::unreached(move || why.clone()))?;
         // Before connecting: what stops is started again below.
         if self.autostart {
             crate::stale::replace_older(self);
         }
-        jig_fs::trusted_socket(&self.socket).map_err(|e| Failed::unreached(e.to_string()))?;
+        jig_fs::trusted_socket(&self.socket).map_err(|e| Failed::unreached(|| e.to_string()))?;
         match jig_fs::connect_socket(&self.socket) {
             Ok(s) => Ok(s),
             Err(first) => {
                 if !self.autostart {
-                    return Err(Failed::unreached(format!(
-                        "jigd no responde en {} ({first})",
-                        self.socket.display()
-                    )));
+                    return Err(Failed::unreached(|| {
+                        tr!(es: "jigd no responde en {} ({first})", en: "jigd does not answer at {} ({first})",
+                            self.socket.display()
+                        )
+                    }));
                 }
                 // Not while `jig service` works, nor over the service of this home.
                 let reach = || jig_fs::connect_socket(&self.socket).ok();
@@ -289,15 +326,16 @@ impl Client {
                 {
                     Turn::Reached(s) => return Ok(s),
                     Turn::Start(lock) => lock,
-                    Turn::Refused(why) => {
+                    Turn::Refused(why, kept) => {
                         return Err(Failed {
                             why,
+                            kept,
                             dropped: false,
                             last: true,
                         });
                     }
                 };
-                let mut server = self.start_server().map_err(Failed::unreached)?;
+                let mut server = self.start_server()?;
                 let started = Instant::now();
                 let mut gone: Option<Instant> = None;
                 loop {
@@ -315,7 +353,7 @@ impl Client {
                             if started.elapsed() > START_WAIT
                                 || gone.is_some_and(|t| t.elapsed() > EXITED_WAIT)
                             {
-                                return Err(Failed::unreached(self.not_started(&e)));
+                                return Err(Failed::unreached(|| self.not_started(&e)));
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }
@@ -331,27 +369,29 @@ impl Client {
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let said = said.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         // The new one found the home taken: a `jigd` lives that does not answer.
+        // lang:end
         if said.contains("ya hay un jigd usando") {
-            return format!(
-                "el servidor no responde en su socket {} ({error}), aunque hay un jigd vivo usando {}. Siguiente paso: espera unos segundos y repite; si sigue igual, termina ese proceso jigd (jig service status) y repite",
+            // lang:begin
+            return tr!(es: "el servidor no responde en su socket {} ({error}), aunque hay un jigd vivo usando {}. Siguiente paso: espera unos segundos y repite; si sigue igual, termina ese proceso jigd (jig service status) y repite", en: "the server does not answer on its socket {} ({error}), although a jigd is alive using {}. Next step: wait a few seconds and retry; if it goes on, end that jigd process (jig service status) and retry",
                 self.socket.display(),
                 self.home.display()
             );
         }
-        format!(
-            "jigd no arrancó en {} ({error}). {said} Detalle en {}",
+        tr!(es: "jigd no arrancó en {} ({error}). {said} Detalle en {}", en: "jigd did not start at {} ({error}). {said} Details in {}",
             self.socket.display(),
             log.display()
         )
     }
 
-    fn start_server(&self) -> Result<std::process::Child, String> {
-        std::fs::create_dir_all(&self.home).map_err(|e| e.to_string())?;
+    fn start_server(&self) -> Result<std::process::Child, Failed> {
+        let said = |why: String| Failed::unreached(move || why.clone());
+        jig_fs::check_home_mount(&self.home).map_err(said)?;
+        std::fs::create_dir_all(&self.home).map_err(|e| said(e.to_string()))?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.home.join("jigd.err"))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| said(e.to_string()))?;
         // The server outlives this client and serves every agent: it gets a clean environment, not
         // this agent's (whose secrets the project commands it runs would then see).
         let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
@@ -368,6 +408,7 @@ impl Client {
                     ]
                     .contains(&k)
                         || k.starts_with("LC_")
+                        || (cfg!(windows) && WINDOWS_ENV.iter().any(|w| k.eq_ignore_ascii_case(w)))
                 })
             })
             .collect();
@@ -395,25 +436,41 @@ impl Client {
             .stderr(log)
             .process_group(0)
             .spawn()
-            .map_err(|e| format!("no se pudo iniciar jigd ({}): {e}", jigd_path().display()))
+            .map_err(|e| Failed::unreached(|| tr!(es: "no se pudo iniciar jigd ({}): {e}", en: "could not start jigd ({}): {e}", jigd_path().display())))
     }
 }
+
+/// What a program needs of its environment to run on Windows.
+const WINDOWS_ENV: [&str; 10] = [
+    "SystemRoot",
+    "SystemDrive",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
 
 /// Where the `jigd` binary is: `JIG_JIGD`, next to `jig`, or on `PATH`.
 pub(crate) fn jigd_path() -> PathBuf {
     if let Some(p) = std::env::var_os("JIG_JIGD").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize)
+    if let Ok(exe) = std::env::current_exe().and_then(jig_fs::canonicalize)
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("jigd");
+        let sibling = dir.join(format!("jigd{}", std::env::consts::EXE_SUFFIX));
         if sibling.is_file() {
             return sibling;
         }
     }
     Path::new("jigd").to_path_buf()
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {
@@ -439,5 +496,17 @@ mod tests {
                 .unwrap()
                 .contains("jig login")
         );
+        assert_eq!(said["error"]["details"]["cause"], "scope");
+        assert_eq!(other["error"]["details"]["cause"], "scope");
+        assert_eq!(said["error"]["details"]["reason"], "access");
+    }
+
+    #[test]
+    fn a_session_that_no_longer_counts_says_so_as_data() {
+        let refusal = json!({"ok": false, "error": {"code": "Unauthenticated", "message": "m"}});
+        let said = readable(refusal, "https://a.dev", Some("p"));
+        assert_eq!(said["error"]["code"], "Forbidden");
+        assert_eq!(said["error"]["details"]["reason"], "access");
+        assert_eq!(said["error"]["details"]["cause"], "unauthenticated");
     }
 }

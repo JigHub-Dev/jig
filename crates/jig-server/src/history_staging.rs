@@ -4,10 +4,10 @@
 //! the file; a frame cut short by a crash is dropped. Callers hold the writer lock of the room to
 //! append. Nothing here is trusted: what is read is checked against its hash by who reads it.
 
+use jig_fs::os::FileExt;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 

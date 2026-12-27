@@ -6,6 +6,8 @@
 //! of the stored tree are not used, and build caches are the template's. A copy that cannot be built is
 //! an infrastructure error, not a failure of the model.
 
+// lang:file
+use jig_types::tr;
 use std::path::Path;
 
 use jig_core::diff;
@@ -24,17 +26,17 @@ pub(crate) const COPY_TIMEOUT_FACTOR: u32 = 2;
 
 /// What is said when the copy itself could not be built.
 pub(crate) fn copy_failure(why: &str) -> String {
-    format!("error de infraestructura al construir la copia para verificar: {why}")
+    tr!(es: "error de infraestructura al construir la copia para verificar: {why}", en: "infrastructure error while building the copy to verify: {why}")
 }
 
 /// The detail of a failure of a command that ran in a copy. `kept`: the model's folder stays.
 pub(crate) fn in_copy_detail(detail: &str, kept: bool) -> String {
     let folder = if kept {
-        "; la carpeta conservada es la del modelo, no la que se probó"
+        tr!(es: "; la carpeta conservada es la del modelo, no la que se probó", en: "; the folder that is kept is the model’s, not the one that was tested")
     } else {
-        ""
+        String::new()
     };
-    format!("(corrió en una copia limpia, sin la caché del modelo{folder}) {detail}")
+    tr!(es: "(corrió en una copia limpia, sin la caché del modelo{folder}) {detail}", en: "(it ran in a clean copy, without the model’s cache{folder}) {detail}")
 }
 
 /// A rebuilt package; its folder is removed when dropped.
@@ -65,10 +67,9 @@ impl Project {
         self.set_secret_brakes(&mut cache, &[tree])?;
         let built = scan(&dir.path, &self.store, &mut cache)?.manifest;
         if let Some(change) = diff(tree, &built).first() {
-            return Err(JigError::internal(format!(
-                "la copia para verificar no quedó como el árbol en {}",
-                change.path
-            )));
+            return Err(JigError::internal(
+                tr!(es: "la copia para verificar no quedó como el árbol en {}", en: "the copy to verify did not match the tree at {}", change.path),
+            ));
         }
         Ok(VerifyCopy { dir, cache })
     }

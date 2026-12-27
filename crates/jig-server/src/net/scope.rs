@@ -90,6 +90,8 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         "runner_claim" | "runner_heartbeat" | "job_tree" | "blob_get" | "runner_result" => {
             Class::Run
         }
+        // Many reads at once, for a program of this machine: no network answers it.
+        "read_batch" => Class::Admin,
         "runner_revoke" => Class::Runners,
         "token_revoke" => Class::Tokens,
         "runner_allow" | "project_group" => Class::Admin,
@@ -198,7 +200,7 @@ pub(crate) fn anonymous_cost(op: &str, args: &serde_json::Value) -> Option<u32> 
             20
         }
         "log" => 2,
-        "cat" if flag("inline") => 4,
+        "cat" if flag("inline") || flag("no_copy") => 4,
         "cat" => 1,
         "diff" if flag("all") => 60,
         "diff" => 3,
@@ -227,7 +229,7 @@ pub(crate) fn read_cost(op: &str, args: &serde_json::Value) -> u32 {
         "trunk_records" | "trunk_tree" | "trunk_blobs" => 4,
         "diff" | "why" | "blame" => anonymous_cost(op, args).unwrap_or(0),
         "show" if given("diff") => anonymous_cost(op, args).unwrap_or(0),
-        "cat" if given("inline") || given("offset") => 4,
+        "cat" if given("inline") || given("offset") || given("no_copy") => 4,
         _ => 0,
     }
 }

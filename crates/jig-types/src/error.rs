@@ -1,3 +1,6 @@
+// lang:file
+
+use crate::tr;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +122,20 @@ impl JigError {
         }
     }
 
+    /// Puts in `details.next` the command the message tells to run, unless one is there. Not for
+    /// `NotFound` nor `Forbidden`: the CLI prints their `next`.
+    pub fn with_next(mut self, next: impl Into<String>) -> Self {
+        if self.details.is_null() {
+            self.details = serde_json::json!({});
+        }
+        if let Some(details) = self.details.as_object_mut() {
+            details
+                .entry("next")
+                .or_insert_with(|| serde_json::Value::String(next.into()));
+        }
+        self
+    }
+
     /// Adds the paths of `from`, for an error that quotes its message or details.
     pub fn with_server_paths(mut self, from: &JigError) -> Self {
         self.server_paths.extend_from_slice(&from.server_paths);
@@ -148,6 +165,18 @@ impl JigError {
     /// Shortcut for [`ErrorCode::InvalidArgument`].
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidArgument, message)
+    }
+
+    /// An operation nobody knows: `details.reason` is `unknown_op`.
+    pub fn unknown_op(op: &str) -> Self {
+        Self::invalid(tr!(es: "operación desconocida: {op}", en: "unknown operation: {op}"))
+            .with_details(serde_json::json!({"reason": "unknown_op"}))
+    }
+
+    /// A required argument that did not come: `details` names it.
+    pub fn missing_argument(key: &str) -> Self {
+        Self::invalid(tr!(es: "falta el argumento '{key}'", en: "missing argument '{key}'"))
+            .with_details(serde_json::json!({"reason": "missing_argument", "argument": key}))
     }
 
     /// Shortcut for [`ErrorCode::NotFound`].

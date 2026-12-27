@@ -7,6 +7,9 @@
 //! never change, and it enters the source's gate (shared, which keeps `gc` out), so any number may
 //! read one source. Two copies under one new name are settled when they publish: one is `Conflict`.
 
+// lang:file
+
+use jig_types::msg;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -111,17 +114,24 @@ impl CopySlots {
         // Another may be the next one now.
         self.freed.notify_all();
         if !next {
-            let (reason, why) = if st.by_identity.get(who).copied().unwrap_or(0) >= cap {
-                (
+            let (reason, why) =
+                if st.by_identity.get(who).copied().unwrap_or(0) >= cap {
+                    (
                     "identity_copies",
-                    "ya tienes una copia de proyecto en curso; reintenta cuando termine",
+                    msg!(
+                        es: "ya tienes una copia de proyecto en curso; reintenta cuando termine",
+                        en: "you already have a project copy in progress; retry when it finishes"
+                    ).get(),
                 )
-            } else {
-                (
+                } else {
+                    (
                     "copies",
-                    "hay demasiadas copias de proyecto en curso; reintenta en un momento",
+                    msg!(
+                        es: "hay demasiadas copias de proyecto en curso; reintenta en un momento",
+                        en: "too many project copies in progress; retry in a moment"
+                    ).get(),
                 )
-            };
+                };
             return Err(JigError::new(ErrorCode::Busy, why)
                 .with_details(json!({"reason": reason, "waited_s": st.caps.wait.as_secs()})));
         }

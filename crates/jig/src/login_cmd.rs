@@ -1,3 +1,4 @@
+// lang:file
 //! `jig login`: this machine asks to work on a server, and a person approves it (RFC 8628).
 
 use std::path::PathBuf;
@@ -5,7 +6,8 @@ use std::path::PathBuf;
 use jig_runner::client::Key;
 use jig_runner::login::{AGENT_CLIENT_ID, Https, LoginRequest, login};
 use jig_runner::remote::{Remote, key_file, server_url, session_dir};
-use jig_types::{JigError, Result};
+use jig_types::lang::Text;
+use jig_types::{JigError, Result, msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
@@ -54,9 +56,14 @@ pub fn projects(home: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-const USAGE: &str = "uso: jig login <https://servidor> [--ca <pem>] [--issuer URL] [--name X]
+const USAGE: Text = msg!(
+    es: "uso: jig login <https://servidor> [--ca <pem>] [--issuer URL] [--name X]
 Guarda la sesión (0600) en ~/.jig/remotes/<servidor>. Después: jig --server <https://servidor> log,
-o JIG_REMOTE=<https://servidor> fuera de una carpeta de jig.";
+o JIG_REMOTE=<https://servidor> fuera de una carpeta de jig.",
+    en: "usage: jig login <https://server> [--ca <pem>] [--issuer URL] [--name X]
+Saves the session (0600) in ~/.jig/remotes/<server>. Then: jig --server <https://server> log,
+or JIG_REMOTE=<https://server> outside a jig folder."
+);
 
 /// A mistake in the arguments: the usage is printed with it.
 fn usage(message: impl Into<String>) -> JigError {
@@ -69,7 +76,7 @@ pub fn run(args: &[String]) -> u8 {
         Err(e) => {
             // Ours is the usage, with lines of its own; the message may carry what another wrote.
             let usage = if e.details["usage"] == true {
-                format!("\n{USAGE}")
+                format!("\n{}", USAGE.get())
             } else {
                 String::new()
             };
@@ -89,7 +96,7 @@ fn start(args: &[String]) -> Result<()> {
         let mut value = || {
             rest.next()
                 .cloned()
-                .ok_or_else(|| usage(format!("{arg} necesita un valor")))
+                .ok_or_else(|| usage(tr!(es: "{arg} necesita un valor", en: "{arg} needs a value")))
         };
         match arg.as_str() {
             "--ca" => ca_file = Some(PathBuf::from(value()?)),
@@ -97,18 +104,23 @@ fn start(args: &[String]) -> Result<()> {
             "--name" => name = Some(value()?),
             "--home" => home = Some(value()?),
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{}", USAGE.get());
                 return Ok(());
             }
             other if url.is_none() && !other.starts_with('-') => url = Some(other.to_string()),
             other => {
-                return Err(usage(format!("no se entiende {other}")));
+                return Err(usage(
+                    tr!(es: "no se entiende {other}", en: "cannot understand {other}"),
+                ));
             }
         }
     }
-    let server = server_url(&url.ok_or_else(|| usage("faltan argumentos"))?)?;
+    let server = server_url(
+        &url.ok_or_else(|| usage(msg!(es: "faltan argumentos", en: "missing arguments").get()))?,
+    )?;
     crate::discover::check_home_flag(home.as_deref()).map_err(JigError::invalid)?;
-    let home = default_home(home.as_deref()).ok_or_else(|| JigError::invalid("falta HOME"))?;
+    let home = default_home(home.as_deref())
+        .ok_or_else(|| JigError::invalid(msg!(es: "falta HOME", en: "HOME is not set").get()))?;
     let dir = session_dir(&home, &server);
     let key = Key::load_or_create(&key_file(&dir))?;
     // As the other commands, and saved in the session: absolute, to be read from any directory.
@@ -132,8 +144,8 @@ fn start(args: &[String]) -> Result<()> {
         &dir,
         &request,
         &mut |p| {
-            crate::out(&format!(
-                "Para aprobar esta máquina entra en {} y escribe el código {}\nHuella de su clave: {}\nEsperando…\n",
+            crate::out(&tr!(
+                es: "Para aprobar esta máquina entra en {} y escribe el código {}\nHuella de su clave: {}\nEsperando…\n", en: "To approve this machine go to {} and enter the code {}\nThumbprint of its key: {}\nWaiting…\n",
                 crate::term::line(&p.verification_uri),
                 crate::term::line(&p.user_code),
                 p.fingerprint
@@ -142,7 +154,11 @@ fn start(args: &[String]) -> Result<()> {
         &mut std::thread::sleep,
     )?;
     println!(
-        "Dentro de {server}. Ahora: jig clone {server}/<tu-proyecto> (cambia <tu-proyecto> por el nombre de tu proyecto, tal como sale en el servidor)"
+        "{}",
+        tr!(
+            es: "Dentro de {server}. Ahora: jig clone {server}/<tu-proyecto> (cambia <tu-proyecto> por el nombre de tu proyecto, tal como sale en el servidor)",
+            en: "Signed in to {server}. Now: jig clone {server}/<your-project> (replace <your-project> with the name of your project, as it appears on the server)"
+        )
     );
     Ok(())
 }

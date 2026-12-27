@@ -1,5 +1,8 @@
 //! Rules by file type and the [`RuleMerger`] that applies them (contract F2 §A.3, §A.4, §A.5).
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::BTreeMap;
 
 use jig_types::{Entry, Hash, Manifest, RelPath};
@@ -363,8 +366,7 @@ fn regenerate(command: Option<&str>) -> ContentMerge {
             hunks: Vec::new(),
             keys: Vec::new(),
             note: Some(
-                "archivo generado o de versiones y sin comando de regeneración declarado en [[merge.rules]]; si no es un archivo generado, declara para su ruta una regla `lines` en [[merge.rules]]"
-                    .into(),
+                tr!(es: "archivo generado o de versiones y sin comando de regeneración declarado en [[merge.rules]]; si no es un archivo generado, declara para su ruta una regla `lines` en [[merge.rules]]", en: "generated or version file with no regeneration command declared in [[merge.rules]]; if it is not a generated file, declare a `lines` rule for its path in [[merge.rules]]"),
             ),
         }),
     }

@@ -5,8 +5,8 @@
 //! `emisor_de_prueba <carpeta> <iss> <audience> <jkt del runner> <nombre> <scope>`
 //! writes `<carpeta>/jwks.json` (for `[auth.issuers.*] jwks = "file://…"`) and `<carpeta>/token`.
 
+use jig_fs::os::OpenOptionsExt;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

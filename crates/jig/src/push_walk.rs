@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -17,18 +18,22 @@ use jig_types::{Change, Entry, EntryKind, Hash, JigError, RelPath};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::push_content::{ContentRules, Outcome, Stats};
+use crate::push_content::{
+    ContentRules, LINK_BLOCKED_CLASS, LINK_CLASS, LINK_OUTSIDE_CLASS, LINK_UNSUPPORTED_CLASS,
+    Outcome, Stats,
+};
 use crate::push_fichas::{Report, TextFilter, ficha};
 use crate::push_limits;
 use crate::push_manifests::{Filter, Filtered, Version};
 use crate::push_paths::{Decision, PathRules};
+use jig_types::tr;
 
 /// The code that decides what the filters answer (`build.rs`): what was kept under another is not
 /// used.
 const FILTER: &str = env!("JIG_PUSH_FILTER");
 
 /// How every reason why a symlink stays here begins.
-const LINK: &str = "enlace simbólico";
+const LINK: &str = LINK_CLASS.es;
 
 pub(crate) struct Rules {
     pub(crate) paths: Option<PathRules>,
@@ -159,6 +164,41 @@ pub(crate) struct State {
 /// What was kept of the last walk: its state and the lines not yet sent.
 pub(crate) type Kept = (State, Vec<String>);
 
+/// The two positioned calls of Unix that the pack uses, by the names Windows gives them. They move
+/// the cursor there: the pack is only read and written at a place.
+#[cfg(windows)]
+trait FileExt {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> std::io::Result<()>;
+    fn write_all_at(&self, buf: &[u8], at: u64) -> std::io::Result<()>;
+}
+
+#[cfg(windows)]
+impl FileExt for File {
+    fn read_exact_at(&self, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_read(self, buf, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            buf = &mut buf[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_write(self, buf, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Cache {
     dir: PathBuf,
     pack: File,
@@ -167,7 +207,9 @@ pub(crate) struct Cache {
 
 fn private_file() -> OpenOptions {
     let mut open = OpenOptions::new();
-    open.read(true).write(true).create(true).mode(0o600);
+    open.read(true).write(true).create(true);
+    #[cfg(unix)]
+    open.mode(0o600);
     open
 }
 
@@ -175,7 +217,9 @@ impl Cache {
     pub(crate) fn open(dir: &Path) -> Result<Cache, String> {
         let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
         let mut made = std::fs::DirBuilder::new();
-        made.recursive(true).mode(0o700);
+        made.recursive(true);
+        #[cfg(unix)]
+        made.mode(0o700);
         made.create(dir).map_err(fail)?;
         let lock = private_file().open(dir.join("lock")).map_err(fail)?;
         lock.lock().map_err(fail)?;
@@ -343,20 +387,20 @@ impl Filter for Walk<'_> {
             Some(became) => became.clone(),
             None => {
                 let became = if is_link && !self.links {
-                    Err(format!("{LINK}: el destino no los admite todavía"))
+                    Err(LINK_UNSUPPORTED_CLASS.es.to_string())
                 } else {
                     let bytes = (self.origin.content(self.n, path)).map_err(JigError::internal)?;
                     let outcome = if is_link && !jig_scan::link_stays_inside(&to_path, &bytes) {
-                        Outcome::Omit(format!("{LINK} que sale del proyecto"))
+                        Outcome::Omit(LINK_OUTSIDE_CLASS.es.to_string())
                     } else {
                         match self.rules.content.apply(&to, &bytes, &mut state.stats) {
                             // A rewritten target would point somewhere else.
                             Outcome::Publish(new) if is_link && *new != *bytes => {
-                                Outcome::Omit(format!("{LINK} con un destino que no puede salir"))
+                                Outcome::Omit(LINK_BLOCKED_CLASS.es.to_string())
                             }
-                            Outcome::Omit(class) if is_link => Outcome::Omit(format!(
-                                "{LINK} con un destino que no puede salir ({class})"
-                            )),
+                            Outcome::Omit(class) if is_link => {
+                                Outcome::Omit(format!("{} ({class})", LINK_BLOCKED_CLASS.es))
+                            }
                             outcome => outcome,
                         }
                     };
@@ -584,11 +628,14 @@ pub(crate) fn walk(
         }
     }
     if !refused.is_empty() {
+        // lang:begin
         refused.truncate(20);
-        return Err(format!(
-            "el destino rechazaría estos cambios, no se sube nada: {}",
-            refused.join("; ")
-        ));
+        return Err(
+            tr!(es: "el destino rechazaría estos cambios, no se sube nada: {}", en: "the destination would reject these changes, nothing is uploaded: {}",
+                refused.join("; ")
+            // lang:end
+            ),
+        );
     }
     let mut state = walk.state;
     state.filtered = filtered;
@@ -655,6 +702,7 @@ mod tests {
         fn nothing_of_the_push_names_the_version_of_the_binary() {
             for (path, text) in sources(root()) {
                 if path.starts_with("src/") {
+                    let text = String::from_utf8_lossy(&text);
                     let code = text.split("#[cfg(test)]").next().unwrap();
                     for name in ["CARGO_PKG_VERSION", "built_from", "JIG_BUILD_TX"] {
                         assert!(!code.contains(name), "{path}: {name}");
@@ -676,13 +724,35 @@ mod tests {
             ] {
                 let mut changed = sources.clone();
                 let of = changed.iter_mut().find(|(path, _)| path == file);
-                of.expect(file).1.push_str("// otra regla\n");
+                of.expect(file).1.extend_from_slice(b"// otra regla\n");
                 assert_ne!(print(&changed, &dependencies(&lock)), name, "{file}");
             }
             for package in ["regex", "regex-syntax", "unicode-normalization", "caseless"] {
                 let other = dependencies(&bumped(&lock, package));
                 assert_ne!(print(&sources, &other), name, "{package}");
             }
+        }
+
+        #[test]
+        fn a_hidden_file_or_one_that_is_not_text_does_not_break_the_name() {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join("crates/jig");
+            for dir in ["src"].into_iter().chain(CRATES) {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            for file in FILES {
+                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+                std::fs::write(root.join(file), b"\xff toolchain").unwrap();
+            }
+            let name = || print(&sources(&root), "");
+            let before = name();
+            // What macOS leaves beside a file it copies to another system.
+            for hidden in ["src/._push_walk.rs", "../jig-core/src/._batch.rs"] {
+                std::fs::write(root.join(hidden), b"\x00\x05\x16\x07\xff").unwrap();
+            }
+            assert_eq!(name(), before);
+            std::fs::write(root.join("../jig-core/src/batch.rs"), b"\xff\xfe").unwrap();
+            assert_ne!(name(), before);
         }
 
         /// What the filter takes from elsewhere in this program is not among the sources, so it
@@ -693,6 +763,7 @@ mod tests {
                 if !path.starts_with("src/") || path == "src/push_cmd.rs" {
                     continue;
                 }
+                let text = String::from_utf8_lossy(&text);
                 let code = text.split("#[cfg(test)]").next().unwrap();
                 for used in code.split("crate::").skip(1) {
                     assert!(

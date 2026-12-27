@@ -2,9 +2,9 @@
 //! a fanout (where each hash prefix starts): a lookup reads the few entries of one prefix, and a
 //! walk streams the file.
 
+use jig_fs::os::FileExt;
 use std::borrow::Cow;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use jig_types::{Hash, JigError};

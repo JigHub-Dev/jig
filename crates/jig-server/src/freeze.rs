@@ -6,6 +6,9 @@
 //! names as exempt get through, matched against the verified caller (`sub`, or `local:<user>`), never
 //! against anything a client declares.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -57,8 +60,9 @@ fn file_of(home: &Path, project: &str) -> PathBuf {
 /// A file that cannot be read refuses the writes: it never counts as no freeze.
 fn load(home: &Path, project: &str) -> Result<Freezes> {
     match std::fs::read(file_of(home, project)) {
-        Ok(raw) => serde_json::from_slice(&raw)
-            .map_err(|e| JigError::corrupt(format!("{FILE} de {project}: {e}"))),
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+            JigError::corrupt(tr!(es: "{FILE} de {project}: {e}", en: "{FILE} of {project}: {e}"))
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Freezes::default()),
         Err(e) => Err(e.into()),
     }
@@ -129,8 +133,9 @@ pub(crate) fn check(home: &Path, project: &str, trunk: &str, who: Option<&str>) 
     let reason = f.reason.as_deref().map(|r| format!(": {r}"));
     Err(JigError::new(
         ErrorCode::Forbidden,
-        format!(
-            "el tronco {trunk} de {project} está congelado (ventana {}){}",
+        tr!(
+                es: "el tronco {trunk} de {project} está congelado (ventana {}){}",
+                en: "trunk {trunk} of {project} is frozen (window {}){}",
             f.id,
             reason.unwrap_or_default()
         ),
@@ -150,25 +155,38 @@ impl Server {
             self.trunk_project(name, t)?;
         }
         let except: Vec<String> = match args.0.get("except").filter(|v| !v.is_null()) {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|_| JigError::invalid("'except' es una lista de patrones de tronco"))?,
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                JigError::invalid(
+                    msg!(
+                        es: "'except' es una lista de patrones de tronco",
+                        en: "'except' is a list of trunk patterns"
+                    )
+                    .get(),
+                )
+            })?,
             None => Vec::new(),
         };
         if trunk.is_some() && !except.is_empty() {
             return Err(JigError::invalid(
-                "'except' solo vale en una ventana sin 'trunk'",
+                msg!(
+                    es: "'except' solo vale en una ventana sin 'trunk'",
+                    en: "'except' is only valid in a window without 'trunk'"
+                )
+                .get(),
             ));
         }
         if except.len() > MAX_EXCEPT {
-            return Err(JigError::invalid(format!(
-                "como mucho {MAX_EXCEPT} patrones en 'except'"
+            return Err(JigError::invalid(tr!(
+                    es: "como mucho {MAX_EXCEPT} patrones en 'except'",
+                    en: "at most {MAX_EXCEPT} patterns in 'except'"
             )));
         }
         for pattern in &except {
             // A pattern follows the rules of a trunk name, with `*` as one more character.
             if jig_types::trunk::valid_name(&pattern.replace('*', "a")).is_err() {
-                return Err(JigError::invalid(format!(
-                    "patrón de tronco inválido en 'except': {pattern:?}"
+                return Err(JigError::invalid(tr!(
+                        es: "patrón de tronco inválido en 'except': {pattern:?}",
+                        en: "invalid trunk pattern in 'except': {pattern:?}"
                 )));
             }
         }
@@ -177,12 +195,23 @@ impl Server {
         let until_ms = args.u64("until_ms")?;
         if until_ms <= from_ms || until_ms <= now {
             return Err(JigError::invalid(
-                "'until_ms' tiene que ser posterior a 'from_ms' y a ahora",
+                msg!(
+                    es: "'until_ms' tiene que ser posterior a 'from_ms' y a ahora",
+                    en: "'until_ms' must be later than 'from_ms' and than now"
+                )
+                .get(),
             ));
         }
         let exempt: Vec<String> = match args.0.get("exempt").filter(|v| !v.is_null()) {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|_| JigError::invalid("'exempt' es una lista de identidades"))?,
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                JigError::invalid(
+                    msg!(
+                        es: "'exempt' es una lista de identidades",
+                        en: "'exempt' is a list of identities"
+                    )
+                    .get(),
+                )
+            })?,
             None => Vec::new(),
         };
         let reason = args.opt_str("reason")?.filter(|r| !r.is_empty());
@@ -190,16 +219,18 @@ impl Server {
             || exempt.iter().any(|e| e.is_empty() || e.len() > MAX_TEXT)
             || reason.is_some_and(|r| r.len() > MAX_TEXT)
         {
-            return Err(JigError::invalid(format!(
-                "como mucho {MAX_EXEMPT} identidades exceptuadas; ellas y 'reason', hasta {MAX_TEXT} bytes"
+            return Err(JigError::invalid(tr!(
+                    es: "como mucho {MAX_EXEMPT} identidades exceptuadas; ellas y 'reason', hasta {MAX_TEXT} bytes",
+                    en: "at most {MAX_EXEMPT} exempt identities; they and 'reason', up to {MAX_TEXT} bytes"
             )));
         }
         let _write = lock(&WRITE);
         let mut freezes = load(&self.home, name)?;
         freezes.windows.retain(|f| f.until_ms > now);
         if freezes.windows.len() >= MAX_WINDOWS {
-            return Err(JigError::invalid(format!(
-                "el proyecto {name} ya tiene {MAX_WINDOWS} ventanas sin acabar: quita alguna con freeze_remove"
+            return Err(JigError::invalid(tr!(
+                    es: "el proyecto {name} ya tiene {MAX_WINDOWS} ventanas sin acabar: quita alguna con freeze_remove",
+                    en: "project {name} already has {MAX_WINDOWS} unfinished windows: remove one with freeze_remove"
             )));
         }
         freezes.last_id += 1;
@@ -232,8 +263,9 @@ impl Server {
         let before = freezes.windows.len();
         freezes.windows.retain(|f| f.id != id);
         if freezes.windows.len() == before {
-            return Err(JigError::not_found(format!(
-                "el proyecto {name} no tiene la ventana {id}"
+            return Err(JigError::not_found(tr!(
+                    es: "el proyecto {name} no tiene la ventana {id}",
+                    en: "project {name} has no window {id}"
             )));
         }
         save(&self.home, name, &freezes)?;

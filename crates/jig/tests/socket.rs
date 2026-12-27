@@ -1,4 +1,5 @@
 //! A home too long for a unix socket: `jigd` listens at a short private path and `jig` finds it.
+#![cfg(unix)]
 
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;

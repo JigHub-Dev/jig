@@ -1,6 +1,9 @@
 //! `[scan]` of `jig.toml` (jig 309): what a change may not carry, and the one rule that says what is in
 //! force in a project. Client and server both ask [`effective_scan`].
 
+// lang:file
+
+use jig_types::{msg, tr};
 use serde::{Deserialize, Serialize};
 
 use crate::Glob;
@@ -108,36 +111,47 @@ impl ScanSection {
         }
         let mut names: Vec<&str> = Vec::new();
         for (i, p) in self.pattern.iter().flatten().enumerate() {
-            let at = format!("[[scan.pattern]] n.º {}", i + 1);
+            let at = tr!(es: "[[scan.pattern]] n.º {}", en: "[[scan.pattern]] #{}", i + 1);
             if p.name.trim().is_empty() || p.name.contains(':') {
-                return Err(format!("{at}: name no puede estar vacío ni llevar ':'"));
+                return Err(
+                    tr!(es: "{at}: name no puede estar vacío ni llevar ':'", en: "{at}: name cannot be empty or contain ':'"),
+                );
             }
             if CLASSES.contains(&p.name.as_str()) {
-                return Err(format!("{at}: name '{}' ya es una clase de jig", p.name));
+                return Err(
+                    tr!(es: "{at}: name '{}' ya es una clase de jig", en: "{at}: name '{}' is already a jig class", p.name),
+                );
             }
             if names.contains(&p.name.as_str()) {
-                return Err(format!("{at}: name '{}' está repetido", p.name));
+                return Err(
+                    tr!(es: "{at}: name '{}' está repetido", en: "{at}: name '{}' is repeated", p.name),
+                );
             }
             names.push(&p.name);
             if expression(&format!("{at}: regex"), &p.regex)?.is_match("") {
-                return Err(format!("{at}: regex casa con el texto vacío"));
+                return Err(
+                    tr!(es: "{at}: regex casa con el texto vacío", en: "{at}: regex matches the empty text"),
+                );
             }
         }
         for (i, a) in self.allow.iter().flatten().enumerate() {
-            let at = format!("[[scan.allow]] n.º {}", i + 1);
+            let at = tr!(es: "[[scan.allow]] n.º {}", en: "[[scan.allow]] #{}", i + 1);
             let class = a.class.as_str();
             if !CLASSES.contains(&class) && !names.contains(&class) {
-                return Err(format!(
-                    "{at}: la class '{class}' no existe ({} o el name de un [[scan.pattern]])",
-                    CLASSES.join(", ")
-                ));
+                return Err(
+                    tr!(es: "{at}: la class '{class}' no existe ({} o el name de un [[scan.pattern]])", en: "{at}: class '{class}' does not exist ({} or the name of a [[scan.pattern]])",
+                        CLASSES.join(", ")
+                    ),
+                );
             }
             glob(&format!("{at}: path"), &a.path)?;
             if let Some(value) = &a.value {
                 expression(&format!("{at}: value"), value)?;
             }
             if a.reason.trim().is_empty() {
-                return Err(format!("{at}: reason no puede estar vacío"));
+                return Err(
+                    tr!(es: "{at}: reason no puede estar vacío", en: "{at}: reason cannot be empty"),
+                );
             }
         }
         Ok(())
@@ -154,7 +168,7 @@ fn glob(at: &str, pattern: &str) -> Result<(), String> {
 fn expression(at: &str, text: &str) -> Result<regex::Regex, String> {
     let found = regex::Regex::new(text).map_err(|e| format!("{at}: {e}"))?;
     match beyond_re2(text) {
-        Some(what) => Err(format!("{at}: {what} no es de RE2")),
+        Some(what) => Err(tr!(es: "{at}: {what} no es de RE2", en: "{at}: {what} is not RE2")),
         None => Ok(found),
     }
 }
@@ -169,14 +183,14 @@ fn beyond_re2(text: &str) -> Option<&'static str> {
         if c == '\\' {
             let next = &rest[1..];
             if next.starts_with(['<', '>']) || next.starts_with("b{") || next.starts_with("B{") {
-                return Some("el borde de palabra (\\<, \\>, \\b{...})");
+                return Some(msg!(es: "el borde de palabra (\\<, \\>, \\b{...})", en: "word boundaries (\\<, \\>, \\b{...})").get());
             }
             taken += next.chars().next().map_or(0, char::len_utf8);
         } else if in_class {
             if rest.starts_with("[:") {
                 taken = rest.find(":]").map_or(taken, |at| at + 2);
             } else if c == '[' || ["&&", "--", "~~"].iter().any(|op| rest.starts_with(op)) {
-                return Some("una clase anidada o una operación entre clases");
+                return Some(msg!(es: "una clase anidada o una operación entre clases", en: "a nested class or an operation between classes").get());
             } else if c == ']' {
                 in_class = false;
             }
@@ -188,7 +202,7 @@ fn beyond_re2(text: &str) -> Option<&'static str> {
         } else if let Some(group) = rest.strip_prefix("(?") {
             let flags = group.split([')', ':', '<', 'P']).next().unwrap_or_default();
             if flags.contains(['x', 'R', 'u']) {
-                return Some("la marca x, R o u");
+                return Some(msg!(es: "la marca x, R o u", en: "the x, R or u flag").get());
             }
         }
         rest = &rest[taken..];

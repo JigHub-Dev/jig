@@ -3,7 +3,10 @@
 //! or a project whose `server_exec` is off, it refuses, whatever the caller decided and whatever
 //! permit it holds.
 
+// lang:file
+
 use jig_resolver::{ExecOutcome, ExecSpec, run_command};
+use jig_types::tr;
 use serde_json::json;
 
 use std::sync::Mutex;
@@ -56,10 +59,11 @@ impl Project {
     pub(crate) fn ignored_unconfined(&self, cfg: &ProjectConfig) -> Option<String> {
         let asked = !cfg.resolver.sandbox() || !cfg.repair.sandbox(&cfg.resolver);
         (asked && !self.ext.unconfined).then(|| {
-            format!(
-                "jig.toml: sandbox = false se ignora y el resolutor y el reparador corren aislados; \
+            tr!(es: "jig.toml: sandbox = false se ignora y el resolutor y el reparador corren aislados; \
                  solo vale si quien administra el servidor pone unconfined = true en \
-                 [projects.{}.sandbox] de jigd.toml y reinicia jigd",
+                 [projects.{}.sandbox] de jigd.toml y reinicia jigd", en: "jig.toml: sandbox = false is ignored and the resolver and the repairer run isolated; \
+                 it only counts if whoever runs the server sets unconfined = true in \
+                 [projects.{}.sandbox] of jigd.toml and restarts jigd",
                 self.base_name()
             )
         })

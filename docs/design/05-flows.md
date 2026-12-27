@@ -160,6 +160,14 @@ not wait for this.
 Modes: `continuous` (after every change), `idle` (when the machine is quiet), `manual` (`jig verify --now`). The battery
 can also run on a registered runner (`jig runner`); `runs_on` names the labels it needs.
 
+With `full_when_idle = true` (off by default; not in `manual` mode) a tip that is green without the full battery
+(`green = "affected"`, for one) gets one full run when nothing is being landed, no other run is due and `min_pause_s`
+has passed. It is once per tip, also when it ends red or without a result. A change that enters while its battery runs
+stops it, blaming nobody, and is verified first: the full run is only for idle time, and it is tried again on the new
+tip. Once the battery has failed, the search for the culprit is not interrupted.
+
+While the trunk is red, `jig verify` also prints the stretch of the failing run's output that matters.
+
 One round:
 
 1. Nothing to do if the tip is already green.
@@ -205,12 +213,16 @@ nuevo en otro hogar» (*the server went back in history*).
 
 `jig push <url> <dest> [--dry-run]` publishes a project's history on another jig server, keeping each `@N`
 (`push_cmd.rs`, `history_push.rs`). It sends the principal trunk. What goes out cannot be taken back.
+Reading the history writes nothing on this machine besides the walk's own cache: contents and `show`s come in
+batches (`read_batch`, one answer held at a time), or with `cat` and `show` from a `jigd` that lacks it, and
+neither leaves a copy in `blobs/.cat/`.
 
 1. Walk every `@N`, apply export rules (`<home>/export-scan/<project>.*`, `[scan]`, private paths) on this machine.
 2. `--dry-run` sends nothing and writes a report with an id. The first push, and any change of rules, need
    `--confirm <id>` from such a dry run.
-3. Ask the destination what it has (`push_state`, `history_missing`), upload missing content, then `push_apply` in
-   batches.
+3. Ask the destination what it has (`push_state`, `history_missing`), upload missing content in lots (`history_pack`;
+   for a destination that does not exist yet only if it says `history_pack_new`, else one `history_put` each, as
+   `git upload` and `git import` also do), then `push_apply` in batches.
 4. The destination checks everything again. Nothing runs there; the author of each record is whoever uploads.
 
 A destination linked this way only receives until `push_unlink`, which is permanent. An interrupted push is resumed by

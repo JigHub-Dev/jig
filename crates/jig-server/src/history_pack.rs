@@ -11,10 +11,11 @@
 //! of the content, that of its base for a delta, `size` as `u64` and `len` as `u32` (both
 //! little-endian) and `len` bytes of payload.
 
+// lang:file
+use jig_types::tr;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Condvar;
-use std::sync::atomic::Ordering;
 
 use jig_store::Record;
 
@@ -67,25 +68,28 @@ fn bad(reason: &str, text: impl Into<String>) -> JigError {
     JigError::invalid(text.into()).with_details(json!({"reason": reason}))
 }
 
-fn unreadable(text: &str) -> JigError {
+fn unreadable(text: impl Into<String>) -> JigError {
     bad("pack_unreadable", text)
 }
 
 /// The record at the start of `left`, which is left after it.
 fn parse(left: &mut &[u8]) -> Result<(Hash, Record)> {
     fn take<'a>(left: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-        let (head, tail) = left
-            .split_at_checked(n)
-            .ok_or_else(|| unreadable("el lote está cortado"))?;
+        let (head, tail) = left.split_at_checked(n).ok_or_else(|| {
+            unreadable(tr!(es: "el lote está cortado", en: "the batch is cut off"))
+        })?;
         *left = tail;
         Ok(head)
     }
     fn array<const N: usize>(left: &mut &[u8]) -> Result<[u8; N]> {
-        (take(left, N)?.try_into()).map_err(|_| unreadable("el lote está cortado"))
+        (take(left, N)?.try_into())
+            .map_err(|_| unreadable(tr!(es: "el lote está cortado", en: "the batch is cut off")))
     }
     let [flags] = array(left)?;
     if flags & !(DELTA | ZSTD) != 0 {
-        return Err(unreadable("un registro de una clase que no se conoce"));
+        return Err(unreadable(
+            tr!(es: "un registro de una clase que no se conoce", en: "a record of an unknown kind"),
+        ));
     }
     let hash = Hash(array(left)?);
     let base = match flags & DELTA {
@@ -121,12 +125,14 @@ pub(super) fn whole(room: &Path, hash: &Hash) -> Option<Vec<u8>> {
 /// The content `hash` as it waits in `room` or is in the store, with the length of the chain of
 /// records it was rebuilt from. A room keeps a content as it is (`history_put`) or its record.
 pub(super) fn waiting_content(
-    store: &Store,
+    store: Option<&Store>,
     room: &Path,
     hash: &Hash,
     left: u8,
 ) -> Result<Option<(Vec<u8>, u8)>> {
-    if store.blobs().contains(hash) {
+    if let Some(store) = store
+        && store.blobs().contains(hash)
+    {
         return Ok(Some((store.blobs().read_verified(hash)?, 0)));
     }
     let staged = staging::of(room);
@@ -180,13 +186,13 @@ fn decompressed(frame: &[u8]) -> Result<Vec<u8>> {
     let unreadable = || {
         bad(
             "pack_unreadable",
-            "el lote no se puede descomprimir (o pide una ventana mayor que la anunciada)",
+            tr!(es: "el lote no se puede descomprimir (o pide una ventana mayor que la anunciada)", en: "the batch cannot be decompressed (or it asks for a larger window than announced)"),
         )
     };
     let inflated = || {
         bad(
             "pack_inflated",
-            format!("un lote descomprimido no pasa de {FRAME_MAX} bytes"),
+            tr!(es: "un lote descomprimido no pasa de {FRAME_MAX} bytes", en: "a decompressed batch holds at most {FRAME_MAX} bytes"),
         )
     };
     if window_of(frame).is_none_or(|w| w > 1 << WINDOW_LOG) {
@@ -207,13 +213,13 @@ fn decompressed(frame: &[u8]) -> Result<Vec<u8>> {
 
 /// The entries of a decompressed frame.
 fn entries(mut left: &[u8]) -> Result<Vec<(Hash, &[u8])>> {
-    let cut = || unreadable("el lote está cortado");
+    let cut = || unreadable(tr!(es: "el lote está cortado", en: "the batch is cut off"));
     let mut entries = Vec::new();
     while !left.is_empty() {
         if entries.len() == OBJECTS_MAX {
             return Err(bad(
                 "pack_objects",
-                format!("un lote no pasa de {OBJECTS_MAX} contenidos"),
+                tr!(es: "un lote no pasa de {OBJECTS_MAX} contenidos", en: "a batch holds at most {OBJECTS_MAX} contents"),
             ));
         }
         let (hash, rest) = left.split_first_chunk::<32>().ok_or_else(cut)?;
@@ -243,14 +249,14 @@ impl Lot<'_> {
         if self.held.saturating_add(self.added) > self.total {
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!("la subida pasa de {} bytes", self.total),
+                tr!(es: "la subida pasa de {} bytes", en: "the upload is over {} bytes", self.total),
             )
             .with_details(json!({"reason": "upload_too_large", "max": self.total})));
         }
         if self.files + self.batch.len() >= ROOM_FILES {
             return Err(bad(
                 "too_large",
-                format!("una subida de historia no pasa de {ROOM_FILES} objetos"),
+                tr!(es: "una subida de historia no pasa de {ROOM_FILES} objetos", en: "a history upload holds at most {ROOM_FILES} objects"),
             ));
         }
         self.batch.add(*hash, record, kept);
@@ -268,8 +274,8 @@ pub(super) fn record_of(room: &Path, hash: &Hash) -> Option<Record> {
 }
 
 impl Server {
-    /// `history_pack(project, data, new: false)`: a lot of contents of a history for a project
-    /// that exists.
+    /// `history_pack(project, data, new?, frame?)`: a lot of contents of a history. With `new`
+    /// the project does not exist yet, under the limits of `history_put`.
     pub(crate) fn history_pack(&self, args: &Args<'_>) -> Result<Value> {
         let outcome = self.pack_one(args);
         if outcome.is_ok() {
@@ -281,41 +287,46 @@ impl Server {
 
     fn pack_one(&self, args: &Args<'_>) -> Result<Value> {
         self.refuse_disk_full()?;
-        if args.flag("new") {
-            return Err(bad(
-                "pack_new",
-                "history_pack no crea proyectos: a uno nuevo se sube con history_put",
-            ));
-        }
+        let project = self.room_project(args)?;
         let name = args.str("project")?;
-        let project = self.project(name)?;
-        project.ensure_open()?;
+        jig_store::validate_name(name)?;
+        if let Some(project) = &project {
+            project.ensure_open()?;
+        }
         let data = args.str("data")?;
         if data.len() > PACK_MAX_BYTES {
             return Err(bad(
                 "pack_too_large",
-                format!("un lote no pasa de {PACK_MAX_BYTES} bytes"),
+                tr!(es: "un lote no pasa de {PACK_MAX_BYTES} bytes", en: "a batch holds at most {PACK_MAX_BYTES} bytes"),
             ));
         }
         let _turn = Turn::take();
-        let raw = STANDARD
-            .decode(data)
-            .map_err(|e| JigError::invalid(format!("data ilegible ({e})")))?;
+        let raw = STANDARD.decode(data).map_err(|e| {
+            JigError::invalid(tr!(es: "data ilegible ({e})", en: "unreadable data ({e})"))
+        })?;
         sweep_rooms(&self.home);
-        let room = room_of(&self.home, &uploader(args), name);
+        let owner = uploader(args);
+        let room = room_of(&self.home, &owner, name);
         let writer = crate::uploads::writer_of(&room);
         let _one = lock(&writer);
+        if project.is_none() {
+            self.refuse_more_pending(&owner, &room)?;
+        }
         std::fs::create_dir_all(&room)?;
+        // A refused lot leaves no empty room. Dropped before the writer lock is.
+        let _tidy = Tidy(&room);
         in_use(&room, args);
         let _cache = staging::rebuilding(&room);
         let (held, files) = size_of(&room);
-        let blobs = project.store.blobs();
-        let each = project.land_max.load(Ordering::Relaxed).min(OBJECT_MAX);
+        let store = project.as_deref().map(|p| &p.store);
+        let stored = |hash: &Hash| store.is_some_and(|s| s.blobs().contains(hash));
+        let (each, total) = self.room_caps(args, project.as_deref());
+        let each = each.min(OBJECT_MAX);
         let mut lot = Lot {
             room: &room,
             held,
             files,
-            total: self.intake.import_max(),
+            total,
             added: 0,
             batch: staging::Batch::default(),
         };
@@ -326,20 +337,20 @@ impl Server {
                 if content.len() as u64 > each {
                     return Err(bad(
                         "land_too_large",
-                        format!("un contenido de un lote no pasa de {each} bytes"),
+                        tr!(es: "un contenido de un lote no pasa de {each} bytes", en: "a content in a batch holds at most {each} bytes"),
                     ));
                 }
                 if Hash::of(content) != hash {
                     return Err(bad(
                         "hash_mismatch",
-                        "un contenido del lote no coincide con su hash: no se guarda nada de él",
+                        tr!(es: "un contenido del lote no coincide con su hash: no se guarda nada de él", en: "a content in the batch does not match its hash: nothing from it is stored"),
                     ));
                 }
-                if seen.insert(hash) && !waits(&room, &hash) && !blobs.contains(&hash) {
+                if seen.insert(hash) && !waits(&room, &hash) && !stored(&hash) {
                     lot.keep(&hash, false, content)?;
                 }
             }
-            return finish(self, &project, args, lot);
+            return finish(self, project.as_deref(), args, lot);
         }
         // What this lot carries, rebuilt: a later record may be a delta against it.
         let mut seen: HashMap<Hash, (Vec<u8>, u8)> = HashMap::new();
@@ -350,7 +361,7 @@ impl Server {
             if records > OBJECTS_MAX {
                 return Err(bad(
                     "pack_objects",
-                    format!("un lote no pasa de {OBJECTS_MAX} contenidos"),
+                    tr!(es: "un lote no pasa de {OBJECTS_MAX} contenidos", en: "a batch holds at most {OBJECTS_MAX} contents"),
                 ));
             }
             let before = left;
@@ -359,14 +370,14 @@ impl Server {
             if record.size > each {
                 return Err(bad(
                     "land_too_large",
-                    format!("un contenido de un lote no pasa de {each} bytes"),
+                    tr!(es: "un contenido de un lote no pasa de {each} bytes", en: "a content in a batch holds at most {each} bytes"),
                 ));
             }
             inflated += record.size;
             if inflated > INFLATED_MAX {
                 return Err(bad(
                     "pack_inflated",
-                    format!("los contenidos de un lote no suman más de {INFLATED_MAX} bytes"),
+                    tr!(es: "los contenidos de un lote no suman más de {INFLATED_MAX} bytes", en: "the contents of a batch add up to at most {INFLATED_MAX} bytes"),
                 ));
             }
             // Checked even when it is already here: nothing wrong is answered as stored.
@@ -376,9 +387,9 @@ impl Server {
                 Some(base) => match seen.get(&base) {
                     Some((bytes, depth)) => Some((bytes.as_slice(), *depth)),
                     None => {
-                        from_project = waiting_content(&project.store, &room, &base, DEPTH_MAX)?
+                        from_project = waiting_content(store, &room, &base, DEPTH_MAX)?
                             .ok_or_else(|| {
-                                bad("pack_base", "falta la base de un delta del lote")
+                                bad("pack_base", tr!(es: "falta la base de un delta del lote", en: "the base of a delta in the batch is missing"))
                             })?;
                         Some((from_project.0.as_slice(), from_project.1))
                     }
@@ -388,39 +399,47 @@ impl Server {
             if depth > DEPTH_MAX {
                 return Err(bad(
                     "pack_depth",
-                    format!("una cadena de deltas no pasa de {DEPTH_MAX}"),
+                    tr!(es: "una cadena de deltas no pasa de {DEPTH_MAX}", en: "a delta chain holds at most {DEPTH_MAX}"),
                 ));
             }
             let content = record.rebuild(base.map(|(bytes, _)| bytes))?;
             if content.len() as u64 != record.size || Hash::of(&content) != hash {
                 return Err(bad(
                     "hash_mismatch",
-                    "un contenido del lote no coincide con su hash: no se guarda nada de él",
+                    tr!(es: "un contenido del lote no coincide con su hash: no se guarda nada de él", en: "a content in the batch does not match its hash: nothing from it is stored"),
                 ));
             }
             let new = !seen.contains_key(&hash);
             // What already waits keeps its own chain: sent again whole, it is still as deep.
             let depth = match new && waits(&room, &hash) {
-                true => waiting_content(&project.store, &room, &hash, DEPTH_MAX)?
-                    .map_or(depth, |(_, kept)| kept),
+                true => {
+                    waiting_content(store, &room, &hash, DEPTH_MAX)?.map_or(depth, |(_, kept)| kept)
+                }
                 false => depth,
             };
             seen.insert(hash, (content, depth));
-            if !new || waits(&room, &hash) || blobs.contains(&hash) {
+            if !new || waits(&room, &hash) || stored(&hash) {
                 continue;
             }
             lot.keep(&hash, true, kept)?;
         }
-        finish(self, &project, args, lot)
+        finish(self, project.as_deref(), args, lot)
     }
 }
 
 /// Appends what a whole lot brought.
-fn finish(server: &Server, project: &Project, args: &Args<'_>, lot: Lot<'_>) -> Result<Value> {
+fn finish(
+    server: &Server,
+    project: Option<&Project>,
+    args: &Args<'_>,
+    lot: Lot<'_>,
+) -> Result<Value> {
     // Again before storing: the disk may have filled while the lot was read.
     server.refuse_disk_full()?;
     server.check_pending_uploads(args, lot.added)?;
-    project.check_staging_quota(lot.added, server.intake.staging_slack())?;
+    if let Some(project) = project {
+        project.check_staging_quota(lot.added, server.intake.staging_slack())?;
+    }
     let stored = lot.batch.len();
     staging::of(lot.room).append(lot.batch)?;
     in_use(lot.room, args);
@@ -500,7 +519,7 @@ mod tests {
         let project = fx.server.project("p").unwrap();
         let owner = &Hash::of(b"local").to_hex()[..32];
         let room = room_of(&fx.server.home, owner, "p");
-        let found = waiting_content(&project.store, &room, &hashes[1], DEPTH_MAX).unwrap();
+        let found = waiting_content(Some(&project.store), &room, &hashes[1], DEPTH_MAX).unwrap();
         assert_eq!(found, Some((two.clone(), 1)));
         let (record, bytes) = staging::of(&room).get(&hashes[1]).unwrap().unwrap();
         assert!(record && bytes.len() < 200);

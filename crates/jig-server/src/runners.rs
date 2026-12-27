@@ -2,6 +2,9 @@
 //! rules are `jig_runner::queue`; here are who may ask, what may be downloaded and whose signature counts.
 //! A runner is identified by its token (`request.runner`, written by the network transport).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -177,7 +180,10 @@ fn may_revoke(scopes: &[String], id: &str, seen: Option<&Seen>) -> Result<()> {
     if seen.all || !seen.projects.iter().all(covers) {
         return Err(JigError::new(
             ErrorCode::Forbidden,
-            "ese runner sirve proyectos que el token no cubre: hace falta el alcance runners en todos ellos",
+            msg!(
+                es: "ese runner sirve proyectos que el token no cubre: hace falta el alcance runners en todos ellos",
+                en: "that runner serves projects the token does not cover: the runners scope is needed on all of them"
+            ).get(),
         )
         .with_details(json!({"reason": "scope", "needed": "all:runners"})));
     }
@@ -186,9 +192,10 @@ fn may_revoke(scopes: &[String], id: &str, seen: Option<&Seen>) -> Result<()> {
 
 /// What a revocation answers when it holds now but would not after a restart.
 fn not_saved(error: JigError, requeued: usize) -> JigError {
-    let message = format!(
-        "el runner quedó revocado en este servidor, pero la revocación NO se guardó y no sobrevivirá a un \
+    let message = tr!(
+            es: "el runner quedó revocado en este servidor, pero la revocación NO se guardó y no sobrevivirá a un \
          reinicio: {}. Arregla projects/.runners/denied y repite la revocación",
+            en: "the runner is revoked on this server, but the revocation was NOT saved and will not survive a restart: {}. Fix projects/.runners/denied and revoke again",
         error.message
     );
     JigError::new(error.code, message).with_details(
@@ -197,8 +204,9 @@ fn not_saved(error: JigError, requeued: usize) -> JigError {
 }
 
 fn unknown(id: &str) -> JigError {
-    JigError::not_found(format!(
-        "no hay ningún runner {id} (el id es el sub de su token, p. ej. runner:mini)"
+    JigError::not_found(tr!(
+            es: "no hay ningún runner {id} (el id es el sub de su token, p. ej. runner:mini)",
+            en: "there is no runner {id} (the id is its token's sub, e.g. runner:mini)"
     ))
 }
 
@@ -248,7 +256,14 @@ impl Server {
             Err(JigError::new(ErrorCode::Forbidden, why).with_details(json!({"reason": reason})))
         };
         if !crate::net::runner_may(&who.scopes, project) {
-            return refused("el token no puede correr ese proyecto", "scope");
+            return refused(
+                msg!(
+                    es: "el token no puede correr ese proyecto",
+                    en: "the token cannot run that project"
+                )
+                .get(),
+                "scope",
+            );
         }
         let own = who.group.as_deref();
         if !self.runner_may_serve(&who.issuer, &who.id, own, project) {
@@ -256,7 +271,11 @@ impl Server {
                 return refused(&no_group_hint(project), "group");
             }
             return refused(
-                "el proyecto es de otro grupo y nadie ha admitido a este runner",
+                msg!(
+                    es: "el proyecto es de otro grupo y nadie ha admitido a este runner",
+                    en: "the project belongs to another group and nobody has admitted this runner"
+                )
+                .get(),
                 "group",
             );
         }
@@ -332,7 +351,9 @@ impl Server {
         let id = args.str("id")?;
         let issuer = args.opt_str("issuer")?;
         if id.is_empty() || issuer == Some("") {
-            return Err(JigError::invalid("'id' o 'issuer' están vacíos"));
+            return Err(JigError::invalid(
+                msg!(es: "'id' o 'issuer' están vacíos", en: "'id' or 'issuer' is empty").get(),
+            ));
         }
         let named = issuer.map(|issuer| runner_key(issuer, id));
         let revoked = self.runners.denied().iter().any(|key| match &named {
@@ -348,12 +369,18 @@ impl Server {
         // An empty one is a mistake, never "whatever the issuer".
         if issuer == Some("") {
             return Err(JigError::invalid(
-                "'issuer' está vacío: pon el iss del emisor, o no lo mandes",
+                msg!(
+                    es: "'issuer' está vacío: pon el iss del emisor, o no lo mandes",
+                    en: "'issuer' is empty: give the issuer's iss, or leave it out"
+                )
+                .get(),
             ));
         }
         let issuer = issuer.unwrap_or_default();
         if id.chars().chain(issuer.chars()).any(char::is_control) {
-            return Err(JigError::invalid("id de runner inválido"));
+            return Err(JigError::invalid(
+                msg!(es: "id de runner inválido", en: "invalid runner id").get(),
+            ));
         }
         // Without an issuer (the local socket) it names every runner of that `sub`.
         let key = runner_key(issuer, id);
@@ -582,7 +609,11 @@ impl RunnerHost for Server {
             if !tree.entries.values().any(|e| e.hash == hash) {
                 return Err(JigError::new(
                     ErrorCode::Forbidden,
-                    "ese contenido no es del árbol del trabajo",
+                    msg!(
+                        es: "ese contenido no es del árbol del trabajo",
+                        en: "that content is not in the job's tree"
+                    )
+                    .get(),
                 ));
             }
             let bytes = project.store.blobs().read_verified(&hash)?;
@@ -843,9 +874,10 @@ mod tests {
         assert_eq!(other["ok"], true, "{other}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_revocation_that_cannot_be_saved_still_refuses_the_runner_and_says_so() {
-        use std::os::unix::fs::PermissionsExt;
+        use jig_fs::os::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let server = Server::open(home.path(), work.path()).unwrap();

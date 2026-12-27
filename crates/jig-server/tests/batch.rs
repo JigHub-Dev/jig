@@ -619,7 +619,7 @@ fn kill_nine_rounds(rounds: usize) {
                         json!({"id": format!("req-{round}-{i}"), "op": "land",
                                "args": {"folder": folder, "motive": format!("r{round} f{i}")}})
                     );
-                    let mut stream = std::os::unix::net::UnixStream::connect(&socket).ok()?;
+                    let mut stream = jig_fs::os::UnixStream::connect(&socket).ok()?;
                     stream.write_all(line.as_bytes()).ok()?;
                     let mut reply = String::new();
                     BufReader::new(stream).read_line(&mut reply).ok()?;

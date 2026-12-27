@@ -1,3 +1,4 @@
+// lang:file
 //! `jig agent-kit install --global`: puts the skill, the instruction rule and the hooks in the user's own
 //! Claude Code configuration (`$CLAUDE_CONFIG_DIR`, or `~/.claude`). A person runs it, never a test against
 //! the real directory: it is meant for every project of that person, and the hooks do nothing outside jig folders.
@@ -5,6 +6,7 @@
 use std::path::PathBuf;
 
 use jig_agentkit::{Lang, hooks, texts};
+use jig_types::{msg, tr};
 
 fn claude_dir() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
@@ -14,7 +16,7 @@ fn claude_dir() -> Result<PathBuf, String> {
         .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".claude"))
         .ok_or_else(|| {
-            "No se pudo determinar ~/.claude (define HOME o CLAUDE_CONFIG_DIR).".to_string()
+            msg!(es: "No se pudo determinar ~/.claude (define HOME o CLAUDE_CONFIG_DIR).", en: "Could not work out ~/.claude (set HOME or CLAUDE_CONFIG_DIR).").get().to_string()
         })
 }
 
@@ -38,19 +40,28 @@ pub fn install_global() -> Result<String, String> {
     // A file that cannot be merged is left alone before anything is written.
     let existing = std::fs::read_to_string(&settings).ok();
     let merged = hooks::merge_settings(existing.as_deref(), &jig_bin, true)?;
+    // In the language the client speaks.
+    let lang = match jig_types::lang::current() {
+        jig_types::lang::Lang::En => Lang::En,
+        jig_types::lang::Lang::Es => Lang::Es,
+    };
+    write(&rules, &texts::block(lang, &[], texts::Agents::default()))?;
     write(
-        &rules,
-        &texts::block(Lang::Es, &[], texts::Agents::default()),
+        &skill,
+        if lang == Lang::En {
+            texts::SKILL_EN
+        } else {
+            texts::SKILL
+        },
     )?;
-    write(&skill, texts::SKILL)?;
     if let Some(text) = merged {
         if existing.is_some() {
             let _ = std::fs::copy(&settings, dir.join("settings.json.jig-backup"));
         }
         write(&settings, &text)?;
     }
-    Ok(format!(
-        "Kit de jig instalado para todos tus proyectos: {}, {} y los hooks en {} (copia previa: settings.json.jig-backup). Los hooks no hacen nada fuera de una carpeta de jig.\n",
+    Ok(tr!(
+        es: "Kit de jig instalado para todos tus proyectos: {}, {} y los hooks en {} (copia previa: settings.json.jig-backup). Los hooks no hacen nada fuera de una carpeta de jig.\n", en: "jig kit installed for all your projects: {}, {} and the hooks in {} (previous copy: settings.json.jig-backup). The hooks do nothing outside a jig folder.\n",
         rules.display(),
         skill.display(),
         settings.display()

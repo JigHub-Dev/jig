@@ -1,5 +1,6 @@
 //! `tools/install.sh` refuses a system it has no package for (only Linux x86_64 with a new enough glibc and
 //! macOS arm64 have one) before it downloads or writes anything, and says how to build from source.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

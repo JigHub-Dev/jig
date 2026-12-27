@@ -71,7 +71,7 @@ pub(crate) fn redact(text: &str, paths: &[(&Path, &str)]) -> String {
     ];
     let mut known: Vec<(String, &str)> = Vec::new();
     for (path, name) in paths {
-        let real = std::fs::canonicalize(path).ok();
+        let real = jig_fs::canonicalize(path).ok();
         for p in std::iter::once(*path).chain(real.as_deref()) {
             if let Some(p) = p.to_str().filter(|p| p.len() > 1) {
                 known.push((p.trim_end_matches('/').to_string(), name));
@@ -143,7 +143,7 @@ struct Known {
 fn prefixes(roots: &[(&Path, &str)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (root, name) in roots {
-        let real = std::fs::canonicalize(root).ok();
+        let real = jig_fs::canonicalize(root).ok();
         for root in std::iter::once(*root).chain(real.as_deref()) {
             if let Some(root) = root.to_str() {
                 let root = root.trim_end_matches('/');
@@ -161,7 +161,7 @@ fn prefixes(roots: &[(&Path, &str)]) -> Vec<(String, String)> {
 fn shown_as(path: &Path, roots: &[(&Path, &str)]) -> String {
     let mut best: Option<(usize, String)> = None;
     for (root, name) in roots {
-        let real = std::fs::canonicalize(root).ok();
+        let real = jig_fs::canonicalize(root).ok();
         for root in std::iter::once(*root).chain(real.as_deref()) {
             let Ok(rest) = path.strip_prefix(root) else {
                 continue;

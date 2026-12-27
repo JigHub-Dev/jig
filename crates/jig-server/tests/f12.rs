@@ -3,6 +3,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use common::{Daemon, synthetic_project, wait_until, write};
 use serde_json::{Value, json};
 
 const LONG: Duration = Duration::from_secs(90);
+#[cfg(unix)]
 const TOKEN: &str = "sk-ant-oat01-FAKE0123456789";
 
 fn resolvers() -> PathBuf {
@@ -347,6 +349,7 @@ fn wait_failed(d: &Daemon, of: u64) -> Value {
     last
 }
 
+#[cfg(unix)]
 fn token_file(dir: &Path, mode: u32) -> PathBuf {
     let path = dir.join("oauth-token");
     std::fs::write(&path, format!("{TOKEN}\n")).unwrap();
@@ -354,6 +357,7 @@ fn token_file(dir: &Path, mode: u32) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 /// Every file under `dir` that holds `needle`.
 fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -373,6 +377,7 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(unix)]
 #[test]
 fn the_token_file_reaches_the_command_and_is_struck_out_of_everything_jig_keeps() {
     let scratch = tempfile::tempdir().unwrap();
@@ -424,6 +429,7 @@ fn the_token_file_reaches_the_command_and_is_struck_out_of_everything_jig_keeps(
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_token_file_open_to_others_is_refused_without_saying_what_it_holds() {
     let scratch = tempfile::tempdir().unwrap();

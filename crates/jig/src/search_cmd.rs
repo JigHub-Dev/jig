@@ -1,6 +1,8 @@
+// lang:file
 //! Agent-facing text of `jig search` (contract F10). The snippets and motives are text an agent wrote or
 //! that lives in the project: they reach the terminal through `out()`, which neutralizes control characters.
 
+use jig_types::{msg, tr};
 use serde_json::Value;
 
 use crate::render::format_time;
@@ -25,8 +27,9 @@ pub fn render(r: &Value) -> String {
     let query = s(r, "query");
     let semantic = engine["semantic"].as_bool().unwrap_or(false);
     if query.trim().is_empty() {
-        out.push_str(&format!(
-            "Índice de búsqueda: {} · {} filas ({} trozos de código en {} archivos, {} cambios) · hasta @{} de @{}.\n",
+        out.push_str(&tr!(
+            es: "Índice de búsqueda: {} · {} filas ({} trozos de código en {} archivos, {} cambios) · hasta @{} de @{}.\n",
+            en: "Search index: {} · {} rows ({} code chunks in {} files, {} changes) · up to @{} of @{}.\n",
             s(index, "state"),
             n(index, "rows"),
             n(index, "code_rows"),
@@ -37,38 +40,45 @@ pub fn render(r: &Value) -> String {
         ));
         out.push_str(&engine_line(engine, semantic));
         if let Some(b) = index.get("building").filter(|b| !b.is_null()) {
-            out.push_str(&format!(
-                "Construyéndose: {}/{}.\n",
+            out.push_str(&tr!(
+                es: "Construyéndose: {}/{}.\n",
+                en: "Building: {}/{}.\n",
                 n(b, "done"),
                 n(b, "total")
             ));
         }
         if let Some(e) = index["last_error"].as_str() {
-            out.push_str(&format!("Último error del indexador: {e}\n"));
+            out.push_str(
+                &tr!(es: "Último error del indexador: {e}\n", en: "Last indexer error: {e}\n"),
+            );
         }
-        out.push_str("Siguiente paso posible: jig search \"tu pregunta\"; jig search --reindex reconstruye el índice.\n");
+        out.push_str(msg!(es: "Siguiente paso posible: jig search \"tu pregunta\"; jig search --reindex reconstruye el índice.\n", en: "Possible next step: jig search \"your question\"; jig search --reindex rebuilds the index.\n").get());
         return out;
     }
     out.push_str(&engine_line(engine, semantic));
     if r["reindexed"].as_bool() == Some(true) {
-        out.push_str("Índice reconstruido desde cero.\n");
+        out.push_str(
+            msg!(es: "Índice reconstruido desde cero.\n", en: "Index rebuilt from scratch.\n")
+                .get(),
+        );
     }
     match s(index, "state") {
-        "stale" => out.push_str(&format!(
-            "Aviso: el índice llega a @{} y el tronco a @{}; se pone al día en segundo plano.\n",
+        "stale" => out.push_str(&tr!(
+            es: "Aviso: el índice llega a @{} y el tronco a @{}; se pone al día en segundo plano.\n",
+            en: "Note: the index reaches @{} and the trunk @{}; it catches up in the background.\n",
             n(index, "tip"),
             n(index, "trunk_tip")
         )),
-        "building" => out.push_str("Aviso: el índice se está actualizando en segundo plano.\n"),
+        "building" => out.push_str(msg!(es: "Aviso: el índice se está actualizando en segundo plano.\n", en: "Note: the index is being updated in the background.\n").get()),
         "missing" => out.push_str(
-            "Todavía no hay índice; se construye en segundo plano. Repite en un momento.\n",
+            msg!(es: "Todavía no hay índice; se construye en segundo plano. Repite en un momento.\n", en: "There is no index yet; it is being built in the background. Try again in a moment.\n").get(),
         ),
         _ => {}
     }
     let code = r["code"].as_array().cloned().unwrap_or_default();
     let changes = r["changes"].as_array().cloned().unwrap_or_default();
     if !code.is_empty() {
-        out.push_str("\nCódigo (archivo:líneas, parecido):\n");
+        out.push_str(msg!(es: "\nCódigo (archivo:líneas, parecido):\n", en: "\nCode (file:lines, similarity):\n").get());
         for hit in &code {
             out.push_str(&format!(
                 "  {}:{}-{}  {:.2}\n",
@@ -88,7 +98,7 @@ pub fn render(r: &Value) -> String {
         }
     }
     if !changes.is_empty() {
-        out.push_str("\nCambios:\n");
+        out.push_str(msg!(es: "\nCambios:\n", en: "\nChanges:\n").get());
         for hit in &changes {
             out.push_str(&format!(
                 "  @{}  {:.2}  {} · {} · {}\n",
@@ -101,25 +111,28 @@ pub fn render(r: &Value) -> String {
         }
     }
     if code.is_empty() && changes.is_empty() {
-        out.push_str("Nada parecido en el índice.\n");
+        out.push_str(
+            msg!(es: "Nada parecido en el índice.\n", en: "Nothing similar in the index.\n").get(),
+        );
     } else {
-        out.push_str("\nSiguiente paso posible: jig cat <ruta> o jig show @N para leer lo que te interese.\n");
+        out.push_str(msg!(es: "\nSiguiente paso posible: jig cat <ruta> o jig show @N para leer lo que te interese.\n", en: "\nPossible next step: jig cat <path> or jig show @N to read what interests you.\n").get());
     }
     out
 }
 
 fn engine_line(engine: &Value, semantic: bool) -> String {
-    let mut line = format!(
-        "Motor: {} ({}).\n",
+    let mut line = tr!(
+        es: "Motor: {} ({}).\n",
+        en: "Engine: {} ({}).\n",
         s(engine, "id"),
         if semantic {
-            "por significado"
+            msg!(es: "por significado", en: "by meaning").get()
         } else {
-            "léxico, sin modelo"
+            msg!(es: "léxico, sin modelo", en: "lexical, no model").get()
         }
     );
     if let Some(note) = engine["note"].as_str() {
-        line.push_str(&format!("Nota: {note}.\n"));
+        line.push_str(&tr!(es: "Nota: {note}.\n", en: "Note: {note}.\n"));
     }
     line
 }

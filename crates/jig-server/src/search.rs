@@ -8,6 +8,9 @@
 //! always answers; with a model (a helper process, see `jig_search::ProcessEmbedder`) the model's index
 //! is built in the background and queries use the lexical one until it is ready.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -376,7 +379,14 @@ impl Project {
             (Arc::new(HashEmbedder::default()), Some(why))
         };
         if std::env::var("JIG_SEARCH_ENGINE").is_ok_and(|v| v == "hash") {
-            return lexical("motor léxico forzado por JIG_SEARCH_ENGINE=hash".into());
+            return lexical(
+                msg!(
+                    es: "motor léxico forzado por JIG_SEARCH_ENGINE=hash",
+                    en: "lexical engine forced by JIG_SEARCH_ENGINE=hash"
+                )
+                .get()
+                .into(),
+            );
         }
         let dir = std::env::var_os("JIG_EMBED_MODEL_DIR")
             .map(PathBuf::from)
@@ -385,20 +395,27 @@ impl Project {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home.join("bin").join("jig-embed"));
         if !dir.is_dir() {
-            return lexical(format!(
-                "no hay modelo de vectores instalado ({}): respondo con búsqueda léxica, que halla palabras parecidas pero no sinónimos; para activarla, pon ahí config.json, tokenizer.json y model.safetensors y compila jig-embed (embed/)",
+            return lexical(tr!(
+                    es: "no hay modelo de vectores instalado ({}): respondo con búsqueda léxica, que halla palabras parecidas pero no sinónimos; para activarla, pon ahí config.json, tokenizer.json y model.safetensors y compila jig-embed (embed/)",
+                    en: "no embedding model is installed ({}): answering with lexical search, which finds similar words but not synonyms; to enable it, put config.json, tokenizer.json and model.safetensors there and build jig-embed (embed/)",
                 dir.display()
             ));
         }
         let mut slot = lock(&self.search.model);
         if matches!(&*slot, Model::Ready(m) if !m.is_alive()) {
-            *slot = Model::Failed("el programa auxiliar se cerró".into(), Instant::now());
+            *slot = Model::Failed(
+                msg!(es: "el programa auxiliar se cerró", en: "the helper program exited")
+                    .get()
+                    .into(),
+                Instant::now(),
+            );
         }
         match &*slot {
             Model::Ready(m) => return (m.clone() as Arc<dyn Embedder>, None),
             Model::Failed(why, at) if at.elapsed() < MODEL_RETRY => {
-                return lexical(format!(
-                    "el modelo de vectores no está disponible ({why}): búsqueda léxica"
+                return lexical(tr!(
+                        es: "el modelo de vectores no está disponible ({why}): búsqueda léxica",
+                        en: "the embedding model is not available ({why}): lexical search"
                 ));
             }
             _ => {}
@@ -411,8 +428,9 @@ impl Project {
             }
             Err(e) => {
                 *slot = Model::Failed(e.0.clone(), Instant::now());
-                lexical(format!(
-                    "el modelo de vectores no está disponible ({e}): búsqueda léxica"
+                lexical(tr!(
+                        es: "el modelo de vectores no está disponible ({e}): búsqueda léxica",
+                        en: "the embedding model is not available ({e}): lexical search"
                 ))
             }
         }
@@ -465,7 +483,9 @@ impl Project {
             }
         }
         let paths: Vec<&str> = r.changes.iter().take(30).map(|c| c.path.as_str()).collect();
+        // lang:end
         text.push_str(&format!("archivos: {}\n", paths.join(" ")));
+        // lang:begin
         text
     }
 
@@ -475,10 +495,11 @@ impl Project {
         let _one = lock(&self.search.update);
         let _building = lock(&BUILD);
         if self.is_retired() {
-            return Err(JigError::not_found(format!(
-                "el proyecto {} no existe",
-                self.name
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "el proyecto {} no existe", en: "project {} does not exist",
+                    self.name
+                ),
+            ));
         }
         let id = embedder.id();
         let dir = self.search_dir(&id);
@@ -509,8 +530,9 @@ impl Project {
         if rows.saturating_mul(ROW_BYTES) > cap {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!(
-                    "este proyecto es demasiado grande para la búsqueda de este servidor ({} archivos; caben unos {})",
+                tr!(
+                        es: "este proyecto es demasiado grande para la búsqueda de este servidor ({} archivos; caben unos {})",
+                        en: "this project is too large for this server's search ({} files; about {} fit)",
                     files.len(),
                     cap / ROW_BYTES
                 ),
@@ -602,13 +624,21 @@ impl Project {
         if over_network && std::env::var("JIG_SEARCH").is_ok_and(|v| v == "off") {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                "la búsqueda está apagada en este servidor",
+                msg!(
+                    es: "la búsqueda está apagada en este servidor",
+                    en: "search is turned off on this server"
+                )
+                .get(),
             )
             .with_details(json!({"reason": "search_off"})));
         }
         if !matches!(mode, "both" | "code" | "changes") {
             return Err(JigError::invalid(
-                "modo de búsqueda desconocido: usa both, code o changes",
+                msg!(
+                    es: "modo de búsqueda desconocido: usa both, code o changes",
+                    en: "unknown search mode: use both, code or changes"
+                )
+                .get(),
             ));
         }
         let n = (n.map(|n| n as usize).unwrap_or(DEFAULT_N)).clamp(1, 100);
@@ -626,7 +656,10 @@ impl Project {
                 self.search_want();
                 let (e, _) = lexical_pair();
                 embedder = e;
-                note = Some("reconstruyendo el índice del modelo en segundo plano; mientras tanto respondo con búsqueda léxica".into());
+                note = Some(msg!(
+                    es: "reconstruyendo el índice del modelo en segundo plano; mientras tanto respondo con búsqueda léxica",
+                    en: "rebuilding the model index in the background; meanwhile answering with lexical search"
+                ).get().into());
             } else {
                 update = json!(self.search_update(embedder.as_ref(), true)?);
             }
@@ -645,7 +678,10 @@ impl Project {
             let (e, _) = lexical_pair();
             embedder = e;
             note.get_or_insert_with(|| {
-                "el índice del modelo se está construyendo en segundo plano; mientras tanto respondo con búsqueda léxica".into()
+                msg!(
+                    es: "el índice del modelo se está construyendo en segundo plano; mientras tanto respondo con búsqueda léxica",
+                    en: "the model index is being built in the background; meanwhile answering with lexical search"
+                ).get().into()
             });
             index = self.search_current(embedder.as_ref());
         }
@@ -771,6 +807,7 @@ fn lexical_pair() -> (Arc<dyn Embedder>, Option<String>) {
     (Arc::new(HashEmbedder::default()), None)
 }
 
+// lang:end
 #[cfg(test)]
 mod tests {
     use super::*;

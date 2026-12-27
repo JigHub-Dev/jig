@@ -1,3 +1,6 @@
+// lang:file
+
+use crate::tr;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -198,8 +201,7 @@ pub fn check_path_bounds(path: &str) -> Result<(), JigError> {
         return Ok(());
     }
     let shown: String = path.chars().take(80).collect();
-    Err(JigError::invalid(format!(
-        "la ruta {shown:?}... pasa de {MAX_PATH_BYTES} bytes, un nombre suyo de {MAX_NAME_BYTES}, o tiene más de {MAX_PATH_DEPTH} niveles"
+    Err(JigError::invalid(tr!(es: "la ruta {shown:?}... pasa de {MAX_PATH_BYTES} bytes, un nombre suyo de {MAX_NAME_BYTES}, o tiene más de {MAX_PATH_DEPTH} niveles", en: "path {shown:?}... is over {MAX_PATH_BYTES} bytes, has a name over {MAX_NAME_BYTES}, or has more than {MAX_PATH_DEPTH} levels"
     ))
     .with_details(serde_json::json!({
         "reason": "path_too_long",
@@ -219,8 +221,7 @@ fn prefixes(path: &str) -> impl Iterator<Item = &str> {
 pub fn merged_on_disk(a: &str, b: &str) -> JigError {
     JigError::new(
         ErrorCode::CaseCollision,
-        format!(
-            "{a:?} y {b:?}: este disco los toma por el mismo nombre y no puede tener los dos; borra o renombra uno (un land con files, sin carpeta)"
+        tr!(es: "{a:?} y {b:?}: este disco los toma por el mismo nombre y no puede tener los dos; borra o renombra uno (un land con files, sin carpeta)", en: "{a:?} and {b:?}: this disk takes them for the same name and cannot hold both; delete or rename one (a land with files, without a folder)"
         ),
     )
     .with_details(serde_json::json!({"paths": [a, b]}))
@@ -229,7 +230,7 @@ pub fn merged_on_disk(a: &str, b: &str) -> JigError {
 fn collision(a: &str, b: &str) -> JigError {
     JigError::new(
         ErrorCode::CaseCollision,
-        format!("{a:?} y {b:?} son el mismo nombre en algunos discos: borra o renombra uno"),
+        tr!(es: "{a:?} y {b:?} son el mismo nombre en algunos discos: borra o renombra uno", en: "{a:?} and {b:?} are the same name on some disks: delete or rename one"),
     )
     .with_details(serde_json::json!({"paths": [a, b]}))
 }
@@ -407,8 +408,7 @@ pub fn spelling_collision(a: &str, b: &str) -> JigError {
     };
     JigError::new(
         ErrorCode::CaseCollision,
-        format!(
-            "{a:?} ({}) y {b:?} ({}) son la misma ruta para jig, solo cambia la normalización Unicode: borra o renombra una",
+        tr!(es: "{a:?} ({}) y {b:?} ({}) son la misma ruta para jig, solo cambia la normalización Unicode: borra o renombra una", en: "{a:?} ({}) and {b:?} ({}) are the same path for jig, only the Unicode normalization differs: delete or rename one",
             form(a),
             form(b)
         ),
@@ -440,10 +440,11 @@ impl Manifest {
             .keys()
             .find(|p| p.reaches_rename_temp() && !before.entries.contains_key(*p))
         {
-            return Err(JigError::invalid(format!(
-                "la ruta {:?} usa un nombre que jig reserva para renombrar directorios: cámbialo",
-                temp.as_str()
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "la ruta {:?} usa un nombre que jig reserva para renombrar directorios: cámbialo", en: "path {:?} uses a name that jig reserves for renaming directories: change it",
+                    temp.as_str()
+                ),
+            ));
         }
         let pairs = same_key_pairs(self.entries.keys());
         if pairs.is_empty() {

@@ -11,7 +11,7 @@
 //! Network (petition P5): off unless `<home>/jigd.toml` (or the file of `--net-config <file>`) has a `[net]`
 //! table; see `docs/PROTOCOLO.md`, section "Red".
 
-use std::os::unix::fs::MetadataExt;
+use jig_fs::os::MetadataExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -131,7 +131,17 @@ fn parse_args() -> Result<Settings, String> {
     })
 }
 
+/// `jigd --version --json`. The version and the trunk are of letters, digits and dots.
+fn version_json(version: &str, built_from: Option<&str>) -> String {
+    let tx = built_from
+        .and_then(|tx| tx.trim().trim_start_matches('@').parse::<u64>().ok())
+        .map_or("null".to_string(), |tx| tx.to_string());
+    format!("{{\"name\":\"jigd\",\"version\":\"{version}\",\"trunk_tx\":{tx}}}")
+}
+
 fn main() -> ExitCode {
+    // Before any thread: the environment is only changed now.
+    jig_fs::ensure_home();
     // Before any thread: what the allocator keeps of freed memory is set now or never.
     jig_fs::return_freed_memory();
     jig_fs::limit_heap_arenas();
@@ -139,7 +149,14 @@ fn main() -> ExitCode {
         let built = option_env!("JIG_BUILD_TX")
             .map(|tx| format!(" (tronco @{})", tx.trim_start_matches('@')))
             .unwrap_or_default();
-        println!("jigd {}{built}", env!("CARGO_PKG_VERSION"));
+        if std::env::args().any(|a| a == "--json") {
+            println!(
+                "{}",
+                version_json(env!("CARGO_PKG_VERSION"), option_env!("JIG_BUILD_TX"))
+            );
+        } else {
+            println!("jigd {}{built}", env!("CARGO_PKG_VERSION"));
+        }
         return ExitCode::SUCCESS;
     }
     let settings = match parse_args() {
@@ -392,4 +409,18 @@ fn watch_socket(server: &Arc<Server>, grace: Duration) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::version_json;
+
+    #[test]
+    fn the_version_as_data() {
+        assert_eq!(
+            version_json("1.2.3", Some("@45")),
+            r#"{"name":"jigd","version":"1.2.3","trunk_tx":45}"#
+        );
+        assert!(version_json("1.2.3", None).ends_with(r#""trunk_tx":null}"#));
+    }
 }

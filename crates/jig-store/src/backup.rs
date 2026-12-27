@@ -20,6 +20,7 @@
 //! projects/<name>/{receipts,verify,dossier,repair,folders}/   small state, copied before the pin
 //! resolvers/                    home-level configuration, when there is one
 //! export-scan/                  the content rules of exports, when there are any
+//! CHECKED.json                  what was verified, so the next backup here does not read it again
 //! projects/.runners/            revoked runners (denied), what the others may run (seen.json) and
 //!                               the records org.log and allow.log; never the exceptions, allow.json
 //! ```
@@ -35,19 +36,26 @@
 //! that of a restore cut short (`.<home>.replaced-*`) and that of the home the backup was taken from,
 //! or of the one given instead ([`RestoreOptions::revoked_from`]).
 
+// lang:file
+
+use jig_fs::os::{FileExt, OpenOptionsExt};
+use jig_types::tr;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jig_types::{ChangeOp, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
+use jig_types::{ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
 use serde::{Deserialize, Serialize};
 
+use crate::copy::{Seen, Trees, long_way};
 use crate::manifests::{self, Parsed, Source, loose_header};
+#[path = "backup_checked.rs"]
+mod checked;
+
 use crate::pack::{Cache, PackSet, read_in};
 use crate::runners::record_files;
 use crate::{
@@ -155,6 +163,8 @@ pub struct BackupOptions {
     pub quick: bool,
     /// Keep only this many backups in the destination (the new one included).
     pub keep: Option<usize>,
+    /// Read every blob again, whatever the last backup here noted as verified.
+    pub full: bool,
 }
 
 /// How far a running backup is, for whoever wants to say so (see [`backup_with_progress`]).
@@ -209,6 +219,8 @@ pub struct BackupReport {
     pub verify_ms: u64,
     /// Blobs hashed by the verification.
     pub hashed: u64,
+    /// Blobs not read again: verified by an earlier backup and unchanged since.
+    pub reused: u64,
     /// Names of the old backups removed by the retention.
     pub removed: Vec<String>,
 }
@@ -226,6 +238,8 @@ pub struct VerifyReport {
     pub hashed: u64,
     /// Bytes hashed.
     pub hashed_bytes: u64,
+    /// Blobs left unread because an earlier backup verified them (only while taking a backup).
+    pub reused: u64,
 }
 
 /// What was checked for one project.
@@ -258,13 +272,12 @@ impl VerifyReport {
             return Ok(self);
         }
         let more = self.problem_count - self.problems.len();
-        let mut message = format!(
-            "{} problema(s) en el respaldo: {}",
+        let mut message = tr!(es: "{} problema(s) en el respaldo: {}", en: "{} problem(s) in the backup: {}",
             self.problem_count,
             self.problems.join("; ")
         );
         if more > 0 {
-            message.push_str(&format!("; y {more} más"));
+            message.push_str(&tr!(es: "; y {more} más", en: "; and {more} more"));
         }
         Err(JigError::corrupt(message).with_details(serde_json::json!({
             "problems": self.problems,
@@ -739,7 +752,7 @@ fn list_of(home: &Path) -> Result<Option<BTreeSet<String>>> {
         Ok(true) => read_revoked(home).map(Some),
         Err(e) => Err(JigError::new(
             ErrorCode::Io,
-            format!("no se puede leer {}: {e}", file.display()),
+            tr!(es: "no se puede leer {}: {e}", en: "cannot read {}: {e}", file.display()),
         )
         .server_path(&file)),
     }
@@ -756,8 +769,7 @@ fn source_revocations(
     let (source, list) = match given {
         Some(from) => {
             if !from.is_dir() {
-                return Err(JigError::not_found(format!(
-                    "--revoked-from {}: no es una carpeta",
+                return Err(JigError::not_found(tr!(es: "--revoked-from {}: no es una carpeta", en: "--revoked-from {}: not a folder",
                     from.display()
                 ))
                 .server_path(from));
@@ -774,10 +786,11 @@ fn source_revocations(
                 list_of(source_home).map_err(|e| {
                     JigError::new(
                     e.code,
-                    format!(
-                        "el hogar de donde salió el respaldo, {}, puede tener revocaciones que el \
+                    tr!(es: "el hogar de donde salió el respaldo, {}, puede tener revocaciones que el \
                          respaldo no tiene: {}. Arréglalo o pasa ese hogar, o una copia, con \
-                         `--revoked-from <hogar>`",
+                         `--revoked-from <hogar>`", en: "the home the backup came from, {}, may hold revocations that the \
+                         backup does not have: {}. Fix it, or pass that home or a copy of it with \
+                         `--revoked-from <home>`",
                         source_home.display(),
                         e.message
                     ),
@@ -896,8 +909,12 @@ fn copy_log_prefix(src: &Path, dst: &Path, end: u64) -> Result<u32> {
 }
 
 fn crc32_of_file(path: &Path) -> Result<u32> {
+    crc32_of_prefix(path, fs::metadata(path)?.len())
+}
+
+/// The CRC-32 of the first `len` bytes of `path`.
+fn crc32_of_prefix(path: &Path, len: u64) -> Result<u32> {
     let input = File::open(path)?;
-    let len = input.metadata()?.len();
     let mut hasher = crc32fast::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut pos = 0u64;
@@ -927,6 +944,13 @@ fn check_closure(
         p.manifests_checked.store(0, Ordering::Relaxed);
     }
     let mut problems = Vec::new();
+    let sets = [&blobs.packs];
+    let source = blobs.source(&sets);
+    let mut trees = Trees::new(
+        |h: &Hash| source.record(h),
+        |h: &Hash| blobs.read_verified(h),
+        true,
+    );
     let mut seen_manifests: HashSet<Hash> = HashSet::new();
     let mut seen_contents: HashSet<Hash> = HashSet::new();
     let note = |problems: &mut Vec<String>, text: String| {
@@ -941,7 +965,7 @@ fn check_closure(
         {
             note(
                 &mut problems,
-                format!("las notas {notes} de {} no están", record.id),
+                tr!(es: "las notas {notes} de {} no están", en: "the notes {notes} of {} are missing", record.id),
             );
         }
         if !seen_manifests.insert(record.manifest) {
@@ -949,6 +973,43 @@ fn check_closure(
         }
         if let Some(p) = progress {
             p.manifests_checked.fetch_add(1, Ordering::Relaxed);
+        }
+        let content = |problems: &mut Vec<String>,
+                       seen: &mut HashSet<Hash>,
+                       path: &str,
+                       entry: &Entry| {
+            if matches!(entry.kind, EntryKind::Dir) || !seen.insert(entry.hash) {
+                return;
+            }
+            if !blobs.has_content(&entry.hash, entry.size) {
+                note(
+                    problems,
+                    tr!(es: "el contenido de {path} ({}, {} bytes) en {} falta o está truncado", en: "the content of {path} ({}, {} bytes) in {} is missing or truncated",
+                        entry.hash, entry.size, record.id
+                    ),
+                );
+            }
+        };
+        if !long_way() {
+            let mut prove = |hash: Hash, len: u64| {
+                if proven.insert(hash, len).is_none() {
+                    #[cfg(test)]
+                    REBUILT.with(|n| n.set(n.get() + 1));
+                }
+            };
+            let mut entry =
+                |path: &str, e: &Entry| content(&mut problems, &mut seen_contents, path, e);
+            match trees.visit(&record.manifest, &mut prove, &mut entry) {
+                Ok(Seen::Record) => continue,
+                Ok(Seen::Whole(len)) => {
+                    // A loose file says nothing of a copy of it that a pack also holds.
+                    if fs::symlink_metadata(blobs.path(&record.manifest)).is_err() {
+                        proven.insert(record.manifest, len);
+                    }
+                    continue;
+                }
+                Err(_) => {}
+            }
         }
         let manifest = match blobs
             .manifest(&record.manifest)
@@ -970,24 +1031,13 @@ fn check_closure(
             Err(e) => {
                 note(
                     &mut problems,
-                    format!("el manifiesto de {}: {}", record.id, e.message),
+                    tr!(es: "el manifiesto de {}: {}", en: "the manifest of {}: {}", record.id, e.message),
                 );
                 continue;
             }
         };
         for (path, entry) in &manifest.entries {
-            if matches!(entry.kind, EntryKind::Dir) || !seen_contents.insert(entry.hash) {
-                continue;
-            }
-            if !blobs.has_content(&entry.hash, entry.size) {
-                note(
-                    &mut problems,
-                    format!(
-                        "el contenido de {path} ({}, {} bytes) en {} falta o está truncado",
-                        entry.hash, entry.size, record.id
-                    ),
-                );
-            }
+            content(&mut problems, &mut seen_contents, path.as_str(), entry);
         }
     }
     (problems, seen_contents.len() as u64)
@@ -1006,8 +1056,7 @@ fn list_loose_blobs(root: &Path, report: &mut VerifyReport, name: &str) -> Vec<(
             if prefix.starts_with('.') || prefix == "packs" || prefix == manifests::DIR {
                 continue;
             }
-            report.problem(format!(
-                "{name}: «blobs/{prefix}» no es un blob ni un paquete"
+            report.problem(tr!(es: "{name}: «blobs/{prefix}» no es un blob ni un paquete", en: "{name}: “blobs/{prefix}” is neither a blob nor a pack"
             ));
             continue;
         }
@@ -1020,7 +1069,7 @@ fn list_loose_blobs(root: &Path, report: &mut VerifyReport, name: &str) -> Vec<(
                 continue;
             }
             if rest.len() != 62 || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
-                report.problem(format!("{name}: «blobs/{prefix}/{rest}» no es un blob"));
+                report.problem(tr!(es: "{name}: «blobs/{prefix}/{rest}» no es un blob", en: "{name}: “blobs/{prefix}/{rest}” is not a blob"));
                 continue;
             }
             out.push((file.path(), format!("{prefix}{rest}").to_ascii_lowercase()));
@@ -1032,10 +1081,12 @@ fn list_loose_blobs(root: &Path, report: &mut VerifyReport, name: &str) -> Vec<(
 /// Hashes every file with BLAKE3 on a few threads and reports those whose name is not their hash.
 fn hash_blobs(files: &[(PathBuf, String)], threads: usize) -> (u64, Vec<String>) {
     let next = AtomicUsize::new(0);
+    let lang = jig_types::lang::current();
     let results: Vec<(u64, Vec<String>)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 scope.spawn(|| {
+                    let _lang = jig_types::lang::enter(Some(lang));
                     let (mut bytes, mut bad) = (0u64, Vec::new());
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1052,9 +1103,9 @@ fn hash_blobs(files: &[(PathBuf, String)], threads: usize) -> (u64, Vec<String>)
                                 bytes += fs::metadata(path).map_or(0, |m| m.len());
                             }
                             Ok(_) => {
-                                bad.push(format!("el blob {expected} no coincide con su hash"))
+                                bad.push(tr!(es: "el blob {expected} no coincide con su hash", en: "blob {expected} does not match its hash"))
                             }
-                            Err(e) => bad.push(format!("el blob {expected} no se pudo leer: {e}")),
+                            Err(e) => bad.push(tr!(es: "el blob {expected} no se pudo leer: {e}", en: "blob {expected} could not be read: {e}")),
                         }
                     }
                     (bytes, bad)
@@ -1064,8 +1115,12 @@ fn hash_blobs(files: &[(PathBuf, String)], threads: usize) -> (u64, Vec<String>)
         workers
             .into_iter()
             .map(|w| {
-                w.join()
-                    .unwrap_or((0, vec!["un hilo de verificación murió".into()]))
+                w.join().unwrap_or((
+                    0,
+                    vec![
+                        tr!(es: "un hilo de verificación murió", en: "a verification thread died"),
+                    ],
+                ))
             })
             .collect()
     });
@@ -1087,36 +1142,46 @@ fn verify_packs(
     report: &mut VerifyReport,
     name: &str,
     proven: &Proven,
+    trusted: &checked::Trusted,
 ) {
     for p in &view.packs.problems {
-        report.problem(format!("{name}: paquete dañado: {p}"));
+        report.problem(tr!(es: "{name}: paquete dañado: {p}", en: "{name}: damaged pack: {p}"));
     }
     if !deep {
         return;
     }
-    for pack in &view.packs.packs {
+    let unread = |name: &str| trusted.packs.contains(name);
+    for pack in view.packs.packs.iter().filter(|p| !unread(&p.name)) {
         let mut hasher = blake3::Hasher::new();
         match File::open(&pack.path).and_then(|f| hasher.update_reader(f).map(|_| ())) {
             Ok(()) if Hash(*hasher.finalize().as_bytes()) == pack.pack_hash => {}
-            Ok(()) => report.problem(format!(
-                "{name}: el paquete {} no coincide con su índice",
+            Ok(()) => report.problem(tr!(es: "{name}: el paquete {} no coincide con su índice", en: "{name}: pack {} does not match its index",
                 pack.name
             )),
-            Err(e) => report.problem(format!("{name}: el paquete {}: {e}", pack.name)),
+            Err(e) => report.problem(tr!(es: "{name}: el paquete {}: {e}", en: "{name}: pack {}: {e}", pack.name)),
         }
     }
     let cache = Mutex::new(Cache::new(48 << 20));
     for (pi, pack) in view.packs.packs.iter().enumerate() {
+        if unread(&pack.name) {
+            report.reused += view.packs.in_file_order(pi).map_or(0, |o| o.len() as u64);
+            continue;
+        }
         let objects = view.packs.in_file_order(pi).unwrap_or_else(|e| {
-            report.problem(format!("{name}: el paquete {}: {}", pack.name, e.message));
+            report.problem(tr!(es: "{name}: el paquete {}: {}", en: "{name}: pack {}: {}", pack.name, e.message));
             Vec::new()
         });
-        for (hash, entry) in &objects {
-            let read = match view.packs.manifest_record(hash) {
-                Ok(_) if proven.contains_key(hash) => Ok(Some(())),
-                Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
-                Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
-                Err(e) => Err(e),
+        // Plain contents are independent of each other: a few threads read them ahead.
+        let mut plain = read_objects(&view.packs, &objects, proven);
+        for (at, (hash, entry)) in objects.iter().enumerate() {
+            let read = match plain[at].take() {
+                Some(read) => read,
+                None => match view.packs.manifest_record(hash) {
+                    Ok(_) if proven.contains_key(hash) => Ok(Some(())),
+                    Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
+                    Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
+                    Err(e) => Err(e),
+                },
             };
             match read {
                 Ok(Some(())) => {
@@ -1124,15 +1189,45 @@ fn verify_packs(
                     report.hashed_bytes += entry.size;
                 }
                 Ok(None) => {
-                    report.problem(format!("{name}: el objeto {hash} del paquete no se leyó"))
+                    report.problem(tr!(es: "{name}: el objeto {hash} del paquete no se leyó", en: "{name}: object {hash} of the pack was not read"))
                 }
-                Err(e) => report.problem(format!(
-                    "{name}: el objeto {hash} del paquete: {}",
+                Err(e) => report.problem(tr!(es: "{name}: el objeto {hash} del paquete: {}", en: "{name}: object {hash} of the pack: {}",
                     e.message
                 )),
             }
         }
     }
+}
+
+/// The outcome of reading an object, `None` for those left to the caller.
+type Reads = Vec<Option<Result<Option<()>>>>;
+
+/// Reads and checks, each thread a run of the file with its own cache, every object of `objects`
+/// that is neither a manifest record nor already proven.
+fn read_objects(packs: &PackSet, objects: &[(Hash, crate::pack::Entry)], proven: &Proven) -> Reads {
+    let mut out: Reads = objects.iter().map(|_| None).collect();
+    let threads = threads().min(3);
+    if long_way() || threads < 2 || objects.len() < 64 {
+        return out;
+    }
+    let run = objects.len().div_ceil(threads);
+    let lang = jig_types::lang::current();
+    std::thread::scope(|scope| {
+        for (part, reads) in objects.chunks(run).zip(out.chunks_mut(run)) {
+            scope.spawn(move || {
+                let _lang = jig_types::lang::enter(Some(lang));
+                let cache = Mutex::new(Cache::new((48 << 20) / threads));
+                for ((hash, _), read) in part.iter().zip(reads) {
+                    if proven.contains_key(hash) || !matches!(packs.manifest_record(hash), Ok(None))
+                    {
+                        continue;
+                    }
+                    *read = Some(read_in(packs, &cache, hash).map(|found| found.map(|_| ())));
+                }
+            });
+        }
+    });
+    out
 }
 
 /// A path the records give to the blob that `problem` names.
@@ -1154,20 +1249,23 @@ fn threads() -> usize {
 
 fn read_manifest_file(dir: &Path) -> Result<BackupManifest> {
     let raw = fs::read(dir.join(MANIFEST_NAME)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => JigError::not_found(format!(
-            "{} no es un respaldo completo (falta {MANIFEST_NAME})",
+        std::io::ErrorKind::NotFound => JigError::not_found(tr!(es: "{} no es un respaldo completo (falta {MANIFEST_NAME})", en: "{} is not a complete backup ({MANIFEST_NAME} is missing)",
             dir.display()
         ))
         .server_path(dir),
         _ => e.into(),
     })?;
-    let manifest: BackupManifest = serde_json::from_slice(&raw)
-        .map_err(|e| JigError::corrupt(format!("{MANIFEST_NAME} ilegible: {e}")))?;
+    let manifest: BackupManifest = serde_json::from_slice(&raw).map_err(|e| {
+        JigError::corrupt(
+            tr!(es: "{MANIFEST_NAME} ilegible: {e}", en: "unreadable {MANIFEST_NAME}: {e}"),
+        )
+    })?;
     if manifest.format != BACKUP_FORMAT {
-        return Err(JigError::corrupt(format!(
-            "el respaldo tiene formato {} y esta versión entiende {BACKUP_FORMAT}",
-            manifest.format
-        )));
+        return Err(JigError::corrupt(
+            tr!(es: "el respaldo tiene formato {} y esta versión entiende {BACKUP_FORMAT}", en: "the backup has format {} and this version reads {BACKUP_FORMAT}",
+                manifest.format
+            ),
+        ));
     }
     check_names(&manifest)?;
     Ok(manifest)
@@ -1186,9 +1284,10 @@ fn check_names(manifest: &BackupManifest) -> Result<()> {
         .iter()
         .find(|d| !HOME_DIRS.contains(&d.as_str()))
     {
-        return Err(JigError::corrupt(format!(
-            "{MANIFEST_NAME} nombra una carpeta que un respaldo no lleva: {dir:?}"
-        )));
+        return Err(JigError::corrupt(
+            tr!(es: "{MANIFEST_NAME} nombra una carpeta que un respaldo no lleva: {dir:?}", en: "{MANIFEST_NAME} names a folder that a backup does not carry: {dir:?}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1198,7 +1297,7 @@ fn verify_project(
     project_root: &Path,
     expected: &ProjectBackup,
     deep: bool,
-    built: Option<&Proven>,
+    built: Option<&(Proven, checked::Trusted)>,
     report: &mut VerifyReport,
 ) {
     let name = &expected.name;
@@ -1214,8 +1313,7 @@ fn verify_project(
                     || info.format_version == FORMAT_VERSION_PACKS
                     || info.format_version == FORMAT_VERSION_TRUNKS
                     || info.format_version == FORMAT_VERSION_ZSTD) => {}
-        Ok(info) => report.problem(format!(
-            "{name}: project.json dice «{}» versión de formato {}",
+        Ok(info) => report.problem(tr!(es: "{name}: project.json dice «{}» versión de formato {}", en: "{name}: project.json says “{}” format version {}",
             info.name, info.format_version
         )),
         Err(e) => report.problem(format!("{name}: project.json: {}", e.message)),
@@ -1224,19 +1322,18 @@ fn verify_project(
     let scan = match log::scan_readonly(&log_path) {
         Ok(s) => s,
         Err(e) => {
-            report.problem(format!("{name}: el registro: {}", e.message));
+            report
+                .problem(tr!(es: "{name}: el registro: {}", en: "{name}: the log: {}", e.message));
             return;
         }
     };
     if scan.end != scan.len {
-        report.problem(format!(
-            "{name}: el registro tiene {} bytes sobrantes o dañados al final",
+        report.problem(tr!(es: "{name}: el registro tiene {} bytes sobrantes o dañados al final", en: "{name}: the log has {} extra or damaged bytes at the end",
             scan.len - scan.end
         ));
     }
     if scan.end != expected.log_len || scan.records.len() as u64 != expected.tip {
-        report.problem(format!(
-            "{name}: el registro llega a @{} ({} bytes) y el respaldo anotó @{} ({} bytes)",
+        report.problem(tr!(es: "{name}: el registro llega a @{} ({} bytes) y el respaldo anotó @{} ({} bytes)", en: "{name}: the log reaches @{} ({} bytes) and the backup recorded @{} ({} bytes)",
             scan.records.len(),
             scan.end,
             expected.tip,
@@ -1245,9 +1342,8 @@ fn verify_project(
     }
     match crc32_of_file(&log_path) {
         Ok(crc) if crc == expected.log_crc32 => {}
-        Ok(_) => report.problem(format!("{name}: el CRC del registro no coincide")),
-        Err(e) => report.problem(format!(
-            "{name}: el registro no se pudo leer: {}",
+        Ok(_) => report.problem(tr!(es: "{name}: el CRC del registro no coincide", en: "{name}: the CRC of the log does not match")),
+        Err(e) => report.problem(tr!(es: "{name}: el registro no se pudo leer: {}", en: "{name}: the log could not be read: {}",
             e.message
         )),
     }
@@ -1256,8 +1352,7 @@ fn verify_project(
         .last()
         .map_or_else(|| Hash([0; 32]).to_hex(), |r| r.manifest.to_hex());
     if tip_manifest != expected.tip_manifest {
-        report.problem(format!(
-            "{name}: el manifiesto de la punta no es el anotado"
+        report.problem(tr!(es: "{name}: el manifiesto de la punta no es el anotado", en: "{name}: the manifest of the tip is not the recorded one"
         ));
     }
     let mut all_records = scan.records.clone();
@@ -1269,13 +1364,11 @@ fn verify_project(
         match log::scan_readonly(&tlog) {
             Ok(ts) => {
                 if ts.end != ts.len {
-                    report.problem(format!(
-                        "{tname}: el registro tiene bytes sobrantes o dañados al final"
+                    report.problem(tr!(es: "{tname}: el registro tiene bytes sobrantes o dañados al final", en: "{tname}: the log has extra or damaged bytes at the end"
                     ));
                 }
                 if ts.end != t.log_len || ts.records.len() as u64 != t.tip {
-                    report.problem(format!(
-                        "{tname}: el registro llega a @{} ({} bytes) y el respaldo anotó @{} ({} bytes)",
+                    report.problem(tr!(es: "{tname}: el registro llega a @{} ({} bytes) y el respaldo anotó @{} ({} bytes)", en: "{tname}: the log reaches @{} ({} bytes) and the backup recorded @{} ({} bytes)",
                         ts.records.len(),
                         ts.end,
                         t.tip,
@@ -1284,38 +1377,47 @@ fn verify_project(
                 }
                 match crc32_of_file(&tlog) {
                     Ok(crc) if crc == t.log_crc32 => {}
-                    _ => report.problem(format!("{tname}: el CRC del registro no coincide")),
+                    _ => report.problem(tr!(es: "{tname}: el CRC del registro no coincide", en: "{tname}: the CRC of the log does not match")),
                 }
                 let tip_manifest = ts
                     .records
                     .last()
                     .map_or_else(|| Hash([0; 32]).to_hex(), |r| r.manifest.to_hex());
                 if tip_manifest != t.tip_manifest {
-                    report.problem(format!(
-                        "{tname}: el manifiesto de la punta no es el anotado"
+                    report.problem(tr!(es: "{tname}: el manifiesto de la punta no es el anotado", en: "{tname}: the manifest of the tip is not the recorded one"
                     ));
                 }
                 all_records.extend(ts.records);
             }
-            Err(e) => report.problem(format!("{tname}: el registro: {}", e.message)),
+            Err(e) => report.problem(
+                tr!(es: "{tname}: el registro: {}", en: "{tname}: the log: {}", e.message),
+            ),
         }
     }
     let blobs_root = project_root.join("blobs");
     let view = BlobView::open(&blobs_root);
     // A check of a backup on its own reads everything again: it may be long after it was made.
-    let none = Proven::new();
-    let proven = built.unwrap_or(&none);
+    let none = (Proven::new(), checked::Trusted::default());
+    let (mut proven, trusted) = match built {
+        Some(built) => (&built.0, &built.1),
+        None => (&none.0, &none.1),
+    };
+    let mut checked = Proven::new();
     let mut contents = 0;
     if built.is_none() {
-        let (problems, found) = check_closure(&view, &all_records, None, &mut Proven::new());
+        let (problems, found) = check_closure(&view, &all_records, None, &mut checked);
+        proven = &checked;
         for p in problems {
             report.problem(format!("{name}: {p}"));
         }
         contents = found;
     }
-    verify_packs(&view, deep, report, name, proven);
+    verify_packs(&view, deep, report, name, proven, trusted);
     if deep {
-        let files = list_loose_blobs(&blobs_root, report, name);
+        let mut files = list_loose_blobs(&blobs_root, report, name);
+        let listed = files.len();
+        files.retain(|(path, _)| !trusted.files.contains(path));
+        report.reused += (listed - files.len()) as u64;
         let (bytes, bad) = hash_blobs(&files, threads());
         // In the order of the history, each record finds the tree it rests on already rebuilt; in
         // the order of the folders, each one walked its chain again.
@@ -1324,7 +1426,11 @@ fn verify_project(
             .collect();
         let mut records = manifests::list_records_in(&blobs_root);
         records.sort_by_key(|(hash, ..)| order.get(hash).copied().unwrap_or(usize::MAX));
-        for (hash, _, _, _) in records {
+        for (hash, path, _, _) in records {
+            if trusted.files.contains(&path) {
+                report.reused += 1;
+                continue;
+            }
             if let Some(len) = proven.get(&hash) {
                 report.hashed += 1;
                 report.hashed_bytes += len;
@@ -1336,7 +1442,7 @@ fn verify_project(
                     report.hashed_bytes += bytes.len() as u64;
                 }
                 Ok(None) => {}
-                Err(e) => report.problem(format!("{name}: el manifiesto {hash}: {}", e.message)),
+                Err(e) => report.problem(tr!(es: "{name}: el manifiesto {hash}: {}", en: "{name}: manifest {hash}: {}", e.message)),
             }
         }
         report.hashed += files.len() as u64 - bad.len() as u64;
@@ -1366,20 +1472,22 @@ pub fn verify_backup(dir: &Path, quick: bool, only: &[String]) -> Result<VerifyR
 }
 
 /// [`verify_backup`]; with `built`, one for each project of the manifest, for the backup just
-/// built: its closure was checked as its blobs were copied and is not walked a second time.
+/// built: its closure was checked as its blobs were copied and is not walked a second time, and
+/// what an earlier backup verified is not read again.
 fn verify_dir(
     dir: &Path,
     quick: bool,
     only: &[String],
-    built: Option<&[Proven]>,
+    built: Option<&[(Proven, checked::Trusted)]>,
 ) -> Result<VerifyReport> {
     let manifest = read_manifest_file(dir)?;
     let mut report = VerifyReport::default();
     for name in only {
         if !manifest.projects.iter().any(|p| &p.name == name) {
-            return Err(JigError::not_found(format!(
-                "el respaldo no tiene el proyecto {name}"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "el respaldo no tiene el proyecto {name}", en: "the backup does not have project {name}"
+                ),
+            ));
         }
     }
     for (at, expected) in manifest.projects.iter().enumerate() {
@@ -1388,8 +1496,7 @@ fn verify_dir(
         }
         let root = dir.join("projects").join(&expected.name);
         if !root.is_dir() {
-            report.problem(format!(
-                "{}: falta su carpeta en el respaldo",
+            report.problem(tr!(es: "{}: falta su carpeta en el respaldo", en: "{}: its folder is missing from the backup",
                 expected.name
             ));
             continue;
@@ -1432,8 +1539,8 @@ fn backup_project(
     dst: &Path,
     name: &str,
     c: &mut Counts,
-    proven: &mut Proven,
-) -> Result<ProjectBackup> {
+    since: Since<'_>,
+) -> Result<(ProjectBackup, Verified)> {
     fs::create_dir_all(dst.join("log"))?;
     // 1. Small state first: it can only describe a trunk at or before the pin taken next.
     for file in STATE_FILES {
@@ -1493,6 +1600,22 @@ fn backup_project(
     let blobs_dst = dst.join("blobs");
     let mut missing = Vec::new();
     let mut packed = (0u64, 0u64);
+    let mut proven = Proven::new();
+    let mut listing = None;
+    let mut trusted = None;
+    let src_blobs = src.join("blobs");
+    // Where each log ends in `all_records`, to leave out what was already checked of each.
+    let logs: Vec<(String, u64, u64, PathBuf)> = std::iter::once((
+        String::new(),
+        scan.records.len() as u64,
+        scan.end,
+        dst.join("log").join("trunk.log"),
+    ))
+    .chain(trunks.iter().map(|t| {
+        let log = crate::trunks::trunk_dir(dst, &t.name).join("log");
+        (t.name.clone(), t.tip, t.log_len, log.join("trunk.log"))
+    }))
+    .collect();
     for attempt in 0..CLOSURE_ATTEMPTS {
         let mut blob_counts = Counts {
             progress: c.progress.clone(),
@@ -1512,7 +1635,27 @@ fn backup_project(
         c.to_sync.extend(blob_counts.to_sync);
         c.dirs.extend(blob_counts.dirs);
         let view = BlobView::open(&blobs_dst);
-        missing = check_closure(&view, &all_records, c.progress.as_deref(), proven).0;
+        if since.note.is_some() || since.take_note {
+            listing = Some(checked::Listing::take(
+                &src_blobs,
+                &blobs_dst,
+                since.started,
+            )?);
+        }
+        trusted = match (since.note, &listing) {
+            (Some(note), Some(listing)) => {
+                let written = c.to_sync.iter().map(PathBuf::as_path).collect();
+                match unchecked(note, &logs, &all_records)? {
+                    Some(records) => listing
+                        .trust(note, &blobs_dst, &written, &view.packs)
+                        .map(|t| (t, records)),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let records = trusted.as_ref().map_or(&all_records, |(_, r)| r);
+        missing = check_closure(&view, records, c.progress.as_deref(), &mut proven).0;
         packed = (
             view.packs.walk().map_while(Result::ok).count() as u64,
             view.packs.packs.iter().map(|p| p.pack_len).sum(),
@@ -1523,17 +1666,26 @@ fn backup_project(
         std::thread::sleep(Duration::from_millis(100));
     }
     if !missing.is_empty() {
-        return Err(JigError::corrupt(format!(
-            "el proyecto {name} no tiene todo lo que su registro nombra (el almacén vivo está dañado o se está reorganizando): {}",
-            missing.join("; ")
-        )));
+        return Err(JigError::corrupt(
+            tr!(es: "el proyecto {name} no tiene todo lo que su registro nombra (el almacén vivo está dañado o se está reorganizando): {}", en: "project {name} lacks part of what its log names (the live store is damaged or being reorganized): {}",
+                missing.join("; ")
+            ),
+        ));
     }
-    complete_bases(&src.join("blobs"), &blobs_dst, c)?;
+    let files = c.cloned + c.copied;
+    complete_bases(&src_blobs, &blobs_dst, c)?;
+    if listing.is_some() && c.cloned + c.copied != files {
+        listing = Some(checked::Listing::take(
+            &src_blobs,
+            &blobs_dst,
+            since.started,
+        )?);
+    }
     let (mut blobs, mut blob_bytes) = (0u64, 0u64);
     count_blobs(&blobs_dst, &mut blobs, &mut blob_bytes);
     blobs += packed.0;
     blob_bytes += packed.1;
-    Ok(ProjectBackup {
+    let project = ProjectBackup {
         name: name.to_string(),
         tip: scan.records.len() as u64,
         log_len: scan.end,
@@ -1545,7 +1697,51 @@ fn backup_project(
         blobs,
         blob_bytes,
         trunks,
-    })
+    };
+    let note = listing.filter(|_| since.take_note).map(|listing| {
+        let logs = std::iter::once((String::new(), project.tip, project.log_len, log_crc32))
+            .chain((project.trunks.iter()).map(|t| (t.name.clone(), t.tip, t.log_len, t.log_crc32)))
+            .collect();
+        listing.note(name, logs)
+    });
+    let trusted = trusted.map_or_else(checked::Trusted::default, |(t, _)| t);
+    Ok((project, ((proven, trusted), note)))
+}
+
+/// What the closure check of one project starts from.
+#[derive(Clone, Copy)]
+struct Since<'a> {
+    /// When this backup started.
+    started: u64,
+    /// What the last backup here noted of this project.
+    note: Option<&'a checked::ProjectNote>,
+    /// Whether this backup notes what it verifies (not with `quick`).
+    take_note: bool,
+}
+
+/// What the final verification of a project needs, and its note for the next backup.
+type Verified = ((Proven, checked::Trusted), Option<checked::ProjectNote>);
+
+/// The records `note` does not cover, when every log it noted that is still here starts as it did.
+fn unchecked(
+    note: &checked::ProjectNote,
+    logs: &[(String, u64, u64, PathBuf)],
+    all: &[TxRecord],
+) -> Result<Option<Vec<TxRecord>>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (trunk, records, len, path) in logs {
+        let mut skip = 0;
+        if let Some((_, noted, noted_len, crc)) = note.logs.iter().find(|l| l.0 == *trunk) {
+            if noted > records || noted_len > len || crc32_of_prefix(path, *noted_len)? != *crc {
+                return Ok(None);
+            }
+            skip = *noted;
+        }
+        out.extend_from_slice(&all[at + skip as usize..at + *records as usize]);
+        at += *records as usize;
+    }
+    Ok(Some(out))
 }
 
 fn count_blobs(root: &Path, blobs: &mut u64, bytes: &mut u64) {
@@ -1652,8 +1848,7 @@ pub fn backup_with_progress(
 ) -> Result<BackupReport> {
     let projects_dir = home.join("projects");
     if !projects_dir.is_dir() {
-        return Err(JigError::not_found(format!(
-            "{} no es un hogar de jig (no tiene projects/)",
+        return Err(JigError::not_found(tr!(es: "{} no es un hogar de jig (no tiene projects/)", en: "{} is not a jig home (it has no projects/)",
             home.display()
         ))
         .server_path(home));
@@ -1665,17 +1860,19 @@ pub fn backup_with_progress(
         } else {
             for p in &options.projects {
                 if !all.contains(p) {
-                    return Err(JigError::not_found(format!("el proyecto {p} no existe")));
+                    return Err(JigError::not_found(
+                        tr!(es: "el proyecto {p} no existe", en: "project {p} does not exist"),
+                    ));
                 }
             }
             options.projects.clone()
         }
     };
     fs::create_dir_all(dest)?;
-    let dest = fs::canonicalize(dest)?;
-    if dest.starts_with(fs::canonicalize(&projects_dir)?) {
+    let dest = jig_fs::canonicalize(dest)?;
+    if dest.starts_with(jig_fs::canonicalize(&projects_dir)?) {
         return Err(JigError::invalid(
-            "el destino del respaldo no puede estar dentro de projects/ del hogar",
+            tr!(es: "el destino del respaldo no puede estar dentro de projects/ del hogar", en: "the backup destination cannot be inside projects/ of the home"),
         ));
     }
     let lock = OpenOptions::new()
@@ -1683,10 +1880,12 @@ pub fn backup_with_progress(
         .truncate(false)
         .write(true)
         .open(dest.join(LOCK_NAME))?;
-    if !jig_fs::lock_exclusive_within(&lock, Duration::ZERO)? {
+    // A short wait: a process forked elsewhere in this program holds a copy of the descriptor of the
+    // backup that just ended until it runs its program, and that is not a backup running.
+    if !jig_fs::lock_exclusive_within(&lock, Duration::from_secs(2))? {
         return Err(JigError::new(
             ErrorCode::Busy,
-            format!("ya hay un respaldo corriendo hacia {}", dest.display()),
+            tr!(es: "ya hay un respaldo corriendo hacia {}", en: "a backup to {} is already running", dest.display()),
         )
         .server_path(&dest));
     }
@@ -1701,7 +1900,26 @@ pub fn backup_with_progress(
         final_name = format!("{base}-{n}");
     }
     let staging = dest.join(format!(".{final_name}.partial"));
-    let result = build_backup(home, &staging, &names, created, options, progress);
+    let earlier = if options.quick || options.full {
+        None
+    } else {
+        let source_home = std::path::absolute(home)?.to_string_lossy().into_owned();
+        // Only the newest backup of this home: one without a note of its own means all is read.
+        list_backups(&dest)?
+            .into_iter()
+            .rev()
+            .find(|(_, m)| m.source_home == source_home)
+            .and_then(|(name, _)| checked::read(&dest.join(name), &source_home))
+    };
+    let result = build_backup(
+        home,
+        &staging,
+        &names,
+        created,
+        options,
+        progress,
+        earlier.as_ref(),
+    );
     let (manifest, counts, copy_ms, verify) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -1725,11 +1943,12 @@ pub fn backup_with_progress(
         copy_ms,
         verify_ms: verify.0,
         hashed: verify.1,
+        reused: verify.2,
         removed,
     })
 }
 
-type Built = (BackupManifest, Counts, u64, (u64, u64));
+type Built = (BackupManifest, Counts, u64, (u64, u64, u64));
 
 fn build_backup(
     home: &Path,
@@ -1738,6 +1957,7 @@ fn build_backup(
     created: u64,
     options: &BackupOptions,
     progress: Option<Arc<BackupProgress>>,
+    earlier: Option<&checked::Note>,
 ) -> Result<Built> {
     let copy_started = Instant::now();
     fs::create_dir_all(staging.join("projects"))?;
@@ -1746,17 +1966,24 @@ fn build_backup(
         ..Counts::default()
     };
     let mut projects = Vec::new();
-    let mut proven = Vec::new();
+    let mut verified = Vec::new();
+    let mut notes = Vec::new();
     for name in names {
-        let mut of_project = Proven::new();
-        projects.push(backup_project(
+        let note = earlier.and_then(|n| n.projects.iter().find(|p| &p.name == name));
+        let (project, (built, note)) = backup_project(
             &project_dir(home, name),
             &staging.join("projects").join(name),
             name,
             &mut counts,
-            &mut of_project,
-        )?);
-        proven.push(of_project);
+            Since {
+                started: created,
+                note,
+                take_note: !options.quick,
+            },
+        )?;
+        projects.push(project);
+        verified.push(built);
+        notes.extend(note);
     }
     let mut home_dirs = Vec::new();
     for dir in HOME_DIRS {
@@ -1790,8 +2017,15 @@ fn build_backup(
     )?;
     let copy_ms = copy_started.elapsed().as_millis() as u64;
     let verify_started = Instant::now();
-    let report = verify_dir(staging, options.quick, &[], Some(&proven))?.into_result()?;
-    let verify = (verify_started.elapsed().as_millis() as u64, report.hashed);
+    let report = verify_dir(staging, options.quick, &[], Some(&verified))?.into_result()?;
+    if !options.quick {
+        checked::write(staging, &manifest.source_home, notes)?;
+    }
+    let verify = (
+        verify_started.elapsed().as_millis() as u64,
+        report.hashed,
+        report.reused,
+    );
     Ok((manifest, counts, copy_ms, verify))
 }
 
@@ -1817,8 +2051,7 @@ pub fn restore(
             if !only_revocations(new_home, new_home)? {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "{} ya existe y no está vacío: restaurar nunca escribe sobre un hogar",
+                    tr!(es: "{} ya existe y no está vacío: restaurar nunca escribe sobre un hogar", en: "{} already exists and is not empty: restore never writes over a home",
                         new_home.display()
                     ),
                 )
@@ -1829,7 +2062,7 @@ pub fn restore(
         Err(_) if new_home.exists() => {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!("{} ya existe y no es una carpeta", new_home.display()),
+                tr!(es: "{} ya existe y no es una carpeta", en: "{} already exists and is not a folder", new_home.display()),
             )
             .server_path(new_home));
         }
@@ -1842,9 +2075,10 @@ pub fn restore(
         .collect();
     for name in &options.projects {
         if !manifest.projects.iter().any(|p| &p.name == name) {
-            return Err(JigError::not_found(format!(
-                "el respaldo no tiene el proyecto {name}"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "el respaldo no tiene el proyecto {name}", en: "the backup does not have project {name}"
+                ),
+            ));
         }
     }
 
@@ -1859,7 +2093,7 @@ pub fn restore(
     fs::create_dir_all(&parent)?;
     let leaf = new_home
         .file_name()
-        .ok_or_else(|| JigError::invalid("el nuevo hogar necesita un nombre de carpeta"))?
+        .ok_or_else(|| JigError::invalid(tr!(es: "el nuevo hogar necesita un nombre de carpeta", en: "the new home needs a folder name")))?
         .to_string_lossy()
         .into_owned();
     // A restore cut between its two renames left the target's list here.
@@ -1923,7 +2157,7 @@ fn restore_into(
     manifest: &BackupManifest,
     options: &RestoreOptions,
 ) -> Result<Counts> {
-    use std::os::unix::fs::DirBuilderExt;
+    use jig_fs::os::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1996,16 +2230,18 @@ fn restore_into(
         let truncated = store.recovery().truncated_bytes;
         drop(store);
         if got != project.tip || tip_manifest != project.tip_manifest || truncated != 0 {
-            return Err(JigError::corrupt(format!(
-                "el proyecto {} restaurado no coincide con el respaldo (punta @{got} contra @{}, {truncated} bytes cortados)",
-                project.name, project.tip
-            )));
+            return Err(JigError::corrupt(
+                tr!(es: "el proyecto {} restaurado no coincide con el respaldo (punta @{got} contra @{}, {truncated} bytes cortados)", en: "restored project {} does not match the backup (tip @{got} against @{}, {truncated} bytes cut)",
+                    project.name, project.tip
+                ),
+            ));
         }
         if crc32_of_file(&root.join("log").join("trunk.log"))? != project.log_crc32 {
-            return Err(JigError::corrupt(format!(
-                "el registro restaurado de {} no coincide con el respaldo",
-                project.name
-            )));
+            return Err(JigError::corrupt(
+                tr!(es: "el registro restaurado de {} no coincide con el respaldo", en: "the restored log of {} does not match the backup",
+                    project.name
+                ),
+            ));
         }
         for t in &project.trunks {
             let trunk_store = Store::open_dir(root.clone(), &project.name)
@@ -2020,10 +2256,11 @@ fn restore_into(
                 || tip_manifest != t.tip_manifest
                 || trunk_store.recovery().truncated_bytes != 0
             {
-                return Err(JigError::corrupt(format!(
-                    "el tronco {} de {} restaurado no coincide con el respaldo (punta @{got} contra @{})",
-                    t.name, project.name, t.tip
-                )));
+                return Err(JigError::corrupt(
+                    tr!(es: "el tronco {} de {} restaurado no coincide con el respaldo (punta @{got} contra @{})", en: "restored trunk {} of {} does not match the backup (tip @{got} against @{})",
+                        t.name, project.name, t.tip
+                    ),
+                ));
             }
         }
         let _ = fs::remove_dir_all(root.join("blobs").join(".tmp"));

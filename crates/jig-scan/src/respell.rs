@@ -4,6 +4,9 @@
 //! is not in the base is ever moved or removed (but Finder's `.DS_Store`, and in a folder that is nobody's
 //! work, what [`Discard`] says); in doubt, a conflict.
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -267,8 +270,7 @@ fn pass(root: &Path, mut names: Respelling, dry: bool) -> Result<()> {
                 if names.discard != Discard::All {
                     return Err(JigError::new(
                         ErrorCode::Conflict,
-                        format!(
-                            "{} no lo dejó jig y ocupa el nombre que necesita para renombrar {old_path}/: muévelo fuera o bórralo y repite",
+                        tr!(es: "{} no lo dejó jig y ocupa el nombre que necesita para renombrar {old_path}/: muévelo fuera o bórralo y repite", en: "jig did not leave {} there and it takes the name jig needs to rename {old_path}/: move it away or delete it and try again",
                             tmp.display()
                         ),
                     ).server_path(&tmp));
@@ -342,8 +344,7 @@ fn not_held(
 fn in_the_way(old: &str, new: &str, files: &[String]) -> JigError {
     JigError::new(
         ErrorCode::Conflict,
-        format!(
-            "el tronco tiene {new}/ y esta carpeta {old}/, que en este disco son el mismo directorio, con archivos tuyos que no son del tronco ({}): muévelos fuera o bórralos y vuelve a hacer jig sync. No se ha tocado nada",
+        tr!(es: "el tronco tiene {new}/ y esta carpeta {old}/, que en este disco son el mismo directorio, con archivos tuyos que no son del tronco ({}): muévelos fuera o bórralos y vuelve a hacer jig sync. No se ha tocado nada", en: "the trunk has {new}/ and this folder has {old}/, which are the same directory on this disk, with files of yours that are not in the trunk ({}): move them away or delete them and run jig sync again. Nothing was touched",
             files.join(", ")
         ),
     )
@@ -406,8 +407,7 @@ fn finish(tmp: &Path, target: &Path, shown: &str, auto: Option<(&Manifest, Strin
 fn two_versions(shown: &str, a: &Path, b: &Path) -> JigError {
     JigError::new(
         ErrorCode::Conflict,
-        format!(
-            "un renombrado de {shown}/ quedó a medias y hay dos versiones: {} y {}; deja una y repite",
+        tr!(es: "un renombrado de {shown}/ quedó a medias y hay dos versiones: {} y {}; deja una y repite", en: "a rename of {shown}/ was left halfway and there are two versions: {} and {}; keep one and try again",
             a.display(),
             b.display()
         ),

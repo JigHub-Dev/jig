@@ -18,6 +18,9 @@
 //! - A change already grafted to the destination is refused (`again` forces it).
 //! - `dry_run` only says whether it would clash: nothing in the folder or the trunk changes.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Instant;
@@ -56,9 +59,10 @@ impl Source {
     /// `v1@12`, `v1@10..v1@20` or `v1@10..20`.
     pub(crate) fn parse(text: &str) -> Result<Source> {
         let bad = || {
-            JigError::invalid(format!(
-                "origen de injerto inválido {text:?}: escribe tronco@N (un cambio) o tronco@A..tronco@B (un rango), por ejemplo v1@12 o v1@10..v1@20"
-            ))
+            JigError::invalid(
+                tr!(es: "origen de injerto inválido {text:?}: escribe tronco@N (un cambio) o tronco@A..tronco@B (un rango), por ejemplo v1@12 o v1@10..v1@20", en: "invalid graft source {text:?}: write trunk@N (one change) or trunk@A..trunk@B (a range), for example v1@12 or v1@10..v1@20"
+                ),
+            )
         };
         let number = |t: &str| {
             t.trim()
@@ -80,7 +84,7 @@ impl Source {
                 Some(r) => {
                     if r.trunk.as_deref().is_some_and(|t| t != trunk) {
                         return Err(JigError::invalid(
-                            "un rango de injerto es de un solo tronco: tronco@A..tronco@B",
+                            msg!(es: "un rango de injerto es de un solo tronco: tronco@A..tronco@B", en: "a graft range is within one trunk: trunk@A..trunk@B").get(),
                         ));
                     }
                     number(&r.what).ok_or_else(bad)?
@@ -186,7 +190,7 @@ impl Server {
         let motive = args.str("motive")?.trim().to_string();
         if motive.is_empty() {
             return Err(JigError::invalid(
-                "el motivo del injerto no puede estar vacío",
+                msg!(es: "el motivo del injerto no puede estar vacío", en: "the graft reason cannot be empty").get(),
             ));
         }
         // A retry answers what the first try did, even if the trunk closed meanwhile.
@@ -202,8 +206,7 @@ impl Server {
         if let Some(n) = extras.notes.as_deref()
             && n.len() > crate::dossier::NOTES_MAX_BYTES
         {
-            return Err(JigError::invalid(format!(
-                "las notas pesan {} bytes; el tope es {}",
+            return Err(JigError::invalid(tr!(es: "las notas pesan {} bytes; el tope es {}", en: "the notes are {} bytes; the limit is {}",
                 n.len(),
                 crate::dossier::NOTES_MAX_BYTES
             ))
@@ -229,9 +232,9 @@ impl Server {
         let responsible = crate::caller::responsible_of(args)?;
         if responsible.is_none() && project.tip_config()?.project.require_responsible {
             return Err(JigError::forbidden(
-                "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene",
+                msg!(es: "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene", en: "this project requires someone responsible for the agent ([project] require_responsible) and this identity has none").get(),
                 "responsible",
-                "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible",
+                msg!(es: "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible", en: "set JIG_RESPONSIBLE=<id> (or --responsible <id>), or land with a token that carries the responsible claim").get(),
             ));
         }
         let who = GraftWho {
@@ -313,25 +316,27 @@ impl Project {
     ) -> Result<Vec<(u64, u64)>> {
         if origin.name == self.name {
             return Err(JigError::invalid(
-                "un injerto lleva un cambio de otro tronco: el origen es este mismo",
+                msg!(es: "un injerto lleva un cambio de otro tronco: el origen es este mismo", en: "a graft carries a change from another trunk: the source is this same one").get(),
             ));
         }
         let tip = origin.store.tip().0;
         if source.to > tip {
-            return Err(JigError::not_found(format!(
-                "{} no existe: el tronco {} llega a @{tip}",
-                trunk::label(&source.trunk, source.to),
-                source.trunk
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "{} no existe: el tronco {} llega a @{tip}", en: "{} does not exist: trunk {} goes up to @{tip}",
+                    trunk::label(&source.trunk, source.to),
+                    source.trunk
+                ),
+            ));
         }
         // What is carried over: a record born with the trunk has nothing to carry.
         for tx in source.from..=source.to {
             if origin.store.record(TxId(tx))?.kind == TxKind::Origin {
-                return Err(JigError::invalid(format!(
-                    "{} es el nacimiento del tronco {}: no es un cambio que injertar",
-                    trunk::label(&source.trunk, tx),
-                    source.trunk
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "{} es el nacimiento del tronco {}: no es un cambio que injertar", en: "{} is the birth of trunk {}: it is not a change to graft",
+                        trunk::label(&source.trunk, tx),
+                        source.trunk
+                    ),
+                ));
             }
         }
         if !again {
@@ -339,12 +344,11 @@ impl Project {
                 g.trunk == source.trunk && g.from <= source.to && source.from <= g.to
             });
             if let Some((tx, g)) = hit {
-                return Err(JigError::invalid(format!(
-                    "{} ya está injertado en {} como @{tx}; --again lo injerta otra vez",
+                return Err(JigError::invalid(tr!(es: "{} ya está injertado en {} como @{tx}; --again lo injerta otra vez", en: "{} is already grafted into {} as @{tx}; --again grafts it again",
                     trunk::label(&source.trunk, g.from),
                     self.trunk()
                 ))
-                .with_details(json!({"reason": "already_grafted", "tx": tx, "graft": g, "next": "jig graft … --again, o sigue con lo que falta (jig trunk show)"})));
+                .with_details(json!({"reason": "already_grafted", "tx": tx, "graft": g, "next": msg!(es: "jig graft … --again, o sigue con lo que falta (jig trunk show)", en: "jig graft … --again, or go on with what is left (jig trunk show)").get()})));
             }
         }
         Ok(if squash || source.from == source.to {
@@ -444,15 +448,14 @@ impl Project {
         let culprits: Vec<String> = hits.iter().map(|t| format!("@{t}")).collect();
         Err(JigError::new(
             ErrorCode::CheckFailed,
-            format!(
-                "este injerto vuelve a poner contenido que se revirtió ({}) y sin carpeta no se puede probar: no entra nada",
+            tr!(es: "este injerto vuelve a poner contenido que se revirtió ({}) y sin carpeta no se puede probar: no entra nada", en: "this graft brings back content that was reverted ({}) and without a folder it cannot be tested: nothing lands",
                 culprits.join(", ")
             ),
         )
         .with_details(json!({
             "reason": "reverted_content_needs_test",
             "reverted": hits,
-            "next": "jig start y, dentro de la carpeta, repite jig graft: allí corren las pruebas",
+            "next": msg!(es: "jig start y, dentro de la carpeta, repite jig graft: allí corren las pruebas", en: "jig start and, inside the folder, run jig graft again: the tests run there").get(),
         })))
     }
 
@@ -594,8 +597,7 @@ impl Project {
             if let Some(at) = clashes_at {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "el injerto de {at} choca con {}: no se guardó nada",
+                    tr!(es: "el injerto de {at} choca con {}: no se guardó nada", en: "the graft of {at} clashes with {}: nothing was saved",
                         self.trunk()
                     ),
                 )
@@ -605,7 +607,7 @@ impl Project {
                     "trunk": self.trunk(),
                     "clashes_at": at,
                     "conflicts": conflicts,
-                    "next": "une los dos lados en tu máquina y entra con land y graft: {source}",
+                    "next": msg!(es: "une los dos lados en tu máquina y entra con land y graft: {source}", en: "merge the two sides on your machine and enter with land and graft: {source}").get(),
                 })));
             }
             // A folder's graft never gets here with such content: its `land` tests it first.
@@ -613,7 +615,7 @@ impl Project {
             self.store.sync_blobs()?;
             if !reasons.is_empty() && steps.len() > 1 {
                 return Err(JigError::invalid(
-                    "este rango espera la aprobación de una persona (por zona o porque pediste revisión): injértalo como un solo cambio con squash",
+                    msg!(es: "este rango espera la aprobación de una persona (por zona o porque pediste revisión): injértalo como un solo cambio con squash", en: "this range waits for a person’s approval (by zone or because you asked for review): graft it as a single change with squash").get(),
                 )
                 .with_details(json!({"reason": "needs_squash", "reasons": reasons})));
             }
@@ -634,7 +636,7 @@ impl Project {
             }
         }
         Err(crate::util::busy(
-            "el destino avanzó demasiado rápido; vuelve a intentar el injerto",
+            msg!(es: "el destino avanzó demasiado rápido; vuelve a intentar el injerto", en: "the destination moved too fast; try the graft again").get(),
         ))
     }
 
@@ -660,6 +662,8 @@ impl Project {
         }
         Ok(said)
     }
+    // The suffix is stored with the change and read back: always the same words.
+    // lang:end
 
     fn graft_motive(source: &Source, motive: &str, from: u64, to: u64) -> String {
         let label = |t: u64| trunk::label(&source.trunk, t);
@@ -669,6 +673,7 @@ impl Project {
             format!("{motive} (injerto de {}..{})", label(from), label(to))
         }
     }
+    // lang:begin
 
     fn graft_dossier(
         &self,
@@ -733,6 +738,7 @@ impl Project {
             mine: net,
             expect: &[],
             dossier: &dossier,
+            task_started_ms: None,
         })?;
         let mut response = change_rows_of(&a);
         response["landed"] = json!(false);
@@ -785,6 +791,7 @@ impl Project {
                     group,
                     judge_exact: true,
                     writer: crate::writer::Writer::current(),
+                    lang: jig_types::lang::current(),
                     enqueued: Instant::now(),
                     reply,
                 },
@@ -904,7 +911,7 @@ impl FolderCtx<'_> {
         }
         if req.extras.review.is_some() && steps.len() > 1 {
             return Err(JigError::invalid(
-                "para pedir revisión, injerta el rango como un solo cambio con squash",
+                msg!(es: "para pedir revisión, injerta el rango como un solo cambio con squash", en: "to ask for review, graft the range as a single change with squash").get(),
             )
             .with_details(json!({"reason": "needs_squash"})));
         }
@@ -916,14 +923,13 @@ impl FolderCtx<'_> {
             self.card.graft = None;
         } else {
             if let Some(g) = &self.card.graft {
-                return Err(JigError::invalid(format!(
-                    "esta carpeta tiene un injerto a medias ({}): cierra sus choques (jig resolve <ruta>) y jig land, o abandónalo con jig release y vuelve con una carpeta limpia",
+                return Err(JigError::invalid(tr!(es: "esta carpeta tiene un injerto a medias ({}): cierra sus choques (jig resolve <ruta>) y jig land, o abandónalo con jig release y vuelve con una carpeta limpia", en: "this folder has a half-done graft ({}): close its clashes (jig resolve <path>) and jig land, or drop it with jig release and come back with a clean folder",
                     trunk::label(&g.trunk, g.from)
                 ))
-                .with_details(json!({"reason": "graft_in_progress"})));
+                .with_details(json!({"reason": "graft_in_progress"})).with_next(msg!(es: "jig resolve <ruta>", en: "jig resolve <path>").get()));
             }
             return Err(JigError::invalid(
-                "un injerto no se mezcla con otro trabajo: esta carpeta ya tiene un borrador; entra o suelta eso y vuelve con una carpeta limpia",
+                msg!(es: "un injerto no se mezcla con otro trabajo: esta carpeta ya tiene un borrador; entra o suelta eso y vuelve con una carpeta limpia", en: "a graft does not mix with other work: this folder already has a draft; land or release that and come back with a clean folder").get(),
             )
             .with_details(json!({"reason": "draft_not_empty"})));
         }
@@ -987,7 +993,7 @@ impl FolderCtx<'_> {
                     };
                     return Err(JigError::new(
                         ErrorCode::Conflict,
-                        "el injerto choca con lo que ya hay en el destino: la carpeta tiene los tramos marcados",
+                        msg!(es: "el injerto choca con lo que ya hay en el destino: la carpeta tiene los tramos marcados", en: "the graft clashes with what is already in the destination: the folder has the marked sections").get(),
                     )
                     .with_details(v));
                 }
@@ -1002,8 +1008,7 @@ impl FolderCtx<'_> {
             "from": trunk::label(&source.trunk, source.from),
             "to": trunk::label(&source.trunk, source.to),
             "exact": grafted.iter().all(|g| g["graft"]["exact"] == true),
-            "next": format!(
-                "jig trunk show {} dice qué falta por injertar; jig release si terminaste",
+            "next": tr!(es: "jig trunk show {} dice qué falta por injertar; jig release si terminaste", en: "jig trunk show {} says what is left to graft; jig release if you are done",
                 source.trunk
             ),
         });
@@ -1133,13 +1138,12 @@ impl FolderCtx<'_> {
         if !unmarkable.is_empty() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el injerto de {} choca en archivos que no se pueden marcar ({}): no se tocó nada",
+                tr!(es: "el injerto de {} choca en archivos que no se pueden marcar ({}): no se tocó nada", en: "the graft of {} clashes in files that cannot be marked ({}): nothing was touched",
                     label(from),
                     unmarkable.join(", ")
                 ),
             )
-            .with_details(json!({"reason": "graft_unmarkable", "paths": unmarkable, "next": "edita esos archivos en esta carpeta a mano y jig land \"motivo\" --follows … (o no injertes ese cambio)"})));
+            .with_details(json!({"reason": "graft_unmarkable", "paths": unmarkable, "next": msg!(es: "edita esos archivos en esta carpeta a mano y jig land \"motivo\" --follows … (o no injertes ese cambio)", en: "edit those files in this folder by hand and jig land \"reason\" --follows … (or do not graft that change)").get()})));
         }
         self.p.store.sync_blobs()?;
         let base = self.base()?;
@@ -1163,16 +1167,17 @@ impl FolderCtx<'_> {
             "from": label(from),
             "to": label(to),
             "conflicts": list,
-            "next": "edita cada tramo marcado (<<<<<<< mine … >>>>>>> theirs), cierra con jig resolve <ruta> y entra con jig land \"por qué\"; el injerto queda registrado",
+            "next": msg!(es: "edita cada tramo marcado (<<<<<<< mine … >>>>>>> theirs), cierra con jig resolve <ruta> y entra con jig land \"por qué\"; el injerto queda registrado", en: "edit each marked section (<<<<<<< mine … >>>>>>> theirs), finish with jig resolve <path> and land with jig land \"why\"; the graft is recorded").get(),
         })))
     }
 }
 
 /// What the folder's graft adds to the answer of one without a folder.
 fn with_next(mut response: Value, origin: &str) -> Value {
-    response["next"] = json!(format!(
-        "jig trunk show {origin} dice qué falta por injertar; jig release si terminaste"
-    ));
+    response["next"] = json!(
+        tr!(es: "jig trunk show {origin} dice qué falta por injertar; jig release si terminaste", en: "jig trunk show {origin} says what is left to graft; jig release if you are done"
+        )
+    );
     response
 }
 
@@ -1214,6 +1219,7 @@ fn changed(
     }
     out
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {

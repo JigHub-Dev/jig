@@ -1,3 +1,4 @@
+// lang:file
 //! `jig push <url> <destino>`: this project's history published on another server, each change under
 //! its `@N`; `--dry-run` and `--check-tip` say what would go and what would stay, computed over every
 //! `@N` of the principal trunk, and send nothing. The rules are in `<home>/export-scan/<project>.*`; without them everything goes, through the fixed
@@ -5,10 +6,11 @@
 //! files leave; the first two only to a destination that says it takes them. What is printed counts
 //! by class and names paths, never a value.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use jig_fs::os::OpenOptionsExt as _;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -17,17 +19,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jig_core::Glob;
 use jig_runner::remote::{Remote, server_url, session_dir};
-use jig_types::{Hash, Manifest, RelPath, TxRecord};
+use jig_types::{ChangeOp, EntryKind, Hash, Manifest, RelPath, TxRecord};
 use serde_json::{Value, json};
 
 use crate::client::Client;
-use crate::push_content::{ContentRules, Outcome, Stats};
+use crate::push_content::{ContentRules, Outcome, Stats, shown};
 use crate::push_fichas::Report;
-use crate::push_paths::PathRules;
+use crate::push_paths::{Decision, PathRules};
 use crate::push_walk::{self, Ask, Cache, Fate, Origin, Record, Records, Rules, State, Walked};
 use crate::term::{self, err, out};
 use crate::upload_pack::{Base, Item, Progress};
 use crate::{App, EXIT_OTHER};
+use jig_types::{lang::Text, msg, tr};
 
 /// The most changes of one `push_apply`.
 const APPLIED: usize = 10_000;
@@ -61,10 +64,118 @@ const LOT_OBJECTS: usize = 8_000;
 /// A larger content goes by `history_put`.
 const OBJECT_MAX: usize = 8 * 1024 * 1024;
 
+/// The most items asked of one `read_batch`: what one answer of it takes.
+const BATCH: usize = 256;
+
 /// The project being pushed, as this machine's `jigd` holds it.
 struct Here<'a> {
     app: &'a App,
     project: &'a str,
+    /// The path rules of the push: what they do not publish is not read ahead.
+    paths: &'a Option<PathRules>,
+    ahead: RefCell<Ahead>,
+}
+
+/// What the walk is about to ask, read ahead with `read_batch`. It holds one answer of each kind.
+#[derive(Default)]
+struct Ahead {
+    /// The server does not answer `read_batch`: everything is asked one at a time.
+    off: bool,
+    /// The versions the records read name, oldest first, each content of a path once.
+    plan: Vec<(u64, String)>,
+    at: HashMap<(u64, String), usize>,
+    tip: u64,
+    contents: HashMap<(u64, String), Vec<u8>>,
+    shows: HashMap<u64, Value>,
+}
+
+impl Ahead {
+    fn plan(&mut self, first: u64, records: &[TxRecord], reads: &dyn Fn(&str) -> bool) {
+        self.plan.clear();
+        self.at.clear();
+        self.tip = (first + records.len() as u64).saturating_sub(1);
+        let mut seen = HashSet::new();
+        for (n, record) in (first..).zip(records) {
+            for change in &record.changes {
+                let entry = match &change.op {
+                    ChangeOp::Add(entry) => entry,
+                    ChangeOp::Modify { to, .. } => to,
+                    ChangeOp::Delete(_) => continue,
+                };
+                let path = change.path.as_str();
+                if entry.kind != EntryKind::Dir
+                    && reads(path)
+                    && seen.insert((entry.hash, path.to_string()))
+                {
+                    self.at.insert((n, path.to_string()), self.plan.len());
+                    self.plan.push((n, path.to_string()));
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Here<'a> {
+    fn new(app: &'a App, project: &'a str, paths: &'a Option<PathRules>) -> Here<'a> {
+        Here {
+            app,
+            project,
+            paths,
+            ahead: RefCell::default(),
+        }
+    }
+
+    /// One `read_batch`; `None` turns it off, whatever it failed at: the single reads say why.
+    fn read_batch(&self, ahead: &mut Ahead, args: Value) -> Option<Value> {
+        let reply = self.app.request("read_batch", args).ok();
+        ahead.off = reply.is_none();
+        reply.map(|mut reply| reply["result"].take())
+    }
+
+    /// Reads `(n, path)` and what follows it in the plan.
+    fn fetch_contents(&self, ahead: &mut Ahead, key: &(u64, String)) {
+        ahead.contents.clear();
+        let Some(&from) = ahead.at.get(key) else {
+            return;
+        };
+        let to = ahead.plan.len().min(from + BATCH);
+        let asked = ahead.plan[from..to].to_vec();
+        let args = json!({"project": self.project, "contents": asked});
+        let Some(result) = self.read_batch(ahead, args) else {
+            return;
+        };
+        let got = result["contents"].as_array().into_iter().flatten();
+        for (key, item) in asked.into_iter().zip(got) {
+            // A big one has no data: `cat` reads it.
+            let data = item["data"].as_str();
+            if let Some(bytes) = data.and_then(|d| STANDARD.decode(d).ok()) {
+                ahead.contents.insert(key, bytes);
+            }
+        }
+    }
+
+    fn fetch_shows(&self, ahead: &mut Ahead, n: u64) {
+        ahead.shows.clear();
+        let asked: Vec<u64> = (n..=ahead.tip).take(BATCH).collect();
+        if asked.is_empty() {
+            return;
+        }
+        let args = json!({"project": self.project, "shows": asked});
+        let Some(mut result) = self.read_batch(ahead, args) else {
+            return;
+        };
+        let got = result["shows"].as_array_mut().map(std::mem::take);
+        ahead
+            .shows
+            .extend(asked.into_iter().zip(got.unwrap_or_default()));
+    }
+
+    /// One content by itself, with `cat`.
+    fn one(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
+        let args = json!({"project": self.project, "tx": n, "path": path, "no_copy": true});
+        let file = self.app.asked("cat", args)?;
+        content_of(&file).map_err(|e| tr!(es: "no se pudo leer {path} de @{n}: {e}", en: "could not read {path} at @{n}: {e}"))
+    }
 }
 
 impl Origin for Here<'_> {
@@ -76,6 +187,13 @@ impl Origin for Here<'_> {
             from = 1;
             list = self.app.origin_records(self.project, from)?;
         }
+        let paths = self.paths;
+        let reads = |path: &str| {
+            paths
+                .as_ref()
+                .is_none_or(|rules| matches!(rules.decide(path), Decision::Publish(_)))
+        };
+        self.ahead.borrow_mut().plan(from, &list, &reads);
         let list = (list.into_iter())
             .map(|record| {
                 let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
@@ -89,31 +207,73 @@ impl Origin for Here<'_> {
     }
 
     fn content(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
-        let args = json!({"project": self.project, "tx": n, "path": path});
-        let file = self.app.asked("cat", args)?;
-        let blob = file["blob"].as_str().ok_or("cat no dio el contenido")?;
-        std::fs::read(blob).map_err(|e| format!("no se pudo leer {path} de @{n}: {e}"))
+        let key = (n, path.to_string());
+        let mut ahead = self.ahead.borrow_mut();
+        if !ahead.off && !ahead.contents.contains_key(&key) {
+            self.fetch_contents(&mut ahead, &key);
+        }
+        match ahead.contents.remove(&key) {
+            Some(bytes) => Ok(bytes),
+            None => self.one(n, path),
+        }
     }
 
     fn private(&self, n: u64) -> Result<Vec<Glob>, String> {
-        let args = json!({"project": self.project, "tx": n, "path": "jig.toml"});
+        let args = json!({"project": self.project, "tx": n, "path": "jig.toml", "no_copy": true});
         match self.app.request("cat", args) {
             Ok(reply) => {
-                let blob = reply["result"]["blob"].as_str().unwrap_or("");
-                let text = std::fs::read_to_string(blob).map_err(|e| format!("jig.toml: {e}"))?;
+                let bytes = content_of(&reply["result"])
+                    .map_err(|e| tr!(es: "jig.toml: {e}", en: "jig.toml: {e}"))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| tr!(es: "jig.toml: {e}", en: "jig.toml: {e}"))?;
                 private_of(&text)
             }
             Err(crate::Fail::Server { error, .. }) if error["code"] == "NotFound" => Ok(Vec::new()),
             Err(fail) => {
                 self.app.report(fail);
-                Err("no se pudo leer jig.toml".into())
+                Err(
+                    msg!(es: "no se pudo leer jig.toml", en: "could not read jig.toml")
+                        .get()
+                        .into(),
+                )
             }
         }
     }
 
     fn show(&self, n: u64) -> Result<Value, String> {
+        let mut ahead = self.ahead.borrow_mut();
+        if !ahead.off && !ahead.shows.contains_key(&n) {
+            self.fetch_shows(&mut ahead, n);
+        }
+        if let Some(shown) = ahead.shows.remove(&n) {
+            return Ok(shown);
+        }
         self.app
             .asked("show", json!({"project": self.project, "tx": n}))
+    }
+}
+
+/// The content a `cat` answered: the file it names (`blob`, also what a server that does not know
+/// `no_copy` gives), or the whole content in the answer.
+fn content_of(file: &Value) -> Result<Vec<u8>, String> {
+    if let Some(blob) = file["blob"].as_str() {
+        return std::fs::read(blob).map_err(|e| e.to_string());
+    }
+    if file["eof"] != true {
+        return Err(
+            msg!(es: "cat no dio el contenido", en: "cat did not give the content")
+                .get()
+                .into(),
+        );
+    }
+    match (file["content"].as_str(), file["content_base64"].as_str()) {
+        (Some(text), _) => Ok(text.as_bytes().to_vec()),
+        (None, Some(data)) => STANDARD.decode(data).map_err(|e| e.to_string()),
+        (None, None) => Err(
+            msg!(es: "cat no dio el contenido", en: "cat did not give the content")
+                .get()
+                .into(),
+        ),
     }
 }
 
@@ -201,20 +361,20 @@ impl Scan {
                 if public.is_none() && self.public_warning && !quiet {
                     return Some(json!({"code": "secret_sent", "path": path, "type": kind,
                         "line": null,
-                        "message": format!("{path}: lleva claves; si el proyecto es público, las verá cualquiera"),
-                        "next": "si es público, cambia las claves; para no avisar: [scan] public_warning_off"}));
+                        "message": tr!(es: "{path}: lleva claves; si el proyecto es público, las verá cualquiera", en: "{path}: holds keys; if the project is public, anyone will see them"),
+                        "next": msg!(es: "si es público, cambia las claves; para no avisar: [scan] public_warning_off", en: "if it is public, change the keys; to silence this: [scan] public_warning_off").get()}));
                 }
                 if public == Some(true) && self.public_warning && !quiet {
                     return Some(json!({"code": "public_secret", "path": path, "type": kind,
                         "line": null,
-                        "message": format!("{path}: {kind} en un proyecto público; cualquiera puede verlo"),
-                        "next": "cambia las claves; para no avisar: [scan] public_warning_off"}));
+                        "message": tr!(es: "{path}: {kind} en un proyecto público; cualquiera puede verlo", en: "{path}: {kind} in a public project; anyone can see it"),
+                        "next": msg!(es: "cambia las claves; para no avisar: [scan] public_warning_off", en: "change the keys; to silence this: [scan] public_warning_off").get()}));
                 }
                 self.warn.then(|| {
                     let class = if env { "env" } else { "keys" };
                     json!({"code": "scan_warn", "path": path, "field": null, "type": class,
                         "line": null, "message": format!("{path}: {class}"),
-                        "next": "quítalo o declara [[scan.allow]]"})
+                        "next": msg!(es: "quítalo o declara [[scan.allow]]", en: "remove it or declare [[scan.allow]]").get()})
                 })
             })
             .collect()
@@ -240,18 +400,18 @@ impl Scan {
                 );
                 let (rule, next) = if let_here {
                     (
-                        "el destino no lo admite".to_string(),
-                        "permítelo en el [scan] de su jig.toml o actualiza su servidor".to_string(),
+                        msg!(es: "el destino no lo admite", en: "the destination does not take it").get().to_string(),
+                        msg!(es: "permítelo en el [scan] de su jig.toml o actualiza su servidor", en: "allow it in the [scan] of its jig.toml or update its server").get().to_string(),
                     )
                 } else if self.source == "jig.toml" {
                     (
                         format!("[scan] {class} = \"block\""),
-                        format!("en jig.toml, {allow}"),
+                        tr!(es: "en jig.toml, {allow}", en: "in jig.toml, {allow}"),
                     )
                 } else {
                     (
-                        "no se pudo leer el [scan] del proyecto".to_string(),
-                        format!("corrige su jig.toml; para dejarlo salir, {allow}"),
+                        msg!(es: "no se pudo leer el [scan] del proyecto", en: "could not read the project’s [scan]").get().to_string(),
+                        tr!(es: "corrige su jig.toml; para dejarlo salir, {allow}", en: "fix its jig.toml; to let it out, {allow}"),
                     )
                 };
                 json!({"path": path, "class": class, "rule": rule, "next": next})
@@ -259,6 +419,9 @@ impl Scan {
             .collect()
     }
 }
+
+/// How the fate of a path left out begins, as it is shown.
+const OMITTED: Text = msg!(es: "omisión", en: "omitted");
 
 /// The most files one push names on screen, of each kind.
 const SAID: usize = 20;
@@ -270,20 +433,26 @@ fn said_lines(lines: impl ExactSizeIterator<Item = String>) -> String {
         let _ = writeln!(text, "{}", term::line(&line));
     }
     if all > SAID {
-        let _ = writeln!(text, "… y {} más", all - SAID);
+        let _ = writeln!(
+            text,
+            "{}",
+            tr!(es: "… y {} más", en: "… and {} more", all - SAID)
+        );
     }
     text
 }
 
 pub(crate) fn warnings_said(warnings: &[Value]) -> String {
-    said_lines((warnings.iter()).map(|w| format!("aviso: {}", w["message"].as_str().unwrap_or(""))))
+    said_lines(
+        (warnings.iter())
+            .map(|w| tr!(es: "aviso: {}", en: "warning: {}", w["message"].as_str().unwrap_or(""))),
+    )
 }
 
 fn held_said(held: &[Value]) -> String {
     said_lines(held.iter().map(|h| {
         let text = |key: &str| h[key].as_str().unwrap_or("").to_string();
-        format!(
-            "retenido: {}: {}; para que vaya: {}",
+        tr!(es: "retenido: {}: {}; para que vaya: {}", en: "held back: {}: {}; to send it: {}",
             text("path"),
             text("rule"),
             text("next")
@@ -292,9 +461,30 @@ fn held_said(held: &[Value]) -> String {
 }
 
 /// The paths of the tip that would not go out, each with the rule; never a value.
+/// The most paths of `tip_review`: the report file names them all.
+const TIP_REVIEW_MAX: usize = 1000;
+
+/// The paths of the tip that would not go out as they are: what the report lists under "Punta".
+fn tip_review(state: &State, origin_tip: &BTreeSet<String>) -> Vec<Value> {
+    (state.fates.iter())
+        .filter(|(path, _)| origin_tip.contains(*path))
+        .filter_map(|(path, fate)| {
+            let (what, class) = match fate {
+                Fate::AsIs | Fate::Excluded => return None,
+                Fate::Replaced => ("replaced", None),
+                Fate::Omitted(class) if push_walk::is_link(class) => ("link", Some(class)),
+                Fate::Omitted(class) => ("omitted", Some(class)),
+                Fate::Unclassified => ("unclassified", None),
+            };
+            Some(json!({"path": path, "fate": what, "class": class}))
+        })
+        .take(TIP_REVIEW_MAX)
+        .collect()
+}
+
 fn omitted_said(tip_fates: &[(&String, String)]) -> String {
     let lines: Vec<String> = (tip_fates.iter())
-        .filter(|(_, what)| what.starts_with("omisión"))
+        .filter(|(_, what)| what.starts_with(OMITTED.get()))
         .map(|(path, what)| format!("  {what}: {path}"))
         .collect();
     said_lines(lines.into_iter())
@@ -302,8 +492,7 @@ fn omitted_said(tip_fates: &[(&String, String)]) -> String {
 
 /// The refusal of a push that would leave the tip incomplete.
 fn tip_refusal(tip_fates: &[(&String, String)], held: &[Value]) -> String {
-    format!(
-        "la punta tiene omisiones (tip_blocked):\n{}{}mira --check-tip",
+    tr!(es: "la punta tiene omisiones (tip_blocked):\n{}{}mira --check-tip", en: "the tip has omissions (tip_blocked):\n{}{}see --check-tip",
         omitted_said(tip_fates),
         held_said(held)
     )
@@ -359,7 +548,10 @@ fn rules_of(home: &Path, project: &str, scan: &Scan) -> Result<Rules, String> {
         all.extend_from_slice(text.as_deref().unwrap_or("").as_bytes());
     }
     let paths = read("paths")?
-        .map(|text| PathRules::parse(&text).map_err(|e| format!("{project}.paths, {e}")))
+        .map(|text| {
+            PathRules::parse(&text)
+                .map_err(|e| tr!(es: "{project}.paths, {e}", en: "{project}.paths, {e}"))
+        })
         .transpose()?;
     let [private, allow, replace] = [read("private")?, read("allow")?, read("replace")?];
     let mut content = ContentRules::parse(
@@ -367,7 +559,7 @@ fn rules_of(home: &Path, project: &str, scan: &Scan) -> Result<Rules, String> {
         allow.as_deref().unwrap_or(""),
         replace.as_deref().unwrap_or(""),
     )
-    .map_err(|e| format!("{project}.{}, línea {}: {}", e.file, e.line, e.msg))?;
+    .map_err(|e| tr!(es: "{project}.{}, línea {}: {}", en: "{project}.{}, line {}: {}", e.file, e.line, e.msg))?;
     content.strict |= paths.is_some();
     content.keys_pass = scan.pass;
     // An exception that does not compile here does not apply.
@@ -400,7 +592,11 @@ fn rules_of(home: &Path, project: &str, scan: &Scan) -> Result<Rules, String> {
 
 /// `[export] private` of a `jig.toml`.
 fn private_of(toml: &str) -> Result<Vec<Glob>, String> {
-    let value: toml::Value = toml::from_str(toml).map_err(|_| "jig.toml ilegible".to_string())?;
+    let value: toml::Value = toml::from_str(toml).map_err(|_| {
+        msg!(es: "jig.toml ilegible", en: "unreadable jig.toml")
+            .get()
+            .to_string()
+    })?;
     let list = value
         .get("export")
         .and_then(|e| e.get("private"))
@@ -413,10 +609,10 @@ fn private_of(toml: &str) -> Result<Vec<Glob>, String> {
 
 fn counted(map: &BTreeMap<String, u64>) -> String {
     if map.is_empty() {
-        return "  ninguno\n".into();
+        return msg!(es: "  ninguno\n", en: "  none\n").get().into();
     }
     map.iter()
-        .map(|(class, n)| format!("  {class}: {n}\n"))
+        .map(|(class, n)| format!("  {}: {n}\n", shown(class)))
         .collect()
 }
 
@@ -432,18 +628,19 @@ fn listed<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -> String {
 fn left_out_lines(fields: &Report, after: u64) -> Vec<String> {
     (fields.left_out.iter())
         .filter(|l| l.tx > after)
-        .map(|l| format!("@{} {}: {}", l.tx, l.field, l.why))
+        .map(|l| format!("@{} {}: {}", l.tx, l.field, shown(&l.why)))
         .collect()
 }
 
 /// Why the destination did not take `op`, in its own words.
 fn refusal(op: &str, fail: &crate::Fail) -> String {
     let said = match fail {
-        crate::Fail::Server { error, .. } => error["message"].as_str().unwrap_or("sin motivo"),
+        crate::Fail::Server { error, .. } => error["message"]
+            .as_str()
+            .unwrap_or(msg!(es: "sin motivo", en: "no reason given").get()),
         crate::Fail::Down(message) => message,
     };
-    format!(
-        "el destino no admite la subida ({op}): {}",
+    tr!(es: "el destino no admite la subida ({op}): {}", en: "the destination does not take the upload ({op}): {}",
         term::line(said)
     )
 }
@@ -467,6 +664,8 @@ struct Destination<'a> {
     manifest: Option<String>,
     rules: Option<String>,
     lot_max: usize,
+    /// Lots may also go to a project that does not exist yet.
+    lots_new: bool,
     links: bool,
     /// It exists and does not say what its `[scan]` is.
     unsaid: bool,
@@ -493,7 +692,7 @@ pub(crate) fn said_public(info: &Value) -> Option<bool> {
 impl App {
     pub(crate) fn run_push(&self, push: &Push<'_>) -> u8 {
         if !self.cli.dry_run && !push.check_tip && push.target.is_none() {
-            err("jig push: falta a dónde: jig push <url> <destino> (o --dry-run, --check-tip)\n");
+            err(msg!(es: "jig push: falta a dónde: jig push <url> <destino> (o --dry-run, --check-tip)\n", en: "jig push: where to is missing: jig push <url> <destination> (or --dry-run, --check-tip)\n").get());
             return EXIT_OTHER;
         }
         let project = match self.push_source() {
@@ -503,7 +702,7 @@ impl App {
         match self.push_project(&project, push) {
             Ok(code) => code,
             Err(e) => {
-                err(&format!("jig push: {e}\n"));
+                err(&tr!(es: "jig push: {e}\n", en: "jig push: {e}\n"));
                 EXIT_OTHER
             }
         }
@@ -534,10 +733,11 @@ impl App {
             return Ok(project);
         }
         let names: Vec<String> = names.iter().map(|n| term::line(n)).collect();
-        err(&format!(
-            "jig push: esta carpeta no es de ningún proyecto y no elijo uno por ti. Entra en la carpeta del proyecto (la de jig, o aquella donde hiciste jig init), o dilo con --project <nombre>. Proyectos aquí: {}. Si lo que quieres subir es esta carpeta: jig init primero.\n",
-            names.join(", ")
-        ));
+        err(
+            &tr!(es: "jig push: esta carpeta no es de ningún proyecto y no elijo uno por ti. Entra en la carpeta del proyecto (la de jig, o aquella donde hiciste jig init), o dilo con --project <nombre>. Proyectos aquí: {}. Si lo que quieres subir es esta carpeta: jig init primero.\n", en: "jig push: this folder does not belong to any project and I will not pick one for you. Go into the project folder (jig’s, or the one where you ran jig init), or say it with --project <name>. Projects here: {}. If what you want to upload is this folder: jig init first.\n",
+                names.join(", ")
+            ),
+        );
         Err(crate::EXIT_USAGE)
     }
 
@@ -547,7 +747,9 @@ impl App {
             Ok(mut reply) => Ok(reply["result"].take()),
             Err(fail) => {
                 self.report(fail);
-                Err(format!("no se pudo leer el proyecto ({op})"))
+                Err(
+                    tr!(es: "no se pudo leer el proyecto ({op})", en: "could not read the project ({op})"),
+                )
             }
         }
     }
@@ -561,15 +763,18 @@ impl App {
             let page = self.asked("trunk_records", args)?;
             let data = page["data"].as_str().unwrap_or("");
             bytes.extend(
-                STANDARD
-                    .decode(data)
-                    .map_err(|e| format!("registros ilegibles: {e}"))?,
+                STANDARD.decode(data).map_err(
+                    |e| tr!(es: "registros ilegibles: {e}", en: "unreadable records: {e}"),
+                )?,
             );
             next = page["next"].clone();
         }
         (bytes.split(|b| *b == b'\n'))
             .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).map_err(|e| format!("registro ilegible: {e}")))
+            .map(|line| {
+                serde_json::from_slice(line)
+                    .map_err(|e| tr!(es: "registro ilegible: {e}", en: "unreadable record: {e}"))
+            })
             .collect()
     }
 
@@ -587,7 +792,7 @@ impl App {
             false => None,
         };
         let kept = cache.as_ref().and_then(Cache::load);
-        let here = Here { app: self, project };
+        let here = Here::new(self, project, &rules.paths);
         let records = here.records(kept.as_ref().map_or(1, |(state, _)| state.tip))?;
         let tip = records.tip();
         let id = Hash::of(
@@ -601,13 +806,24 @@ impl App {
         let sending = !self.cli.dry_run && !push.check_tip;
         let destination = match (sending, push.target) {
             (true, Some((url, name))) => {
+                if self.cli.json {
+                    self.signed_in(url)?;
+                }
                 let to = self.destination(url, name, push.new)?;
                 // The first push and a change of rules go only after reading a rehearsal.
                 let seen = to.rules.as_deref() == Some(rules.fingerprint.as_str());
                 if !seen && push.confirm != Some(id.as_str()) {
-                    return Err(format!(
-                        "la primera subida, y todo cambio de reglas, pide haber leído el ensayo: jig push {url} {name} --dry-run y repite con --confirm <id>"
-                    ));
+                    let message = tr!(es: "la primera subida, y todo cambio de reglas, pide haber leído el ensayo: jig push {url} {name} --dry-run y repite con --confirm <id>", en: "the first upload, and every change of rules, requires having read the dry run: jig push {url} {name} --dry-run and run again with --confirm <id>"
+                    );
+                    if self.cli.json {
+                        let next = format!("jig push {url} {name} --dry-run");
+                        crate::json_error(
+                            "InvalidArgument",
+                            &tr!(es: "jig push: {message}", en: "jig push: {message}"),
+                            json!({"reason": "rehearsal_unread", "next": next}),
+                        );
+                    }
+                    return Err(message);
                 }
                 Some(to)
             }
@@ -620,9 +836,10 @@ impl App {
             (None, Some((url, name))) if !sending => match self.destination(url, name, push.new) {
                 Ok(to) => Some((to.takes, to.unsaid, to.public)),
                 Err(e) => {
-                    err(&format!(
-                        "jig push: sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite\n"
-                    ));
+                    err(
+                        &tr!(es: "jig push: sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite\n", en: "jig push: no answer from the destination ({e}); the dry run does not count what it does not take\n"
+                        ),
+                    );
                     None
                 }
             },
@@ -630,16 +847,19 @@ impl App {
         };
         let after = destination.as_ref().map_or(0, |d| d.pushed_up_to);
         if after > tip {
-            return Err(format!(
-                "el destino llega a @{after} y este proyecto a @{tip}: no es su continuación"
-            ));
+            return Err(
+                tr!(es: "el destino llega a @{after} y este proyecto a @{tip}: no es su continuación", en: "the destination reaches @{after} and this project @{tip}: it is not its continuation"
+                ),
+            );
         }
         if destination.is_some() && after == tip && tip > 0 {
             if self.cli.json {
                 let result = json!({"project": project, "tip": tip, "up_to_date": true});
                 out(&format!("{}\n", json!({"ok": true, "result": result})));
             } else {
-                out(&format!("El destino ya está al día (@{tip}).\n"));
+                out(
+                    &tr!(es: "El destino ya está al día (@{tip}).\n", en: "The destination is already up to date (@{tip}).\n"),
+                );
             }
             return Ok(0);
         }
@@ -661,7 +881,10 @@ impl App {
         }
         let project_id = info["project_id"]
             .as_str()
-            .ok_or("el proyecto no tiene identificador")?
+            .ok_or(
+                msg!(es: "el proyecto no tiene identificador", en: "the project has no identifier")
+                    .get(),
+            )?
             .to_string();
         let cache = match cache.take() {
             Some(cache) => cache,
@@ -681,7 +904,7 @@ impl App {
         };
         let progress = |n: u64| {
             if n.is_multiple_of(500) {
-                err(&format!("Revisando: @{n} de @{tip}\n"));
+                err(&tr!(es: "Revisando: @{n} de @{tip}\n", en: "Checking: @{n} of @{tip}\n"));
             }
         };
         let Walked { mut state, lines } =
@@ -698,19 +921,19 @@ impl App {
             .filter_map(|(path, fate)| {
                 let what = match fate {
                     Fate::AsIs | Fate::Excluded => return None,
-                    Fate::Replaced => "reemplazo".to_string(),
+                    Fate::Replaced => msg!(es: "reemplazo", en: "replaced").get().to_string(),
                     Fate::Omitted(class) if push_walk::is_link(class) => {
-                        format!("enlace que no sale ({class})")
+                        tr!(es: "enlace que no sale ({})", en: "link that is not sent ({})", shown(class))
                     }
-                    Fate::Omitted(class) => format!("omisión ({class})"),
-                    Fate::Unclassified => "sin clasificar".to_string(),
+                    Fate::Omitted(class) => tr!(es: "omisión ({})", en: "omitted ({})", shown(class)),
+                    Fate::Unclassified => msg!(es: "sin clasificar", en: "unclassified").get().to_string(),
                 };
                 Some((path, what))
             })
             .collect();
         let blocked = tip_fates
             .iter()
-            .any(|(_, what)| what.starts_with("omisión"));
+            .any(|(_, what)| what.starts_with(OMITTED.get()));
         if let Some(to) = &destination {
             if blocked && !push.allow_tip_omissions {
                 return Err(tip_refusal(&tip_fates, &held));
@@ -719,7 +942,7 @@ impl App {
             self.send_push(to, &here, &rules, &cache, &state, &lines, &project_id, said)?;
             // What was sent stays sent; without this the next push only walks more.
             if let Err(e) = cache.sent(&mut state) {
-                err(&format!("jig push: {e}\n"));
+                err(&tr!(es: "jig push: {e}\n", en: "jig push: {e}\n"));
             }
             return Ok(0);
         }
@@ -743,7 +966,7 @@ impl App {
             }
         };
         let omitted_lines: Vec<String> = (state.omitted.iter())
-            .map(|(class, path)| format!("{class}\t{path}"))
+            .map(|(class, path)| format!("{}\t{path}", shown(class)))
             .collect();
         let tip_lines: Vec<String> = (tip_fates.iter())
             .map(|(path, what)| format!("{what}\t{path}"))
@@ -752,43 +975,43 @@ impl App {
         // Without a destination nothing says what it takes: a count of zero would promise it.
         if push.target.is_none() && !state.stats.secret_paths.is_empty() {
             err(
-                "jig push: ensayo sin destino: no cuenta lo que el destino no admita por su [scan] (.env, claves). Con jig push <url> <destino> --dry-run lo cuenta.\n",
+                msg!(es: "jig push: ensayo sin destino: no cuenta lo que el destino no admita por su [scan] (.env, claves). Con jig push <url> <destino> --dry-run lo cuenta.\n", en: "jig push: dry run without a destination: it does not count what the destination refuses by its [scan] (.env, keys). jig push <url> <destination> --dry-run counts it.\n").get(),
             );
         }
         let paths = state.stats.secret_paths.iter().map(String::as_str);
         let warnings = scan.warnings(paths, public);
         let detail = [
-            format!("Ensayo {id} de {project}, @1..@{tip}. Solo para esta máquina.\n"),
-            listed("Punta", tip_lines.iter().map(String::as_str)),
+            tr!(es: "Ensayo {id} de {project}, @1..@{tip}. Solo para esta máquina.\n", en: "Dry run {id} of {project}, @1..@{tip}. For this machine only.\n"),
+            listed(msg!(es: "Punta", en: "Tip").get(), tip_lines.iter().map(String::as_str)),
             listed(
-                "Versiones omitidas",
+                msg!(es: "Versiones omitidas", en: "Omitted versions").get(),
                 omitted_lines.iter().map(String::as_str),
             ),
             listed(
-                "Campos de texto que no salen",
+                msg!(es: "Campos de texto que no salen", en: "Text fields that are not sent").get(),
                 left_out_lines(&state.fields, 0).iter().map(String::as_str),
             ),
             listed(
-                "Palabras largas al azar en archivos (salen: revisar)",
+                msg!(es: "Palabras largas al azar en archivos (salen: revisar)", en: "Long random words in files (sent: check them)").get(),
                 state.stats.entropy_paths.iter().map(String::as_str),
             ),
             listed(
-                "Publicadas que solo existen en la historia",
+                msg!(es: "Publicadas que solo existen en la historia", en: "Published paths that only exist in the history").get(),
                 only_history.iter().copied(),
             ),
             listed(
-                "Publicadas con claves",
+                msg!(es: "Publicadas con claves", en: "Published with keys").get(),
                 state.stats.secret_paths.iter().map(String::as_str),
             ),
             listed(
-                "Retenidas por [scan]",
+                msg!(es: "Retenidas por [scan]", en: "Held back by [scan]").get(),
                 held.iter().filter_map(|h| h["path"].as_str()),
             ),
             listed(
-                "Sin clasificar",
+                msg!(es: "Sin clasificar", en: "Unclassified").get(),
                 state.unclassified.iter().map(String::as_str),
             ),
-            listed("Excluidas", state.excluded.iter().map(String::as_str)),
+            listed(msg!(es: "Excluidas", en: "Excluded").get(), state.excluded.iter().map(String::as_str)),
         ]
         .concat();
         let _ = std::fs::remove_file(&report);
@@ -810,6 +1033,7 @@ impl App {
             "left_out": state.fields.left_out,
             "entropy_paths": state.stats.entropy_paths.len(), "history_only_paths": only_history.len(),
             "tip_findings": tip_fates.len(), "tip_blocked": blocked,
+            "tip_review": tip_review(&state, &origin_tip),
             "secret_paths": state.stats.secret_paths.len(),
             "warnings": warnings, "held": held,
             "report": report,
@@ -820,8 +1044,7 @@ impl App {
         if self.cli.json {
             out(&format!("{}\n", json!({"ok": ok, "result": result})));
         } else {
-            let mut text = format!(
-                "Ensayo de {project} hasta @{tip}: no se ha enviado nada.\nSaldrían {} rutas en la punta ({:.1} MB de contenidos distintos en toda la historia).\nExcluidas: {} · sin clasificar: {} · solo en la historia: {} · con palabras al azar: {}\n",
+            let mut text = tr!(es: "Ensayo de {project} hasta @{tip}: no se ha enviado nada.\nSaldrían {} rutas en la punta ({:.1} MB de contenidos distintos en toda la historia).\nExcluidas: {} · sin clasificar: {} · solo en la historia: {} · con palabras al azar: {}\n", en: "Dry run of {project} up to @{tip}: nothing was sent.\n{} paths would go out at the tip ({:.1} MB of distinct contents across the history).\nExcluded: {} · unclassified: {} · only in the history: {} · with random words: {}\n",
                 published_tip.len(),
                 state.bytes as f64 / 1e6,
                 state.excluded.len(),
@@ -831,26 +1054,38 @@ impl App {
             );
             let _ = write!(
                 text,
-                "Versiones omitidas, por clase:\n{}Reemplazos:\n{}Excepciones usadas:\n{}",
-                counted(&omitted_classes),
-                counted(&state.stats.replaced),
-                counted(&state.stats.excepted),
+                "{}",
+                tr!(es: "Versiones omitidas, por clase:\n{}Reemplazos:\n{}Excepciones usadas:\n{}", en: "Omitted versions, by class:\n{}Replacements:\n{}Exceptions used:\n{}",
+                    counted(&omitted_classes),
+                    counted(&state.stats.replaced),
+                    counted(&state.stats.excepted),
+                )
             );
             if self.cli.dry_run {
                 let _ = write!(
                     text,
-                    "Textos no publicados, por campo:\n{}y por clase:\n{}",
-                    counted(&state.fields.fields),
-                    counted(&state.fields.classes),
+                    "{}",
+                    tr!(es: "Textos no publicados, por campo:\n{}y por clase:\n{}", en: "Unpublished texts, by field:\n{}and by class:\n{}",
+                        counted(&state.fields.fields),
+                        counted(&state.fields.classes),
+                    )
                 );
             }
             text.push_str(&warnings_said(&warnings));
             text.push_str(&held_said(&held));
             text.push_str(&skipped_links_text(&state, 0));
             for line in left_out_lines(&state.fields, 0) {
-                let _ = writeln!(text, "  no sale {}", term::line(&line));
+                let _ = writeln!(
+                    text,
+                    "{}",
+                    tr!(es: "  no sale {}", en: "  not sent {}", term::line(&line))
+                );
             }
-            let _ = writeln!(text, "Punta: {} rutas que revisar.", tip_fates.len());
+            let _ = writeln!(
+                text,
+                "{}",
+                tr!(es: "Punta: {} rutas que revisar.", en: "Tip: {} paths to check.", tip_fates.len())
+            );
             if push.check_tip {
                 for (path, what) in &tip_fates {
                     let _ = writeln!(text, "  {what}: {}", term::line(path));
@@ -861,9 +1096,13 @@ impl App {
                 if !push.check_tip {
                     text.push_str(&omitted_said(&tip_fates));
                 }
-                text.push_str("La punta tiene omisiones: así no se puede subir (tip_blocked). Arregla con una excepción, un reemplazo o un land, o usa --allow-tip-omissions.\n");
+                text.push_str(msg!(es: "La punta tiene omisiones: así no se puede subir (tip_blocked). Arregla con una excepción, un reemplazo o un land, o usa --allow-tip-omissions.\n", en: "The tip has omissions: it cannot be uploaded like this (tip_blocked). Fix it with an exception, a replacement or a land, or use --allow-tip-omissions.\n").get());
             }
-            let _ = writeln!(text, "Informe: {}\nId del ensayo: {id}", report.display());
+            let _ = writeln!(
+                text,
+                "{}",
+                tr!(es: "Informe: {}\nId del ensayo: {id}", en: "Report: {}\nDry run id: {id}", report.display())
+            );
             out(&text);
         }
         Ok(if ok { 0 } else { EXIT_OTHER })
@@ -880,7 +1119,7 @@ impl App {
             bytes.extend(
                 STANDARD
                     .decode(data)
-                    .map_err(|e| format!("árbol ilegible: {e}"))?,
+                    .map_err(|e| tr!(es: "árbol ilegible: {e}", en: "unreadable tree: {e}"))?,
             );
             offset = page["next"].clone();
         }
@@ -893,6 +1132,20 @@ impl App {
     }
 
     /// The server at `url`, with this machine's session there, and what `name` holds on it.
+    /// Says as data that this machine has no session in the server of `url`.
+    fn signed_in(&self, url: &str) -> Result<(), String> {
+        let url = server_url(url).map_err(|e| e.message)?;
+        let dir = session_dir(&self.client.home, &url);
+        match Remote::open(&dir, &url) {
+            Err(e) if e.details["reason"] == "not_signed_in" => {
+                let message = tr!(es: "jig push: {}", en: "jig push: {}", e.message);
+                crate::json_error(e.code.as_str(), &message, e.details);
+                Err(e.message)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn destination<'a>(
         &self,
         url: &str,
@@ -922,9 +1175,11 @@ impl App {
             (ping["capabilities"].as_array()).is_some_and(|c| c.iter().any(|c| c == wanted))
         };
         if !able("history_push") {
-            return Err(format!("{url} no admite subidas de este tipo: actualízalo"));
+            return Err(
+                tr!(es: "{url} no admite subidas de este tipo: actualízalo", en: "{url} does not take uploads of this kind: update it"),
+            );
         }
-        let lot_max = ping["history_pack_max_bytes"].as_u64().unwrap_or(0) as usize;
+        let lots = crate::upload_pack::lots_of(&ping);
         let state = match new {
             true => Value::Null,
             false => app.asked("push_state", json!({"project": name, "new": false}))?,
@@ -947,7 +1202,8 @@ impl App {
             pushed_up_to: state["pushed_up_to"].as_u64().unwrap_or(0),
             manifest: state["manifest"].as_str().map(str::to_string),
             rules: state["rules"].as_str().map(str::to_string),
-            lot_max: lot_max.min(3 * 1024 * 1024),
+            lot_max: lots.map_or(0, |l| l.max),
+            lots_new: lots.is_some_and(|l| l.creating),
             links: able("push_links"),
             unsaid: info.is_some_and(|i| !says_scan(&i)),
         })
@@ -989,7 +1245,7 @@ impl App {
         }
         let failed = |fail: crate::Fail| {
             there.report(fail);
-            "la subida se interrumpió; repite la orden y seguirá donde iba".to_string()
+            msg!(es: "la subida se interrumpió; repite la orden y seguirá donde iba", en: "the upload was interrupted; run the command again and it will continue where it was").get().to_string()
         };
         let progress = Progress {
             json: self.cli.json,
@@ -997,8 +1253,9 @@ impl App {
             sent_bytes: AtomicU64::new(0),
             said: Mutex::new((0, None)),
         };
-        // Lots go only to a project that exists; the versions of a path together, oldest first.
-        let lots = !to.new && to.lot_max > 0;
+        // To a project that does not exist yet, only where the server says so; the versions of a
+        // path together, oldest first.
+        let lots = to.lot_max > 0 && (!to.new || to.lots_new);
         let mut lot: Vec<Item> = Vec::new();
         let mut size = 0;
         let mut previous: Option<(&str, usize)> = None;
@@ -1011,11 +1268,12 @@ impl App {
             let bytes = match cache.blob(state, hash) {
                 Some(bytes) => bytes,
                 None => {
-                    let source = here.content(*n, from)?;
+                    // Here and there, not in the order of the history: one at a time.
+                    let source = here.one(*n, from)?;
                     let mut stats = Stats::default();
                     match rules.content.apply(path, &source, &mut stats) {
                         Outcome::Publish(bytes) if Hash::of(&bytes) == *hash => bytes.into_owned(),
-                        _ => return Err("un contenido cambió mientras se subía".into()),
+                        _ => return Err(msg!(es: "un contenido cambió mientras se subía", en: "a content changed while it was being uploaded").get().into()),
                     }
                 }
             };
@@ -1037,14 +1295,18 @@ impl App {
                 base,
             });
             if size >= LOT_RAW || lot.len() >= LOT_OBJECTS {
-                there.send_lot(name, &lot, max, &progress).map_err(failed)?;
+                there
+                    .send_lot(name, to.new, &lot, max, &progress)
+                    .map_err(failed)?;
                 lot.clear();
                 size = 0;
                 previous = None;
             }
         }
         if !lot.is_empty() {
-            there.send_lot(name, &lot, max, &progress).map_err(failed)?;
+            there
+                .send_lot(name, to.new, &lot, max, &progress)
+                .map_err(failed)?;
         }
 
         let mut after = to.pushed_up_to;
@@ -1055,11 +1317,11 @@ impl App {
         for batch in batches(lines, after) {
             let file = batch.iter().map(|l| format!("{l}\n")).collect::<String>();
             let hash = Hash::of(file.as_bytes()).to_hex();
-            // Compressed where the server takes it: a lot of one, to a project that exists.
-            let framed = !new
+            // Compressed where the server takes it: a lot of one.
+            let framed = (!new || to.lots_new)
                 && to.lot_max > 0
                 && file.len() <= OBJECT_MAX
-                && there.put_framed(name, file.as_bytes(), max);
+                && there.put_framed(name, new, file.as_bytes(), max);
             if !framed {
                 there
                     .put_parts(name, new, &hash, file.as_bytes(), max)
@@ -1099,16 +1361,17 @@ impl App {
             last["left_out"] = json!(left_out);
             out(&format!("{}\n", json!({"ok": true, "result": last})));
         } else {
-            out(&format!(
-                "Subido a {}: llega a @{after}.\n",
-                term::line(name)
-            ));
+            out(
+                &tr!(es: "Subido a {}: llega a @{after}.\n", en: "Uploaded to {}: it reaches @{after}.\n",
+                    term::line(name)
+                ),
+            );
             out(&skipped_links_text(state, to.pushed_up_to));
             for line in left_out_lines(&state.fields, to.pushed_up_to) {
-                out(&format!("  no salió {}\n", term::line(&line)));
+                out(&tr!(es: "  no salió {}\n", en: "  not sent {}\n", term::line(&line)));
             }
             if disabled {
-                out("este proyecto solo recibe: aquí no se ejecuta nada\n");
+                out(msg!(es: "este proyecto solo recibe: aquí no se ejecuta nada\n", en: "this project is receive-only: nothing runs here\n").get());
             }
         }
         Ok(0)
@@ -1132,18 +1395,22 @@ fn skipped_links_text(state: &State, after: u64) -> String {
     if said.is_empty() {
         return String::new();
     }
-    let mut text = format!("Enlaces simbólicos que no salen: {total}\n");
+    let mut text = tr!(es: "Enlaces simbólicos que no salen: {total}\n", en: "Symlinks that are not sent: {total}\n");
     for link in &said {
         let _ = writeln!(
             text,
             "  @{} {}: {}",
             link["tx"],
             term::line(link["path"].as_str().unwrap_or("")),
-            term::line(link["why"].as_str().unwrap_or(""))
+            term::line(&shown(link["why"].as_str().unwrap_or("")))
         );
     }
     if total > said.len() {
-        let _ = writeln!(text, "  … y {} más", total - said.len());
+        let _ = writeln!(
+            text,
+            "{}",
+            tr!(es: "  … y {} más", en: "  … and {} more", total - said.len())
+        );
     }
     text
 }
@@ -1151,6 +1418,29 @@ fn skipped_links_text(state: &State, after: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_paths_of_the_tip_to_review_come_as_data() {
+        let mut state = State::default();
+        for (path, fate) in [
+            ("a", Fate::AsIs),
+            ("b", Fate::Replaced),
+            ("c", Fate::Omitted("env".into())),
+            ("d", Fate::Unclassified),
+            ("gone", Fate::Unclassified),
+        ] {
+            state.fates.insert(path.into(), fate);
+        }
+        let tip = ["a", "b", "c", "d"].map(String::from).into_iter().collect();
+        assert_eq!(
+            Value::from(tip_review(&state, &tip)),
+            json!([
+                {"path": "b", "fate": "replaced", "class": null},
+                {"path": "c", "fate": "omitted", "class": "env"},
+                {"path": "d", "fate": "unclassified", "class": null},
+            ])
+        );
+    }
 
     #[test]
     fn a_listed_public_project_is_public_without_anonymous_reads() {
@@ -1177,6 +1467,22 @@ mod tests {
         assert!(message.contains("si el proyecto es público"), "{message}");
         let off = Scan::of(&json!({"source": "none", "public_warning": false}));
         assert!(off.warnings([".env"], unknown).is_empty());
+    }
+
+    #[test]
+    fn a_content_comes_from_its_file_or_whole_in_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blob");
+        std::fs::write(&file, b"de archivo").unwrap();
+        // A server that does not know `no_copy` names the file and may send a first part too.
+        let old = json!({"blob": file, "content": "de ar", "eof": false});
+        assert_eq!(content_of(&old).unwrap(), b"de archivo");
+        let text = json!({"content": "entero\n", "eof": true});
+        assert_eq!(content_of(&text).unwrap(), b"entero\n");
+        let bytes = json!({"content_base64": STANDARD.encode([0xff, 0]), "eof": true});
+        assert_eq!(content_of(&bytes).unwrap(), [0xff, 0]);
+        assert!(content_of(&json!({"content": "medio", "eof": false})).is_err());
+        assert!(content_of(&json!({})).is_err());
     }
 
     #[test]

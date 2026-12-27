@@ -10,6 +10,9 @@
 //! To answer fast, one light row per record is kept in memory ([`Index`]), filled from where it stopped the
 //! last time. It is derived from the log: dropping it costs one pass to rebuild it.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -37,7 +40,11 @@ const TASK_CHARS: usize = 80;
 /// `7d`, `36h`, `90m`, `45s`, `2w` or a plain number of seconds, in seconds.
 pub(crate) fn parse_span_s(text: &str) -> Result<u64> {
     let t = text.trim();
-    let bad = || JigError::invalid(format!("{text:?}: usa 7d, 36h, 90m, 45s o 2w"));
+    let bad = || {
+        JigError::invalid(tr!(
+        es: "{text:?}: usa 7d, 36h, 90m, 45s o 2w",
+        en: "{text:?}: use 7d, 36h, 90m, 45s or 2w"))
+    };
     let (digits, unit) = match t.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((i, _)) => t.split_at(i),
         None => (t, "s"),
@@ -185,12 +192,18 @@ fn key_of(row: &Row, by: &str, detail: bool) -> String {
     match by {
         "agent" if detail => row.agent.clone(),
         "agent" => agent_root(&row.agent).to_string(),
-        "model" => row.model.clone().unwrap_or_else(|| "(sin modelo)".into()),
-        "human" => row.human.clone().unwrap_or_else(|| "(sin humano)".into()),
+        "model" => row
+            .model
+            .clone()
+            .unwrap_or_else(|| msg!(es: "(sin modelo)", en: "(no model)").es.into()),
+        "human" => row
+            .human
+            .clone()
+            .unwrap_or_else(|| msg!(es: "(sin humano)", en: "(no human)").es.into()),
         _ => {
             let t: String = row.task.chars().take(TASK_CHARS).collect();
             if t.is_empty() {
-                "(sin tarea)".into()
+                msg!(es: "(sin tarea)", en: "(no task)").es.into()
             } else {
                 t
             }
@@ -204,14 +217,21 @@ fn tx_num(args: &Args<'_>, key: &str) -> Result<Option<u64>> {
         Some(Value::Number(n)) => n
             .as_u64()
             .map(Some)
-            .ok_or_else(|| JigError::invalid(format!("'{key}' inválido"))),
-        Some(Value::String(s)) => s
-            .trim()
-            .trim_start_matches('@')
-            .parse()
-            .map(Some)
-            .map_err(|_| JigError::invalid(format!("'{key}' inválido: {s}; usa un número @N"))),
-        Some(_) => Err(JigError::invalid(format!("'{key}' inválido"))),
+            .ok_or_else(|| JigError::invalid(tr!(es: "'{key}' inválido", en: "invalid '{key}'"))),
+        Some(Value::String(s)) => {
+            s.trim()
+                .trim_start_matches('@')
+                .parse()
+                .map(Some)
+                .map_err(|_| {
+                    JigError::invalid(tr!(
+                es: "'{key}' inválido: {s}; usa un número @N",
+                en: "invalid '{key}': {s}; use an @N number"))
+                })
+        }
+        Some(_) => Err(JigError::invalid(
+            tr!(es: "'{key}' inválido", en: "invalid '{key}'"),
+        )),
     }
 }
 
@@ -219,9 +239,11 @@ fn tx_num(args: &Args<'_>, key: &str) -> Result<Option<u64>> {
 fn since_floor(text: &str, now: u64) -> Result<(u64, u64)> {
     let t = text.trim();
     if let Some(n) = t.strip_prefix('@') {
-        let tx = n
-            .parse()
-            .map_err(|_| JigError::invalid(format!("--since {t:?}: usa 30d, @N o milisegundos")))?;
+        let tx = n.parse().map_err(|_| {
+            JigError::invalid(tr!(
+                es: "--since {t:?}: usa 30d, @N o milisegundos",
+                en: "--since {t:?}: use 30d, @N or milliseconds"))
+        })?;
         return Ok((tx, 0));
     }
     if t.len() >= 12
@@ -259,12 +281,20 @@ impl Project {
             .collect();
         if by.is_empty() || by.iter().any(|b| !DIMENSIONS.contains(&b.as_str())) {
             return Err(JigError::invalid(
-                "by: usa agent, model, human o task (puedes juntar varios con comas)",
+                msg!(
+                    es: "by: usa agent, model, human o task (puedes juntar varios con comas)",
+                    en: "by: use agent, model, human or task (you can join several with commas)"
+                )
+                .get(),
             ));
         }
         let detail = args.flag("detail");
         let windows = match args.opt_u64("every")? {
-            Some(0) => return Err(JigError::invalid("every: tiene que ser 1 o más")),
+            Some(0) => {
+                return Err(JigError::invalid(
+                    msg!(es: "every: tiene que ser 1 o más", en: "every: must be 1 or more").get(),
+                ));
+            }
             Some(n) => Windows::Every(n),
             None => Windows::Time {
                 now,

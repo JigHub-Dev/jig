@@ -5,8 +5,11 @@
 //! no verifier compiled in stops the server at start. `none` is not in the table, so it can never be
 //! listed. Signatures are checked with `ring` (no OpenSSL).
 
+// lang:file
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jig_types::{msg, tr};
 use ring::digest;
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey,
@@ -113,7 +116,7 @@ pub fn b64(bytes: &[u8]) -> String {
 pub fn unb64(text: &str) -> Check<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(text.as_bytes())
-        .map_err(|_| Denied::new("base64url inválido"))
+        .map_err(|_| Denied::new(msg!(es: "base64url inválido", en: "invalid base64url").get()))
 }
 
 pub fn sha256(data: &[u8]) -> Vec<u8> {
@@ -139,9 +142,9 @@ pub struct Jwk {
 }
 
 fn member<'a>(jwk: &'a Value, name: &str) -> Check<&'a str> {
-    jwk.get(name)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Denied::new(format!("a la clave le falta '{name}'")))
+    jwk.get(name).and_then(Value::as_str).ok_or_else(|| {
+        Denied::new(tr!(es: "a la clave le falta '{name}'", en: "the key is missing '{name}'"))
+    })
 }
 
 fn trim_zeros(mut bytes: &[u8]) -> &[u8] {
@@ -190,7 +193,7 @@ impl Jwk {
     pub fn parse(value: &Value) -> Check<Jwk> {
         for private in ["d", "p", "q", "dp", "dq", "qi", "k"] {
             if value.get(private).is_some() {
-                return Err(Denied::new("la clave trae miembros privados"));
+                return Err(Denied::new(msg!(es: "la clave trae miembros privados", en: "the key carries private members").get()));
             }
         }
         let kid = value.get("kid").and_then(Value::as_str).map(str::to_string);
@@ -198,11 +201,13 @@ impl Jwk {
         let key = match member(value, "kty")? {
             "OKP" => {
                 if member(value, "crv")? != "Ed25519" {
-                    return Err(Denied::new("curva OKP no admitida"));
+                    return Err(Denied::new(
+                        msg!(es: "curva OKP no admitida", en: "unsupported OKP curve").get(),
+                    ));
                 }
                 let x = unb64(member(value, "x")?)?;
                 if x.len() != 32 {
-                    return Err(Denied::new("clave Ed25519 de tamaño incorrecto"));
+                    return Err(Denied::new(msg!(es: "clave Ed25519 de tamaño incorrecto", en: "Ed25519 key of the wrong size").get()));
                 }
                 let thumb = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#, b64(&x));
                 PublicKey {
@@ -213,12 +218,14 @@ impl Jwk {
             }
             "EC" => {
                 if member(value, "crv")? != "P-256" {
-                    return Err(Denied::new("curva EC no admitida"));
+                    return Err(Denied::new(
+                        msg!(es: "curva EC no admitida", en: "unsupported EC curve").get(),
+                    ));
                 }
                 let x = unb64(member(value, "x")?)?;
                 let y = unb64(member(value, "y")?)?;
                 if x.len() != 32 || y.len() != 32 {
-                    return Err(Denied::new("clave P-256 de tamaño incorrecto"));
+                    return Err(Denied::new(msg!(es: "clave P-256 de tamaño incorrecto", en: "P-256 key of the wrong size").get()));
                 }
                 let thumb = format!(
                     r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
@@ -245,7 +252,11 @@ impl Jwk {
                     thumbprint: b64(&sha256(thumb.as_bytes())),
                 }
             }
-            _ => return Err(Denied::new("tipo de clave no admitido")),
+            _ => {
+                return Err(Denied::new(
+                    msg!(es: "tipo de clave no admitido", en: "unsupported key type").get(),
+                ));
+            }
         };
         Ok(Jwk { kid, alg, key })
     }
@@ -253,14 +264,20 @@ impl Jwk {
     /// Reads a JWKS (`{"keys": [...]}`) or a single JWK. A key that does not parse is skipped, but a
     /// set with no usable key is an error.
     pub fn parse_set(text: &str) -> Check<Vec<Jwk>> {
-        let value: Value =
-            serde_json::from_str(text).map_err(|e| Denied::new(format!("JWKS inválido: {e}")))?;
+        let value: Value = serde_json::from_str(text)
+            .map_err(|e| Denied::new(tr!(es: "JWKS inválido: {e}", en: "invalid JWKS: {e}")))?;
         let keys = match value.get("keys").and_then(Value::as_array) {
             Some(list) => list.iter().filter_map(|k| Jwk::parse(k).ok()).collect(),
             None => vec![Jwk::parse(&value)?],
         };
         if keys.is_empty() {
-            return Err(Denied::new("el JWKS no tiene ninguna clave utilizable"));
+            return Err(Denied::new(
+                msg!(
+                    es: "el JWKS no tiene ninguna clave utilizable",
+                    en: "the JWKS has no usable key"
+                )
+                .get(),
+            ));
         }
         Ok(keys)
     }
@@ -278,26 +295,36 @@ pub struct Parts<'a> {
 /// Splits and decodes a compact JWT. Refuses a token over `max_len` bytes.
 pub fn split(token: &str, max_len: usize) -> Check<Parts<'_>> {
     if token.len() > max_len {
-        return Err(Denied::new("el token es demasiado grande"));
+        return Err(Denied::new(
+            msg!(es: "el token es demasiado grande", en: "the token is too large").get(),
+        ));
     }
     let mut pieces = token.split('.');
     let (Some(h), Some(p), Some(s), None) =
         (pieces.next(), pieces.next(), pieces.next(), pieces.next())
     else {
-        return Err(Denied::new("el token no tiene tres partes"));
+        return Err(Denied::new(
+            msg!(es: "el token no tiene tres partes", en: "the token does not have three parts")
+                .get(),
+        ));
     };
     let json = |text: &str, what: &str| -> Check<Value> {
-        let value: Value = serde_json::from_slice(&unb64(text)?)
-            .map_err(|_| Denied::new(format!("{what} del token no es JSON")))?;
+        let value: Value = serde_json::from_slice(&unb64(text)?).map_err(|_| {
+            Denied::new(
+                tr!(es: "{what} del token no es JSON", en: "{what} of the token is not JSON"),
+            )
+        })?;
         if value.is_object() {
             Ok(value)
         } else {
-            Err(Denied::new(format!("{what} del token no es un objeto")))
+            Err(Denied::new(tr!(
+                es: "{what} del token no es un objeto",
+                en: "{what} of the token is not an object")))
         }
     };
     Ok(Parts {
-        header: json(h, "la cabecera")?,
-        payload: json(p, "el cuerpo")?,
+        header: json(h, msg!(es: "la cabecera", en: "the header").get())?,
+        payload: json(p, msg!(es: "el cuerpo", en: "the body").get())?,
         signing_input: &token[..h.len() + 1 + p.len()],
         signature: unb64(s)?,
     })
@@ -307,9 +334,15 @@ pub fn split(token: &str, max_len: usize) -> Check<Parts<'_>> {
 /// algorithm needs: a token never chooses a different kind of key than the one the set declares.
 pub fn verify(alg: Alg, key: &PublicKey, signing_input: &str, signature: &[u8]) -> Check<()> {
     if key.kind != alg.key_kind() {
-        return Err(Denied::new("el tipo de clave no corresponde al algoritmo"));
+        return Err(Denied::new(
+            msg!(
+                es: "el tipo de clave no corresponde al algoritmo",
+                en: "the key type does not match the algorithm"
+            )
+            .get(),
+        ));
     }
     UnparsedPublicKey::new(alg.verifier(), &key.bytes)
         .verify(signing_input.as_bytes(), signature)
-        .map_err(|_| Denied::new("firma inválida"))
+        .map_err(|_| Denied::new(msg!(es: "firma inválida", en: "invalid signature").get()))
 }

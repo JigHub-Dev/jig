@@ -1,7 +1,7 @@
 //! A `jig land` whose answer is lost and that is run again by hand enters once.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};

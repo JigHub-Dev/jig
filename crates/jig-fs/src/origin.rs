@@ -9,8 +9,9 @@
 //! What no mark covers: a process started on the run's behalf by a service outside it (`systemd-run`,
 //! `cron`, `launchctl`, `ssh`).
 
-use std::os::unix::net::UnixStream;
 use std::process::Command;
+
+use crate::os::UnixStream;
 
 /// Linux: the hard `RLIMIT_LOCKS` of a marked process is this or less.
 #[cfg(target_os = "linux")]
@@ -91,7 +92,16 @@ pub fn peer_origin(stream: &UnixStream, claims: impl Fn(u32) -> bool) -> PeerOri
     {
         linux::peer_origin(stream, claims)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        // No mark here: what tells a resolver's process apart is who it descends from.
+        match crate::peer_pid(stream) {
+            Some(pid) if claims(pid) => PeerOrigin::Marked,
+            Some(_) => PeerOrigin::Unmarked,
+            None => PeerOrigin::Unknown,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (stream, claims);
         PeerOrigin::Unknown
@@ -117,8 +127,13 @@ pub fn self_marked() -> bool {
 
 /// Whether this process runs with the privileges of root.
 pub fn is_root() -> bool {
+    #[cfg(unix)]
     // SAFETY: `geteuid` has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+    unsafe {
+        libc::geteuid() == 0
+    }
+    #[cfg(windows)]
+    false
 }
 
 #[cfg(target_os = "linux")]

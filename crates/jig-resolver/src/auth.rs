@@ -2,7 +2,8 @@
 //! keeps in a file, read by the server (outside the sandbox) and handed to the command as an
 //! environment variable, plus what keeps it out of every text jig stores or shows.
 
-use std::os::unix::fs::MetadataExt;
+use jig_fs::os::MetadataExt;
+use jig_types::{msg, tr};
 use std::path::Path;
 
 /// The variable the `claude` CLI reads for a long-lived token (`claude setup-token`).
@@ -14,48 +15,59 @@ const MIN_SECRET: usize = 8;
 /// The most bytes a token file may hold.
 const MAX_TOKEN_BYTES: u64 = 4096;
 
+// lang:begin
 /// Reads the token in `path`. The file must be a regular file (not a link), owned by `owner_uid` and
 /// with no permission for the group or others (`chmod 600`). Errors name the path and the problem, never
 /// the contents.
 pub fn read_token_file(path: &Path, owner_uid: u32) -> Result<String, String> {
     let shown = path.display();
     let link = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("auth_token_file {shown}: no se puede leer ({})", e.kind()))?;
+        .map_err(|e| tr!(es: "auth_token_file {shown}: no se puede leer ({})", en: "auth_token_file {shown}: cannot be read ({})", e.kind()))?;
     if link.file_type().is_symlink() {
-        return Err(format!(
-            "auth_token_file {shown}: es un enlace; pon el archivo real"
-        ));
+        return Err(
+            tr!(es: "auth_token_file {shown}: es un enlace; pon el archivo real", en: "auth_token_file {shown}: it is a link; put the real file"
+            ),
+        );
     }
     if !link.is_file() {
-        return Err(format!("auth_token_file {shown}: no es un archivo regular"));
+        return Err(
+            tr!(es: "auth_token_file {shown}: no es un archivo regular", en: "auth_token_file {shown}: not a regular file"),
+        );
     }
     if link.uid() != owner_uid {
-        return Err(format!(
-            "auth_token_file {shown}: no es del usuario que corre jigd"
-        ));
+        return Err(
+            tr!(es: "auth_token_file {shown}: no es del usuario que corre jigd", en: "auth_token_file {shown}: does not belong to the user that runs jigd"
+            ),
+        );
     }
     if link.mode() & 0o077 != 0 {
-        return Err(format!(
-            "auth_token_file {shown}: los permisos son {:o}; deben ser 600 (chmod 600 {shown})",
-            link.mode() & 0o777
-        ));
+        return Err(
+            tr!(es: "auth_token_file {shown}: los permisos son {:o}; deben ser 600 (chmod 600 {shown})", en: "auth_token_file {shown}: its permissions are {:o}; they must be 600 (chmod 600 {shown})",
+                link.mode() & 0o777
+            ),
+        );
     }
     if link.len() > MAX_TOKEN_BYTES {
-        return Err(format!("auth_token_file {shown}: es demasiado grande"));
+        return Err(
+            tr!(es: "auth_token_file {shown}: es demasiado grande", en: "auth_token_file {shown}: too large"),
+        );
     }
     let raw = std::fs::read(path)
-        .map_err(|e| format!("auth_token_file {shown}: no se puede leer ({})", e.kind()))?;
+        .map_err(|e| tr!(es: "auth_token_file {shown}: no se puede leer ({})", en: "auth_token_file {shown}: cannot be read ({})", e.kind()))?;
     let text = String::from_utf8(raw)
-        .map_err(|_| format!("auth_token_file {shown}: no es texto"))?
+        .map_err(|_| tr!(es: "auth_token_file {shown}: no es texto", en: "auth_token_file {shown}: not text"))?
         .trim()
         .to_string();
     if text.is_empty() {
-        return Err(format!("auth_token_file {shown}: está vacío"));
+        return Err(
+            tr!(es: "auth_token_file {shown}: está vacío", en: "auth_token_file {shown}: it is empty"),
+        );
     }
     if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!(
-            "auth_token_file {shown}: debe contener solo el token, en una línea"
-        ));
+        return Err(
+            tr!(es: "auth_token_file {shown}: debe contener solo el token, en una línea", en: "auth_token_file {shown}: it must hold only the token, on one line"
+            ),
+        );
     }
     Ok(text)
 }
@@ -78,6 +90,8 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     }
     out
 }
+
+// lang:end
 
 /// Whether the output of a model command says it could not authenticate.
 pub fn auth_failure_hint(output: &str) -> bool {
@@ -155,35 +169,39 @@ impl RunDiag {
         }
     }
 
+    // lang:begin
     /// One line for a person: exit code, time, cost.
     pub fn line(&self) -> String {
-        let mut s = format!(
-            "código {} en {:.1} s{}",
+        let mut s = tr!(es: "código {} en {:.1} s{}", en: "exit code {} in {:.1} s{}",
             self.exit_code,
             self.duration_ms as f64 / 1000.0,
             if self.timed_out {
-                " (plazo agotado)"
+                msg!(es: " (plazo agotado)", en: " (time limit reached)").get()
             } else {
                 ""
             }
         );
         match self.cost_usd {
-            Some(c) => s.push_str(&format!(", costo {c:.2} USD")),
-            None => s.push_str(", costo no informado"),
+            Some(c) => s.push_str(&tr!(es: ", costo {c:.2} USD", en: ", cost {c:.2} USD")),
+            None => s.push_str(msg!(es: ", costo no informado", en: ", cost not reported").get()),
         }
         s
     }
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use jig_fs::os::PermissionsExt;
 
+    #[cfg(unix)]
     fn uid(dir: &Path) -> u32 {
         std::fs::metadata(dir).unwrap().uid()
     }
 
+    #[cfg(unix)]
     fn file(dir: &Path, mode: u32, body: &str) -> std::path::PathBuf {
         let p = dir.join("token");
         std::fs::write(&p, body).unwrap();
@@ -191,6 +209,7 @@ mod tests {
         p
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_private_file_of_the_user_is_read_and_trimmed() {
         let d = tempfile::tempdir().unwrap();
@@ -201,6 +220,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn loose_permissions_other_owners_links_and_junk_are_refused_without_the_contents() {
         let d = tempfile::tempdir().unwrap();
@@ -215,7 +235,7 @@ mod tests {
             "{e}"
         );
         let link = d.path().join("link");
-        std::os::unix::fs::symlink(&p, &link).unwrap();
+        jig_fs::os::symlink(&p, &link).unwrap();
         assert!(read_token_file(&link, u).unwrap_err().contains("enlace"));
         let p = file(d.path(), 0o600, "  \n");
         assert!(read_token_file(&p, u).unwrap_err().contains("vacío"));

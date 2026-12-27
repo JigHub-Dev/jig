@@ -1,6 +1,9 @@
 //! What bounds the memory of the answers being sent: a `git_bundle` piece is some megabytes that
 //! stay in memory until the caller has taken them, long after the turn that built them.
 
+// lang:file
+
+use jig_types::msg;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,7 +42,11 @@ impl Pieces {
         self.0.fetch_sub(1, Ordering::SeqCst);
         Err(JigError::new(
             ErrorCode::Busy,
-            "el servidor está enviando otras descargas: espera y reintenta",
+            msg!(
+                es: "el servidor está enviando otras descargas: espera y reintenta",
+                en: "the server is sending other downloads: wait and retry"
+            )
+            .get(),
         )
         .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S})))
     }

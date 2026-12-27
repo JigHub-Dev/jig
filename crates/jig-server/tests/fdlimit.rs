@@ -1,5 +1,6 @@
 //! `jigd` and the open-file limit: the real `Too many open files` of the service (launchd gives it 256
 //! descriptors and every connection cost two of them).
+#![cfg(unix)]
 
 mod common;
 

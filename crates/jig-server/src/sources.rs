@@ -5,10 +5,12 @@
 //! the source's configuration nor the machine's, speaks only `https` and `file`, and has a time and a size
 //! limit; the history is then read from that copy.
 
+// lang:file
+use jig_fs::os::CommandExt;
+use jig_fs::os::{OsStrExt, OsStringExt};
+use jig_types::tr;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -45,11 +47,11 @@ pub(crate) fn source_dir(intake: &Intake, dir: &Path, restricted: bool) -> Resul
     let outside = || {
         refused(
             "import_root",
-            "esa carpeta no está dentro de [intake] import_roots de jigd.toml: sin admin solo se importa de ahí (o de una dirección https con git_import)",
+            tr!(es: "esa carpeta no está dentro de [intake] import_roots de jigd.toml: sin admin solo se importa de ahí (o de una dirección https con git_import)", en: "that folder is not inside [intake] import_roots in jigd.toml: without admin, imports only come from there (or from an https address with git_import)"),
         )
     };
     // A restricted caller learns nothing about paths outside the roots, not even whether they exist.
-    let resolved = match std::fs::canonicalize(dir) {
+    let resolved = match jig_fs::canonicalize(dir) {
         Ok(resolved) => resolved,
         Err(_) if restricted => return Err(outside()),
         Err(e) => return Err(e.into()),
@@ -58,7 +60,7 @@ pub(crate) fn source_dir(intake: &Intake, dir: &Path, restricted: bool) -> Resul
         intake
             .import_roots
             .iter()
-            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .filter_map(|root| jig_fs::canonicalize(root).ok())
             .any(|root| resolved.starts_with(root))
     };
     if restricted && !inside() {
@@ -114,7 +116,7 @@ fn https_source(url: &str, public_only: bool) -> Result<GitSource> {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') || url.chars().any(char::is_whitespace) {
         return Err(JigError::invalid(
-            "la dirección es https://servidor/ruta, sin usuario ni contraseña",
+            tr!(es: "la dirección es https://servidor/ruta, sin usuario ni contraseña", en: "the address is https://server/path, with no user or password"),
         ));
     }
     let mut pin = None;
@@ -122,16 +124,22 @@ fn https_source(url: &str, public_only: bool) -> Result<GitSource> {
         let (host, port, literal) = host_and_port(authority)?;
         let addresses: Vec<IpAddr> = (host, port)
             .to_socket_addrs()
-            .map_err(|_| JigError::invalid(format!("no se pudo resolver {host}")))?
+            .map_err(|_| {
+                JigError::invalid(
+                    tr!(es: "no se pudo resolver {host}", en: "could not resolve {host}"),
+                )
+            })?
             .map(|a| a.ip())
             .collect();
         if addresses.is_empty() {
-            return Err(JigError::invalid(format!("no se pudo resolver {host}")));
+            return Err(JigError::invalid(
+                tr!(es: "no se pudo resolver {host}", en: "could not resolve {host}"),
+            ));
         }
         if addresses.iter().any(|&ip| !public_ip(ip)) {
             return Err(refused(
                 "import_address",
-                "esa dirección no es pública: por la red solo se importa de direcciones públicas ([net] import_allow_private de jigd.toml)",
+                tr!(es: "esa dirección no es pública: por la red solo se importa de direcciones públicas ([net] import_allow_private de jigd.toml)", en: "that address is not public: over the network imports only come from public addresses ([net] import_allow_private in jigd.toml)"),
             ));
         }
         // A literal address is not resolved again; a name would be.
@@ -149,7 +157,11 @@ fn https_source(url: &str, public_only: bool) -> Result<GitSource> {
 /// Host, port and whether the host is a literal address. Only the plain spellings: one that `curl`
 /// could read differently from this check (escapes, backslashes, odd numbers) is refused.
 fn host_and_port(authority: &str) -> Result<(&str, u16, bool)> {
-    let bad = || JigError::invalid("el servidor es un nombre o una IP, con :puerto opcional");
+    let bad = || {
+        JigError::invalid(
+            tr!(es: "el servidor es un nombre o una IP, con :puerto opcional", en: "the server is a name or an IP, with an optional :port"),
+        )
+    };
     let (host, port, literal) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = rest.split_once(']').ok_or_else(bad)?;
         host.parse::<Ipv6Addr>().map_err(|_| bad())?;
@@ -201,10 +213,12 @@ fn pin_entry(host: &str, port: u16, addresses: &[IpAddr]) -> String {
 
 /// Refuses to copy by name with a `git` that would ignore the pinned address and resolve again.
 fn require_pinning_git() -> Result<()> {
-    let out = git(None)
-        .arg("version")
-        .output()
-        .map_err(|e| git_err("version", &format!("no se pudo ejecutar git ({e})")))?;
+    let out = git(None).arg("version").output().map_err(|e| {
+        git_err(
+            "version",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut numbers = text
         .split_whitespace()
@@ -216,7 +230,7 @@ fn require_pinning_git() -> Result<()> {
     if version < PIN_SINCE {
         return Err(refused(
             "import_address",
-            "el git de este servidor es anterior a 2.37 y no puede fijar la dirección comprobada: así no se importa por nombre",
+            tr!(es: "el git de este servidor es anterior a 2.37 y no puede fijar la dirección comprobada: así no se importa por nombre", en: "the git on this server is older than 2.37 and cannot pin the checked address: it does not import by name this way"),
         ));
     }
     Ok(())
@@ -234,14 +248,14 @@ pub(crate) fn git_source(
     }
     if !repo.starts_with('/') {
         return Err(JigError::invalid(
-            "el repositorio es una ruta absoluta o una dirección https",
+            tr!(es: "el repositorio es una ruta absoluta o una dirección https", en: "the repository is an absolute path or an https address"),
         ));
     }
     let dir = source_dir(intake, Path::new(repo), restricted)?;
     let dot_git = dir.join(".git");
     if !dot_git.exists() && !dir.join("HEAD").is_file() {
         return Err(
-            JigError::not_found(format!("{} no es un repositorio de git", dir.display()))
+            JigError::not_found(tr!(es: "{} no es un repositorio de git", en: "{} is not a git repository", dir.display()))
                 .server_path(&dir),
         );
     }
@@ -256,7 +270,7 @@ pub(crate) fn git_source(
         if !real || objects.join("info").join("alternates").exists() {
             return Err(refused(
                 "import_root",
-                "ese repositorio toma datos de fuera de su carpeta: clónalo entero antes de importarlo",
+                tr!(es: "ese repositorio toma datos de fuera de su carpeta: clónalo entero antes de importarlo", en: "that repository takes data from outside its folder: clone it whole before importing it"),
             ));
         }
     }
@@ -266,7 +280,7 @@ pub(crate) fn git_source(
 fn borrowed(what: &str) -> JigError {
     refused(
         "import_repository",
-        format!("ese repositorio no se lee por red: {what}"),
+        tr!(es: "ese repositorio no se lee por red: {what}", en: "that repository is not read over the network: {what}"),
     )
 }
 
@@ -277,7 +291,10 @@ pub(crate) fn outside_dir(intake: &Intake, dir: &Path) -> Result<PathBuf> {
     // Without a trailing slash, which would follow the link.
     let named: PathBuf = dir.components().collect();
     if std::fs::symlink_metadata(named).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(refused("import_root", "esa carpeta es un enlace simbólico"));
+        return Err(refused(
+            "import_root",
+            tr!(es: "esa carpeta es un enlace simbólico", en: "that folder is a symbolic link"),
+        ));
     }
     Ok(resolved)
 }
@@ -296,13 +313,10 @@ pub(crate) fn check_outside_tree(dir: &Path, max_file: u64) -> Result<()> {
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
-                if !std::fs::canonicalize(&path).is_ok_and(|to| to.starts_with(dir)) {
+                if !jig_fs::canonicalize(&path).is_ok_and(|to| to.starts_with(dir)) {
                     return Err(refused(
                         "import_root",
-                        format!(
-                            "{} es un enlace que sale de la carpeta (o que no lleva a nada)",
-                            path.display()
-                        ),
+                        tr!(es: "{} es un enlace que sale de la carpeta (o que no lleva a nada)", en: "{} is a link that leaves the folder (or leads nowhere)", path.display()),
                     )
                     .server_path(&path));
                 }
@@ -311,11 +325,8 @@ pub(crate) fn check_outside_tree(dir: &Path, max_file: u64) -> Result<()> {
             } else if meta.len() > max_file {
                 return Err(JigError::new(
                     ErrorCode::QuotaExceeded,
-                    format!(
-                        "{} ocupa {} bytes y la importación admite {max_file}",
-                        path.display(),
-                        meta.len()
-                    ),
+                    tr!(es: "{} ocupa {} bytes y la importación admite {max_file}", en: "{} is {} bytes and the import takes {max_file}", path.display(),
+                        meta.len()),
                 )
                 .server_path(&path));
             }
@@ -365,15 +376,24 @@ fn check_config(git_dir: &Path) -> Result<()> {
         .args(["config", "--no-includes", "-z", "--list", "--file"])
         .arg(&file)
         .output()
-        .map_err(|e| git_err("config", &format!("no se pudo ejecutar git ({e})")))?;
+        .map_err(|e| {
+            git_err(
+                "config",
+                &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+            )
+        })?;
     if !out.status.success() {
-        return Err(borrowed("su configuración no se puede leer"));
+        return Err(borrowed(
+            &tr!(es: "su configuración no se puede leer", en: "its configuration cannot be read"),
+        ));
     }
     for item in out.stdout.split(|b| *b == 0).filter(|i| !i.is_empty()) {
         let key = item.split(|b| *b == b'\n').next().unwrap_or_default();
         let key = String::from_utf8_lossy(key);
         if !harmless_key(&key) {
-            return Err(borrowed(&format!("su configuración tiene {key}")));
+            return Err(borrowed(
+                &tr!(es: "su configuración tiene {key}", en: "its configuration has {key}"),
+            ));
         }
     }
     Ok(())
@@ -384,19 +404,27 @@ fn check_config(git_dir: &Path) -> Result<()> {
 /// borrowed objects), with no hook and no configuration beyond the harmless.
 pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
     if !repo.starts_with('/') {
-        return Err(JigError::invalid("el repositorio es una ruta absoluta"));
+        return Err(JigError::invalid(
+            tr!(es: "el repositorio es una ruta absoluta", en: "the repository is an absolute path"),
+        ));
     }
     let dir = outside_dir(intake, Path::new(repo))?;
     let dot_git = dir.join(".git");
     let git_dir = match std::fs::symlink_metadata(&dot_git) {
         Ok(m) if m.is_dir() => dot_git,
-        Ok(_) => return Err(borrowed(".git no es una carpeta")),
+        Ok(_) => {
+            return Err(borrowed(
+                &tr!(es: ".git no es una carpeta", en: ".git is not a folder"),
+            ));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir,
         Err(e) => return Err(e.into()),
     };
     // A last component `*` would make `safe.directory` a prefix.
     if git_dir.ends_with("*") {
-        return Err(borrowed("su ruta acaba en *"));
+        return Err(borrowed(
+            &tr!(es: "su ruta acaba en *", en: "its path ends in *"),
+        ));
     }
     let mut pending = vec![git_dir.clone()];
     while let Some(at) = pending.pop() {
@@ -406,15 +434,14 @@ pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if !kind.is_file() {
-                return Err(borrowed("tiene enlaces simbólicos o archivos especiales"));
+                return Err(borrowed(
+                    &tr!(es: "tiene enlaces simbólicos o archivos especiales", en: "it has symbolic links or special files"),
+                ));
             }
         }
     }
     if !git_dir.join("HEAD").is_file() {
-        return Err(JigError::not_found(format!(
-            "{} no es un repositorio de git",
-            git_dir.display()
-        ))
+        return Err(JigError::not_found(tr!(es: "{} no es un repositorio de git", en: "{} is not a git repository", git_dir.display()))
         .server_path(&git_dir));
     }
     for name in [
@@ -424,13 +451,13 @@ pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
         "objects/info/http-alternates",
     ] {
         if std::fs::symlink_metadata(git_dir.join(name)).is_ok() {
-            return Err(borrowed(&format!("tiene {name}")));
+            return Err(borrowed(&tr!(es: "tiene {name}", en: "it has {name}")));
         }
     }
     if let Ok(hooks) = std::fs::read_dir(git_dir.join("hooks")) {
         for hook in hooks {
             if !hook?.file_name().as_bytes().ends_with(b".sample") {
-                return Err(borrowed("tiene hooks"));
+                return Err(borrowed(&tr!(es: "tiene hooks", en: "it has hooks")));
             }
         }
     }
@@ -482,7 +509,12 @@ pub(crate) fn borrow_objects(intake: &Intake, repo: &str) -> Result<OutsideRepo>
         .args(["init", "-q", "--bare", "--template="])
         .arg(outside.path())
         .output()
-        .map_err(|e| git_err("init", &format!("no se pudo ejecutar git ({e})")))?;
+        .map_err(|e| {
+            git_err(
+                "init",
+                &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+            )
+        })?;
     if !out.status.success() {
         return Err(git_err("init", &String::from_utf8_lossy(&out.stderr))
             .server_path(outside.path())
@@ -525,7 +557,7 @@ fn trust_config(dir: &Path) -> Result<Vec<u8>> {
             match byte {
                 b'\n' | 0 => {
                     return Err(JigError::invalid(
-                        "la ruta del repositorio no puede tener saltos de línea ni caracteres nulos",
+                        tr!(es: "la ruta del repositorio no puede tener saltos de línea ni caracteres nulos", en: "the repository path cannot contain line breaks or null characters"),
                     ));
                 }
                 b'\\' | b'"' => text.extend_from_slice(&[b'\\', byte]),
@@ -620,9 +652,12 @@ pub(crate) fn clone_bare(
         .stderr(Stdio::piped())
         // Its own group, so that the limit also stops the helpers git starts.
         .process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| git_err("clone", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        git_err(
+            "clone",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -649,15 +684,12 @@ pub(crate) fn clone_bare(
             return Err(if late {
                 git_err(
                     "clone",
-                    &format!(
-                        "superó el límite de {} s ([intake] import_timeout_s)",
-                        limit.as_secs()
-                    ),
+                    &tr!(es: "superó el límite de {} s ([intake] import_timeout_s)", en: "it went over the limit of {} s ([intake] import_timeout_s)", limit.as_secs()),
                 )
             } else {
                 JigError::new(
                     ErrorCode::QuotaExceeded,
-                    format!("el repositorio pasa de {max_bytes} bytes, el tope de importación"),
+                    tr!(es: "el repositorio pasa de {max_bytes} bytes, el tope de importación", en: "the repository is over {max_bytes} bytes, the import limit"),
                 )
             });
         }
@@ -688,7 +720,7 @@ mod tests {
         let other = tmp.path().join("other");
         std::fs::create_dir_all(root.join("in")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        std::os::unix::fs::symlink(&other, root.join("link")).unwrap();
+        jig_fs::os::symlink(&other, root.join("link")).unwrap();
         let intake = roots(&root);
         assert!(source_dir(&intake, &root.join("in"), true).is_ok());
         for out in [

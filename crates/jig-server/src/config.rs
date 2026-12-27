@@ -1,8 +1,11 @@
 //! The project configuration file `jig.toml`, read from the trunk.
 
+// lang:file
+
 use jig_core::{DEFAULT_MAX_BYTES, Glob, OnDuplicate, Rule, RuleSet, RuleSpec, SequenceRule};
 use jig_store::Store;
 use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, RelPath};
+use jig_types::{msg, tr};
 use serde::Deserialize;
 
 use crate::approval::ApprovalSettings;
@@ -206,6 +209,8 @@ pub struct ProjectConfig {
     pub verify: crate::verify::VerifySettings,
     /// `[agent_kit]` (contract F6 §1.2).
     pub agent_kit: jig_agentkit::AgentKitSettings,
+    /// `[memory]`: what hooks recall from the project's history.
+    pub memory: crate::settings::MemorySettings,
     /// `[subagents]` (petition P14).
     pub subagents: crate::agent_settings::SubagentSettings,
     /// `[start]` (petition P14).
@@ -214,6 +219,10 @@ pub struct ProjectConfig {
     pub export: crate::settings::ExportSettings,
     /// `[land]`: the mass-delete brake.
     pub land: crate::settings::LandSettings,
+    /// `[names]`: the warning of a name declared twice in a package.
+    pub names: crate::settings::NameSettings,
+    /// `[clash]`: the notices of two changes to one function.
+    pub clash: crate::settings::ClashSettings,
     /// `[scan]`: what a change may not carry (jig 309).
     pub scan: Option<jig_core::review::ScanSection>,
     /// `[project]` (petition P13).
@@ -235,16 +244,29 @@ impl ProjectConfig {
     /// what goes through many versions.
     pub(crate) fn from_stored(store: &Store, hash: &Hash) -> Result<ProjectConfig> {
         let path = RelPath::new(CONFIG_FILE)?;
-        ProjectConfig::from_entry(store, store.manifest_entry(hash, &path)?)
+        ProjectConfig::from_entry(store, store.manifest_peek(hash, &path)?)
     }
 
     fn from_entry(store: &Store, entry: Option<Entry>) -> Result<ProjectConfig> {
         let Some(entry) = entry.filter(|e| matches!(e.kind, EntryKind::File { .. })) else {
             return Ok(ProjectConfig::default());
         };
-        let text = String::from_utf8(store.read(&entry.hash)?)
-            .map_err(|_| JigError::invalid("jig.toml no es texto UTF-8"))?;
-        toml::from_str(&text).map_err(|e| JigError::invalid(format!("jig.toml inválido: {e}")))
+        let text = String::from_utf8(store.read(&entry.hash)?).map_err(|_| {
+            JigError::invalid(
+                msg!(es: "jig.toml no es texto UTF-8", en: "jig.toml is not UTF-8 text").get(),
+            )
+        })?;
+        toml::from_str(&text).map_err(|e| {
+            let error =
+                JigError::invalid(tr!(es: "jig.toml inválido: {e}", en: "invalid jig.toml: {e}"));
+            match e.span() {
+                Some(at) => {
+                    let line = 1 + text[..at.start].matches('\n').count();
+                    error.with_details(serde_json::json!({"line": line}))
+                }
+                None => error,
+            }
+        })
     }
 
     /// Time limit of the `check` command.
@@ -305,16 +327,18 @@ impl ProjectConfig {
                 "union" => Rule::Union,
                 "regenerate" => Rule::Regenerate(r.command.clone()),
                 other => {
-                    return Err(bad(format!(
-                        "{at}: la regla '{other}' no existe (lines, none, regenerate, keys, set-lines, union)"
+                    return Err(bad(tr!(
+                            es: "{at}: la regla '{other}' no existe (lines, none, regenerate, keys, set-lines, union)",
+                            en: "{at}: there is no rule '{other}' (lines, none, regenerate, keys, set-lines, union)"
                     )));
                 }
             };
             if let Some(command) = &r.command
                 && (r.rule != "regenerate" || command.trim().is_empty() || command.contains('\0'))
             {
-                return Err(bad(format!(
-                    "{at}: command solo vale con rule = \"regenerate\" y no puede estar vacío"
+                return Err(bad(tr!(
+                        es: "{at}: command solo vale con rule = \"regenerate\" y no puede estar vacío",
+                        en: "{at}: command is only valid with rule = \"regenerate\" and cannot be empty"
                 )));
             }
             rules.push(RuleSpec { globs, rule });
@@ -327,8 +351,9 @@ impl ProjectConfig {
                 Some("reject") => OnDuplicate::Reject,
                 Some("allow") => OnDuplicate::Allow,
                 Some(other) => {
-                    return Err(bad(format!(
-                        "{at}: on_duplicate '{other}' no existe (renumber, reject, allow)"
+                    return Err(bad(tr!(
+                            es: "{at}: on_duplicate '{other}' no existe (renumber, reject, allow)",
+                            en: "{at}: there is no on_duplicate '{other}' (renumber, reject, allow)"
                     )));
                 }
             };
@@ -339,15 +364,17 @@ impl ProjectConfig {
         }
         let max_bytes = m.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
         if !(MIN_MERGE_BYTES..=MAX_MERGE_BYTES).contains(&max_bytes) {
-            return Err(bad(format!(
-                "[merge] max_bytes debe estar entre {MIN_MERGE_BYTES} y {MAX_MERGE_BYTES}, no {max_bytes}"
+            return Err(bad(tr!(
+                    es: "[merge] max_bytes debe estar entre {MIN_MERGE_BYTES} y {MAX_MERGE_BYTES}, no {max_bytes}",
+                    en: "[merge] max_bytes must be between {MIN_MERGE_BYTES} and {MAX_MERGE_BYTES}, not {max_bytes}"
             )));
         }
         if let Some(limit) = m.regenerate_timeout_s
             && !(1..=MAX_TIMEOUT_S).contains(&limit)
         {
-            return Err(bad(format!(
-                "[merge] regenerate_timeout_s debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}"
+            return Err(bad(tr!(
+                    es: "[merge] regenerate_timeout_s debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}",
+                    en: "[merge] regenerate_timeout_s must be between 1 and {MAX_TIMEOUT_S} seconds, not {limit}"
             )));
         }
         Ok(RuleSet::with_factory(rules, sequences, max_bytes))
@@ -386,20 +413,24 @@ impl ProjectConfig {
         for (i, z) in self.zones.iter().enumerate() {
             let at = format!("[[zones]] n.º {}", i + 1);
             if z.name.trim().is_empty() {
-                return Err(bad(format!("{at}: name no puede estar vacío")));
+                return Err(bad(
+                    tr!(es: "{at}: name no puede estar vacío", en: "{at}: name cannot be empty"),
+                ));
             }
             if let Some(command) = &z.command
                 && (command.trim().is_empty() || command.contains('\0'))
             {
-                return Err(bad(format!(
-                    "{at}: command está vacío o contiene un byte nulo"
+                return Err(bad(tr!(
+                        es: "{at}: command está vacío o contiene un byte nulo",
+                        en: "{at}: command is empty or contains a null byte"
                 )));
             }
             if let Some(limit) = z.timeout_s
                 && !(1..=MAX_TIMEOUT_S).contains(&limit)
             {
-                return Err(bad(format!(
-                    "{at}: timeout_s debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}"
+                return Err(bad(tr!(
+                        es: "{at}: timeout_s debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}",
+                        en: "{at}: timeout_s must be between 1 and {MAX_TIMEOUT_S} seconds, not {limit}"
                 )));
             }
             zones.push(Zone {
@@ -448,7 +479,10 @@ impl ProjectConfig {
         let mut notices = Vec::new();
         if self.folders.root.is_some() {
             notices.push(
-                "jig.toml: [folders] root se ignora; dónde viven las carpetas lo decide el servidor (jigd --work)"
+                msg!(
+                    es: "jig.toml: [folders] root se ignora; dónde viven las carpetas lo decide el servidor (jigd --work)",
+                    en: "jig.toml: [folders] root is ignored; the server decides where folders live (jigd --work)"
+                ).get()
                     .to_string(),
             );
         }
@@ -468,8 +502,9 @@ impl ProjectConfig {
             if let Some(command) = command
                 && (command.trim().is_empty() || command.contains('\0'))
             {
-                return Err(bad(format!(
-                    "[commands] {name} está vacío o contiene un byte nulo"
+                return Err(bad(tr!(
+                        es: "[commands] {name} está vacío o contiene un byte nulo",
+                        en: "[commands] {name} is empty or contains a null byte"
                 )));
             }
         }
@@ -482,8 +517,9 @@ impl ProjectConfig {
             if let Some(limit) = limit
                 && !(1..=MAX_TIMEOUT_S).contains(&limit)
             {
-                return Err(bad(format!(
-                    "[commands] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}"
+                return Err(bad(tr!(
+                        es: "[commands] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}",
+                        en: "[commands] {name} must be between 1 and {MAX_TIMEOUT_S} seconds, not {limit}"
                 )));
             }
         }
@@ -494,16 +530,18 @@ impl ProjectConfig {
                 .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
                 && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
             if !valid {
-                return Err(bad(format!(
-                    "[commands] env_passthrough: '{name}' no es un nombre de variable válido"
+                return Err(bad(tr!(
+                        es: "[commands] env_passthrough: '{name}' no es un nombre de variable válido",
+                        en: "[commands] env_passthrough: '{name}' is not a valid variable name"
                 )));
             }
         }
         for excluded in &self.folders.template_exclude {
             let trimmed = excluded.trim_end_matches('/');
             RelPath::new(trimmed).map_err(|e| {
-                bad(format!(
-                    "[folders] template_exclude: '{excluded}' no es una ruta relativa válida ({})",
+                bad(tr!(
+                        es: "[folders] template_exclude: '{excluded}' no es una ruta relativa válida ({})",
+                        en: "[folders] template_exclude: '{excluded}' is not a valid relative path ({})",
                     e.message
                 ))
             })?;
@@ -543,29 +581,33 @@ impl ProjectConfig {
         if let Some(ms) = b.window_ms
             && ms > MAX_BATCH_WINDOW_MS
         {
-            return Err(bad(format!(
-                "[batch] window_ms debe estar entre 0 y {MAX_BATCH_WINDOW_MS}, no {ms}"
+            return Err(bad(tr!(
+                    es: "[batch] window_ms debe estar entre 0 y {MAX_BATCH_WINDOW_MS}, no {ms}",
+                    en: "[batch] window_ms must be between 0 and {MAX_BATCH_WINDOW_MS}, not {ms}"
             )));
         }
         if let Some(n) = b.max_size
             && !(1..=MAX_BATCH_SIZE).contains(&n)
         {
-            return Err(bad(format!(
-                "[batch] max_size debe estar entre 1 y {MAX_BATCH_SIZE}, no {n}"
+            return Err(bad(tr!(
+                    es: "[batch] max_size debe estar entre 1 y {MAX_BATCH_SIZE}, no {n}",
+                    en: "[batch] max_size must be between 1 and {MAX_BATCH_SIZE}, not {n}"
             )));
         }
         for path in &b.keep {
             if RelPath::new(path.trim_end_matches('/')).is_err() {
-                return Err(bad(format!(
-                    "[batch] keep: '{path}' no es una ruta relativa válida"
+                return Err(bad(tr!(
+                        es: "[batch] keep: '{path}' no es una ruta relativa válida",
+                        en: "[batch] keep: '{path}' is not a valid relative path"
                 )));
             }
         }
         if let Some(n) = b.bisect_max_checks
             && !(1..=MAX_BISECT_CHECKS).contains(&n)
         {
-            return Err(bad(format!(
-                "[batch] bisect_max_checks debe estar entre 1 y {MAX_BISECT_CHECKS}, no {n}"
+            return Err(bad(tr!(
+                    es: "[batch] bisect_max_checks debe estar entre 1 y {MAX_BISECT_CHECKS}, no {n}",
+                    en: "[batch] bisect_max_checks must be between 1 and {MAX_BISECT_CHECKS}, not {n}"
             )));
         }
         let base = self.resources.port_base.unwrap_or(DEFAULT_PORT_BASE);
@@ -575,8 +617,9 @@ impl ProjectConfig {
             .and_then(|span| span.checked_add(base))
             .filter(|last| (1..=MAX_PORT).contains(last) && base >= 1);
         if last.is_none() {
-            return Err(bad(format!(
-                "[resources] port_base = {base} y port_step = {step} no caben en los puertos hasta 65535 para {MAX_FOLDERS} carpetas"
+            return Err(bad(tr!(
+                    es: "[resources] port_base = {base} y port_step = {step} no caben en los puertos hasta 65535 para {MAX_FOLDERS} carpetas",
+                    en: "[resources] port_base = {base} and port_step = {step} do not fit in the ports up to 65535 for {MAX_FOLDERS} folders"
             )));
         }
         Ok(())
@@ -589,7 +632,9 @@ const MAX_MERGE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn compile_globs(paths: &[String], at: &str) -> Result<Vec<Glob>> {
     if paths.is_empty() {
-        return Err(bad(format!("{at}: paths no puede estar vacío")));
+        return Err(bad(
+            tr!(es: "{at}: paths no puede estar vacío", en: "{at}: paths cannot be empty"),
+        ));
     }
     paths
         .iter()
@@ -598,5 +643,5 @@ fn compile_globs(paths: &[String], at: &str) -> Result<Vec<Glob>> {
 }
 
 fn bad(message: String) -> JigError {
-    JigError::invalid(format!("jig.toml inválido: {message}"))
+    JigError::invalid(tr!(es: "jig.toml inválido: {message}", en: "invalid jig.toml: {message}"))
 }

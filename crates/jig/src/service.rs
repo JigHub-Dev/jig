@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::{App, EXIT_OTHER, EXIT_USAGE, err, out};
+use jig_types::{msg, tr};
+
+// lang:begin
 
 /// Label of the LaunchAgent and name of the systemd unit when `--label` is not given.
 pub const DEFAULT_MAC_LABEL: &str = "dev.jig.jigd";
@@ -292,7 +295,9 @@ fn run_ctl(program: &str, args: &[&str]) -> Result<String, String> {
             );
             Err(text.trim().to_string())
         }
-        Err(e) => Err(format!("no se pudo ejecutar {program}: {e}")),
+        Err(e) => {
+            Err(tr!(es: "no se pudo ejecutar {program}: {e}", en: "could not run {program}: {e}"))
+        }
     }
 }
 
@@ -361,15 +366,16 @@ fn service_lock(home: &Path) -> Result<File, String> {
     let started = Instant::now();
     loop {
         let taken = try_home_lock(home)
-            .map_err(|e| format!("no pude tomar {}: {e}", home.join(LOCK_FILE).display()))?;
+            .map_err(|e| tr!(es: "no pude tomar {}: {e}", en: "could not take {}: {e}", home.join(LOCK_FILE).display()))?;
         if let Some(lock) = taken {
             return Ok(lock);
         }
         if started.elapsed() >= STOP_WAIT {
-            return Err(format!(
-                "otra orden de jig service (o un jigd arrancando) sigue en marcha en {}. Siguiente paso: espera unos segundos y repite",
-                home.display()
-            ));
+            return Err(
+                tr!(es: "otra orden de jig service (o un jigd arrancando) sigue en marcha en {}. Siguiente paso: espera unos segundos y repite", en: "another jig service command (or a jigd starting) is still running on {}. Next step: wait a few seconds and retry",
+                    home.display()
+                ),
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -378,7 +384,7 @@ fn service_lock(home: &Path) -> Result<File, String> {
 /// The name of the service file among `dirs` that runs a `jigd` for `home`.
 fn unit_serving(home: &Path, dirs: &[PathBuf], mac: bool) -> Option<String> {
     let mut homes = vec![std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf())];
-    if let Ok(real) = home.canonicalize() {
+    if let Ok(real) = jig_fs::canonicalize(home) {
         homes.push(real);
     }
     let needles: Vec<String> = homes
@@ -437,7 +443,7 @@ pub(crate) enum Turn<T> {
     /// Start `jigd`, keeping the lock (when it could be opened) until it answers.
     Start(Option<File>),
     /// Do not start one; why.
-    Refused(String),
+    Refused(String, String),
 }
 
 /// Waits while `jig service` works on `home`, and for the `jigd` of an installed service, so that
@@ -463,21 +469,29 @@ pub(crate) fn turn_to_start<T>(
     match waited {
         Ok(TurnOf::Reached(s)) => Turn::Reached(s),
         Ok(TurnOf::Start(lock)) => Turn::Start(lock),
-        Err(Some(label)) => Turn::Refused(format!(
-            "el jigd de {home} lo lleva el servicio {label} y no responde en {socket}; no se arranca otro suelto. Siguiente paso: jig service status; para volver a cargarlo, jig service install{with} (si ya no quieres el servicio, jig service uninstall{with})",
-            home = home.display(),
-            socket = socket.display(),
-            with = if label == DEFAULT_MAC_LABEL || label == DEFAULT_LINUX_UNIT {
-                String::new()
-            } else {
-                format!(" --label {label}")
-            },
-        )),
-        Err(None) => Turn::Refused(format!(
-            "otra orden de jig service (o un jigd arrancando) no termina en {}. Siguiente paso: espera y repite; detalle en jig service status",
-            home.display()
-        )),
+        Err(Some(label)) => refused(|| {
+            tr!(es: "el jigd de {home} lo lleva el servicio {label} y no responde en {socket}; no se arranca otro suelto. Siguiente paso: jig service status; para volver a cargarlo, jig service install{with} (si ya no quieres el servicio, jig service uninstall{with})", en: "the jigd of {home} is run by the service {label} and does not answer on {socket}; no separate one is started. Next step: jig service status; to load it again, jig service install{with} (if you no longer want the service, jig service uninstall{with})",
+                home = home.display(),
+                socket = socket.display(),
+                with = if label == DEFAULT_MAC_LABEL || label == DEFAULT_LINUX_UNIT {
+                    String::new()
+                } else {
+                    format!(" --label {label}")
+                },
+            )
+        }),
+        Err(None) => refused(|| {
+            tr!(es: "otra orden de jig service (o un jigd arrancando) no termina en {}. Siguiente paso: espera y repite; detalle en jig service status", en: "another jig service command (or a jigd starting) does not finish on {}. Next step: wait and retry; details in jig service status",
+                home.display()
+            )
+        }),
     }
+}
+
+/// A refusal to start, with what is kept of it in Spanish.
+fn refused<T>(why: impl Fn() -> String) -> Turn<T> {
+    let (why, kept) = crate::client::both(why);
+    Turn::Refused(why, kept)
 }
 
 /// The waiting of [`turn_to_start`]. `lock` answers `None` while it is held elsewhere; `served`
@@ -556,7 +570,9 @@ fn bootstrap_retrying(
         };
         let transient = said.contains("Bootstrap failed: 5") || said.contains("Input/output error");
         if !transient || attempt == BOOTSTRAP_TRIES {
-            return Err(format!("{said} (intentos: {attempt})"));
+            return Err(
+                tr!(es: "{said} (intentos: {attempt})", en: "{said} (attempts: {attempt})"),
+            );
         }
         settle(attempt)?;
         attempt += 1;
@@ -583,14 +599,15 @@ fn stop_job(uid: &str, label: &str, socket: &Path) -> Result<(), String> {
     if gone {
         return Ok(());
     }
-    Err(format!(
-        "el servicio anterior {label} no terminó de parar en {} s{}{}. Siguiente paso: espera a que termine (launchctl print {domain}/{label}) y repite",
-        STOP_WAIT.as_secs(),
-        before
-            .pid
-            .map_or(String::new(), |p| format!(" (jigd pid {p})")),
-        asked.err().map_or(String::new(), |e| format!(": {e}")),
-    ))
+    Err(
+        tr!(es: "el servicio anterior {label} no terminó de parar en {} s{}{}. Siguiente paso: espera a que termine (launchctl print {domain}/{label}) y repite", en: "the previous service {label} did not finish stopping in {} s{}{}. Next step: wait for it to finish (launchctl print {domain}/{label}) and retry",
+            STOP_WAIT.as_secs(),
+            before
+                .pid
+                .map_or(String::new(), |p| format!(" (jigd pid {p})")),
+            asked.err().map_or(String::new(), |e| format!(": {e}")),
+        ),
+    )
 }
 
 fn uid() -> Option<String> {
@@ -615,7 +632,9 @@ impl App {
                     })
                     .flatten()
             })
+            // lang:end
             .or_else(|| cmd_out("id", &["-un"]));
+        // lang:begin
         let from_passwd = || {
             let user = run_as.as_deref()?;
             let line = cmd_out("getent", &["passwd", user])?;
@@ -626,7 +645,7 @@ impl App {
         };
         let user_home = if system { from_passwd() } else { None }
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .ok_or("HOME no está definido")?;
+            .ok_or(msg!(es: "HOME no está definido", en: "HOME is not set").get())?;
         let label = opts.label.clone().unwrap_or_else(|| {
             if mac {
                 DEFAULT_MAC_LABEL
@@ -636,23 +655,24 @@ impl App {
             .to_string()
         });
         if !valid_label(&label) {
-            return Err(format!(
-                "--label «{label}» no vale: usa letras, dígitos, punto, guion y guion bajo"
-            ));
+            return Err(
+                tr!(es: "--label «{label}» no vale: usa letras, dígitos, punto, guion y guion bajo", en: "--label “{label}” is not valid: use letters, digits, dot, hyphen and underscore"
+                ),
+            );
         }
         let bin = match &opts.bin {
             Some(b) => PathBuf::from(b),
             None => std::env::current_exe()
                 .ok()
-                .and_then(|e| e.canonicalize().ok())
+                .and_then(|e| jig_fs::canonicalize(e).ok())
                 .and_then(|e| e.parent().map(|d| d.join("jigd")))
-                .ok_or("no encuentro jigd junto a jig: usa --bin <ruta>")?,
+                .ok_or(msg!(es: "no encuentro jigd junto a jig: usa --bin <ruta>", en: "jigd not found next to jig: use --bin <path>").get())?,
         };
         let bin = bin
             .canonicalize()
-            .map_err(|_| format!("{} no existe (--bin <ruta de jigd>)", bin.display()))?;
+            .map_err(|_| tr!(es: "{} no existe (--bin <ruta de jigd>)", en: "{} does not exist (--bin <path to jigd>)", bin.display()))?;
         if !bin.is_file() {
-            return Err(format!("{} no es un archivo", bin.display()));
+            return Err(tr!(es: "{} no es un archivo", en: "{} is not a file", bin.display()));
         }
         let work = opts
             .work
@@ -688,7 +708,7 @@ impl App {
     fn unit_path(&self, spec: &Spec, opts: &ServiceOpts) -> Result<PathBuf, String> {
         let mac = cfg!(target_os = "macos");
         if mac && opts.system {
-            return Err("--system no existe en macOS: un LaunchDaemon necesita root y jigd debe correr como tu usuario; usa el LaunchAgent (sin --system)".into());
+            return Err(msg!(es: "--system no existe en macOS: un LaunchDaemon necesita root y jigd debe correr como tu usuario; usa el LaunchAgent (sin --system)", en: "--system does not exist on macOS: a LaunchDaemon needs root and jigd must run as your user; use the LaunchAgent (without --system)").get().into());
         }
         let dir = match (&opts.unit_dir, mac, spec.system) {
             (Some(d), _, _) => PathBuf::from(d),
@@ -708,17 +728,23 @@ impl App {
 
     /// `jig service ...`.
     pub(crate) fn service_cmd(&self, action: &str, opts: &ServiceOpts) -> u8 {
+        if cfg!(windows) {
+            err(
+                msg!(es: "En Windows jig no instala ningún servicio: jigd arranca solo con la primera orden que lo necesita.\n", en: "On Windows jig installs no service: jigd starts by itself with the first command that needs it.\n").get(),
+            );
+            return EXIT_USAGE;
+        }
         let spec = match self.service_spec(opts) {
             Ok(s) => s,
             Err(m) => {
-                err(&format!("Error: {m}\n"));
+                err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
                 return EXIT_USAGE;
             }
         };
         let path = match self.unit_path(&spec, opts) {
             Ok(p) => p,
             Err(m) => {
-                err(&format!("Error: {m}\n"));
+                err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
                 return EXIT_USAGE;
             }
         };
@@ -773,7 +799,7 @@ impl App {
         }
         let _lock = service_lock(&spec.home)?;
         if cfg!(target_os = "macos") {
-            let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
+            let uid = uid().ok_or(msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)").get())?;
             if launchctl_state(&uid, &spec.label).is_none() {
                 return Ok(None);
             }
@@ -809,7 +835,7 @@ impl App {
                         json!({"ok": false, "error": {"message": m}})
                     ));
                 } else {
-                    err(&format!("Error: {m}\n"));
+                    err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
                 }
                 EXIT_OTHER
             }
@@ -831,21 +857,30 @@ impl App {
             return Ok(None);
         }
         if !opts.takeover {
-            return Err(format!(
-                "ya hay un jigd (pid {pid}) sirviendo {} que no es de este servicio. Para que el servicio tome el relevo repite con --takeover (le manda TERM: jigd se recupera solo al arrancar; los agentes reintentan), o usa --no-start para dejar solo el archivo.",
-                spec.home.display()
-            ));
+            return Err(
+                tr!(es: "ya hay un jigd (pid {pid}) sirviendo {} que no es de este servicio. Para que el servicio tome el relevo repite con --takeover (le manda TERM: jigd se recupera solo al arrancar; los agentes reintentan), o usa --no-start para dejar solo el archivo.", en: "there is already a jigd (pid {pid}) serving {} that does not belong to this service. For the service to take over, run again with --takeover (it sends TERM: jigd recovers by itself on start; agents retry), or use --no-start to only leave the file.",
+                    spec.home.display()
+                ),
+            );
         }
-        run_ctl("kill", &["-TERM", &pid.to_string()])
-            .map_err(|m| format!("no pude detener el jigd {pid}: {m}"))?;
+        run_ctl("kill", &["-TERM", &pid.to_string()]).map_err(
+            |m| tr!(es: "no pude detener el jigd {pid}: {m}", en: "could not stop jigd {pid}: {m}"),
+        )?;
         if !wait_for_silence(&socket, Duration::from_secs(45)) {
-            return Err(format!("el jigd {pid} no se detuvo en 45 s; no sigo"));
+            return Err(
+                tr!(es: "el jigd {pid} no se detuvo en 45 s; no sigo", en: "jigd {pid} did not stop in 45 s; not going on"),
+            );
         }
-        Ok(Some(format!("jigd {pid} detenido (--takeover)")))
+        Ok(Some(
+            tr!(es: "jigd {pid} detenido (--takeover)", en: "jigd {pid} stopped (--takeover)"),
+        ))
     }
 
     fn install_mac(&self, spec: &Spec, path: &Path, opts: &ServiceOpts) -> Result<String, String> {
-        let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
+        let uid = uid().ok_or(
+            msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)")
+                .get(),
+        )?;
         let _lock = service_lock(&spec.home)?;
         let managed = launchctl_state(&uid, &spec.label).and_then(|s| s.pid);
         let mut notes = Vec::new();
@@ -866,12 +901,15 @@ impl App {
                 durable: true,
             },
         )
-        .map_err(|e| format!("no pude escribir {}: {e}", path.display()))?;
+        .map_err(
+            |e| tr!(es: "no pude escribir {}: {e}", en: "could not write {}: {e}", path.display()),
+        )?;
         run_ctl("plutil", &["-lint", &path.to_string_lossy()])?;
-        notes.push(format!("LaunchAgent escrito: {}", path.display()));
+        notes.push(
+            tr!(es: "LaunchAgent escrito: {}", en: "LaunchAgent written: {}", path.display()),
+        );
         if opts.no_start {
-            notes.push(format!(
-                "No se cargó (--no-start). Para arrancarlo: launchctl bootstrap gui/{uid} {}",
+            notes.push(tr!(es: "No se cargó (--no-start). Para arrancarlo: launchctl bootstrap gui/{uid} {}", en: "Not loaded (--no-start). To start it: launchctl bootstrap gui/{uid} {}",
                 path.display()
             ));
             return Ok(notes.join("\n"));
@@ -896,20 +934,17 @@ impl App {
             },
         )
         .map_err(|m| {
-            format!(
-                "launchctl bootstrap falló: {m}. El servicio quedó sin cargar y jig no arrancará un jigd suelto en su lugar. Siguiente paso: repite jig service install en unos segundos; si sigue igual, mira launchctl print {target} y {}/jigd.err",
+            tr!(es: "launchctl bootstrap falló: {m}. El servicio quedó sin cargar y jig no arrancará un jigd suelto en su lugar. Siguiente paso: repite jig service install en unos segundos; si sigue igual, mira launchctl print {target} y {}/jigd.err", en: "launchctl bootstrap failed: {m}. The service was left unloaded and jig will not start a separate jigd in its place. Next step: run jig service install again in a few seconds; if it goes on, look at launchctl print {target} and {}/jigd.err",
                 spec.home.display()
             )
         })?;
         match wait_for_ping(&jig_fs::socket_path(&spec.home), START_WAIT) {
-            Some(pid) => notes.push(format!(
-                "Servicio {} en marcha: jigd pid {pid} (launchd lo reinicia si cae y lo arranca al iniciar sesión). Logs: {}/jigd.out y jigd.err",
+            Some(pid) => notes.push(tr!(es: "Servicio {} en marcha: jigd pid {pid} (launchd lo reinicia si cae y lo arranca al iniciar sesión). Logs: {}/jigd.out y jigd.err", en: "Service {} running: jigd pid {pid} (launchd restarts it if it dies and starts it when you sign in). Logs: {}/jigd.out and jigd.err",
                 spec.label,
                 spec.home.display()
             )),
             None => {
-                return Err(format!(
-                    "el servicio se cargó pero jigd no responde tras {} s. Últimas líneas de jigd.err:\n{}",
+                return Err(tr!(es: "el servicio se cargó pero jigd no responde tras {} s. Últimas líneas de jigd.err:\n{}", en: "the service was loaded but jigd does not answer after {} s. Last lines of jigd.err:\n{}",
                     START_WAIT.as_secs(),
                     err_tail(&spec.home)
                 ));
@@ -919,7 +954,10 @@ impl App {
     }
 
     fn uninstall_mac(&self, spec: &Spec, path: &Path) -> Result<String, String> {
-        let uid = uid().ok_or("no pude averiguar el uid (id -u)")?;
+        let uid = uid().ok_or(
+            msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)")
+                .get(),
+        )?;
         let mut notes = Vec::new();
         let _lock = spec
             .home
@@ -928,20 +966,23 @@ impl App {
             .transpose()?;
         if launchctl_state(&uid, &spec.label).is_some() {
             stop_job(&uid, &spec.label, &jig_fs::socket_path(&spec.home))?;
-            notes.push(format!(
-                "Servicio {} descargado (jigd detenido)",
+            notes.push(tr!(es: "Servicio {} descargado (jigd detenido)", en: "Service {} unloaded (jigd stopped)",
                 spec.label
             ));
         }
         match std::fs::remove_file(path) {
-            Ok(()) => notes.push(format!("Borrado {}", path.display())),
+            Ok(()) => notes.push(tr!(es: "Borrado {}", en: "Deleted {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                notes.push(format!("{} no existía", path.display()));
+                notes.push(tr!(es: "{} no existía", en: "{} did not exist", path.display()));
             }
-            Err(e) => return Err(format!("no pude borrar {}: {e}", path.display())),
+            Err(e) => {
+                return Err(
+                    tr!(es: "no pude borrar {}: {e}", en: "could not delete {}: {e}", path.display()),
+                );
+            }
         }
         notes.push(
-            "Los datos del hogar no se tocaron. Para arrancar jigd a mano: cd ~ && nohup ~/.jig/bin/jigd --home ~/.jig --work ~/jig-work > ~/.jig/jigd.out 2>&1 &".into(),
+            msg!(es: "Los datos del hogar no se tocaron. Para arrancar jigd a mano: cd ~ && nohup ~/.jig/bin/jigd --home ~/.jig --work ~/jig-work > ~/.jig/jigd.out 2>&1 &", en: "The data of the home was not touched. To start jigd by hand: cd ~ && nohup ~/.jig/bin/jigd --home ~/.jig --work ~/jig-work > ~/.jig/jigd.out 2>&1 &").get().into(),
         );
         Ok(notes.join("\n"))
     }
@@ -967,11 +1008,12 @@ impl App {
             .unwrap_or_default();
         let custom_dir = opts.unit_dir.is_some();
         if spec.system && !custom_dir && cmd_out("id", &["-u"]).as_deref() != Some("0") {
-            return Err(format!(
-                "una unidad de sistema se escribe en {}: repite con sudo (sudo {} service install --system ...) o usa la unidad de usuario (sin --system, y --linger para que arranque al iniciar la máquina)",
-                path.display(),
-                std::env::current_exe().map_or("jig".into(), |e| e.display().to_string())
-            ));
+            return Err(
+                tr!(es: "una unidad de sistema se escribe en {}: repite con sudo (sudo {} service install --system ...) o usa la unidad de usuario (sin --system, y --linger para que arranque al iniciar la máquina)", en: "a system unit is written in {}: run again with sudo (sudo {} service install --system ...) or use the user unit (without --system, and --linger for it to start when the machine boots)",
+                    path.display(),
+                    std::env::current_exe().map_or("jig".into(), |e| e.display().to_string())
+                ),
+            );
         }
         let home_existed = spec.home.exists();
         let _lock = service_lock(&spec.home)?;
@@ -1007,11 +1049,13 @@ impl App {
                 durable: true,
             },
         )
-        .map_err(|e| format!("no pude escribir {}: {e}", path.display()))?;
-        notes.push(format!("Unidad escrita: {}", path.display()));
+        .map_err(
+            |e| tr!(es: "no pude escribir {}: {e}", en: "could not write {}: {e}", path.display()),
+        )?;
+        notes.push(tr!(es: "Unidad escrita: {}", en: "Unit written: {}", path.display()));
         if custom_dir {
             notes.push(
-                "Carpeta de unidades distinta de la de systemd (--unit-dir): no se recargó ni se arrancó."
+                msg!(es: "Carpeta de unidades distinta de la de systemd (--unit-dir): no se recargó ni se arrancó.", en: "Unit folder different from systemd’s (--unit-dir): not reloaded or started.").get()
                     .into(),
             );
             return Ok(notes.join("\n"));
@@ -1020,30 +1064,28 @@ impl App {
         if opts.linger && !spec.system {
             let user = spec.run_as.clone().unwrap_or_default();
             run_ctl("loginctl", &["enable-linger", &user])
-                .map_err(|m| format!("loginctl enable-linger falló: {m}"))?;
-            notes.push("Linger activado: arrancará al iniciar la máquina sin sesión.".into());
+                .map_err(|m| tr!(es: "loginctl enable-linger falló: {m}", en: "loginctl enable-linger failed: {m}"))?;
+            notes.push(msg!(es: "Linger activado: arrancará al iniciar la máquina sin sesión.", en: "Linger enabled: it will start when the machine boots, without a session.").get().into());
         }
         if opts.no_start {
             self.systemctl(spec, &["enable", &unit])?;
-            notes.push(format!(
-                "Habilitada pero no arrancada (--no-start): systemctl{} start {unit}",
+            notes.push(tr!(es: "Habilitada pero no arrancada (--no-start): systemctl{} start {unit}", en: "Enabled but not started (--no-start): systemctl{} start {unit}",
                 if spec.system { "" } else { " --user" }
             ));
             return Ok(notes.join("\n"));
         }
         self.systemctl(spec, &["enable", &unit])?;
         // `restart`, not `start`: an already running service picks up a changed unit.
-        self.systemctl(spec, &["restart", &unit])
-            .map_err(|m| format!("systemctl restart falló: {m}"))?;
+        self.systemctl(spec, &["restart", &unit]).map_err(
+            |m| tr!(es: "systemctl restart falló: {m}", en: "systemctl restart failed: {m}"),
+        )?;
         match wait_for_ping(&jig_fs::socket_path(&spec.home), START_WAIT) {
-            Some(pid) => notes.push(format!(
-                "Servicio {unit} en marcha: jigd pid {pid} (systemd lo reinicia si cae). Logs: {}/jigd.out y jigd.err, o journalctl{} -u {unit}",
+            Some(pid) => notes.push(tr!(es: "Servicio {unit} en marcha: jigd pid {pid} (systemd lo reinicia si cae). Logs: {}/jigd.out y jigd.err, o journalctl{} -u {unit}", en: "Service {unit} running: jigd pid {pid} (systemd restarts it if it dies). Logs: {}/jigd.out and jigd.err, or journalctl{} -u {unit}",
                 spec.home.display(),
                 if spec.system { "" } else { " --user" }
             )),
             None => {
-                return Err(format!(
-                    "la unidad arrancó pero jigd no responde tras {} s. Últimas líneas de jigd.err:\n{}",
+                return Err(tr!(es: "la unidad arrancó pero jigd no responde tras {} s. Últimas líneas de jigd.err:\n{}", en: "the unit started but jigd does not answer after {} s. Last lines of jigd.err:\n{}",
                     START_WAIT.as_secs(),
                     err_tail(&spec.home)
                 ));
@@ -1051,7 +1093,7 @@ impl App {
         }
         if !spec.system && !opts.linger {
             notes.push(
-                "Sin --linger la unidad de usuario solo corre mientras haya una sesión abierta."
+                msg!(es: "Sin --linger la unidad de usuario solo corre mientras haya una sesión abierta.", en: "Without --linger the user unit only runs while there is an open session.").get()
                     .into(),
             );
         }
@@ -1076,19 +1118,23 @@ impl App {
             .transpose()?;
         if opts.unit_dir.is_none() {
             let _ = self.systemctl(spec, &["disable", "--now", &unit]);
-            notes.push(format!("Unidad {unit} detenida y deshabilitada"));
+            notes.push(tr!(es: "Unidad {unit} detenida y deshabilitada", en: "Unit {unit} stopped and disabled"));
         }
         match std::fs::remove_file(path) {
-            Ok(()) => notes.push(format!("Borrado {}", path.display())),
+            Ok(()) => notes.push(tr!(es: "Borrado {}", en: "Deleted {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                notes.push(format!("{} no existía", path.display()));
+                notes.push(tr!(es: "{} no existía", en: "{} did not exist", path.display()));
             }
-            Err(e) => return Err(format!("no pude borrar {}: {e}", path.display())),
+            Err(e) => {
+                return Err(
+                    tr!(es: "no pude borrar {}: {e}", en: "could not delete {}: {e}", path.display()),
+                );
+            }
         }
         if opts.unit_dir.is_none() {
             let _ = self.systemctl(spec, &["daemon-reload"]);
         }
-        notes.push("Los datos del hogar no se tocaron.".into());
+        notes.push(msg!(es: "Los datos del hogar no se tocaron.", en: "The data of the home was not touched.").get().into());
         Ok(notes.join("\n"))
     }
 
@@ -1146,29 +1192,28 @@ impl App {
                     "home": spec.home})
             ));
         } else {
-            let mut text = format!(
-                "Servicio {} ({manager}): {}\n  archivo: {} ({})\n",
+            let mut text = tr!(es: "Servicio {} ({manager}): {}\n  archivo: {} ({})\n", en: "Service {} ({manager}): {}\n  file: {} ({})\n",
                 spec.label,
                 if ok {
-                    "EN MARCHA"
+                    msg!(es: "EN MARCHA", en: "RUNNING").get()
                 } else {
-                    "NO está en marcha como servicio"
+                    msg!(es: "NO está en marcha como servicio", en: "NOT running as a service").get()
                 },
                 path.display(),
-                if installed { "existe" } else { "no existe" },
+                if installed { msg!(es: "existe", en: "exists").get() } else { msg!(es: "no existe", en: "does not exist").get() },
             );
             text.push_str(&format!("  {manager}: {detail}\n"));
             text.push_str(&match answering {
-                Some(pid) => format!("  jigd responde en {} (pid {pid})\n", socket.display()),
-                None => format!("  jigd no responde en {}\n", socket.display()),
+                Some(pid) => tr!(es: "  jigd responde en {} (pid {pid})\n", en: "  jigd answers on {} (pid {pid})\n", socket.display()),
+                None => tr!(es: "  jigd no responde en {}\n", en: "  jigd does not answer on {}\n", socket.display()),
             });
             if answering.is_some() && !running {
                 text.push_str(
-                    "  Ojo: el jigd que responde no es el del servicio (se arrancó a mano).\n",
+                    msg!(es: "  Ojo: el jigd que responde no es el del servicio (se arrancó a mano).\n", en: "  Note: the jigd that answers is not the service’s (it was started by hand).\n").get(),
                 );
             }
             if !installed {
-                text.push_str("  Para instalarlo: jig service install\n");
+                text.push_str(msg!(es: "  Para instalarlo: jig service install\n", en: "  To install it: jig service install\n").get());
             }
             out(&text);
         }
@@ -1224,6 +1269,8 @@ fn parse_launchctl_print(text: &str) -> LaunchState {
         runs: field("runs").and_then(|p| p.parse().ok()),
     }
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {

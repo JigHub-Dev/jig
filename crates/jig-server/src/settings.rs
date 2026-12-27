@@ -1,5 +1,8 @@
 //! The `[resolver]` and `[board]` tables of `jig.toml` (contract F3 §A.2 and §B.1).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,7 +30,7 @@ const MAX_ATTEMPTS: u32 = 5;
 const MAX_PARALLEL: usize = 32;
 
 fn bad(message: String) -> JigError {
-    JigError::invalid(format!("jig.toml inválido: {message}"))
+    JigError::invalid(tr!(es: "jig.toml inválido: {message}", en: "invalid jig.toml: {message}"))
 }
 
 /// Operations a resolver may be launched from.
@@ -196,8 +199,9 @@ impl ResolverSettings {
             if let Some(v) = v
                 && (v.trim().is_empty() || v.contains('\0'))
             {
-                return Err(bad(format!(
-                    "[resolver] {name} está vacío o contiene un byte nulo"
+                return Err(bad(tr!(
+                        es: "[resolver] {name} está vacío o contiene un byte nulo",
+                        en: "[resolver] {name} is empty or contains a null byte"
                 )));
             }
             Ok(())
@@ -206,12 +210,22 @@ impl ResolverSettings {
         word("side_test", &self.side_test)?;
         check_token_path("resolver", &self.auth_token_file)?;
         if self.enabled() && self.command.is_none() {
-            return Err(bad("[resolver] enabled = true necesita command".into()));
+            return Err(bad(msg!(
+                es: "[resolver] enabled = true necesita command",
+                en: "[resolver] enabled = true needs command"
+            )
+            .get()
+            .into()));
         }
         if let Some(side) = &self.side_test
             && !side.contains("{files}")
         {
-            return Err(bad("[resolver] side_test debe contener {files}".into()));
+            return Err(bad(msg!(
+                es: "[resolver] side_test debe contener {files}",
+                en: "[resolver] side_test must contain {files}"
+            )
+            .get()
+            .into()));
         }
         for (name, limit) in [
             ("timeout_s", self.timeout_s),
@@ -220,8 +234,9 @@ impl ResolverSettings {
             if let Some(limit) = limit
                 && !(1..=MAX_TIMEOUT_S).contains(&limit)
             {
-                return Err(bad(format!(
-                    "[resolver] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}"
+                return Err(bad(tr!(
+                        es: "[resolver] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}",
+                        en: "[resolver] {name} must be between 1 and {MAX_TIMEOUT_S} seconds, not {limit}"
                 )));
             }
         }
@@ -235,36 +250,42 @@ impl ResolverSettings {
             if let Some(n) = limit
                 && !(1..=10_000).contains(&n)
             {
-                return Err(bad(format!(
-                    "[resolver] {name} debe estar entre 1 y 10000, no {n}"
+                return Err(bad(tr!(
+                        es: "[resolver] {name} debe estar entre 1 y 10000, no {n}",
+                        en: "[resolver] {name} must be between 1 and 10000, not {n}"
                 )));
             }
         }
         if let Some(c) = self.cooldown_s
             && !(1..=86_400).contains(&c)
         {
-            return Err(bad(format!(
-                "[resolver] cooldown_s debe estar entre 1 y 86400, no {c}"
+            return Err(bad(tr!(
+                    es: "[resolver] cooldown_s debe estar entre 1 y 86400, no {c}",
+                    en: "[resolver] cooldown_s must be between 1 and 86400, not {c}"
             )));
         }
         if let Some(n) = self.max_attempts
             && !(1..=MAX_ATTEMPTS).contains(&n)
         {
-            return Err(bad(format!(
-                "[resolver] max_attempts debe estar entre 1 y {MAX_ATTEMPTS}, no {n}"
+            return Err(bad(tr!(
+                    es: "[resolver] max_attempts debe estar entre 1 y {MAX_ATTEMPTS}, no {n}",
+                    en: "[resolver] max_attempts must be between 1 and {MAX_ATTEMPTS}, not {n}"
             )));
         }
         if let Some(n) = self.max_parallel
             && !(1..=MAX_PARALLEL).contains(&n)
         {
-            return Err(bad(format!(
-                "[resolver] max_parallel debe estar entre 1 y {MAX_PARALLEL}, no {n}"
+            return Err(bad(tr!(
+                    es: "[resolver] max_parallel debe estar entre 1 y {MAX_PARALLEL}, no {n}",
+                    en: "[resolver] max_parallel must be between 1 and {MAX_PARALLEL}, not {n}"
             )));
         }
         if let Some(on) = &self.on {
             for o in on {
                 if o != "land" && o != "sync" {
-                    return Err(bad(format!("[resolver] on: '{o}' no existe (land, sync)")));
+                    return Err(bad(tr!(
+                        es: "[resolver] on: '{o}' no existe (land, sync)",
+                        en: "[resolver] on: there is no '{o}' (land, sync)")));
                 }
             }
         }
@@ -275,15 +296,17 @@ impl ResolverSettings {
                 .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !valid {
-                return Err(bad(format!(
-                    "[resolver] env_passthrough: '{name}' no es un nombre de variable válido"
+                return Err(bad(tr!(
+                        es: "[resolver] env_passthrough: '{name}' no es un nombre de variable válido",
+                        en: "[resolver] env_passthrough: '{name}' is not a valid variable name"
                 )));
             }
         }
         for dir in &self.sandbox_write {
             if dir.trim().is_empty() || dir.contains('\0') || dir.contains('"') {
-                return Err(bad(format!(
-                    "[resolver] sandbox_write: ruta inválida {dir:?}"
+                return Err(bad(tr!(
+                        es: "[resolver] sandbox_write: ruta inválida {dir:?}",
+                        en: "[resolver] sandbox_write: invalid path {dir:?}"
                 )));
             }
         }
@@ -363,8 +386,9 @@ fn check_token_path(table: &str, path: &Option<String>) -> Result<()> {
     if let Some(p) = path
         && (p.trim().is_empty() || p.contains('\0') || !(p.starts_with('/') || p.starts_with("~/")))
     {
-        return Err(bad(format!(
-            "[{table}] auth_token_file debe ser una ruta absoluta o empezar por ~/"
+        return Err(bad(tr!(
+                es: "[{table}] auth_token_file debe ser una ruta absoluta o empezar por ~/",
+                en: "[{table}] auth_token_file must be an absolute path or start with ~/"
         )));
     }
     Ok(())
@@ -481,9 +505,12 @@ impl RepairSettings {
         if let Some(c) = &self.command
             && (c.trim().is_empty() || c.contains('\0'))
         {
-            return Err(bad(
-                "[repair] command está vacío o contiene un byte nulo".into()
-            ));
+            return Err(bad(msg!(
+                es: "[repair] command está vacío o contiene un byte nulo",
+                en: "[repair] command is empty or contains a null byte"
+            )
+            .get()
+            .into()));
         }
         for (name, limit) in [
             ("timeout_s", self.timeout_s),
@@ -492,30 +519,34 @@ impl RepairSettings {
             if let Some(limit) = limit
                 && !(1..=MAX_TIMEOUT_S).contains(&limit)
             {
-                return Err(bad(format!(
-                    "[repair] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}"
+                return Err(bad(tr!(
+                        es: "[repair] {name} debe estar entre 1 y {MAX_TIMEOUT_S} segundos, no {limit}",
+                        en: "[repair] {name} must be between 1 and {MAX_TIMEOUT_S} seconds, not {limit}"
                 )));
             }
         }
         if let Some(n) = self.max_attempts
             && !(1..=MAX_REPAIR_ATTEMPTS).contains(&n)
         {
-            return Err(bad(format!(
-                "[repair] max_attempts debe estar entre 1 y {MAX_REPAIR_ATTEMPTS}, no {n}"
+            return Err(bad(tr!(
+                    es: "[repair] max_attempts debe estar entre 1 y {MAX_REPAIR_ATTEMPTS}, no {n}",
+                    en: "[repair] max_attempts must be between 1 and {MAX_REPAIR_ATTEMPTS}, not {n}"
             )));
         }
         if let Some(n) = self.max_parallel
             && !(1..=MAX_PARALLEL).contains(&n)
         {
-            return Err(bad(format!(
-                "[repair] max_parallel debe estar entre 1 y {MAX_PARALLEL}, no {n}"
+            return Err(bad(tr!(
+                    es: "[repair] max_parallel debe estar entre 1 y {MAX_PARALLEL}, no {n}",
+                    en: "[repair] max_parallel must be between 1 and {MAX_PARALLEL}, not {n}"
             )));
         }
         if let Some(n) = self.max_runs_per_day
             && !(1..=10_000).contains(&n)
         {
-            return Err(bad(format!(
-                "[repair] max_runs_per_day debe estar entre 1 y 10000, no {n}"
+            return Err(bad(tr!(
+                    es: "[repair] max_runs_per_day debe estar entre 1 y 10000, no {n}",
+                    en: "[repair] max_runs_per_day must be between 1 and 10000, not {n}"
             )));
         }
         for name in self.env_passthrough.iter().flatten() {
@@ -525,15 +556,17 @@ impl RepairSettings {
                 .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !valid {
-                return Err(bad(format!(
-                    "[repair] env_passthrough: '{name}' no es un nombre de variable válido"
+                return Err(bad(tr!(
+                        es: "[repair] env_passthrough: '{name}' no es un nombre de variable válido",
+                        en: "[repair] env_passthrough: '{name}' is not a valid variable name"
                 )));
             }
         }
         for dir in self.sandbox_write.iter().flatten() {
             if dir.trim().is_empty() || dir.contains('\0') || dir.contains('"') {
-                return Err(bad(format!(
-                    "[repair] sandbox_write: ruta inválida {dir:?}"
+                return Err(bad(tr!(
+                        es: "[repair] sandbox_write: ruta inválida {dir:?}",
+                        en: "[repair] sandbox_write: invalid path {dir:?}"
                 )));
             }
         }
@@ -547,9 +580,12 @@ impl RepairSettings {
     pub fn validate_with(&self, resolver: &ResolverSettings) -> Result<()> {
         self.validate()?;
         if self.enabled() && self.command(resolver).is_none() {
-            return Err(bad(
-                "[repair] enabled = true necesita command (o [resolver] command)".into(),
-            ));
+            return Err(bad(msg!(
+                es: "[repair] enabled = true necesita command (o [resolver] command)",
+                en: "[repair] enabled = true needs command (or [resolver] command)"
+            )
+            .get()
+            .into()));
         }
         Ok(())
     }
@@ -591,12 +627,37 @@ pub struct ProjectSettings {
     pub require_responsible: bool,
 }
 
+/// The `[memory]` table. Keys it does not know are ignored, so a newer project opens in an older jig.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct MemorySettings {
+    /// The warning before writing over what another just did; off unless the project turns it on.
+    pub file_card: Option<bool>,
+}
+
 /// The `[export]` table: what may not leave the server in a public export.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportSettings {
     /// Paths (patterns) that make `jig export` and `jig git export` fail without `--include-private`.
     pub private: Vec<String>,
+}
+
+/// The `[names]` table. A table of its own, so a `jig` that does not know it reads past it.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NameSettings {
+    /// `false`: `land` says nothing of Go names declared twice in a package (default `true`).
+    pub repeated: Option<bool>,
+}
+
+/// The `[clash]` table. A table of its own, so a `jig` that does not know it reads past it.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClashSettings {
+    /// `true`: the hooks of the agent kit tell an agent that another folder of this machine, or
+    /// the trunk, is changing the same function (default `false`).
+    pub notices: Option<bool>,
 }
 
 /// The `[land]` table: the brake on a draft that loses many files and the filter of what is not
@@ -666,20 +727,27 @@ impl LandSettings {
             jig_core::Glob::new(pattern).map_err(|e| bad(format!("[land] allow: {e}")))?;
         }
         if self.max_file_bytes == Some(0) {
-            return Err(bad("[land] max_file_bytes debe ser mayor que 0".into()));
+            return Err(bad(msg!(
+                es: "[land] max_file_bytes debe ser mayor que 0",
+                en: "[land] max_file_bytes must be greater than 0"
+            )
+            .get()
+            .into()));
         }
         if let Some(p) = self.mass_delete_percent
             && p > 100
         {
-            return Err(bad(format!(
-                "[land] mass_delete_percent debe estar entre 0 y 100, no {p}"
+            return Err(bad(tr!(
+                    es: "[land] mass_delete_percent debe estar entre 0 y 100, no {p}",
+                    en: "[land] mass_delete_percent must be between 0 and 100, not {p}"
             )));
         }
         if let Some(p) = self.clobber_keep_percent
             && p > 100
         {
-            return Err(bad(format!(
-                "[land] clobber_keep_percent debe estar entre 0 y 100, no {p}"
+            return Err(bad(tr!(
+                    es: "[land] clobber_keep_percent debe estar entre 0 y 100, no {p}",
+                    en: "[land] clobber_keep_percent must be between 0 and 100, not {p}"
             )));
         }
         Ok(())
@@ -764,28 +832,33 @@ impl BoardSettings {
                 || trimmed.contains('\0')
                 || trimmed.split('/').any(|c| c.is_empty() || c == "..")
             {
-                return Err(bad(format!(
-                    "[board] zones: '{z}' no es un prefijo de ruta válido"
+                return Err(bad(tr!(
+                        es: "[board] zones: '{z}' no es un prefijo de ruta válido",
+                        en: "[board] zones: '{z}' is not a valid path prefix"
                 )));
             }
         }
         if let Some(d) = self.depth
             && !(1..=8).contains(&d)
         {
-            return Err(bad(format!("[board] depth debe estar entre 1 y 8, no {d}")));
+            return Err(bad(tr!(
+                es: "[board] depth debe estar entre 1 y 8, no {d}",
+                en: "[board] depth must be between 1 and 8, not {d}")));
         }
         if let Some(n) = self.hot_threshold
             && !(2..=MAX_HOT_THRESHOLD).contains(&n)
         {
-            return Err(bad(format!(
-                "[board] hot_threshold debe estar entre 2 y {MAX_HOT_THRESHOLD}, no {n}"
+            return Err(bad(tr!(
+                    es: "[board] hot_threshold debe estar entre 2 y {MAX_HOT_THRESHOLD}, no {n}",
+                    en: "[board] hot_threshold must be between 2 and {MAX_HOT_THRESHOLD}, not {n}"
             )));
         }
         if let Some(n) = self.recent
             && !(1..=MAX_RECENT).contains(&n)
         {
-            return Err(bad(format!(
-                "[board] recent debe estar entre 1 y {MAX_RECENT}, no {n}"
+            return Err(bad(tr!(
+                    es: "[board] recent debe estar entre 1 y {MAX_RECENT}, no {n}",
+                    en: "[board] recent must be between 1 and {MAX_RECENT}, not {n}"
             )));
         }
         Ok(())
@@ -806,21 +879,28 @@ pub fn isolation_warning(
             return None;
         }
         let list: Vec<String> = ports.iter().map(u16::to_string).collect();
-        return Some(format!(
-            "con network = true, en Linux el comando puede conectarse a los puertos TCP de jigd ({}): \
+        return Some(tr!(
+                es: "con network = true, en Linux el comando puede conectarse a los puertos TCP de jigd ({}): \
              ahí solo los protege su token. Pon network = false, o sirve el tablero y la red desde un \
              sitio al que este comando no llegue",
+                en: "with network = true, on Linux the command can connect to jigd's TCP ports ({}): only their token protects them there. Set network = false, or serve the board and the network from a place this command cannot reach",
             list.join(", ")
         ));
     }
-    let mut text = "sin aislamiento (sandbox = false): el comando puede leer los tokens del tablero y de \
+    let mut text = msg!(
+        es: "sin aislamiento (sandbox = false): el comando puede leer los tokens del tablero y de \
                     la red y conectarse a sus puertos, leer tus credenciales, escribir en todo lo que tu \
-                    usuario puede y pedir a otros servicios que arranquen procesos"
+                    usuario puede y pedir a otros servicios que arranquen procesos",
+        en: "no sandbox (sandbox = false): the command can read the board and network tokens and connect to their ports, read your credentials, write everything your user can and ask other services to start processes"
+    ).get()
         .to_string();
     if !process_mark && cfg!(target_os = "macos") {
         text.push_str(
-            "; y sin marca de proceso (process_mark = false) jigd solo reconoce sus procesos mientras \
+            msg!(
+                es: "; y sin marca de proceso (process_mark = false) jigd solo reconoce sus procesos mientras \
              siguen en su árbol",
+                en: "; and without a process mark (process_mark = false) jigd only recognizes its processes while they stay in its tree"
+            ).get(),
         );
     }
     Some(text)

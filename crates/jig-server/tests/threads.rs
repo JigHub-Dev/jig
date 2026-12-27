@@ -49,6 +49,9 @@ fn thirty_quiet_projects_take_the_threads_of_two() {
     let two = threads();
     import(2, 30);
     let thirty = settled(two + 2);
-    assert!(thirty <= two + 2, "{two} threads with 2 projects, {thirty} with 30");
+    assert!(
+        thirty <= two + 2,
+        "{two} threads with 2 projects, {thirty} with 30"
+    );
     server.shutdown();
 }

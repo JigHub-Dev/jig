@@ -744,9 +744,9 @@ fn a_link_out_of_the_import_roots_is_refused_to_the_administrator_too() {
     let repo = outside.path().join("repo");
     repository(&repo);
     let link = root.path().join("link");
-    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    jig_fs::os::symlink(&repo, &link).unwrap();
     let through = root.path().join("parent");
-    std::os::unix::fs::symlink(outside.path(), &through).unwrap();
+    jig_fs::os::symlink(outside.path(), &through).unwrap();
     let fx = hosting(root.path());
     let admin = Client::new("all:admin");
     runtime().block_on(async {
@@ -816,9 +816,9 @@ fn a_push_through_a_link_out_of_the_import_roots_is_refused() {
     let fx = hosting(root.path());
     let push = push_of_a_clone(&fx, &outside.path().join("repo"));
     let link = root.path().join("link");
-    std::os::unix::fs::symlink(outside.path().join("repo"), &link).unwrap();
+    jig_fs::os::symlink(outside.path().join("repo"), &link).unwrap();
     let through = root.path().join("parent");
-    std::os::unix::fs::symlink(outside.path(), &through).unwrap();
+    jig_fs::os::symlink(outside.path(), &through).unwrap();
     let admin = Client::new("all:admin");
     runtime().block_on(async {
         for path in [link, through.join("repo")] {

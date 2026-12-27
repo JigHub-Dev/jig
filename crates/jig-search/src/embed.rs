@@ -175,20 +175,16 @@ fn split_camel<'a>(word: &'a str, parts: &mut Vec<&'a str>) {
 /// Lowercase with the Spanish accents removed, so `calcúlo` and `calculo` meet.
 fn fold_into(word: &str, out: &mut String) {
     out.clear();
-    out.extend(
-        word.chars()
-            .flat_map(char::to_lowercase)
-            .map(|c| match c {
-                'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
-                'é' | 'è' | 'ë' | 'ê' => 'e',
-                'í' | 'ì' | 'ï' | 'î' => 'i',
-                'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
-                'ú' | 'ù' | 'ü' | 'û' => 'u',
-                'ñ' => 'n',
-                'ç' => 'c',
-                other => other,
-            }),
-    );
+    out.extend(word.chars().flat_map(char::to_lowercase).map(|c| match c {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }));
 }
 
 fn is_stopword(w: &str) -> bool {

@@ -2,6 +2,10 @@
 //! event diary as server-sent events on `GET /v1/events`. Authentication is per request (token and,
 //! when the issuer asks, a DPoP proof), so a connection may serve many clients.
 
+// lang:file
+
+use jig_types::lang::{Lang, Text};
+use jig_types::{msg, tr};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -35,7 +39,9 @@ pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
 const ANON_MAX_BODY: usize = 64 * 1024;
 const HEADER_READ: Duration = Duration::from_secs(10);
 
-pub(super) use jig_net::serve::{Body, body_of, json_reply, too_busy, unauthenticated};
+pub(super) use jig_net::serve::{
+    Body, asked_lang, body_of, json_reply, said_in, too_busy, unauthenticated,
+};
 #[cfg(test)]
 pub(super) use jig_net::serve::{client_ip, origin};
 
@@ -215,9 +221,15 @@ impl Shared {
             .collect();
         let address = conn.origin(headers, &self.cfg.trusted_proxies).map(ip_key);
         let from = address.as_deref();
+        // What is sent back follows the header; what is written down stays in Spanish.
+        let asked = asked_lang(headers);
         if extra {
-            let why = "más de una cabecera Authorization";
-            return Err(self.denied(method, path, why, from));
+            let why = msg!(
+                es: "más de una cabecera Authorization",
+                en: "more than one Authorization header"
+            )
+            .get();
+            return Err(said_in(asked, || self.denied(method, path, why, from)));
         }
         let creds = Credentials {
             authorization: first.and_then(|v| v.to_str().ok()),
@@ -228,7 +240,7 @@ impl Shared {
         let (mut who, unspent) = self
             .auth
             .verify(&creds, self.now_ms())
-            .map_err(|reason| self.denied(method, path, &reason.0, from))?;
+            .map_err(|reason| said_in(asked, || self.denied(method, path, &reason.0, from)))?;
         self.server.canonical_scopes(&mut who.scopes, None);
         let Some(unspent) = unspent else {
             self.seen(&who);
@@ -263,10 +275,16 @@ impl Shared {
                         anonymous: false,
                     });
                 }
-                let why = "demasiadas pruebas DPoP recientes; espera y reintenta";
+                let why = msg!(
+                    es: "demasiadas pruebas DPoP recientes; espera y reintenta",
+                    en: "too many recent DPoP proofs; wait and retry"
+                );
+                let why = said_in(asked, || why.get());
                 Err(too_busy("dpop_proofs", why, busy.after_s, Value::Null))
             }
-            Err(reason) => Err(self.denied(method, path, &reason.0, from)),
+            Err(reason) => Err(said_in(asked, || {
+                self.denied(method, path, &reason.0, from)
+            })),
         }
     }
 }
@@ -314,14 +332,21 @@ fn query_params(query: Option<&str>) -> Vec<(String, String)> {
 async fn handle(sh: Arc<Shared>, conn: Conn, req: Request<Incoming>) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
+    // Nothing here has read a body: its refusals are said as the header asks.
+    let asked = asked_lang(&parts.headers);
     match (&parts.method, path.as_str()) {
         // Public on purpose (P16 §6.1): where to log in, before there is any token.
         (&Method::GET, "/v1/auth-info") => match &sh.cfg.login_issuer {
             Some(issuer) => json_reply(200, &json!({"issuer": issuer})),
-            None => refuse(
-                &Refusal::new(404, "NotFound", "este servidor no dice dónde entrar"),
-                Value::Null,
-            ),
+            None => said_in(asked, || {
+                let why = msg!(
+                    es: "este servidor no dice dónde entrar",
+                    en: "this server does not say where to sign in"
+                );
+                let refusal = Refusal::new(404, "NotFound", why.get())
+                    .with_details(json!({"reason": "no_login_issuer"}));
+                refuse(&refusal, Value::Null)
+            }),
         },
         (&Method::GET, "/v1/events") => sse(sh, conn, parts, path).await,
         (&Method::GET, "/v1/tip") => match sh.authenticate(&conn, &parts.headers, "GET", &path) {
@@ -331,7 +356,7 @@ async fn handle(sh: Arc<Shared>, conn: Conn, req: Request<Incoming>) -> Response
                     .canonical_params_for(&mut params, |p| scope::knows(&who.scopes, p));
                 let inm = parts.headers.get(header::IF_NONE_MATCH).cloned();
                 let address = conn.origin(&parts.headers, &sh.cfg.trusted_proxies);
-                super::tip::serve(sh, who, params, inm, address.map(ip_key)).await
+                super::tip::serve(sh, who, params, inm, address.map(ip_key), asked).await
             }
             Err(response) => response,
         },
@@ -340,20 +365,22 @@ async fn handle(sh: Arc<Shared>, conn: Conn, req: Request<Incoming>) -> Response
             api(sh, conn, parts, body, path, op).await
         }
         (_, p) if p.starts_with("/v1/") => {
-            let mut response = refuse(
-                &Refusal::new(405, "InvalidArgument", "método no permitido"),
-                Value::Null,
-            );
+            let why = msg!(es: "método no permitido", en: "method not allowed");
+            let refusal = Refusal::new(405, "InvalidArgument", said_in(asked, || why.get()))
+                .with_details(json!({"reason": "method_not_allowed"}));
+            let mut response = refuse(&refusal, Value::Null);
             response
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("POST, GET"));
             *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
             response
         }
-        _ => refuse(
-            &Refusal::new(404, "NotFound", "ruta desconocida"),
-            Value::Null,
-        ),
+        _ => {
+            let why = msg!(es: "ruta desconocida", en: "unknown route");
+            let refusal = Refusal::new(404, "NotFound", said_in(asked, || why.get()))
+                .with_details(json!({"reason": "unknown_route"}));
+            refuse(&refusal, Value::Null)
+        }
     }
 }
 
@@ -378,6 +405,13 @@ pub(super) async fn read_request(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
+    // The body is not read yet, or could not be: these are said as the header asks.
+    let asked = asked_lang(&parts.headers);
+    let early = |status: u16, reason: &str, why: Text| {
+        let refusal = Refusal::new(status, "InvalidArgument", said_in(asked, || why.get()))
+            .with_details(json!({"reason": reason}));
+        refuse(&refusal, Value::Null)
+    };
     let too_big = || {
         let record = Audit {
             who,
@@ -386,18 +420,18 @@ pub(super) async fn read_request(
             folder: None,
             result: "InvalidArgument",
             status: 413,
-            reason: Some("cuerpo demasiado grande"),
+            reason: Some(msg!(es: "cuerpo demasiado grande", en: "body too large").es),
             stream: false,
             anonymous: who.is_none(),
         };
         sh.audit_from(record, from);
-        refuse(
-            &Refusal::new(
-                413,
-                "InvalidArgument",
-                "la petición supera el tamaño máximo",
+        early(
+            413,
+            "body_too_large",
+            msg!(
+                es: "la petición supera el tamaño máximo",
+                en: "the request is over the size limit"
             ),
-            Value::Null,
         )
     };
     let (max_body, time_limit) = if who.is_some() {
@@ -412,9 +446,10 @@ pub(super) async fn read_request(
         None => None,
         Some(Ok(permit)) => Some(permit),
         Some(Err(_)) => {
+            let why = msg!(es: "demasiadas peticiones a la vez", en: "too many requests at once");
             return Err(too_busy(
                 "requests",
-                "demasiadas peticiones a la vez",
+                said_in(asked, || why.get()),
                 RETRY_REQUEST_S,
                 Value::Null,
             ));
@@ -423,26 +458,32 @@ pub(super) async fn read_request(
     let collected = tokio::time::timeout(time_limit, Limited::new(body, max_body).collect()).await;
     let bytes = match collected {
         Err(_) => {
-            return Err(refuse(
-                &Refusal::new(408, "InvalidArgument", "el cuerpo tardó demasiado"),
-                Value::Null,
+            return Err(early(
+                408,
+                "body_timeout",
+                msg!(es: "el cuerpo tardó demasiado", en: "the body took too long"),
             ));
         }
         Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => return Err(too_big()),
         Ok(Err(_)) => {
-            return Err(refuse(
-                &Refusal::invalid("no se pudo leer el cuerpo"),
-                Value::Null,
+            return Err(early(
+                400,
+                "body_unreadable",
+                msg!(es: "no se pudo leer el cuerpo", en: "could not read the body"),
             ));
         }
         Ok(Ok(collected)) => collected.to_bytes(),
     };
     match serde_json::from_slice(&bytes) {
         Ok(v) => Ok((v, permit)),
-        Err(e) => Err(refuse(
-            &Refusal::invalid(format!("JSON inválido: {e}")),
-            Value::Null,
-        )),
+        Err(e) => {
+            let why = said_in(
+                asked,
+                || tr!(es: "JSON inválido: {e}", en: "invalid JSON: {e}"),
+            );
+            let refusal = Refusal::invalid(why).with_details(json!({"reason": "invalid_json"}));
+            Err(refuse(&refusal, Value::Null))
+        }
     }
 }
 
@@ -473,7 +514,10 @@ pub(super) fn open_rate(
             .take(address.to_string(), STREAM_OPENS_PER_ADDRESS, now);
     }
     taken.map_err(|after_s| {
-        let why = "demasiados flujos abiertos en poco tiempo";
+        let why = msg!(
+            es: "demasiados flujos abiertos en poco tiempo",
+            en: "too many streams opened in a short time"
+        );
         busy_reply(
             sh,
             who,
@@ -515,7 +559,10 @@ fn org_place(
             &sh.org_streams,
             exempt.map_or(Some(limits.per_org_streams), |e| e.per_org_streams),
             "org_streams",
-            "tu organización tiene demasiados flujos abiertos",
+            msg!(
+                es: "tu organización tiene demasiados flujos abiertos",
+                en: "your organization has too many open streams"
+            ),
             RETRY_STREAM_S,
         )
     } else {
@@ -523,7 +570,10 @@ fn org_place(
             &sh.org_requests,
             exempt.map_or(Some(limits.per_org_requests), |e| e.per_org_requests),
             "org_requests",
-            "tu organización tiene demasiadas peticiones a la vez",
+            msg!(
+                es: "tu organización tiene demasiadas peticiones a la vez",
+                en: "your organization has too many requests at once"
+            ),
             RETRY_REQUEST_S,
         )
     };
@@ -550,14 +600,20 @@ pub(super) fn own_key(who: &Principal) -> String {
 /// message of each case.
 fn cap_of(
     refused: Refused,
-    full: (&'static str, &'static str),
-    person: (&'static str, &'static str),
+    full: (&'static str, Text),
+    person: (&'static str, Text),
     after_s: u64,
-) -> (&'static str, &'static str, u64) {
+) -> (&'static str, Text, u64) {
     let (reason, why) = match refused {
         Refused::Full => full,
         Refused::Person => person,
-        Refused::Address => ("ip", "demasiado a la vez desde esta dirección"),
+        Refused::Address => (
+            "ip",
+            msg!(
+                es: "demasiado a la vez desde esta dirección",
+                en: "too much at once from this address"
+            ),
+        ),
     };
     (reason, why, after_s)
 }
@@ -566,7 +622,7 @@ fn busy_reply(
     sh: &Shared,
     who: &Principal,
     op: &str,
-    (reason, why, after_s): (&str, &str, u64),
+    (reason, why, after_s): (&str, Text, u64),
     id: Value,
 ) -> Response<Body> {
     sh.audit(Audit {
@@ -576,11 +632,11 @@ fn busy_reply(
         folder: None,
         result: "TooBusy",
         status: 429,
-        reason: Some(why),
+        reason: Some(why.es),
         stream: op == "events",
         anonymous: false,
     });
-    too_busy(reason, why, after_s, id)
+    too_busy(reason, why.get(), after_s, id)
 }
 
 /// One of the places of the heavy reads, for the person of the token. `Err` is the answer to send.
@@ -593,8 +649,8 @@ pub(super) fn read_place(
     sh.reads.enter(person_of(who), None).map_err(|refused| {
         let cap = cap_of(
             refused,
-            ("reads", "demasiadas lecturas a la vez"),
-            ("identity_requests", "tienes demasiadas lecturas a la vez"),
+            ("reads", msg!(es: "demasiadas lecturas a la vez", en: "too many reads at once")),
+            ("identity_requests", msg!(es: "tienes demasiadas lecturas a la vez", en: "you have too many reads at once")),
             RETRY_REQUEST_S,
         );
         busy_reply(sh, who, op, cap, id.clone())
@@ -624,15 +680,36 @@ pub(super) fn take_place(
     };
     let (full, person, mine) = if stream {
         (
-            ("streams", "demasiados flujos abiertos"),
-            ("identity_streams", "tienes demasiados flujos abiertos"),
-            "esta identidad tiene demasiados flujos abiertos",
+            (
+                "streams",
+                msg!(es: "demasiados flujos abiertos", en: "too many open streams"),
+            ),
+            (
+                "identity_streams",
+                msg!(es: "tienes demasiados flujos abiertos", en: "you have too many open streams"),
+            ),
+            msg!(
+                es: "esta identidad tiene demasiados flujos abiertos",
+                en: "this identity has too many open streams"
+            ),
         )
     } else {
         (
-            ("requests", "demasiadas peticiones a la vez"),
-            ("identity_requests", "tienes demasiadas peticiones a la vez"),
-            "esta identidad tiene demasiadas peticiones a la vez",
+            (
+                "requests",
+                msg!(es: "demasiadas peticiones a la vez", en: "too many requests at once"),
+            ),
+            (
+                "identity_requests",
+                msg!(
+                    es: "tienes demasiadas peticiones a la vez",
+                    en: "you have too many requests at once"
+                ),
+            ),
+            msg!(
+                es: "esta identidad tiene demasiadas peticiones a la vez",
+                en: "this identity has too many requests at once"
+            ),
         )
     };
     let exempt = sh
@@ -680,6 +757,8 @@ async fn api(
         Ok(who) => who,
         Err(response) => return response,
     };
+    // Until the body is read, a refusal is said as the header asks.
+    let early = jig_types::lang::enter(Some(asked_lang(&parts.headers)));
     let limits = &sh.cfg.limits;
     let exempt = limits.exempt_of(&who.issuer, who.client_id.as_deref(), &who.sub);
     let own = exempt.is_some();
@@ -687,7 +766,10 @@ async fn api(
     let (_own, _shared) = match exempt {
         Some(e) => {
             let Some(held) = sh.own_requests.take(own_key(&who), e.requests) else {
-                let why = "esta identidad tiene demasiadas peticiones a la vez";
+                let why = msg!(
+                    es: "esta identidad tiene demasiadas peticiones a la vez",
+                    en: "this identity has too many requests at once"
+                );
                 let cap = ("identity_requests", why, RETRY_REQUEST_S);
                 return busy_reply(&sh, &who, &route_op, cap, Value::Null);
             };
@@ -700,8 +782,17 @@ async fn api(
                 Err(refused) => {
                     let cap = cap_of(
                         refused,
-                        ("requests", "demasiadas peticiones a la vez"),
-                        ("identity_requests", "tienes demasiadas peticiones a la vez"),
+                        (
+                            "requests",
+                            msg!(es: "demasiadas peticiones a la vez", en: "too many requests at once"),
+                        ),
+                        (
+                            "identity_requests",
+                            msg!(
+                                es: "tienes demasiadas peticiones a la vez",
+                                en: "you have too many requests at once"
+                            ),
+                        ),
                         RETRY_REQUEST_S,
                     );
                     return busy_reply(&sh, &who, &route_op, cap, Value::Null);
@@ -713,6 +804,7 @@ async fn api(
         Ok(held) => held,
         Err(response) => return response,
     };
+    drop(early);
     let (mut body, _) =
         match read_request(&sh, &parts, body, Some(&who), &route_op, None, None).await {
             Ok(read) => read,
@@ -732,7 +824,13 @@ async fn api(
     let public_body = scope::anonymous_cost(&route_op, &Value::Null)
         .is_some()
         .then(|| body.clone());
-    let mut prepared = match policy::prepare(sh.cfg.approvers, &who, &route_op, body) {
+    // Also what is refused before the server sees it is said in the language asked for.
+    let lang = jig_types::lang::of_request(&body);
+    let checked = {
+        let _lang = jig_types::lang::enter(lang);
+        policy::prepare(sh.cfg.approvers, &who, &route_op, body)
+    };
+    let mut prepared = match checked {
         Ok(p) => p,
         Err(refusal) => {
             if refusal.details["reason"] == "scope"
@@ -769,9 +867,15 @@ async fn api(
     // local socket is not asked).
     if sh.server.hosts_only() && policy::needs_server_files(&prepared.op, &prepared.request["args"])
     {
-        let why =
-            "este servidor no guarda copias de trabajo: usa jig clone y trabaja en tu máquina";
-        let refusal = Refusal::new(422, "Unsupported", why)
+        let why = msg!(
+            es: "este servidor no guarda copias de trabajo: usa jig clone y trabaja en tu máquina",
+            en: "this server keeps no working copies: use jig clone and work on your machine"
+        );
+        let said = {
+            let _lang = jig_types::lang::enter(lang);
+            why.get()
+        };
+        let refusal = Refusal::new(422, "Unsupported", said)
             .with_details(json!({"reason": "no_server_folders"}));
         sh.audit(Audit {
             who: Some(&who),
@@ -780,7 +884,7 @@ async fn api(
             folder: prepared.folder.as_deref(),
             result: refusal.code,
             status: refusal.status,
-            reason: Some(why),
+            reason: Some(why.es),
             stream: false,
             anonymous: false,
         });
@@ -788,7 +892,11 @@ async fn api(
     }
     let class = scope::class_of_request(&prepared.op, &prepared.request["args"]);
     let _reading = if class == Some(Class::Read) && !own {
-        match read_place(&sh, &who, &prepared.op, &id) {
+        let taken = {
+            let _lang = jig_types::lang::enter(lang);
+            read_place(&sh, &who, &prepared.op, &id)
+        };
+        match taken {
             Ok(pass) => Some(pass),
             Err(response) => return response,
         }
@@ -816,7 +924,10 @@ async fn api(
             sh.limiter
                 .take_person(&budget, &format!("member\n{payer}"), cost, sh.now_ms())
         {
-            let why = "has gastado tu presupuesto de lecturas costosas; espera y reintenta";
+            let why = msg!(
+                es: "has gastado tu presupuesto de lecturas costosas; espera y reintenta",
+                en: "you have spent your budget of expensive reads; wait and retry"
+            );
             sh.audit(Audit {
                 who: Some(&who),
                 op: &prepared.op,
@@ -824,11 +935,15 @@ async fn api(
                 folder: prepared.folder.as_deref(),
                 result: "Busy",
                 status: 429,
-                reason: Some(why),
+                reason: Some(why.es),
                 stream: false,
                 anonymous: false,
             });
-            let refusal = Refusal::new(429, "Busy", why)
+            let said = {
+                let _lang = jig_types::lang::enter(lang);
+                why.get()
+            };
+            let refusal = Refusal::new(429, "Busy", said)
                 .with_details(json!({"reason": "read_budget", "retry_after_s": wait_s}));
             let mut response = refuse(&refusal, id);
             response
@@ -867,6 +982,7 @@ async fn api(
         && !uploads
         && let Some(reason) = super::all_events::lapsed(&sh, &who)
     {
+        let _lang = jig_types::lang::enter(lang);
         let error = crate::writer::lapsed(reason);
         sh.audit(Audit {
             who: Some(&who),
@@ -944,7 +1060,16 @@ async fn api(
     })
     .await
     .unwrap_or_else(|_| {
-        let refused = Refusal::new(500, "Internal", "error interno al atender la petición");
+        let _lang = jig_types::lang::enter(lang);
+        let refused = Refusal::new(
+            500,
+            "Internal",
+            msg!(
+                es: "error interno al atender la petición",
+                en: "internal error while serving the request"
+            )
+            .get(),
+        );
         (refused.to_response(id), None)
     });
     // With public reads off, a public project is not named to who has no permission on it.
@@ -1108,6 +1233,7 @@ async fn sse(
         Ok(who) => who,
         Err(response) => return response,
     };
+    let asked = asked_lang(&parts.headers);
     let mut params = query_params(parts.uri.query());
     sh.server
         .canonical_params_for(&mut params, |p| scope::knows(&who.scopes, p));
@@ -1127,12 +1253,21 @@ async fn sse(
             .map(str::to_string);
         let types = types_of(param("types"));
         let address = conn.origin(&parts.headers, &sh.cfg.trusted_proxies);
-        if let Err(response) = open_rate(&sh, &who, address.map(ip_key).as_deref()) {
+        let opened = said_in(asked, || {
+            open_rate(&sh, &who, address.map(ip_key).as_deref())
+        });
+        if let Err(response) = opened {
             return response;
         }
-        return super::all_events::serve(sh, conn, who, address.map(ip_key), last, types).await;
+        let address = address.map(ip_key);
+        return super::all_events::serve(sh, conn, who, address, last, types, asked).await;
     }
-    let denied = |status: u16, code: &'static str, message: &str, project: Option<&str>| {
+    let denied = |status: u16,
+                  code: &'static str,
+                  details: Value,
+                  message: &dyn Fn() -> String,
+                  project: Option<&str>| {
+        let kept = said_in(Lang::Es, message);
         sh.audit(Audit {
             who: Some(&who),
             op: "events",
@@ -1140,22 +1275,34 @@ async fn sse(
             folder: None,
             result: code,
             status,
-            reason: Some(message),
+            reason: Some(&kept),
             stream: true,
             anonymous: false,
         });
-        refuse(&Refusal::new(status, code, message), Value::Null)
+        let refusal = Refusal::new(status, code, said_in(asked, message)).with_details(details);
+        refuse(&refusal, Value::Null)
     };
     let Some(name) = param("project") else {
-        return denied(400, "InvalidArgument", "falta el parámetro project", None);
+        return denied(
+            400,
+            "InvalidArgument",
+            json!({"reason": "missing_argument", "argument": "project"}),
+            &|| {
+                msg!(es: "falta el parámetro project", en: "the project parameter is missing")
+                    .get()
+                    .to_string()
+            },
+            None,
+        );
     };
     if !scope::permits(&who.scopes, Class::Read, "events", Where::Project(name)) {
+        let why = said_in(asked, || {
+            tr!(
+                es: "el token no tiene el alcance {}",
+                en: "the token does not have the {} scope", scope::needed(Class::Read, Where::Project(name)))
+        });
         return refuse(
-            &Refusal::new(
-                403,
-                "Forbidden",
-                format!("el token no tiene el alcance {}", scope::needed(Class::Read, Where::Project(name))),
-            )
+            &Refusal::new(403, "Forbidden", why)
             .with_details(json!({"reason": "scope", "needed": scope::needed(Class::Read, Where::Project(name))})),
             Value::Null,
         );
@@ -1168,8 +1315,16 @@ async fn sse(
     let project = match found {
         Ok(p) => p,
         Err(e) => {
-            let refusal = super::tip::unavailable(name, param("trunk"), &e);
-            return denied(refusal.status, refusal.code, &refusal.message, Some(name));
+            let refusal = || super::tip::unavailable(name, param("trunk"), &e);
+            let found = refusal();
+            let message = || refusal().message;
+            return denied(
+                found.status,
+                found.code,
+                found.details,
+                &message,
+                Some(name),
+            );
         }
     };
     // `<seq>.<epoch>`, as the frames give it: a number alone does not say of which diary.
@@ -1181,23 +1336,16 @@ async fn sse(
         .or_else(|| param("after"));
     let cursor = match given.map(parse_id) {
         Some(None) => {
-            let message = "el cursor no sirve: empieza sin Last-Event-ID y vuelve a leer el estado";
-            sh.audit(Audit {
-                who: Some(&who),
-                op: "events",
-                project: Some(name),
-                folder: None,
-                result: "InvalidArgument",
-                status: 400,
-                reason: Some(message),
-                stream: true,
-                anonymous: false,
-            });
-            return refuse(
-                &Refusal::new(400, "InvalidArgument", message)
-                    .with_details(json!({"reason": "cursor_unusable"})),
-                Value::Null,
-            );
+            let message = || {
+                msg!(
+                    es: "el cursor no sirve: empieza sin Last-Event-ID y vuelve a leer el estado",
+                    en: "the cursor is not valid: start without Last-Event-ID and read the state again"
+                )
+                .get()
+                .to_string()
+            };
+            let details = json!({"reason": "cursor_unusable"});
+            return denied(400, "InvalidArgument", details, &message, Some(name));
         }
         Some(cursor) => cursor,
         None => None,
@@ -1207,16 +1355,19 @@ async fn sse(
         .cfg
         .limits
         .exempt_of(&who.issuer, who.client_id.as_deref(), &who.sub);
-    let org = match org_place(&sh, &who, "events", true) {
+    let org = match said_in(asked, || org_place(&sh, &who, "events", true)) {
         Ok(held) => held,
         Err(response) => return response,
     };
     let (mine, shared) = match exempt {
         Some(e) => {
             let Some(held) = sh.own_streams.take(own_key(&who), e.streams) else {
-                let why = "esta identidad tiene demasiados flujos abiertos";
+                let why = msg!(
+                    es: "esta identidad tiene demasiados flujos abiertos",
+                    en: "this identity has too many open streams"
+                );
                 let cap = ("identity_streams", why, RETRY_STREAM_S);
-                return busy_reply(&sh, &who, "events", cap, Value::Null);
+                return said_in(asked, || busy_reply(&sh, &who, "events", cap, Value::Null));
             };
             (Some(held), None)
         }
@@ -1227,17 +1378,26 @@ async fn sse(
                 Err(refused) => {
                     let cap = cap_of(
                         refused,
-                        ("streams", "demasiados flujos abiertos"),
-                        ("identity_streams", "tienes demasiados flujos abiertos"),
+                        (
+                            "streams",
+                            msg!(es: "demasiados flujos abiertos", en: "too many open streams"),
+                        ),
+                        (
+                            "identity_streams",
+                            msg!(es: "tienes demasiados flujos abiertos", en: "you have too many open streams"),
+                        ),
                         RETRY_STREAM_S,
                     );
-                    return busy_reply(&sh, &who, "events", cap, Value::Null);
+                    return said_in(asked, || busy_reply(&sh, &who, "events", cap, Value::Null));
                 }
             }
         }
     };
     let address = conn.origin(&parts.headers, &sh.cfg.trusted_proxies);
-    if let Err(response) = open_rate(&sh, &who, address.map(ip_key).as_deref()) {
+    let opened = said_in(asked, || {
+        open_rate(&sh, &who, address.map(ip_key).as_deref())
+    });
+    if let Err(response) = opened {
         return response;
     }
     let types = types_of(param("types"));

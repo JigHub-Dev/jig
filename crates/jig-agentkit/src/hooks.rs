@@ -3,6 +3,7 @@
 //! `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`;
 //! `SessionStart` output is `hookSpecificOutput.additionalContext`; `Stop` warns with `systemMessage`.
 
+use jig_types::tr;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -25,12 +26,20 @@ pub const EVENTS: [(&str, &str, Option<&str>, bool); 6] = [
         true,
     ),
 ];
+/// The tools `PostToolUse` watches when clash notices are on.
+pub const CLASH_POST_MATCHER: &str = "Bash|Edit|Write|NotebookEdit";
 /// The tools `PreToolUse` watches when sub-agent isolation is on.
 pub const EXTENDED_PRE_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Agent";
 /// Seconds Claude Code waits for a jig hook before giving up.
 pub const HOOK_TIMEOUT_S: u64 = 5;
 
 pub(crate) fn quote(bin: &str) -> String {
+    // `C:/...` is read the same by the shells hooks run in on Windows; `\` is not.
+    let bin = &*if cfg!(windows) {
+        bin.replace('\\', "/")
+    } else {
+        bin.to_string()
+    };
     if bin
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-+@:".contains(c))
@@ -66,26 +75,49 @@ pub fn merge_settings_with(
     install: bool,
     extended: bool,
 ) -> Result<Option<String>, String> {
+    merge_settings_for(existing, jig_bin, install, extended, false, false)
+}
+
+// lang:begin
+/// Like [`merge_settings_with`]; with `clash` it also watches what was just edited or run, to warn of
+/// two changes to one function, and with `edits` the `PreToolUse` hook also runs before the editing
+/// tools, which the card about a file needs.
+pub fn merge_settings_for(
+    existing: Option<&str>,
+    jig_bin: &str,
+    install: bool,
+    extended: bool,
+    clash: bool,
+    edits: bool,
+) -> Result<Option<String>, String> {
     let mut root: Value = match existing {
         Some(t) if !t.trim().is_empty() => serde_json::from_str(t).map_err(|e| {
-            format!("el archivo de ajustes local no es JSON válido ({e}); no se toca")
+            tr!(es: "el archivo de ajustes local no es JSON válido ({e}); no se toca", en: "the local settings file is not valid JSON ({e}); it is not touched")
         })?,
         _ => json!({}),
     };
     let Some(obj) = root.as_object_mut() else {
-        return Err("el archivo de ajustes local no es un objeto JSON; no se toca".into());
+        return Err(
+            tr!(es: "el archivo de ajustes local no es un objeto JSON; no se toca", en: "the local settings file is not a JSON object; it is not touched"),
+        );
     };
     let mut hooks = match obj.remove("hooks") {
         Some(Value::Object(h)) => h,
         Some(_) => {
-            return Err("«hooks» del archivo de ajustes local no es un objeto; no se toca".into());
+            return Err(
+                tr!(es: "«hooks» del archivo de ajustes local no es un objeto; no se toca", en: "“hooks” in the local settings file is not an object; it is not touched"),
+            );
         }
         None => Map::new(),
     };
     for (event, sub, matcher, only_extended) in EVENTS {
         let mut groups = match hooks.remove(event) {
             Some(Value::Array(g)) => g,
-            Some(_) => return Err(format!("«hooks.{event}» no es una lista; no se toca")),
+            Some(_) => {
+                return Err(
+                    tr!(es: "«hooks.{event}» no es una lista; no se toca", en: "“hooks.{event}” is not a list; it is not touched"),
+                );
+            }
             None => Vec::new(),
         };
         for g in &mut groups {
@@ -94,9 +126,14 @@ pub fn merge_settings_with(
             }
         }
         groups.retain(|g| g["hooks"].as_array().is_none_or(|l| !l.is_empty()));
-        if install && (extended || !only_extended) {
+        let watches = clash && sub == "post-tool-use";
+        if install && (extended || watches || !only_extended) {
             let matcher = if extended && sub == "pre-tool-use" {
                 Some(EXTENDED_PRE_MATCHER)
+            } else if edits && sub == "pre-tool-use" {
+                Some("Bash|Edit|Write|NotebookEdit")
+            } else if watches {
+                Some(CLASH_POST_MATCHER)
             } else {
                 matcher
             };
@@ -124,6 +161,8 @@ pub fn merge_settings_with(
     text.push('\n');
     Ok(Some(text))
 }
+
+// lang:end
 
 /// `path` made absolute against `cwd`, with `.` and `..` resolved by text (no disk access).
 pub fn resolve_dir(cwd: &Path, dir: &str, home: Option<&Path>) -> PathBuf {
@@ -453,6 +492,10 @@ mod tests {
         let base = merge_settings(None, "/b/jig", true).unwrap().unwrap();
         assert!(base.contains("hook pre-tool-use") && !base.contains("subagent-start"));
         assert!(base.contains("\"Bash\"") && !base.contains("NotebookEdit"));
+        let edits = merge_settings_for(Some(&base), "/b/jig", true, false, false, true)
+            .unwrap()
+            .unwrap();
+        assert!(edits.contains("\"Bash|Edit|Write|NotebookEdit\""));
         let ext = merge_settings_with(Some(&base), "/b/jig", true, true)
             .unwrap()
             .unwrap();

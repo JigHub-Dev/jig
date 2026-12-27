@@ -42,6 +42,12 @@ impl Lab {
              command = \"echo battery >> {w}; ! grep -q BREAK src/a.txt\"\n{extra}",
             w = witness.display(),
         );
+        // A test that says its own mode replaces the default one.
+        let toml = if extra.contains("mode = ") {
+            toml.replacen("mode = \"manual\"\n", "", 1)
+        } else {
+            toml
+        };
         std::fs::write(src.path().join("jig.toml"), toml).unwrap();
         std::fs::create_dir(src.path().join("src")).unwrap();
         std::fs::write(src.path().join("src/a.txt"), "ok\n").unwrap();
@@ -238,4 +244,61 @@ fn a_flaky_run_that_skipped_a_group_is_never_the_full_green() {
         s["green"]["not_run"].to_string().contains("grupo web"),
         "{s}"
     );
+}
+
+/// With a runner that is not the server, the full run of a quiet queue is a job like any other, and a
+/// new change withdraws it.
+#[test]
+fn a_new_change_withdraws_the_full_job_of_a_quiet_queue() {
+    let lab = Lab::custom(
+        true,
+        "cargo",
+        "mode = \"continuous\"\ngreen = \"affected\"\nfull_when_idle = true\naffected = \"x\"\nrun_affected = \"y {}\"\n",
+    );
+    lab.ok(
+        "runner_allow",
+        json!({"project": "demo", "id": "runner:mini"}),
+    );
+    let claim = |w: u64| lab.as_runner("runner_claim", json!({"wait_ms": w, "labels": []}));
+    let next = || {
+        let c = claim(25_000);
+        assert!(!c["job"].is_null(), "no job: {}", lab.status());
+        c
+    };
+    let pass_full = |c: &Value| {
+        let task = &c["job"]["task"];
+        lab.answer(
+            "runner:mini",
+            &lab.key,
+            c,
+            json!({"command": task["command"], "env": task["zone_env"].as_str().unwrap_or("")}),
+        );
+    };
+    let pass_fast = |c: &Value| {
+        lab.answer(
+            "runner:mini",
+            &lab.key,
+            c,
+            json!({"scope": "affected", "command": "y", "env": ""}),
+        );
+    };
+    claim(0);
+    pass_full(&next());
+    lab.land("a1", "src/a.txt", "ok2\n");
+    pass_fast(&next());
+    // The full run of @2, taken and not answered.
+    let full = next();
+    assert_eq!(full["job"]["tx"], 2, "{full}");
+    lab.land("a2", "src/a.txt", "ok3\n");
+    let fast = next();
+    assert_eq!(fast["job"]["tx"], 3, "{fast}");
+    pass_fast(&fast);
+    let full = next();
+    assert_eq!(full["job"]["tx"], 3, "{full}");
+    pass_full(&full);
+    let end = Instant::now() + Duration::from_secs(30);
+    while lab.status()["green_full"]["tx"] != 3 {
+        assert!(Instant::now() < end, "{}", lab.status());
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

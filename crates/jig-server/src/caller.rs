@@ -5,7 +5,10 @@
 //! the token. `execute` hands that to the operations as `args["caller"]` after throwing away whatever
 //! the client put under that name, so an operation that reads it can trust it.
 
+// lang:file
+
 use jig_types::{JigError, Responsible, ResponsibleKind, limits};
+use jig_types::{msg, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -118,8 +121,9 @@ pub(crate) fn responsible_of(args: &Args<'_>) -> Result<Option<Responsible>> {
         return Ok(None);
     };
     if !Responsible::valid_id(id) {
-        return Err(JigError::invalid(format!(
-            "responsable inválido «{id}»: 1 a {} caracteres entre letras, cifras y . _ - : @ / + (es un identificador opaco, no un nombre)",
+        return Err(JigError::invalid(tr!(
+                es: "responsable inválido «{id}»: 1 a {} caracteres entre letras, cifras y . _ - : @ / + (es un identificador opaco, no un nombre)",
+                en: "invalid responsible “{id}”: 1 to {} characters among letters, digits and . _ - : @ / + (it is an opaque identifier, not a name)",
             Responsible::ID_MAX
         )));
     }
@@ -130,7 +134,9 @@ pub(crate) fn responsible_of(args: &Args<'_>) -> Result<Option<Responsible>> {
     {
         None => ResponsibleKind::Person,
         Some(k) => ResponsibleKind::parse(k).ok_or_else(|| {
-            JigError::invalid(format!("responsible_kind «{k}»: debe ser person u org"))
+            JigError::invalid(tr!(
+                es: "responsible_kind «{k}»: debe ser person u org",
+                en: "responsible_kind “{k}”: must be person or org"))
         })?,
     };
     Ok(Some(Responsible {
@@ -195,8 +201,9 @@ fn imitates_a_record(name: &str) -> bool {
 
 /// The refusal of a request that enters with the daemon's name as `argument`.
 pub(crate) fn reserved_name(argument: &str) -> JigError {
-    JigError::invalid(format!(
-        "el nombre de agente «{DAEMON_AGENT}» está reservado para el servidor: usa otro"
+    JigError::invalid(tr!(
+            es: "el nombre de agente «{DAEMON_AGENT}» está reservado para el servidor: usa otro",
+            en: "the agent name “{DAEMON_AGENT}” is reserved for the server: use another"
     ))
     .with_details(json!({"reason": "reserved_agent_name", "argument": argument}))
 }
@@ -223,7 +230,11 @@ pub(crate) fn refuse_reserved_names(op: &str, args: &Args<'_>) -> Result<()> {
         }
         if name.is_some_and(imitates_a_record) {
             return Err(JigError::invalid(
-                "nombre inválido: una sola línea, sin caracteres de control ni «(persona:»",
+                msg!(
+                    es: "nombre inválido: una sola línea, sin caracteres de control ni «(persona:»",
+                    en: "invalid name: a single line, without control characters or “(persona:”"
+                )
+                .get(),
             )
             .with_details(json!({"reason": "invalid_agent_name", "argument": key})));
         }
@@ -232,23 +243,67 @@ pub(crate) fn refuse_reserved_names(op: &str, args: &Args<'_>) -> Result<()> {
 }
 
 /// The short text arguments, their limit and how a refusal names them.
-const SHORT_FIELDS: [(&str, &str, usize); 12] = [
-    ("task", "la tarea", limits::TASK_MAX),
-    ("record_task", "la tarea", limits::TASK_MAX),
-    ("subtask", "la subtarea", limits::TASK_MAX),
-    ("motive", "el motivo", limits::REASON_MAX),
-    ("reason", "el motivo", limits::REASON_MAX),
-    ("purpose", "el propósito", limits::REASON_MAX),
-    ("note", "la nota", limits::REASON_MAX),
+const SHORT_FIELDS: [(&str, jig_types::lang::Text, usize); 12] = [
     (
-        "review_reason",
-        "el motivo de la revisión",
+        "task",
+        msg!(es: "la tarea", en: "the task"),
+        limits::TASK_MAX,
+    ),
+    (
+        "record_task",
+        msg!(es: "la tarea", en: "the task"),
+        limits::TASK_MAX,
+    ),
+    (
+        "subtask",
+        msg!(es: "la subtarea", en: "the subtask"),
+        limits::TASK_MAX,
+    ),
+    (
+        "motive",
+        msg!(es: "el motivo", en: "the reason"),
         limits::REASON_MAX,
     ),
-    ("author", "el autor", limits::PERSON_MAX),
-    ("human", "el nombre de la persona", limits::PERSON_MAX),
-    ("model", "el modelo", limits::LABEL_MAX),
-    ("session", "la sesión", limits::LABEL_MAX),
+    (
+        "reason",
+        msg!(es: "el motivo", en: "the reason"),
+        limits::REASON_MAX,
+    ),
+    (
+        "purpose",
+        msg!(es: "el propósito", en: "the purpose"),
+        limits::REASON_MAX,
+    ),
+    (
+        "note",
+        msg!(es: "la nota", en: "the note"),
+        limits::REASON_MAX,
+    ),
+    (
+        "review_reason",
+        msg!(es: "el motivo de la revisión", en: "the review reason"),
+        limits::REASON_MAX,
+    ),
+    (
+        "author",
+        msg!(es: "el autor", en: "the author"),
+        limits::PERSON_MAX,
+    ),
+    (
+        "human",
+        msg!(es: "el nombre de la persona", en: "the person's name"),
+        limits::PERSON_MAX,
+    ),
+    (
+        "model",
+        msg!(es: "el modelo", en: "the model"),
+        limits::LABEL_MAX,
+    ),
+    (
+        "session",
+        msg!(es: "la sesión", en: "the session"),
+        limits::LABEL_MAX,
+    ),
 ];
 
 /// The free texts a person or an agent writes: they keep line breaks and tabs.
@@ -267,9 +322,10 @@ const TEXT_FIELDS: [&str; 9] = [
 /// Refuses a text the request enters with that carries control characters.
 fn refuse_control_characters(op: &str, args: &Args<'_>) -> Result<()> {
     let refuse = |key: &str, value: &Value, lines: bool| match value.as_str() {
-        Some(text) if limits::has_control(text, lines) => Err(JigError::invalid(format!(
-            "'{key}' lleva caracteres de control"
-        ))
+        Some(text) if limits::has_control(text, lines) => Err(JigError::invalid(
+            tr!(es: "'{key}' lleva caracteres de control", en: "'{key}' has control characters"
+            ),
+        )
         .with_details(json!({"reason": "control_characters", "field": key}))),
         _ => Ok(()),
     };
@@ -314,16 +370,26 @@ pub(crate) fn refuse_long_fields(op: &str, args: &Args<'_>) -> Result<()> {
     }
     for (key, what, max) in SHORT_FIELDS {
         if let Some(text) = args.0[key].as_str() {
-            limits::check(key, what, text, max)?;
+            limits::check(key, what.get(), text, max)?;
         }
     }
     // `split` names a task and a motive per group.
     for group in args.0["groups"].as_array().into_iter().flatten() {
         if let Some(task) = group["task"].as_str() {
-            limits::check("task", "la tarea", task, limits::TASK_MAX)?;
+            limits::check(
+                "task",
+                msg!(es: "la tarea", en: "the task").get(),
+                task,
+                limits::TASK_MAX,
+            )?;
         }
         if let Some(motive) = group["motive"].as_str() {
-            limits::check("motive", "el motivo", motive, limits::REASON_MAX)?;
+            limits::check(
+                "motive",
+                msg!(es: "el motivo", en: "the reason").get(),
+                motive,
+                limits::REASON_MAX,
+            )?;
         }
     }
     Ok(())
@@ -332,10 +398,16 @@ pub(crate) fn refuse_long_fields(op: &str, args: &Args<'_>) -> Result<()> {
 /// A declared author as the record keeps it: one line, no control characters, not empty.
 pub(crate) fn clean_author(text: &str) -> Result<String> {
     let author = text.trim();
-    limits::check("author", "el autor", author, limits::PERSON_MAX)?;
+    limits::check(
+        "author",
+        msg!(es: "el autor", en: "the author").get(),
+        author,
+        limits::PERSON_MAX,
+    )?;
     if author.is_empty() || author.chars().any(char::is_control) {
-        return Err(JigError::invalid(format!(
-            "autor inválido: una línea de 1 a {} caracteres, sin saltos ni caracteres de control (por ejemplo «Ana Pérez <ana@ejemplo.com>»)",
+        return Err(JigError::invalid(tr!(
+                es: "autor inválido: una línea de 1 a {} caracteres, sin saltos ni caracteres de control (por ejemplo «Ana Pérez <ana@ejemplo.com>»)",
+                en: "invalid author: one line of 1 to {} characters, without line breaks or control characters (for example “Jane Doe <jane@example.com>”)",
             limits::PERSON_MAX
         )));
     }
@@ -351,19 +423,29 @@ pub(crate) fn delegated_author(args: &Args<'_>) -> Result<Option<(String, String
     let author = clean_author(text)?;
     let caller = of(args).ok_or_else(|| {
         JigError::forbidden(
-            "declarar el autor de un cambio exige una identidad verificada con permiso act_as",
+            msg!(
+                es: "declarar el autor de un cambio exige una identidad verificada con permiso act_as",
+                en: "declaring the author of a change requires a verified identity with act_as permission"
+            ).get(),
             "act_as",
-            "entra por el socket local con un usuario de [delegates] allow, o con un token con la reclamación act_as",
+            msg!(
+                es: "entra por el socket local con un usuario de [delegates] allow, o con un token con la reclamación act_as",
+                en: "come in through the local socket as a user in [delegates] allow, or with a token carrying the act_as claim"
+            ).get(),
         )
     })?;
     if !caller.may_act_as(&author) {
         return Err(JigError::forbidden(
-            format!(
-                "{} no tiene permiso para declarar al autor «{author}» (act_as)",
+            tr!(
+                    es: "{} no tiene permiso para declarar al autor «{author}» (act_as)",
+                    en: "{} may not declare the author “{author}” (act_as)",
                 caller.id
             ),
             "act_as",
-            "pide que añadan al usuario a [delegates] allow en jigd.toml, o un token con act_as para ese autor",
+            msg!(
+                es: "pide que añadan al usuario a [delegates] allow en jigd.toml, o un token con act_as para ese autor",
+                en: "ask for the user to be added to [delegates] allow in jigd.toml, or for a token with act_as for that author"
+            ).get(),
         ));
     }
     Ok(Some((author, caller.id)))

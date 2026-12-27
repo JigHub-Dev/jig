@@ -1,3 +1,4 @@
+// lang:file
 //! `jig update [--check]`: installs a newer `jig` (and the `jigd` next to it) from an address the
 //! person configures. There is none by default. What is downloaded is used only after an ed25519
 //! signature over the manifest and the sha256 of every file it names are verified. It only downloads.
@@ -7,8 +8,10 @@
 //! `{"version": "0.2.0", "built_from": 250, "platforms": {"macos-aarch64": [{"name": "jig",
 //! "file": "jig-macos-aarch64", "sha256": "<hex>"}, {"name": "jigd", ...}]}}`
 
+#[cfg(unix)]
+use jig_fs::os::PermissionsExt;
+use jig_types::{msg, tr};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -82,7 +85,9 @@ impl Release {
 
     fn shown(&self) -> String {
         match self.built_from {
-            Some(tx) => format!("{} (tronco @{tx})", term::line(&self.version)),
+            Some(tx) => {
+                tr!(es: "{} (tronco @{tx})", en: "{} (trunk @{tx})", term::line(&self.version))
+            }
             None => term::line(&self.version),
         }
     }
@@ -116,17 +121,18 @@ fn sha256(bytes: &[u8]) -> String {
 /// The bytes of `url`: over HTTPS, or a file of this machine or a mounted disk.
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read(path).map_err(|e| format!("no se pudo leer {path}: {e}"));
+        return std::fs::read(path)
+            .map_err(|e| tr!(es: "no se pudo leer {path}: {e}", en: "could not read {path}: {e}"));
     }
     if !url.starts_with("https://") {
-        return Err("la dirección de actualizaciones debe ser https:// o file://".into());
+        return Err(msg!(es: "la dirección de actualizaciones debe ser https:// o file://", en: "the update address must be https:// or file://").get().into());
     }
     let https = Https {
         ca_file: std::env::var_os("JIG_CA_FILE").map(PathBuf::from),
     };
     match https.send(url, None) {
         Ok((200, body)) => Ok(body),
-        Ok((status, _)) => Err(format!("{url} respondió {status}")),
+        Ok((status, _)) => Err(tr!(es: "{url} respondió {status}", en: "{url} answered {status}")),
         Err(e) => Err(e.message),
     }
 }
@@ -137,33 +143,34 @@ fn signed_manifest(manifest: &[u8], signature: &[u8], key: &str) -> Result<Value
         .decode(key.trim())
         .ok()
         .filter(|k| k.len() == 32)
-        .ok_or("la clave de actualizaciones no es una clave ed25519 en base64 (32 bytes)")?;
+        .ok_or(msg!(es: "la clave de actualizaciones no es una clave ed25519 en base64 (32 bytes)", en: "the update key is not a base64 ed25519 key (32 bytes)").get())?;
     let signature = std::str::from_utf8(signature)
         .ok()
         .and_then(|s| STANDARD.decode(s.trim()).ok())
-        .ok_or("la firma del manifiesto no se puede leer")?;
+        .ok_or(msg!(es: "la firma del manifiesto no se puede leer", en: "the manifest signature cannot be read").get())?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(manifest, &signature)
-        .map_err(|_| "la firma del manifiesto NO es válida: no se instala nada")?;
-    serde_json::from_slice(manifest).map_err(|e| format!("manifiesto ilegible: {e}"))
+        .map_err(|_| msg!(es: "la firma del manifiesto NO es válida: no se instala nada", en: "the manifest signature is NOT valid: nothing is installed").get())?;
+    serde_json::from_slice(manifest)
+        .map_err(|e| tr!(es: "manifiesto ilegible: {e}", en: "unreadable manifest: {e}"))
 }
 
 /// The files of this platform that go somewhere here: `jig`, and `jigd` only where there is one.
 fn files_for(manifest: &Value, platform: &str, jig: &Path) -> Result<Vec<File>, String> {
     let listed = manifest["platforms"][platform]
         .as_array()
-        .ok_or_else(|| format!("lo publicado no trae binarios para {platform}"))?;
+        .ok_or_else(|| tr!(es: "lo publicado no trae binarios para {platform}", en: "the release has no binaries for {platform}"))?;
     let mut files = Vec::new();
     for entry in listed {
         let text = |k: &str| entry[k].as_str().unwrap_or("");
         let (name, file) = (text("name"), text("file"));
         let target = match name {
             "jig" => jig.to_path_buf(),
-            "jigd" => jig.with_file_name("jigd"),
-            _ => return Err("el manifiesto nombra un programa que no es jig ni jigd".into()),
+            "jigd" => jig.with_file_name(format!("jigd{}", std::env::consts::EXE_SUFFIX)),
+            _ => return Err(msg!(es: "el manifiesto nombra un programa que no es jig ni jigd", en: "the manifest names a program that is neither jig nor jigd").get().into()),
         };
         if file.is_empty() || file.starts_with('.') || file.contains(['/', '\\', '?', '#']) {
-            return Err("el manifiesto trae un nombre de archivo no válido".into());
+            return Err(msg!(es: "el manifiesto trae un nombre de archivo no válido", en: "the manifest has an invalid file name").get().into());
         }
         if name == "jig" || target.is_file() {
             files.push(File {
@@ -174,7 +181,9 @@ fn files_for(manifest: &Value, platform: &str, jig: &Path) -> Result<Vec<File>, 
         }
     }
     if !files.iter().any(|f| f.target == jig) {
-        return Err(format!("lo publicado no trae jig para {platform}"));
+        return Err(
+            tr!(es: "lo publicado no trae jig para {platform}", en: "the release has no jig for {platform}"),
+        );
     }
     Ok(files)
 }
@@ -192,11 +201,24 @@ fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?;
     file.write_all(bytes)?;
+    #[cfg(unix)]
     file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     file.sync_all()
 }
 
+/// A running program cannot be written over on Windows, but it can be renamed away.
+#[cfg(windows)]
+fn swap(target: &Path, staged: &Path) -> std::io::Result<()> {
+    let old = beside(target, ".old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(target, &old)?;
+    std::fs::rename(staged, target).inspect_err(|_| {
+        let _ = std::fs::rename(&old, target);
+    })
+}
+
 /// Keeps `target` as `<target>.old` and puts `staged` in its place with one rename.
+#[cfg(unix)]
 fn swap(target: &Path, staged: &Path) -> std::io::Result<()> {
     let old = beside(target, ".old");
     let _ = std::fs::remove_file(&old);
@@ -212,9 +234,7 @@ fn install(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
         .iter()
         .map(|(t, _)| beside(t, &format!(".new-{}", std::process::id())))
         .collect();
-    let failed = |target: &Path, e: std::io::Error| {
-        format!("no se pudo reemplazar {}: {e}", target.display())
-    };
+    let failed = |target: &Path, e: std::io::Error| tr!(es: "no se pudo reemplazar {}: {e}", en: "could not replace {}: {e}", target.display());
     let done = (|| -> Result<(), String> {
         for ((target, bytes), new) in files.iter().zip(&staged) {
             stage(new, bytes).map_err(|e| failed(target, e))?;
@@ -245,10 +265,13 @@ fn update(
     check: bool,
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(Outcome, Release), String> {
-    let url = from.url.as_deref().ok_or("sin dirección")?;
+    let url = from
+        .url
+        .as_deref()
+        .ok_or(msg!(es: "sin dirección", en: "no address").get())?;
     let base = url.trim_end_matches('/');
     let key = from.key.as_deref().ok_or(
-        "no hay clave pública para comprobar la firma: pon update_key en <hogar>/config o JIG_UPDATE_KEY",
+        msg!(es: "no hay clave pública para comprobar la firma: pon update_key en <hogar>/config o JIG_UPDATE_KEY", en: "there is no public key to check the signature: set update_key in <home>/config or JIG_UPDATE_KEY").get(),
     )?;
     let manifest = fetch(&format!("{base}/manifest.json"))?;
     let signature = fetch(&format!("{base}/manifest.json.sig"))?;
@@ -259,7 +282,7 @@ fn update(
     };
     let order = published
         .order()
-        .ok_or("el manifiesto no dice una versión que se pueda comparar")?;
+        .ok_or(msg!(es: "el manifiesto no dice una versión que se pueda comparar", en: "the manifest does not give a version that can be compared").get())?;
     let files = files_for(&manifest, platform, jig)?;
     let same = files
         .iter()
@@ -275,8 +298,8 @@ fn update(
     for f in &files {
         let bytes = fetch(&format!("{base}/{}", f.file))?;
         if sha256(&bytes) != f.sha256 {
-            return Err(format!(
-                "el sha256 de {} NO coincide con el del manifiesto: no se instala nada",
+            return Err(tr!(
+                es: "el sha256 de {} NO coincide con el del manifiesto: no se instala nada", en: "the sha256 of {} does NOT match the manifest: nothing is installed",
                 term::line(&f.file)
             ));
         }
@@ -294,7 +317,7 @@ impl App {
     pub(crate) fn update(&self, check: bool) -> u8 {
         // Of the user, not of the folder the command happens to run in.
         let Some(home) = default_home(self.cli.home.as_deref()) else {
-            err("No se pudo determinar JIG_HOME (define JIG_HOME).\n");
+            err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not work out JIG_HOME (set JIG_HOME).\n").get());
             return EXIT_USAGE;
         };
         let from = source(&home);
@@ -307,16 +330,18 @@ impl App {
                     json!({"status": "unconfigured", "current": current})
                 ));
             } else {
-                err(&format!(
-                    "La actualización no está configurada: pon update_url = https://... en {} o JIG_UPDATE_URL. jig no trae ninguna dirección.\n",
+                err(&tr!(
+                    es: "La actualización no está configurada: pon update_url = https://... en {} o JIG_UPDATE_URL. jig no trae ninguna dirección.\n", en: "Updates are not configured: set update_url = https://... in {} or JIG_UPDATE_URL. jig ships with no address.\n",
                     term::line(&home.join("config").to_string_lossy())
                 ));
             }
             return EXIT_USAGE;
         }
         let done = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("no se sabe dónde está jig: {e}"))
+            .and_then(jig_fs::canonicalize)
+            .map_err(
+                |e| tr!(es: "no se sabe dónde está jig: {e}", en: "cannot tell where jig is: {e}"),
+            )
             .and_then(|jig| {
                 let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
                 update(&from, &jig, &own, &platform, check, &fetch)
@@ -344,7 +369,7 @@ impl App {
         // The path, not `current_exe` again: the running binary has just been moved aside.
         let restarted = replaced
             .iter()
-            .find(|f| f.file_name().is_some_and(|n| n == "jigd"))
+            .find(|f| f.file_stem().is_some_and(|n| n == "jigd"))
             .map(|jigd| self.restart_managed(jigd));
         if self.cli.json {
             let restart = restarted.as_ref().map(|r| match r {
@@ -357,29 +382,29 @@ impl App {
             ));
         } else {
             let mut text = match outcome {
-                Outcome::Current => format!(
-                    "Ya está al día: tienes {}; lo publicado es {}.\n",
+                Outcome::Current => tr!(
+                    es: "Ya está al día: tienes {}; lo publicado es {}.\n", en: "Already up to date: you have {}; the release is {}.\n",
                     own.shown(),
                     published.shown()
                 ),
-                Outcome::Available => format!(
-                    "Hay una versión nueva: {} (tienes {}). Para instalarla: jig update\n",
+                Outcome::Available => tr!(
+                    es: "Hay una versión nueva: {} (tienes {}). Para instalarla: jig update\n", en: "There is a new version: {} (you have {}). To install it: jig update\n",
                     published.shown(),
                     own.shown()
                 ),
-                Outcome::Installed(_) => format!(
-                    "Instalado {} (tenías {}). Lo anterior quedó al lado, con .old.\n",
+                Outcome::Installed(_) => tr!(
+                    es: "Instalado {} (tenías {}). Lo anterior quedó al lado, con .old.\n", en: "Installed {} (you had {}). The previous one is next to it, with .old.\n",
                     published.shown(),
                     own.shown()
                 ),
             };
             match &restarted {
-                Some(Ok(Some(label))) => text.push_str(&format!("Servicio {label} reiniciado.\n")),
+                Some(Ok(Some(label))) => text.push_str(&tr!(es: "Servicio {label} reiniciado.\n", en: "Service {label} restarted.\n")),
                 Some(Ok(None)) => text.push_str(
-                    "jigd no es un servicio de jig: si está en marcha, reinícialo tú para usar el nuevo.\n",
+                    msg!(es: "jigd no es un servicio de jig: si está en marcha, reinícialo tú para usar el nuevo.\n", en: "jigd is not a jig service: if it is running, restart it yourself to use the new one.\n").get(),
                 ),
-                Some(Err(message)) => text.push_str(&format!(
-                    "No se pudo reiniciar el servicio: {}\n",
+                Some(Err(message)) => text.push_str(&tr!(
+                    es: "No se pudo reiniciar el servicio: {}\n", en: "Could not restart the service: {}\n",
                     term::line(message)
                 )),
                 None => {}

@@ -5,6 +5,7 @@
 //! trigger the verifier pulls, the `repair` operation and what `jig verify` and the board show. The
 //! attempt itself (package, launch, acceptance, landing) is in `repair_run.rs`.
 
+use jig_types::{msg, tr};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -255,44 +256,39 @@ impl JobRecord {
         !matches!(self.status.as_str(), "queued" | "running")
     }
 
+    // lang:begin
     /// The line a person reads: what became of the repair and what to do next.
     pub(crate) fn line(&self) -> String {
         let of = self.of;
         match self.status.as_str() {
-            "queued" => format!("reparación de @{of} en cola"),
-            "running" => format!(
-                "reparación de @{of} en curso (intento {} de {})",
-                self.attempt, self.max_attempts
-            ),
+            "queued" => tr!(es: "reparación de @{of} en cola", en: "repair of @{of} queued"),
+            "running" => {
+                tr!(es: "reparación de @{of} en curso (intento {} de {})", en: "repair of @{of} running (attempt {} of {})", self.attempt, self.max_attempts)
+            }
             "entered" => match &self.reverted_again {
-                Some(a) => format!(
-                    "reparación de @{of} entró como @{} y el verificador la revirtió en @{}; no se reintenta sola. Para retomarlo a mano: jig reapply @{of}",
-                    a.tx, a.revert_tx
-                ),
-                None => format!(
-                    "reparación de @{of} entró como @{}{}",
-                    self.tx.unwrap_or_default(),
+                Some(a) => {
+                    tr!(es: "reparación de @{of} entró como @{} y el verificador la revirtió en @{}; no se reintenta sola. Para retomarlo a mano: jig reapply @{of}", en: "repair of @{of} landed as @{} and the verifier reverted it in @{}; it is not retried by itself. To take it up by hand: jig reapply @{of}", a.tx, a.revert_tx)
+                }
+                None => {
+                    tr!(es: "reparación de @{of} entró como @{}{}", en: "repair of @{of} landed as @{}{}", self.tx.unwrap_or_default(),
                     if self.clean_copy {
-                        " (el resultado del reparador se verificó en una copia limpia)"
+                        tr!(es: " (el resultado del reparador se verificó en una copia limpia)", en: " (the repairer’s result was verified in a clean copy)")
                     } else {
-                        ""
-                    }
-                ),
+                        String::new()
+                    })
+                }
             },
             "held" => {
-                format!("reparación de @{of} lista y esperando a una persona (jig approvals)")
+                tr!(es: "reparación de @{of} lista y esperando a una persona (jig approvals)", en: "repair of @{of} ready and waiting for a person (jig approvals)")
             }
-            "skipped" => format!(
-                "reparación de @{of} no se lanzó: {}; para intentarlo: jig repair @{of}",
-                self.detail
-            ),
-            _ if self.reason == crate::verify_copy::INFRASTRUCTURE => format!(
-                "reparación de @{of} sin verificar, por un error de infraestructura (no del reparador): {}; para verificar su resultado sin llamar al modelo: jig repair @{of} --recheck",
-                first_line(&self.detail)
-            ),
-            _ => format!(
-                "reparación de @{of} falló: {}; para retomarlo a mano: jig reapply @{of}",
-                if self.detail.is_empty() {
+            "skipped" => {
+                tr!(es: "reparación de @{of} no se lanzó: {}; para intentarlo: jig repair @{of}", en: "repair of @{of} was not started: {}; to try it: jig repair @{of}", self.detail)
+            }
+            _ if self.reason == crate::verify_copy::INFRASTRUCTURE => {
+                tr!(es: "reparación de @{of} sin verificar, por un error de infraestructura (no del reparador): {}; para verificar su resultado sin llamar al modelo: jig repair @{of} --recheck", en: "repair of @{of} not verified, because of an infrastructure error (not the repairer’s): {}; to verify its result without calling the model: jig repair @{of} --recheck", first_line(&self.detail))
+            }
+            _ => {
+                tr!(es: "reparación de @{of} falló: {}; para retomarlo a mano: jig reapply @{of}", en: "repair of @{of} failed: {}; to take it up by hand: jig reapply @{of}", if self.detail.is_empty() {
                     reason_text(&self.reason).to_string()
                 } else {
                     format!(
@@ -300,10 +296,11 @@ impl JobRecord {
                         reason_text(&self.reason),
                         first_line(&self.detail)
                     )
-                }
-            ),
+                })
+            }
         }
     }
+    // lang:end
 
     pub(crate) fn view(&self) -> Value {
         json!({
@@ -337,41 +334,43 @@ fn first_line(text: &str) -> String {
     clip(text.lines().next().unwrap_or(""), 300)
 }
 
+// lang:begin
 /// A reason code in words.
 pub(crate) fn reason_text(reason: &str) -> &'static str {
     match reason {
-        "timeout" => "se agotó el tiempo del reparador",
-        "command_failed" => "el comando del reparador falló",
-        "no_verdict" => "el reparador no dejó veredicto",
-        "auth" => "el modelo no pudo autenticarse dentro del sandbox: configura auth_token_file",
-        "auth_token_file" => "el archivo auth_token_file no sirve",
-        "cannot" => "el reparador dijo que no puede",
-        "test_wrong" => "el reparador dice que la prueba está mal o contradice el cambio",
-        "rerun_failed" => "las pruebas que fallaron siguen fallando",
-        "check_failed" => "el check del proyecto falla sobre el resultado",
-        "affected_failed" => "fallan las pruebas que afecta el cambio",
-        "test_deleted" => "el resultado borra el archivo de una prueba que falló",
-        "test_disabled" => "el resultado salta o desactiva una prueba",
-        "test_vanished" => "el resultado quita una prueba que falló",
-        "empty_diff" => "el resultado no cambia nada respecto al tronco",
-        "intent_removed" => "el resultado quitó lo que el cambio hacía",
-        "forbidden_path" => "el resultado toca jig.toml o reglas de ignorar",
-        "not_a_file" => "el resultado deja algo que no es un archivo regular",
-        "package_failed" => "no se pudo preparar o leer el paquete",
-        "infrastructure" => "no se pudo construir la copia para verificar el resultado",
-        "changed_during_tests" => "el resultado cambió mientras corrían las pruebas",
-        "no_tests" => "no hay con qué probar el resultado",
-        "reapply_conflicts" => "el cambio no se puede reaplicar sin choque sobre el tronco actual",
-        "already_in_trunk" => "el tronco ya contiene el cambio",
-        "repairers_busy" => "no hubo cupo para el reparador",
-        "land_conflict" => "al entrar chocó con el tronco",
-        "land_refused" => "el servidor no dejó entrar el resultado",
-        "interrupted" => "el servidor se reinició a mitad de la reparación",
-        "budget" => "se agotó el presupuesto diario de reparaciones",
-        "internal" => "error interno",
-        _ => "no se pudo reparar",
+        "timeout" => msg!(es: "se agotó el tiempo del reparador", en: "the repairer ran out of time").get(),
+        "command_failed" => msg!(es: "el comando del reparador falló", en: "the repairer’s command failed").get(),
+        "no_verdict" => msg!(es: "el reparador no dejó veredicto", en: "the repairer left no verdict").get(),
+        "auth" => msg!(es: "el modelo no pudo autenticarse dentro del sandbox: configura auth_token_file", en: "the model could not sign in inside the sandbox: set auth_token_file").get(),
+        "auth_token_file" => msg!(es: "el archivo auth_token_file no sirve", en: "the auth_token_file file cannot be used").get(),
+        "cannot" => msg!(es: "el reparador dijo que no puede", en: "the repairer said it cannot").get(),
+        "test_wrong" => msg!(es: "el reparador dice que la prueba está mal o contradice el cambio", en: "the repairer says the test is wrong or contradicts the change").get(),
+        "rerun_failed" => msg!(es: "las pruebas que fallaron siguen fallando", en: "the tests that failed still fail").get(),
+        "check_failed" => msg!(es: "el check del proyecto falla sobre el resultado", en: "the project’s check fails on the result").get(),
+        "affected_failed" => msg!(es: "fallan las pruebas que afecta el cambio", en: "the tests the change affects fail").get(),
+        "test_deleted" => msg!(es: "el resultado borra el archivo de una prueba que falló", en: "the result deletes the file of a test that failed").get(),
+        "test_disabled" => msg!(es: "el resultado salta o desactiva una prueba", en: "the result skips or disables a test").get(),
+        "test_vanished" => msg!(es: "el resultado quita una prueba que falló", en: "the result removes a test that failed").get(),
+        "empty_diff" => msg!(es: "el resultado no cambia nada respecto al tronco", en: "the result changes nothing from the trunk").get(),
+        "intent_removed" => msg!(es: "el resultado quitó lo que el cambio hacía", en: "the result removed what the change did").get(),
+        "forbidden_path" => msg!(es: "el resultado toca jig.toml o reglas de ignorar", en: "the result touches jig.toml or ignore rules").get(),
+        "not_a_file" => msg!(es: "el resultado deja algo que no es un archivo regular", en: "the result leaves something that is not a regular file").get(),
+        "package_failed" => msg!(es: "no se pudo preparar o leer el paquete", en: "the package could not be prepared or read").get(),
+        "infrastructure" => msg!(es: "no se pudo construir la copia para verificar el resultado", en: "the copy to verify the result could not be built").get(),
+        "changed_during_tests" => msg!(es: "el resultado cambió mientras corrían las pruebas", en: "the result changed while the tests ran").get(),
+        "no_tests" => msg!(es: "no hay con qué probar el resultado", en: "there is nothing to test the result with").get(),
+        "reapply_conflicts" => msg!(es: "el cambio no se puede reaplicar sin choque sobre el tronco actual", en: "the change cannot be reapplied on the current trunk without a clash").get(),
+        "already_in_trunk" => msg!(es: "el tronco ya contiene el cambio", en: "the trunk already contains the change").get(),
+        "repairers_busy" => msg!(es: "no hubo cupo para el reparador", en: "there was no free slot for the repairer").get(),
+        "land_conflict" => msg!(es: "al entrar chocó con el tronco", en: "it clashed with the trunk when landing").get(),
+        "land_refused" => msg!(es: "el servidor no dejó entrar el resultado", en: "the server did not let the result land").get(),
+        "interrupted" => msg!(es: "el servidor se reinició a mitad de la reparación", en: "the server restarted in the middle of the repair").get(),
+        "budget" => msg!(es: "se agotó el presupuesto diario de reparaciones", en: "the daily repair budget is used up").get(),
+        "internal" => msg!(es: "error interno", en: "internal error").get(),
+        _ => msg!(es: "no se pudo reparar", en: "it could not be repaired").get(),
     }
 }
+// lang:end
 
 /// Turns the repairer of `project` on, once.
 pub(crate) fn start_worker(project: &Arc<Project>) {
@@ -524,6 +523,7 @@ impl Project {
         }
     }
 
+    // lang:begin
     /// `repair(tx)`: queues the repair of a reverted change (contract F11 §3).
     pub(crate) fn repair_request(&self, tx: TxId, once: bool, recheck: bool) -> Result<Value> {
         // The repairer and its checks run project commands.
@@ -535,15 +535,14 @@ impl Project {
             TxKind::Land => match list.iter().find(|(_, of)| *of == tx.0) {
                 Some((r, _)) => (tx.0, *r),
                 None => {
-                    return Err(JigError::invalid(format!(
-                        "@{} no fue revertido; solo se reparan cambios revertidos",
-                        tx.0
-                    )));
+                    return Err(JigError::invalid(
+                        tr!(es: "@{} no fue revertido; solo se reparan cambios revertidos", en: "@{} was not reverted; only reverted changes are repaired", tx.0),
+                    ));
                 }
             },
             TxKind::Import | TxKind::Origin => {
                 return Err(JigError::invalid(
-                    "el primer cambio de un tronco (importación o nacimiento) no se repara",
+                    tr!(es: "el primer cambio de un tronco (importación o nacimiento) no se repara", en: "the first change of a trunk (import or birth) is not repaired"),
                 ));
             }
         };
@@ -553,13 +552,13 @@ impl Project {
         let cfg = self.cfg_cached()?;
         if !cfg.repair.enabled() && !once {
             return Err(JigError::invalid(
-                "[repair] está apagado en este proyecto: no hay reparador configurado. Para encenderlo, entra al tronco un jig.toml con [repair] enabled = true y command = \"...\" (o usa el command de [resolver]); para un intento puntual sin encenderlo: jig repair @N --once",
+                tr!(es: "[repair] está apagado en este proyecto: no hay reparador configurado. Para encenderlo, entra al tronco un jig.toml con [repair] enabled = true y command = \"...\" (o usa el command de [resolver]); para un intento puntual sin encenderlo: jig repair @N --once", en: "[repair] is off in this project: no repairer is configured. To turn it on, land a jig.toml with [repair] enabled = true and command = \"...\" (or use the command of [resolver]); for a single try without turning it on: jig repair @N --once"),
             )
-            .with_details(json!({"reason": "repair_off", "of": of})));
+            .with_details(json!({"reason": "repair_off", "of": of})).with_next(format!("jig repair @{of} --once")));
         }
         if cfg.repair.command(&cfg.resolver).is_none() {
             return Err(JigError::invalid(
-                "no hay comando de reparación: define [repair] command (o [resolver] command) en jig.toml",
+                tr!(es: "no hay comando de reparación: define [repair] command (o [resolver] command) en jig.toml", en: "there is no repair command: set [repair] command (or [resolver] command) in jig.toml"),
             )
             .with_details(json!({"reason": "no_command", "of": of})));
         }
@@ -567,11 +566,8 @@ impl Project {
             && job.status == "entered"
             && job.reverted_again.is_none()
         {
-            return Err(JigError::invalid(format!(
-                "@{of} ya tiene una reparación dentro del tronco (@{}); si ya no sirve, vuelve a reaplicarlo a mano: jig reapply @{of}",
-                job.tx.unwrap_or_default()
-            ))
-            .with_details(json!({"reason": "already_repaired", "of": of, "tx": job.tx})));
+            return Err(JigError::invalid(tr!(es: "@{of} ya tiene una reparación dentro del tronco (@{}); si ya no sirve, vuelve a reaplicarlo a mano: jig reapply @{of}", en: "@{of} already has a repair on the trunk (@{}); if it is no longer useful, reapply it by hand again: jig reapply @{of}", job.tx.unwrap_or_default()))
+            .with_details(json!({"reason": "already_repaired", "of": of, "tx": job.tx})).with_next(format!("jig reapply @{of}")));
         }
         let trigger = if cfg.repair.enabled() {
             Trigger::Manual
@@ -614,10 +610,8 @@ impl Project {
     /// command do not matter; it needs a kept result that still applies on the trunk.
     fn recheck_request(&self, of: u64) -> Result<Value> {
         let Some(mut rec) = self.load_job(of) else {
-            return Err(JigError::invalid(format!(
-                "@{of} no tiene ningún intento de reparación que recomprobar; para un intento con el modelo: jig repair @{of}"
-            ))
-            .with_details(json!({"reason": "no_attempt", "of": of})));
+            return Err(JigError::invalid(tr!(es: "@{of} no tiene ningún intento de reparación que recomprobar; para un intento con el modelo: jig repair @{of}", en: "@{of} has no repair attempt to recheck; for an attempt with the model: jig repair @{of}"))
+            .with_details(json!({"reason": "no_attempt", "of": of})).with_next(format!("jig repair @{of}")));
         };
         if self.ext.repair.is_active(of) || !rec.is_final() {
             return Ok(json!({
@@ -626,11 +620,8 @@ impl Project {
             }));
         }
         if rec.status == "entered" && rec.reverted_again.is_none() {
-            return Err(JigError::invalid(format!(
-                "@{of} ya tiene una reparación dentro del tronco (@{}); si ya no sirve, vuelve a reaplicarlo a mano: jig reapply @{of}",
-                rec.tx.unwrap_or_default()
-            ))
-            .with_details(json!({"reason": "already_repaired", "of": of, "tx": rec.tx})));
+            return Err(JigError::invalid(tr!(es: "@{of} ya tiene una reparación dentro del tronco (@{}); si ya no sirve, vuelve a reaplicarlo a mano: jig reapply @{of}", en: "@{of} already has a repair on the trunk (@{}); if it is no longer useful, reapply it by hand again: jig reapply @{of}", rec.tx.unwrap_or_default()))
+            .with_details(json!({"reason": "already_repaired", "of": of, "tx": rec.tx})).with_next(format!("jig reapply @{of}")));
         }
         let cfg = self.tip_config()?;
         let (tip, tip_manifest, _) = self.tip_state()?;
@@ -662,6 +653,7 @@ impl Project {
             "status": "queued",
         }))
     }
+    // lang:end
 
     /// The repairs the panel, `jig verify` and the board show: the latest few.
     pub(crate) fn repair_panel(&self) -> Vec<Value> {

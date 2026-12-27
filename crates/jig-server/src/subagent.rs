@@ -2,6 +2,9 @@
 //! made by reflink from the parent's folder; its base is the parent's draft at the moment of the fork, so what it
 //! lands is only what it changed itself. The folder, not the environment, is what tells agents apart.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeSet;
 
 use jig_core::{draft, merge_files};
@@ -86,7 +89,11 @@ impl FolderCtx<'_> {
             if !out.success() {
                 return Err(JigError::new(
                     ErrorCode::Busy,
-                    "relocate falló al preparar la carpeta del subagente",
+                    msg!(
+                        es: "relocate falló al preparar la carpeta del subagente",
+                        en: "relocate failed while preparing the subagent's folder"
+                    )
+                    .get(),
                 ));
             }
         }
@@ -133,7 +140,9 @@ impl Project {
         req: &ChildReq<'_>,
     ) -> Result<Value> {
         if req.agent_path.trim().is_empty() {
-            return Err(JigError::invalid("falta la ruta del agente"));
+            return Err(JigError::invalid(
+                msg!(es: "falta la ruta del agente", en: "the agent path is missing").get(),
+            ));
         }
         let (task, model, human, responsible, src, tip_default) =
             self.with_folder(parent, |ctx| {
@@ -213,7 +222,11 @@ impl Project {
             }
         }
         Err(busy(
-            "no se pudo reservar una carpeta para el subagente; vuelve a intentar",
+            msg!(
+                es: "no se pudo reservar una carpeta para el subagente; vuelve a intentar",
+                en: "could not reserve a folder for the subagent; try again"
+            )
+            .get(),
         ))
     }
 
@@ -331,8 +344,9 @@ impl Project {
     pub fn adopt(&self, parent: &str, child: &str, caller: Option<&str>) -> Result<Value> {
         let (child_base, child_photo, child_agent) = self.with_folder(child, |ctx| {
             if ctx.card.lineage.parent.as_deref() != Some(parent) {
-                return Err(JigError::invalid(format!(
-                    "{child} no es una carpeta hija de {parent}"
+                return Err(JigError::invalid(tr!(
+                        es: "{child} no es una carpeta hija de {parent}",
+                        en: "{child} is not a child folder of {parent}"
                 )));
             }
             ctx.require_busy()?;
@@ -352,8 +366,9 @@ impl Project {
                 let paths: Vec<&str> = merged.conflicts.iter().map(|c| c.path.as_str()).collect();
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "el borrador de {child} choca con el tuyo en {}; entra el tuyo antes o separa lo que toca lo mismo",
+                    tr!(
+                            es: "el borrador de {child} choca con el tuyo en {}; entra el tuyo antes o separa lo que toca lo mismo",
+                            en: "{child}'s draft clashes with yours in {}; land yours first or split off what touches the same",
                         paths.join(", ")
                     ),
                 )
@@ -370,7 +385,10 @@ impl Project {
             "adopted": child,
             "into": parent,
             "files": change_summary(&taken, 50),
-            "next": "el borrador de la hija ya es tuyo; entra con jig land \"por qué\""
+            "next": msg!(
+                es: "el borrador de la hija ya es tuyo; entra con jig land \"por qué\"",
+                en: "the child's draft is now yours; land it with jig land \"why\""
+            ).get()
         }))
     }
 
@@ -459,7 +477,18 @@ impl Project {
     ) -> Result<Value> {
         if groups.is_empty() {
             return Err(JigError::invalid(
-                "jig split necesita al menos un grupo (--paths …)",
+                msg!(
+                    es: "jig split necesita al menos un grupo (--paths …)",
+                    en: "jig split needs at least one group (--paths …)"
+                )
+                .get(),
+            )
+            .with_next(
+                msg!(
+                    es: "jig split --paths <rutas> --task \"otra tarea\"",
+                    en: "jig split --paths <paths> --task \"another task\""
+                )
+                .get(),
             ));
         }
         let planned: Vec<BTreeSet<String>> = self.with_folder(folder, |ctx| {
@@ -472,23 +501,25 @@ impl Project {
             let mut out = Vec::new();
             for (i, g) in groups.iter().enumerate() {
                 if g.paths.is_empty() {
-                    return Err(JigError::invalid(format!(
-                        "el grupo {} no tiene rutas",
+                    return Err(JigError::invalid(tr!(es: "el grupo {} no tiene rutas", en: "group {} has no paths",
                         i + 1
                     )));
                 }
                 for pattern in &g.paths {
                     if select_paths(&mine, std::slice::from_ref(pattern))?.is_empty() {
-                        return Err(JigError::invalid(format!(
-                            "«{pattern}» no coincide con nada del borrador; mira jig status"
+                        return Err(JigError::invalid(tr!(
+                                es: "«{pattern}» no coincide con nada del borrador; mira jig status",
+                                en: "“{pattern}” matches nothing in the draft; see jig status"
                         ))
-                        .with_details(json!({"reason": "split_unknown_path", "path": pattern})));
+                        .with_details(json!({"reason": "split_unknown_path", "path": pattern}))
+                        .with_next("jig status"));
                     }
                 }
                 let chosen = select_paths(&mine, &g.paths)?;
                 if let Some(dup) = chosen.iter().find(|p| taken.contains(*p)) {
-                    return Err(JigError::invalid(format!(
-                        "{dup} está en dos grupos; un archivo entra en uno solo"
+                    return Err(JigError::invalid(tr!(
+                            es: "{dup} está en dos grupos; un archivo entra en uno solo",
+                            en: "{dup} is in two groups; a file goes in only one"
                     ))
                     .with_details(json!({"reason": "split_overlap", "path": dup})));
                 }
@@ -538,8 +569,9 @@ impl Project {
                 ),
                 Err(mut e) => {
                     let done = entered.clone();
-                    e.message = format!(
-                        "{} (el grupo {} no entró; ya entraron {} grupos antes)",
+                    e.message = tr!(
+                            es: "{} (el grupo {} no entró; ya entraron {} grupos antes)",
+                            en: "{} (group {} did not land; {} groups landed before it)",
                         e.message,
                         i + 1,
                         done.len()
@@ -548,8 +580,9 @@ impl Project {
                 }
             }
         }
-        Ok(
-            json!({"split": true, "entered": entered, "next": "lo que ningún grupo tomó sigue como borrador en la carpeta"}),
-        )
+        Ok(json!({"split": true, "entered": entered, "next": msg!(
+                es: "lo que ningún grupo tomó sigue como borrador en la carpeta",
+                en: "what no group took stays as a draft in the folder"
+            ).get()}))
     }
 }

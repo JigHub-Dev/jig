@@ -1,9 +1,9 @@
 //! What `jig` takes from elsewhere (a downloaded folder, a server) does not decide what this machine
 //! reads, where it connects or what its terminal does.
 
+use jig_fs::os::UnixListener;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;

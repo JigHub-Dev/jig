@@ -1,3 +1,4 @@
+// lang:file
 //! `jig git export` of a project of another machine's server: its history comes in pieces
 //! (`git_bundle`) and this machine's `git` writes the repository `jigd` would have written.
 
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use crate::git_cmd::git;
 use crate::term::{self, err};
 use crate::{App, EXIT_OTHER, EXIT_RETRY, Fail, render, render_verify};
+use jig_types::{msg, tr};
 
 const MAIN: &str = "refs/heads/main";
 
@@ -44,7 +46,12 @@ pub(crate) fn patient(
                     return Err(Fail::Server { error, response });
                 };
                 let pause = Duration::from_secs(after.clamp(1, 120));
-                wait(error["message"].as_str().unwrap_or("ocupado"), pause);
+                wait(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or(msg!(es: "ocupado", en: "busy").get()),
+                    pause,
+                );
                 waited += pause;
             }
             other => return other,
@@ -71,8 +78,7 @@ fn look(dest: &Path) -> Result<Found, Stop> {
             Err(e) => return Err(format!("{}: {e}", dest.display()).into()),
         };
         if used {
-            return Err(format!(
-                "{} no está vacío y no es un repositorio Git: usa una carpeta nueva",
+            return Err(tr!(es: "{} no está vacío y no es un repositorio Git: usa una carpeta nueva", en: "{} is not empty and is not a Git repository: use a new folder",
                 dest.display()
             )
             .into());
@@ -117,7 +123,9 @@ impl App {
                 render_verify::git_export,
             ),
             Err(Stop::Here(message, code)) => {
-                err(&format!("jig git export: {}\n", term::line(&message)));
+                err(
+                    &tr!(es: "jig git export: {}\n", en: "jig git export: {}\n", term::line(&message)),
+                );
                 code
             }
             Err(Stop::Server(Fail::Server { error, response })) => {
@@ -127,17 +135,18 @@ impl App {
                     .to_string();
                 let why = match reason.as_str() {
                     "private_paths" | "private_content" => reason.as_str(),
-                    "access" | "scope" => "sin acceso",
+                    "access" | "scope" => msg!(es: "sin acceso", en: "no access").get(),
                     _ => return self.report(Fail::Server { error, response }),
                 };
                 let code = render::error(&error).1;
                 if self.cli.json {
                     term::out(&format!("{response}\n"));
                 } else {
-                    err(&format!(
-                        "jig git export: rechazado ({why}): {}\n",
-                        term::line(error["message"].as_str().unwrap_or(""))
-                    ));
+                    err(
+                        &tr!(es: "jig git export: rechazado ({why}): {}\n", en: "jig git export: rejected ({why}): {}\n",
+                            term::line(error["message"].as_str().unwrap_or(""))
+                        ),
+                    );
                     for path in error["details"]["paths"].as_array().into_iter().flatten() {
                         err(&format!("  {}\n", term::line(path.as_str().unwrap_or(""))));
                     }
@@ -158,14 +167,13 @@ impl App {
         let wanted = tx
             .map(|t| {
                 t.trim_start_matches('@').parse::<u64>().map_err(|_| {
-                    Stop::from(format!(
-                        "contra un servidor remoto el cambio se da por número (@N), no {t}"
+                    Stop::from(tr!(es: "contra un servidor remoto el cambio se da por número (@N), no {t}", en: "against a remote server a change is given by number (@N), not {t}"
                     ))
                 })
             })
             .transpose()?;
         if push.is_some_and(|r| r.starts_with('-')) {
-            return Err("el remoto no puede empezar por '-'".to_string().into());
+            return Err(msg!(es: "el remoto no puede empezar por '-'", en: "the remote cannot start with '-'").get().to_string().into());
         }
         let found = look(dest)?;
         // A busy server is waited for, and the same piece is asked again: what arrived stays.
@@ -173,7 +181,7 @@ impl App {
             let reply = patient(
                 || self.request("git_bundle", args.clone()),
                 |why, wait| {
-                    err(&format!("jig git export: {}\n", term::line(why)));
+                    err(&tr!(es: "jig git export: {}\n", en: "jig git export: {}\n", term::line(why)));
                     std::thread::sleep(wait);
                 },
             )
@@ -184,18 +192,23 @@ impl App {
         let tip = first["tip"].as_u64().unwrap_or(0);
         let target = wanted.unwrap_or(tip);
         if target == 0 || target > tip {
-            return Err(format!("@{target} no existe; el tronco llega a @{tip}").into());
+            return Err(tr!(es: "@{target} no existe; el tronco llega a @{tip}", en: "@{target} does not exist; the trunk reaches @{tip}").into());
         }
         if found.done > 0 && first["base_commit"].as_str() != found.head.as_deref() {
-            return Err(format!(
-                "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)",
+            let message = tr!(es: "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)", en: "the main branch of {} is not a mirror of this project (it does not match the trunk)",
                 dest.display()
-            )
-            .into());
+            );
+            if self.cli.json {
+                crate::json_error(
+                    "Conflict",
+                    &tr!(es: "jig git export: {message}", en: "jig git export: {message}"),
+                    json!({"reason": "not_a_mirror"}),
+                );
+            }
+            return Err(message.into());
         }
         if found.done > target {
-            return Err(format!(
-                "el espejo ya llega a @{}, más allá de @{target}: un espejo solo avanza (usa una carpeta nueva)",
+            return Err(tr!(es: "el espejo ya llega a @{}, más allá de @{target}: un espejo solo avanza (usa una carpeta nueva)", en: "the mirror already reaches @{}, past @{target}: a mirror only moves forward (use a new folder)",
                 found.done
             )
             .into());
@@ -209,7 +222,7 @@ impl App {
                 let content = piece["content_base64"].as_str().unwrap_or("");
                 let got = base64::engine::general_purpose::STANDARD
                     .decode(content)
-                    .map_err(|e| format!("un trozo de la descarga no se entiende: {e}"))?;
+                    .map_err(|e| tr!(es: "un trozo de la descarga no se entiende: {e}", en: "a piece of the download cannot be read: {e}"))?;
                 let stuck = got.is_empty();
                 bytes.extend(got);
                 if piece["eof"] == true || stuck {
@@ -228,7 +241,7 @@ impl App {
                 || Some(Hash::of(&bytes).to_hex().as_str()) != first["hash"].as_str())
         {
             return Err(Stop::Here(
-                "la descarga llegó incompleta o cambiada: repite la orden".to_string(),
+                msg!(es: "la descarga llegó incompleta o cambiada: repite la orden", en: "the download arrived incomplete or changed: run the command again").get().to_string(),
                 EXIT_RETRY,
             ));
         }

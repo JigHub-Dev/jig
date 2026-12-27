@@ -80,7 +80,11 @@ fn a_long_battery_leaves_other_projects_repaired_and_approved_and_verified_right
     d.import("demo", busy.path(), true);
 
     d.ok("verify_now", json!({"project": "demo"}));
-    assert!(wait_until(LONG, || verified(&d, "demo", 1)), "{}", status(&d, "demo"));
+    assert!(
+        wait_until(LONG, || verified(&d, "demo", 1)),
+        "{}",
+        status(&d, "demo")
+    );
     let (folder, path) = d.start("demo", "break it", "a1");
     write(&path, "src/c1.txt", "BREAK\n");
     write(
@@ -117,7 +121,9 @@ fn a_long_battery_leaves_other_projects_repaired_and_approved_and_verified_right
     assert!(
         wait_until(LONG, || status(&d, "demo")["repairs"]
             .as_array()
-            .is_some_and(|r| r.iter().any(|j| j["of"] == broken && j["status"] == "entered"))),
+            .is_some_and(|r| r
+                .iter()
+                .any(|j| j["of"] == broken && j["status"] == "entered"))),
         "{}",
         status(&d, "demo")
     );
@@ -138,6 +144,14 @@ fn a_long_battery_leaves_other_projects_repaired_and_approved_and_verified_right
     assert!(!scratch.path().join("go").exists());
 
     std::fs::write(scratch.path().join("go"), "").unwrap();
-    assert!(wait_until(LONG, || verified(&d, "slow", 1)), "{}", status(&d, "slow"));
-    assert!(wait_until(LONG, || verified(&d, "demo", tip)), "{}", status(&d, "demo"));
+    assert!(
+        wait_until(LONG, || verified(&d, "slow", 1)),
+        "{}",
+        status(&d, "slow")
+    );
+    assert!(
+        wait_until(LONG, || verified(&d, "demo", tip)),
+        "{}",
+        status(&d, "demo")
+    );
 }

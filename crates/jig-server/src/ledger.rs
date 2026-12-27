@@ -132,7 +132,7 @@ pub fn prune(home: &Path, ttl: Duration, max_bytes: u64, since_last: Option<Dura
         }
     }
     if total > max_bytes {
-        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        kept.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, len, path) in kept {
             if total <= max_bytes {
                 break;
@@ -230,7 +230,9 @@ mod tests {
             aged(home.path(), &format!("sync-{hours}"), "sync", hours);
         }
         aged(home.path(), "young", "sync", 0);
-        let one = std::fs::metadata(entry_path(home.path(), "young")).unwrap().len();
+        let one = std::fs::metadata(entry_path(home.path(), "young"))
+            .unwrap()
+            .len();
         assert_eq!(prune(home.path(), LEDGER_TTL, 4 * one, None), 2);
         for id in ["land", "sync-2", "sync-3", "young"] {
             assert!(lookup(home.path(), id).unwrap().is_some(), "{id}");

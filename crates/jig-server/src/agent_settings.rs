@@ -1,6 +1,9 @@
 //! The `[subagents]` and `[start]` sections of `jig.toml`, and the order of agent paths. The engine
 //! reads them; what a sub-agent gets is in `subagent.rs`.
 
+// lang:file
+
+use jig_types::tr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -54,8 +57,9 @@ impl SubagentSettings {
             if let Some(v) = value
                 && !allowed.contains(&v.as_str())
             {
-                return Err(format!(
-                    "[subagents] {key} debe ser {}, no {v:?}",
+                return Err(tr!(
+                        es: "[subagents] {key} debe ser {}, no {v:?}",
+                        en: "[subagents] {key} must be {}, not {v:?}",
                     allowed.join(", ")
                 ));
             }
@@ -104,8 +108,9 @@ impl StartSettings {
             ("task_mismatch", self.mismatch_policy()),
         ] {
             if !matches!(value, "off" | "warn" | "refuse") {
-                return Err(format!(
-                    "[start] {key} debe ser off, warn o refuse, no {value:?}"
+                return Err(tr!(
+                        es: "[start] {key} debe ser off, warn o refuse, no {value:?}",
+                        en: "[start] {key} must be off, warn or refuse, not {value:?}"
                 ));
             }
         }

@@ -2,6 +2,7 @@
 //! it starts for a request (`jig_git::confined`), how many uploads are applied at once, the sizes a
 //! history unpacks to, and the temporary files a killed server leaves.
 
+use jig_types::tr;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,7 @@ impl Server {
     }
 }
 
+// lang:begin
 /// `e`, or the refusal that names the limit it came from.
 fn explain(e: JigError, intake: &Intake, expired: bool) -> JigError {
     let limit = if expired {
@@ -84,23 +86,23 @@ fn explain(e: JigError, intake: &Intake, expired: bool) -> JigError {
         }
     };
     let what = match limit {
-        "time" => format!(
-            "el tiempo ({} s, [intake] import_timeout_s)",
-            intake.import_timeout_s
-        ),
-        "cpu" => format!("la CPU ({} s, [intake] git_cpu_s)", intake.git_cpu_s),
-        "file_size" => format!(
-            "el tamaño de archivo ({} MiB, [intake] git_file_mb)",
-            intake.git_file_mb
-        ),
-        _ => format!(
-            "la memoria ({} MiB, [intake] git_memory_mb)",
-            intake.git_memory_mb
-        ),
+        "time" => {
+            tr!(es: "el tiempo ({} s, [intake] import_timeout_s)", en: "the time ({} s, [intake] import_timeout_s)", intake.import_timeout_s)
+        }
+        "cpu" => {
+            tr!(es: "la CPU ({} s, [intake] git_cpu_s)", en: "the CPU ({} s, [intake] git_cpu_s)", intake.git_cpu_s)
+        }
+        "file_size" => {
+            tr!(es: "el tamaño de archivo ({} MiB, [intake] git_file_mb)", en: "the file size ({} MiB, [intake] git_file_mb)", intake.git_file_mb)
+        }
+        _ => {
+            tr!(es: "la memoria ({} MiB, [intake] git_memory_mb)", en: "the memory ({} MiB, [intake] git_memory_mb)", intake.git_memory_mb)
+        }
     };
-    JigError::invalid(format!("git pasó el límite de {what} y se detuvo"))
+    JigError::invalid(tr!(es: "git pasó el límite de {what} y se detuvo", en: "git went over the limit of {what} and was stopped"))
         .with_details(json!({"reason": "git_limit", "limit": limit}))
 }
+// lang:end
 
 /// The longest an apply waits for its turn before it is told to come back (`apply_busy`). Short: an
 /// apply takes minutes, a proxy cuts a request held that long, and `jig` asks again by itself.
@@ -109,12 +111,16 @@ const TURN_WAIT: Duration = Duration::from_secs(5);
 /// which the rest of the server needs.
 const TURN_QUEUE: u64 = 8;
 
+// lang:begin
 /// What an apply that cannot start yet is told: `jig` asks again by itself.
 pub(crate) fn apply_busy() -> JigError {
-    let mut e = busy("ocupado, reintenta: ya se está aplicando otra subida");
+    let mut e = busy(
+        tr!(es: "ocupado, reintenta: ya se está aplicando otra subida", en: "busy, retry: another upload is being applied"),
+    );
     e.details = json!({"reason": "apply_busy"});
     e
 }
+// lang:end
 
 /// The uploads being applied, by identity, and those waiting for their turn.
 pub(crate) struct Applies {
@@ -223,6 +229,7 @@ const OVER_A_LIMIT: [&str; 7] = [
 /// How many times a server may die applying a bundle before it is not tried again.
 const DEATHS: u32 = 2;
 
+// lang:begin
 /// Refuses up front a bundle that went over a limit, or that was being applied the last
 /// [`DEATHS`] times the server died, less than `ttl` seconds ago.
 pub(crate) fn check_refused(note: &Path, ttl: u64) -> Result<()> {
@@ -234,11 +241,10 @@ pub(crate) fn check_refused(note: &Path, ttl: u64) -> Result<()> {
         Some(("running", n)) if n.parse().is_ok_and(|n: u32| n >= DEATHS) => "server_died",
         _ => return Ok(()),
     };
-    Err(JigError::invalid(format!(
-        "esta subida ya se rechazó hace poco ({cause}): cambia lo que se sube o espera hasta {ttl} s ([intake] refused_upload_s de jigd.toml)"
-    ))
+    Err(JigError::invalid(tr!(es: "esta subida ya se rechazó hace poco ({cause}): cambia lo que se sube o espera hasta {ttl} s ([intake] refused_upload_s de jigd.toml)", en: "this upload was already refused a little while ago ({cause}): change what is uploaded or wait up to {ttl} s ([intake] refused_upload_s in jigd.toml)"))
     .with_details(json!({"reason": "upload_refused", "cause": cause})))
 }
+// lang:end
 
 fn fresh(note: &Path, ttl: u64) -> Option<String> {
     let age = std::fs::metadata(note).ok()?.modified().ok()?.elapsed();
@@ -294,6 +300,7 @@ pub(crate) fn clean_leftovers(home: &Path) {
     crate::uploads::sweep_expired(home);
 }
 
+// lang:begin
 /// Refuses, before anything is stored, a history of which a file is over `[intake] git_blob_max_mb`
 /// or all the different contents together are over `total` bytes. `log` and `sizes` are two `git`
 /// on the repository that holds it.
@@ -328,9 +335,12 @@ pub(crate) fn check_unpacked(
     ])
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
-    let mut child = log
-        .spawn()
-        .map_err(|e| git_err("log", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = log.spawn().map_err(|e| {
+        git_err(
+            "log",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let stdout = child.stdout.take().expect("stdout was piped");
     let mut seen: HashSet<String> = HashSet::new();
     let mut unpacked = 0u64;
@@ -343,19 +353,14 @@ pub(crate) fn check_unpacked(
             }
             let size = sizes.size(&raw.new_sha)?;
             if size > per_file {
-                return Err(JigError::invalid(format!(
-                    "{}: ocupa {size} bytes y el tope por archivo es {per_file} ([intake] git_blob_max_mb de jigd.toml)",
-                    raw.path
-                ))
+                return Err(JigError::invalid(tr!(es: "{}: ocupa {size} bytes y el tope por archivo es {per_file} ([intake] git_blob_max_mb de jigd.toml)", en: "{}: it is {size} bytes and the limit per file is {per_file} ([intake] git_blob_max_mb in jigd.toml)", raw.path))
                 .with_details(json!({"reason": "file_too_large", "path": raw.path, "size": size, "max": per_file})));
             }
             unpacked = unpacked.saturating_add(size);
             if unpacked > total {
                 return Err(JigError::new(
                     ErrorCode::QuotaExceeded,
-                    format!(
-                        "el contenido descomprimido pasa de {total} bytes (lo que queda de la cuota o [intake] import_max_mb)"
-                    ),
+                    tr!(es: "el contenido descomprimido pasa de {total} bytes (lo que queda de la cuota o [intake] import_max_mb)", en: "the decompressed content is over {total} bytes (what is left of the quota or [intake] import_max_mb)"),
                 )
                 .with_details(json!({"reason": "unpacked_too_large", "max": total})));
             }
@@ -369,10 +374,14 @@ pub(crate) fn check_unpacked(
     let status = child.wait()?;
     read?;
     if !status.success() {
-        return Err(git_err("log", "git no pudo leer la historia"));
+        return Err(git_err(
+            "log",
+            &tr!(es: "git no pudo leer la historia", en: "git could not read the history"),
+        ));
     }
     Ok(())
 }
+// lang:end
 
 /// The most levels of directories a tree may have.
 const MAX_DEPTH: u32 = 128;
@@ -404,16 +413,14 @@ impl Walk {
         }
     }
 
+    // lang:begin
     /// Refuses as soon as a part is over a limit: the whole can only be bigger.
     fn check(&self, tree: Expanded) -> Result<()> {
         let max = self.most_files();
         if tree.files > max && max < self.caps.per_commit {
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!(
-                    "el repositorio trae al menos {} archivos: el tope de este servidor es {max} archivos por proyecto",
-                    tree.files
-                ),
+                tr!(es: "el repositorio trae al menos {} archivos: el tope de este servidor es {max} archivos por proyecto", en: "the repository has at least {} files: the limit of this server is {max} files per project", tree.files),
             )
             .with_details(json!({"reason": "files_per_project", "files": tree.files, "max": max})));
         }
@@ -425,7 +432,7 @@ impl Walk {
         }
         if tree.depth > MAX_DEPTH {
             return Err(
-                JigError::invalid(format!("el árbol tiene más de {MAX_DEPTH} niveles"))
+                JigError::invalid(tr!(es: "el árbol tiene más de {MAX_DEPTH} niveles", en: "the tree has more than {MAX_DEPTH} levels"))
                     .with_details(json!({"reason": "path_too_long"})),
             );
         }
@@ -446,7 +453,12 @@ impl Walk {
         let mut tree = Expanded::default();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
-            let broken = || git_err("cat-file", &format!("el árbol {id} está mal formado"));
+            let broken = || {
+                git_err(
+                    "cat-file",
+                    &tr!(es: "el árbol {id} está mal formado", en: "tree {id} is malformed"),
+                )
+            };
             let space = rest.iter().position(|b| *b == b' ').ok_or_else(broken)?;
             let end = rest.iter().position(|b| *b == 0).ok_or_else(broken)?;
             let (mode, name) = (&rest[..space], end.saturating_sub(space + 1) as u64);
@@ -475,8 +487,10 @@ impl Walk {
         self.seen.insert(id.to_string(), tree);
         Ok(tree)
     }
+    // lang:end
 }
 
+// lang:begin
 /// Refuses a history of which the tree of some commit, written out, is over the limits of
 /// entries, without asking git to write any of them out. `git` makes a `git` on the repository
 /// that holds it; `history` false looks only at the tip of `range`.
@@ -502,9 +516,12 @@ pub(crate) fn check_trees(
         seen: HashMap::new(),
         caps,
     };
-    let mut child = log
-        .spawn()
-        .map_err(|e| git_err("log", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = log.spawn().map_err(|e| {
+        git_err(
+            "log",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let lines = BufReader::new(child.stdout.take().expect("stdout was piped")).lines();
     let mut walked = Ok(());
     for line in lines {
@@ -520,10 +537,14 @@ pub(crate) fn check_trees(
     let status = child.wait()?;
     walked?;
     if !status.success() {
-        return Err(git_err("log", "git no pudo leer la historia"));
+        return Err(git_err(
+            "log",
+            &tr!(es: "git no pudo leer la historia", en: "git could not read the history"),
+        ));
     }
     Ok(())
 }
+// lang:end
 
 /// Keeps what is written in memory up to [`SPILL`] bytes, then in a file of `dir`.
 struct Spill<'a> {

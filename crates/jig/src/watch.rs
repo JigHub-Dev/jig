@@ -1,3 +1,4 @@
+// lang:file
 //! `jig watch`: prints every change that enters the server's trunk, for as long as it runs. It is the
 //! only command that keeps a connection open, and only while it is running.
 
@@ -6,6 +7,7 @@ use std::time::Duration;
 
 use jig_runner::remote::Remote;
 use jig_runner::tips::SseEvent;
+use jig_types::{msg, tr};
 use serde_json::Value;
 
 use crate::notice::query_value;
@@ -23,7 +25,7 @@ pub fn line(event: &Value) -> String {
     format!(
         "@{tx} {}: {}\n",
         crate::term::line(agent),
-        crate::term::line(task)
+        crate::term::line(&jig_types::stored::shown_name(task))
     )
 }
 
@@ -38,13 +40,13 @@ fn json_line(data: &str) -> Option<String> {
 fn reset_line(project: &str, data: &str) -> String {
     let data = serde_json::from_str::<Value>(data).unwrap_or_default();
     let why = match data["reason"].as_str().unwrap_or("") {
-        "project_gone" => "el proyecto se borró",
-        "diary_new" => "hay un proyecto nuevo con ese nombre",
-        "diary_replaced" => "el servidor ya no tiene el mismo registro de avisos",
-        _ => "el servidor no puede continuar desde donde iba",
+        "project_gone" => msg!(es: "el proyecto se borró", en: "the project was deleted").get(),
+        "diary_new" => msg!(es: "hay un proyecto nuevo con ese nombre", en: "there is a new project with that name").get(),
+        "diary_replaced" => msg!(es: "el servidor ya no tiene el mismo registro de avisos", en: "the server no longer has the same notification log").get(),
+        _ => msg!(es: "el servidor no puede continuar desde donde iba", en: "the server cannot continue from where it was").get(),
     };
-    format!(
-        "{}: {why}; puede haber cambios sin mostrar (jig log). Se vuelve a empezar desde ahora.\n",
+    tr!(
+        es: "{}: {why}; puede haber cambios sin mostrar (jig log). Se vuelve a empezar desde ahora.\n", en: "{}: {why}; there may be changes not shown (jig log). Starting again from now.\n",
         crate::term::line(project)
     )
 }
@@ -66,8 +68,8 @@ pub fn follow(dir: &Path, url: &str, project: &str, trunk: &str, json: bool) -> 
         path.push_str(&format!("&trunk={}", query_value(trunk)));
     }
     if !json {
-        crate::err(&format!(
-            "Esperando cambios de {project} en {url} (Ctrl-C termina).\n"
+        crate::err(&tr!(
+            es: "Esperando cambios de {project} en {url} (Ctrl-C termina).\n", en: "Waiting for changes of {project} at {url} (Ctrl-C to stop).\n"
         ));
     }
     let mut last: Option<String> = None;
@@ -116,8 +118,8 @@ pub fn follow(dir: &Path, url: &str, project: &str, trunk: &str, json: bool) -> 
                 lost = false;
             }
             Ok(status @ (401 | 403 | 404)) => {
-                crate::err(&format!(
-                    "{url} no deja seguir {project} ({status}): comprueba el nombre y entra con jig login {url}.\n"
+                crate::err(&tr!(
+                    es: "{url} no deja seguir {project} ({status}): comprueba el nombre y entra con jig login {url}.\n", en: "{url} does not let you follow {project} ({status}): check the name and sign in with jig login {url}.\n"
                 ));
                 return 1;
             }
@@ -127,13 +129,15 @@ pub fn follow(dir: &Path, url: &str, project: &str, trunk: &str, json: bool) -> 
                     lapsed = true;
                 }
                 if !lost {
-                    crate::err(&format!("{url} respondió {status}; reintentando.\n"));
+                    crate::err(
+                        &tr!(es: "{url} respondió {status}; reintentando.\n", en: "{url} answered {status}; retrying.\n"),
+                    );
                     lost = true;
                 }
             }
             Err(e) => {
                 if !lost {
-                    crate::err(&format!("{}; reintentando.\n", e.message));
+                    crate::err(&tr!(es: "{}; reintentando.\n", en: "{}; retrying.\n", e.message));
                     lost = true;
                 }
             }

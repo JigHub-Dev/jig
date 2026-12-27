@@ -8,6 +8,7 @@ mod batch;
 mod diff;
 mod find;
 mod glob;
+mod gonames;
 mod jsonkeys;
 mod lines;
 mod merge;
@@ -27,6 +28,7 @@ pub use batch::{
 };
 pub use diff::{diff, draft, touches};
 pub use glob::Glob;
+pub use gonames::{NameCache, Repeated, repeated_go_names};
 pub use jsonkeys::{KeysMerge, merge_keys};
 pub use lines::{
     ConflictHunk, LineHunk, Merge3, Span, line_hunks, merge3_lines, merge3_lines_marked,

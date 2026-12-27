@@ -1,6 +1,7 @@
 //! The verifier: the loop, the battery runs in the `.verify` folder, the culprit search and the
 //! reversion (contract F4 §2 and §3).
 
+use jig_types::tr;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -75,13 +76,15 @@ const ERROR_WAIT_MAX: Duration = Duration::from_secs(600);
 /// `details.reason` of the error that ends a cancelled round.
 const CANCELLED: &str = "verify_cancelled";
 
+// lang:begin
 fn cancelled_error() -> JigError {
     JigError::new(
         ErrorCode::Busy,
-        "la corrida del verificador se canceló (jig verify --cancel)",
+        tr!(es: "la corrida del verificador se canceló (jig verify --cancel)", en: "the verifier run was cancelled (jig verify --cancel)"),
     )
     .with_details(json!({"reason": CANCELLED}))
 }
+// lang:end
 
 /// Whether a failed run says nothing about the code: it hit its time limit, the command was not
 /// found or not executable, or a signal killed it (review RB9). Never a reason to blame a change.
@@ -242,7 +245,8 @@ pub(crate) fn under(globs: &[Glob], path: &str) -> bool {
 /// Whether two versions of `jig.toml` run the same battery: they differ, at most, in when and how often
 /// the verifier runs it.
 fn same_battery(before: &str, after: &str) -> bool {
-    const SCHEDULE: [&str; 6] = [
+    const SCHEDULE: [&str; 7] = [
+        "full_when_idle",
         "mode",
         "idle_load_below",
         "poll_ms",
@@ -299,6 +303,25 @@ pub(crate) struct Select<'a> {
     pub(crate) full_due: bool,
     /// The commands of the test groups this run includes.
     pub(crate) groups: Vec<String>,
+}
+
+/// What `said` of a held change tells that a client decides on. Written and read here, so that the
+/// text and its code cannot part.
+const CONFIG_ONLY: &str = "solo cambia jig.toml";
+const NOT_CONFIRMED: &str = " no lo confirma: ";
+const SAME_RESPONSIBLE: &str =
+    "todos los runners comparten responsable; ver `trust_own_org_runners`";
+
+/// `said_code`: one entry for each line of `said`, `null` for those that are only to be read.
+fn said_codes(said: &[String]) -> Value {
+    said.iter()
+        .map(|line| match line.as_str() {
+            CONFIG_ONLY => json!("config_only"),
+            SAME_RESPONSIBLE => json!("same_responsible"),
+            _ if line.contains(NOT_CONFIRMED) => json!("not_confirmed"),
+            _ => Value::Null,
+        })
+        .collect()
 }
 
 impl What<'_> {
@@ -511,7 +534,31 @@ impl Project {
     }
 
     pub(crate) fn verify_notify(&self) {
+        self.preempt_idle_full();
         self.ext.verify.notify();
+    }
+
+    /// A new change takes over from the run of `full_when_idle`: while its battery goes, what runs is
+    /// killed and judges nobody. Once that battery has answered, what follows from it goes on.
+    fn preempt_idle_full(&self) {
+        let rt = &self.ext.verify;
+        let running = rt.idle_full.load(std::sync::atomic::Ordering::SeqCst);
+        if running != 0 && self.store.tip().0 != running {
+            rt.preempted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            rt.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `full_when_idle` asks for the full battery on `tip`, which is already green: it lacks
+    /// the full green, nothing is being landed and no full run was tried on it.
+    fn idle_full_due(&self, v: &Verify, tip: u64) -> bool {
+        v.full_when_idle
+            && v.battery
+            && !self.batcher.busy()
+            && self.vstate(|s| {
+                s.full_tried != Some(tip) && s.green_full.as_ref().is_none_or(|g| g.tx < tip)
+            })
     }
 
     /// The panel F5 reads (contract §5).
@@ -690,6 +737,7 @@ impl Project {
         }))
     }
 
+    // lang:begin
     /// Closes the open incident `id` by hand (`jig verify --dismiss <n> "reason"`, contract F9 §2.3): it
     /// is kept in the history with who closed it and why, and in the activity log. `@verde` does not move.
     pub(crate) fn dismiss_incident(
@@ -701,17 +749,20 @@ impl Project {
     ) -> Result<Value> {
         let reason = reason.trim();
         if reason.is_empty() {
-            return Err(JigError::invalid(
-                "falta el motivo: jig verify --dismiss <n> \"motivo\"",
-            ));
+            return Err(
+                JigError::invalid(tr!(es: "falta el motivo: jig verify --dismiss <n> \"motivo\"", en: "the reason is missing: jig verify --dismiss <n> \"reason\""))
+                    .with_next(tr!(es: "jig verify --dismiss <n> \"motivo\"", en: "jig verify --dismiss <n> \"reason\"")),
+            );
         }
         let open = self.vstate(|s| s.incident.as_ref().map(|i| i.id));
         if open != Some(id) {
             let msg = match open {
-                Some(o) => format!("el incidente abierto es el #{o}, no el #{id}"),
-                None => format!(
-                    "no hay ningún incidente abierto (el #{id} ya está cerrado o no existe)"
-                ),
+                Some(o) => {
+                    tr!(es: "el incidente abierto es el #{o}, no el #{id}", en: "the open incident is #{o}, not #{id}")
+                }
+                None => {
+                    tr!(es: "no hay ningún incidente abierto (el #{id} ya está cerrado o no existe)", en: "there is no open incident (#{id} is already closed or does not exist)")
+                }
             };
             return Err(JigError::not_found(msg));
         }
@@ -777,7 +828,7 @@ impl Project {
             "revert_held" => (
                 "revert_held",
                 json!({"tx": e["of"], "tip": e["tip"], "tests": e["tests"], "said": e["said"],
-                    "ways_out": format!("jig revert @{}, o entra un arreglo", e["of"])}),
+                    "ways_out": tr!(es: "jig revert @{}, o entra un arreglo", en: "jig revert @{}, or land a fix", e["of"])}),
             ),
             "hold_cleared" => ("hold_closed", json!({"tx": e["of"], "cleared_by": e["by"]})),
             "hold_dismissed" => (
@@ -798,6 +849,7 @@ impl Project {
         };
         self.emit(kind, data);
     }
+    // lang:end
 
     /// Records an event in the activity log.
     pub(super) fn vevent(&self, mut event: Value) {
@@ -811,7 +863,7 @@ impl Project {
 
     /// The path of the verifier folder.
     pub(crate) fn verify_dir(&self) -> PathBuf {
-        self.work_default.join(&self.name).join(VERIFY_DIR)
+        self.scratch_root().join(VERIFY_DIR)
     }
 
     /// One session in the verifier folder: bring it to `plan.tree`, regenerate, and run what the plan says.
@@ -826,6 +878,8 @@ impl Project {
     /// `Err` once the round in progress was cancelled: the error climbs out of the round, so nothing
     /// more is run, recorded, blamed or reverted.
     fn cancel_point(&self) -> Result<()> {
+        // A change that entered before the run was marked as one to take over from.
+        self.preempt_idle_full();
         if !self
             .ext
             .verify
@@ -864,6 +918,7 @@ impl Project {
         self.exec_embedded(cfg, plan)
     }
 
+    // lang:begin
     /// Runs `plan` in the server itself.
     fn exec_embedded(&self, cfg: &ProjectConfig, plan: ExecPlan<'_>) -> Result<Executed> {
         // A reversion that regenerates cannot go to a runner yet, and a host only server cannot do it.
@@ -871,8 +926,7 @@ impl Project {
             self.exec_permit()?;
         }
         if !self.embedded_may_run(cfg) {
-            let mut why =
-                "sin probar: no hay ningún runner conectado para este proyecto".to_string();
+            let mut why = tr!(es: "sin probar: no hay ningún runner conectado para este proyecto", en: "not tested: there is no runner connected for this project");
             if let Some(hint) = self.no_group() {
                 why = format!("{why}. {hint}");
             }
@@ -882,6 +936,7 @@ impl Project {
         }
         self.ext.hooks.executor.verify(self, cfg, plan)
     }
+    // lang:end
 
     /// What to do about a project of no group; `None` when it has one.
     fn no_group(&self) -> Option<String> {
@@ -1170,10 +1225,7 @@ impl Project {
                     if queue.is_some_and(|q| {
                         q.kept_apart_by_organisation(self.base_name(), &accusers, now_ms())
                     }) {
-                        said.push(
-                            "todos los runners comparten responsable; ver `trust_own_org_runners`"
-                                .to_string(),
-                        );
+                        said.push(SAME_RESPONSIBLE.to_string());
                     }
                     return Ok(Some(Doubt {
                         said,
@@ -1189,7 +1241,7 @@ impl Project {
                 if !agrees {
                     let mut said = lock(&self.ext.verify.said).clone();
                     said.push(format!(
-                        "{} no lo confirma: el árbol {side} el cambio {}",
+                        "{}{NOT_CONFIRMED}el árbol {side} el cambio {}",
                         by.as_deref().map_or("el servidor", key_id),
                         if out.success() { "pasa" } else { "falla" },
                     ));
@@ -1264,7 +1316,7 @@ impl Project {
             },
             tip,
             Doubt {
-                said: vec!["solo cambia jig.toml".to_string()],
+                said: vec![CONFIG_ONLY.to_string()],
                 barred: Vec::new(),
             },
         )
@@ -1298,6 +1350,7 @@ impl Project {
         Ok(())
     }
 
+    // lang:begin
     /// A person closes the suspicion on `@tx` without reverting (`jig verify --dismiss-held <n> "reason"`).
     pub(crate) fn dismiss_hold(
         &self,
@@ -1308,12 +1361,14 @@ impl Project {
     ) -> Result<Value> {
         let reason = reason.trim();
         if reason.is_empty() {
-            return Err(JigError::invalid("falta el motivo para cerrar la sospecha"));
+            return Err(JigError::invalid(
+                tr!(es: "falta el motivo para cerrar la sospecha", en: "the reason to close the suspicion is missing"),
+            ));
         }
         let Some(held) = self.vstate(|s| s.held.iter().find(|h| h.tx == tx).cloned()) else {
-            return Err(JigError::not_found(format!(
-                "no hay ninguna sospecha abierta sobre @{tx}"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "no hay ninguna sospecha abierta sobre @{tx}", en: "there is no open suspicion about @{tx}"),
+            ));
         };
         self.update_state(|s| s.held.retain(|h| h.tx != tx))?;
         self.vevent(json!({
@@ -1323,6 +1378,7 @@ impl Project {
         self.write_panel();
         Ok(json!({"dismissed_held": tx, "human_verified": person.is_some()}))
     }
+    // lang:end
 
     /// The open suspicions as they are shown: `still_red` while no green reaches the change, so
     /// whatever lands after it is tested with its breakage inside.
@@ -1336,6 +1392,7 @@ impl Project {
                     named.id = key_id(&named.id).to_string();
                 }
                 let mut v = json!(h);
+                v["said_code"] = said_codes(&h.said);
                 let since = self.back_since(h.tx);
                 v["still_red"] = json!(green.is_none_or(|g| since.is_some_and(|s| g < s)));
                 v["green"] = json!(green);
@@ -1541,6 +1598,7 @@ impl Project {
         }
     }
 
+    // lang:begin
     /// One look of the verifier, and when it wants the next.
     fn verifier_step(&self) -> Next {
         let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1553,7 +1611,7 @@ impl Project {
             }
             self.verify_tick()
         }))
-                .unwrap_or_else(|_| Err(JigError::internal("el verificador entró en pánico")))
+                .unwrap_or_else(|_| Err(JigError::internal(tr!(es: "el verificador entró en pánico", en: "the verifier panicked"))))
                 .inspect(|_| {
                     self.ext
                         .verify
@@ -1590,6 +1648,7 @@ impl Project {
             Next::After(wait)
         }
     }
+    // lang:end
 
     /// Drops a green that the log does not support (never happens unless the log is damaged).
     fn reconcile(&self) {
@@ -1716,7 +1775,8 @@ impl Project {
         let recheck = attempted
             && self.vstate(|s| s.incident.is_some() || s.inconclusive.is_some())
             && (*lock(&rt.last_end)).is_some_and(|end| end.elapsed() >= v.incident_recheck);
-        if !forced && (verified || (attempted && !recheck)) {
+        let idle_full = !forced && verified && self.idle_full_due(&v, tip);
+        if !forced && !idle_full && (verified || (attempted && !recheck)) {
             return Ok(v.poll);
         }
         if !forced && let Some(end) = *lock(&rt.last_end) {
@@ -1726,15 +1786,20 @@ impl Project {
             }
         }
         rt.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        rt.preempted
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if idle_full {
+            rt.idle_full.store(tip, std::sync::atomic::Ordering::SeqCst);
+        }
         if !rt.chained.swap(false, std::sync::atomic::Ordering::SeqCst) {
             lock(&rt.breakdown).clear();
         }
-        let result = self.verify_round(&cfg, &v, full);
+        let result = self.verify_round(&cfg, &v, full || idle_full, idle_full);
+        rt.idle_full.store(0, std::sync::atomic::Ordering::SeqCst);
         let runs = lock(&rt.breakdown).clone();
         if runs.iter().any(|r| r["ok"] == false) {
             self.update_state(|s| s.breakdown = Some(json!({"tip": tip, "runs": runs})))?;
         }
-        *lock(&rt.last_end) = Some(Instant::now());
         let ran_ms = self.run_ms();
         // Cleared first: `cancel_run` sets the flag under the same lock only while a round runs.
         self.clear_running();
@@ -1742,6 +1807,23 @@ impl Project {
             && result
                 .as_ref()
                 .is_err_and(|e| e.details["reason"] == CANCELLED);
+        if rt
+            .preempted
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && cancelled
+        {
+            // Nobody asked for this round and nobody asked to stop it: nothing is held or counted, and
+            // the pause is still the one of the round before.
+            self.vevent(
+                json!({"phase": "cancelled", "tip": tip, "ms": ran_ms, "why": "new_change"}),
+            );
+            return Ok(Duration::ZERO);
+        }
+        *lock(&rt.last_end) = Some(Instant::now());
+        // Also when it ran nothing or a person stopped it: once per tip.
+        if idle_full && (cancelled || result.is_ok()) {
+            self.update_state(|s| s.full_tried = Some(tip))?;
+        }
         if cancelled {
             rt.cancelled
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1803,8 +1885,15 @@ impl Project {
 
     /// One verification round. With `full` (`jig verify --now --full`, F13) the round runs the whole battery
     /// even when the tip is already green, and never asks `affected` nor skips a group. Otherwise
-    /// `[verify] green` says what runs (D114), under the rules from before the tip's own change.
-    fn verify_round(&self, cfg: &Arc<ProjectConfig>, v: &Verify, full: bool) -> Result<()> {
+    /// `[verify] green` says what runs (D114), under the rules from before the tip's own change. `idle`: the
+    /// full run of `full_when_idle`, which chains no other one.
+    fn verify_round(
+        &self,
+        cfg: &Arc<ProjectConfig>,
+        v: &Verify,
+        full: bool,
+        idle: bool,
+    ) -> Result<()> {
         let rt = &self.ext.verify;
         let tip = self.store.tip();
         // Said once and not tried again until the tip changes: the background verifier neither loops
@@ -1957,6 +2046,8 @@ impl Project {
             info.not_run
                 .push(NotRun::new("el resto de la batería", why));
         }
+        // The battery answered: a change that enters from now on does not stop what follows.
+        rt.idle_full.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Some(why) = &ex.fallback {
             self.vevent(json!({"phase": "affected_fallback", "tip": tip.0, "why": clip(why, 200)}));
         }
@@ -1984,6 +2075,9 @@ impl Project {
         self.note_step("batería", ex.scope, &out);
         let (receipt, tests) =
             self.record_run(&tip_rec.manifest, &ex.ran_as, ex.scope, &out, tip.0, false)?;
+        if ex.scope == "full" {
+            self.update_state(|s| s.full_tried = Some(tip.0))?;
+        }
         let detected_ms = now_ms();
         if out.success() {
             if ex.scope == "full" {
@@ -2053,7 +2147,7 @@ impl Project {
         }
         rt.attempted
             .store(tip.0, std::sync::atomic::Ordering::SeqCst);
-        if full && self.store.tip() != tip {
+        if full && !idle && self.store.tip() != tip {
             // The full run reverted a culprit: the new tip gets its full verification right away (usually a
             // receipt of the search's own run), so the full marker does not wait for another request.
             rt.chained.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2229,6 +2323,7 @@ impl Project {
         }
     }
 
+    // lang:begin
     /// Runs `command` on `manifest` in the verifier folder and records the run.
     fn run_and_record(
         &self,
@@ -2252,10 +2347,9 @@ impl Project {
                 },
             },
         )?;
-        let out = ex
-            .run
-            .clone()
-            .ok_or_else(|| JigError::internal("la repetición no corrió"))?;
+        let out = ex.run.clone().ok_or_else(|| {
+            JigError::internal(tr!(es: "la repetición no corrió", en: "the repeat did not run"))
+        })?;
         self.note_step(why, scope, &out);
         let (receipt, tests) = self.record_run(
             &f.tip_rec.manifest,
@@ -2271,6 +2365,7 @@ impl Project {
         }
         Ok((out, receipt, tests))
     }
+    // lang:end
 
     /// The directories `package` depends on, from the project's `deps` command (F7 §5); empty without
     /// one, or when it fails.
@@ -3924,6 +4019,7 @@ impl Probing<'_> {
         }
     }
 
+    // lang:begin
     /// Runs (or recalls) the battery on `tree`; `reuse` says what earlier results may answer for it.
     fn run_tree(&mut self, tree: &Manifest, regen: &[RegenRequest], reuse: Reuse) -> Result<Probe> {
         let known = if regen.is_empty() {
@@ -3982,10 +4078,9 @@ impl Probing<'_> {
                     },
                 },
             )?;
-            let out = ex
-                .run
-                .take()
-                .ok_or_else(|| JigError::internal("la corrida no corrió"))?;
+            let out = ex.run.take().ok_or_else(|| {
+                JigError::internal(tr!(es: "la corrida no corrió", en: "the run did not happen"))
+            })?;
             self.p.note_step(self.why, scope, &out);
             let missing = scope == "narrow"
                 && !out.success()
@@ -4031,6 +4126,7 @@ impl Probing<'_> {
             Ok(Probe::Fail { ran: true })
         }
     }
+    // lang:end
 
     /// Whether a red run names failed tests and none of them failed on the tip; they are kept in
     /// `others`. A run that names no test (a broken build, a crash) is a failure like any other.
@@ -4155,6 +4251,27 @@ impl World for Probing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_line_a_client_decides_on_has_its_code() {
+        let said = [
+            "r1: árbol abc pasa".to_string(),
+            format!("r2{NOT_CONFIRMED}el árbol con el cambio pasa"),
+            SAME_RESPONSIBLE.to_string(),
+            CONFIG_ONLY.to_string(),
+            "nadie más puede confirmar el árbol sin el cambio".to_string(),
+        ];
+        assert_eq!(
+            said_codes(&said),
+            json!([
+                null,
+                "not_confirmed",
+                "same_responsible",
+                "config_only",
+                null
+            ])
+        );
+    }
 
     #[test]
     fn only_scheduling_keys_of_the_verify_table_leave_the_battery_alone() {

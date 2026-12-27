@@ -1,5 +1,9 @@
+// lang:file
+
+use jig_fs::os::OsStrExt;
+use jig_types::tr;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -128,10 +132,7 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
         };
         if ent.file_type().is_some_and(|t| t.is_dir()) {
             if ent.depth() > 0 {
-                match (
-                    lstat(ent.path()),
-                    ent.path().strip_prefix(folder).ok().and_then(Path::to_str),
-                ) {
+                match (lstat(ent.path()), rel_of(folder, ent.path())) {
                     (Ok(st), Some(rel)) if st.kind == FileKind::Dir => acc.wdirs.push(DirRec {
                         rel: rel.to_string(),
                         sig: DirSig::of(&st),
@@ -147,8 +148,7 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
             if let Some(max) = cache.entries.0
                 && acc.wfiles.len() as u64 > max
             {
-                return Err(JigError::invalid(format!(
-                    "la carpeta pasa de {max} archivos ([intake] entries_per_commit de jigd.toml)"
+                return Err(JigError::invalid(tr!(es: "la carpeta pasa de {max} archivos ([intake] entries_per_commit de jigd.toml)", en: "the folder has more than {max} files ([intake] entries_per_commit in jigd.toml)"
                 ))
                 .with_details(serde_json::json!({"reason": "too_many_entries", "max": max})));
             }
@@ -255,8 +255,7 @@ fn admit(store: &Store, files: &[(&Path, u64)], left: u64) -> Result<()> {
     if new <= left {
         return Ok(());
     }
-    Err(JigError::invalid(format!(
-        "trae {new} bytes de contenido nuevo y caben {left} por operación ([intake] land_max_mb de jigd.toml); no se guardó y tu trabajo sigue en la carpeta: quita o añade a .jigignore lo que no sea código, o entra por partes"
+    Err(JigError::invalid(tr!(es: "trae {new} bytes de contenido nuevo y caben {left} por operación ([intake] land_max_mb de jigd.toml); no se guardó y tu trabajo sigue en la carpeta: quita o añade a .jigignore lo que no sea código, o entra por partes", en: "it brings {new} bytes of new content and {left} fit per operation ([intake] land_max_mb in jigd.toml); it was not saved and your work is still in the folder: remove or add to .jigignore what is not code, or land in parts"
     ))
     .with_details(serde_json::json!({"reason": "land_too_large", "new_bytes": new, "max_bytes": left})))
 }
@@ -289,7 +288,7 @@ impl Acc {
             .map_err(|_| JigError::internal("walker returned a path outside the folder"))?;
         let rel = RelPath::from_path(rel_fs)?;
         if let Some(raw) = rel_fs.to_str()
-            && raw != rel.as_str()
+            && jig_types::slashed(raw) != rel.as_str()
         {
             self.respelled
                 .push((rel.as_str().to_string(), raw.to_string()));
@@ -322,7 +321,7 @@ impl Acc {
                 None => {
                     // Keeps the order of everything the scan stores: what was queued goes first.
                     self.flush(store)?;
-                    let target = std::fs::read_link(path)?;
+                    let target = jig_fs::os::read_link(path)?;
                     let bytes = target.as_os_str().as_bytes();
                     let existed = store.contains(&Hash::of(bytes));
                     let hash = store.put_bytes(bytes)?;
@@ -508,11 +507,8 @@ fn build_walker(
                     }
                 }
             }
-            let rel = e
-                .path()
-                .strip_prefix(&root_path)
-                .ok()
-                .and_then(Path::to_str);
+            let rel = rel_of(&root_path, e.path());
+            let rel = rel.as_deref();
             if !generated.is_empty() && rel.is_some_and(|rel| generated.covers(rel)) {
                 return false;
             }
@@ -614,7 +610,7 @@ fn is_held(cache: &StatCache, rel: &RelPath, path: &Path, link: bool) -> Result<
         return Ok(false);
     };
     let hash = if link {
-        Hash::of(std::fs::read_link(path)?.as_os_str().as_bytes())
+        Hash::of(jig_fs::os::read_link(path)?.as_os_str().as_bytes())
     } else {
         Hash::of_reader(std::fs::File::open(path)?)?
     };
@@ -628,6 +624,12 @@ fn blocked_error(blocked: &[RelPath]) -> JigError {
         crate::rules::blocked_message(&names),
     )
     .with_details(serde_json::json!({ "paths": names }))
+}
+
+/// `path` under `folder`, as a tree writes it.
+fn rel_of<'a>(folder: &Path, path: &'a Path) -> Option<Cow<'a, str>> {
+    let below = path.strip_prefix(folder).ok()?.to_str()?;
+    Some(jig_types::slashed(below))
 }
 
 fn is_not_found(e: &std::io::Error) -> bool {
@@ -809,9 +811,10 @@ fn relist(
         if ent.depth() == 0 {
             continue;
         }
-        let Some(rel) = ent.path().strip_prefix(folder).ok().and_then(Path::to_str) else {
+        let Some(rel) = rel_of(folder, ent.path()) else {
             return Ok(None);
         };
+        let rel = rel.as_ref();
         let parent = parent_of(rel);
         if ent.file_type().is_some_and(|t| t.is_dir()) {
             if known.contains(rel) {

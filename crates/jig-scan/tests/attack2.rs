@@ -251,7 +251,7 @@ fn a_record_through_a_linked_parent_moves_nothing() {
     let tmp = temporary("sub");
     put(&outside, &format!("{tmp}/one"), "1");
     std::fs::create_dir(&folder).unwrap();
-    std::os::unix::fs::symlink(&outside, folder.join("link")).unwrap();
+    jig_fs::os::symlink(&outside, folder.join("link")).unwrap();
     std::fs::write(&record, r#"["link","Sub","sub"]"#).unwrap();
     finish_renames(&folder, &record, &manifest_of(&["link/Sub/one"]), true).unwrap();
     assert_eq!(names_in(&outside), [tmp]);

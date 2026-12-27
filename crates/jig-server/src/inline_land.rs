@@ -7,6 +7,9 @@
 //! is made in the store and enters through the same queue, like a `revert`. So does, in any server,
 //! a change that deletes a `.git` or `.jig` path of the trunk, which no folder holds.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::channel;
 use std::time::Instant;
@@ -101,7 +104,7 @@ fn take_blobs(
         return Ok(());
     }
     Err(
-        JigError::invalid("faltan contenidos que 'files' nombra: súbelos con blob_put y repite")
+        JigError::invalid(msg!(es: "faltan contenidos que 'files' nombra: súbelos con blob_put y repite", en: "contents that 'files' names are missing: upload them with blob_put and try again").get())
             .with_details(json!({"reason": "unknown_blob", "missing": missing})),
     )
 }
@@ -111,7 +114,11 @@ fn base_entry(path: &str, value: &Value) -> Result<Option<Entry>> {
     if value.is_null() {
         return Ok(None);
     }
-    let bad = || JigError::invalid(format!("{path}: 'base' es {{hash, size}} o null"));
+    let bad = || {
+        JigError::invalid(
+            tr!(es: "{path}: 'base' es {{hash, size}} o null", en: "{path}: 'base' is {{hash, size}} or null"),
+        )
+    };
     let hash = Hash::from_hex(value["hash"].as_str().ok_or_else(bad)?)?;
     let kind = if value["symlink"].as_bool() == Some(true) {
         EntryKind::Symlink
@@ -130,7 +137,11 @@ fn base_entry(path: &str, value: &Value) -> Result<Option<Entry>> {
 
 /// An `if_unchanged_since` value: a number or `@N`.
 pub(crate) fn since_of(value: Option<&Value>) -> Result<Option<u64>> {
-    let bad = || JigError::invalid("'if_unchanged_since' es un @N");
+    let bad = || {
+        JigError::invalid(
+            msg!(es: "'if_unchanged_since' es un @N", en: "'if_unchanged_since' is an @N").get(),
+        )
+    };
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(bad),
@@ -149,7 +160,7 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
     let items = value
         .as_array()
         .filter(|items| dry_run || !items.is_empty())
-        .ok_or_else(|| JigError::invalid("'files' es una lista con al menos un archivo"))?;
+        .ok_or_else(|| JigError::invalid(msg!(es: "'files' es una lista con al menos un archivo", en: "'files' is a list with at least one file").get()))?;
     let too_large = |what: String| {
         JigError::invalid(what).with_details(json!({
             "reason": "too_large",
@@ -158,10 +169,11 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
         }))
     };
     if items.len() > MAX_FILES {
-        return Err(too_large(format!(
-            "'files' admite {MAX_FILES} archivos y trae {}",
-            items.len()
-        )));
+        return Err(too_large(
+            tr!(es: "'files' admite {MAX_FILES} archivos y trae {}", en: "'files' takes {MAX_FILES} files and has {}",
+                items.len()
+            ),
+        ));
     }
     let mut out: Vec<InlineFile> = Vec::with_capacity(items.len());
     let mut bytes = 0usize;
@@ -169,25 +181,28 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
     for item in items {
         let raw = item["path"]
             .as_str()
-            .ok_or_else(|| JigError::invalid("un elemento de 'files' sin 'path'"))?;
+            .ok_or_else(|| JigError::invalid(msg!(es: "un elemento de 'files' sin 'path'", en: "an item of 'files' has no 'path'").get()))?;
         if raw.chars().any(|c| c.is_control() || c == '\\') {
-            return Err(JigError::invalid(format!(
-                "{raw:?}: una ruta no lleva '\\' ni caracteres de control"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "{raw:?}: una ruta no lleva '\\' ni caracteres de control", en: "{raw:?}: a path has no '\\' or control characters"
+                ),
+            ));
         }
         let path = RelPath::new(raw)?;
         let delete = item["delete"].as_bool() == Some(true);
         // Deleting a `.git` or `.jig` stays possible: it is how a tree that already holds one gets rid
         // of it. The names of a rename are refused both ways, like by git push.
         if path.reaches_rename_temp() || (!delete && path.reaches_reserved()) {
-            return Err(JigError::invalid(format!(
-                "{raw}: en .git y .jig, y en los nombres que jig reserva (.jr-*, .*.jig-rename-*), no se escribe"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "{raw}: en .git y .jig, y en los nombres que jig reserva (.jr-*, .*.jig-rename-*), no se escribe", en: "{raw}: nothing is written in .git or .jig, or to names jig reserves (.jr-*, .*.jig-rename-*)"
+                ),
+            ));
         }
         let one = || {
-            JigError::invalid(format!(
-                "{raw}: lleva exactamente uno de 'content', 'content_base64', 'blob' o 'delete': true"
-            ))
+            JigError::invalid(
+                tr!(es: "{raw}: lleva exactamente uno de 'content', 'content_base64', 'blob' o 'delete': true", en: "{raw}: takes exactly one of 'content', 'content_base64', 'blob' or 'delete': true"
+                ),
+            )
         };
         let given = (&item["content"], &item["content_base64"], &item["blob"]);
         let content = match (given, delete) {
@@ -214,14 +229,16 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
             .and_then(|c| c.bytes.as_ref())
             .map_or(0, Vec::len);
         if bytes > MAX_BYTES {
-            return Err(too_large(format!(
-                "el contenido de 'files' pasa de {MAX_BYTES} bytes"
-            )));
+            return Err(too_large(
+                tr!(es: "el contenido de 'files' pasa de {MAX_BYTES} bytes", en: "the content of 'files' is over {MAX_BYTES} bytes"
+                ),
+            ));
         }
         if !seen.insert(path.clone()) {
-            return Err(JigError::invalid(format!(
-                "{raw} está dos veces en 'files'"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "{raw} está dos veces en 'files'", en: "{raw} is in 'files' twice"
+                ),
+            ));
         }
         out.push(InlineFile {
             path,
@@ -280,10 +297,11 @@ pub(crate) fn applied(store: &Store, base: &Manifest, files: &[InlineFile]) -> R
     // Deletions first, so that a file may become a directory (or the other way round).
     for f in files.iter().filter(|f| f.content.is_none()) {
         if base.get(&f.path).is_none_or(|e| e.kind == EntryKind::Dir) {
-            return Err(JigError::not_found(format!(
-                "no hay archivo {} que borrar",
-                f.path.as_str()
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "no hay archivo {} que borrar", en: "there is no file {} to delete",
+                    f.path.as_str()
+                ),
+            ));
         }
         next.entries.remove(&f.path);
     }
@@ -328,14 +346,13 @@ pub(crate) fn started_from(
     files: &[InlineFile],
     base: u64,
 ) -> Result<Manifest> {
-    let then = store.manifest(TxId(base))?;
+    let then = store.manifest_at(TxId(base))?;
     let mut old = tip.clone();
     for f in files {
         match f.base.unwrap_or_else(|| then.get(&f.path).copied()) {
             Some(entry) => {
                 if !store.has_content(&entry.hash, entry.size) {
-                    return Err(JigError::invalid(format!(
-                        "{}: el servidor no tiene el contenido del que partió la edición",
+                    return Err(JigError::invalid(tr!(es: "{}: el servidor no tiene el contenido del que partió la edición", en: "{}: the server does not have the content the edit started from",
                         f.path.as_str()
                     ))
                     .with_details(json!({"reason": "unknown_base"})));
@@ -350,6 +367,16 @@ pub(crate) fn started_from(
     old.prune_dirs();
     old.validate()?;
     Ok(old)
+}
+
+/// The name of `tree` when it is the trunk's tree at one of `txs`.
+fn trunk_name_of(store: &Store, tree: &Manifest, txs: [Option<u64>; 2]) -> Result<Option<Hash>> {
+    for tx in txs.into_iter().flatten().filter(|n| *n > 0) {
+        if *store.manifest_at(TxId(tx))? == *tree {
+            return Ok(Some(store.record_head(TxId(tx))?.manifest));
+        }
+    }
+    Ok(None)
 }
 
 /// A `land` with its files inside, about to take the route through a folder.
@@ -473,8 +500,7 @@ pub(crate) fn check_sent_keeping(
         );
     }
     if !ignored.is_empty() {
-        return Err(JigError::invalid(format!(
-            "{} no puede entrar: el proyecto ignora esa ruta",
+        return Err(JigError::invalid(tr!(es: "{} no puede entrar: el proyecto ignora esa ruta", en: "{} cannot land: the project ignores that path",
             ignored.join(", ")
         ))
         .with_details(json!({"reason": "ignored_path", "paths": ignored})));
@@ -639,9 +665,9 @@ impl Server {
         let responsible = crate::caller::responsible_of(args)?;
         if responsible.is_none() && project.tip_config()?.project.require_responsible {
             return Err(JigError::forbidden(
-                "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene",
+                msg!(es: "este proyecto exige un responsable del agente ([project] require_responsible) y esta identidad no lo tiene", en: "this project requires someone responsible for the agent ([project] require_responsible) and this identity has none").get(),
                 "responsible",
-                "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible",
+                msg!(es: "declara JIG_RESPONSIBLE=<id> (o --responsible <id>), o entra con un token que lleve la reclamación responsible", en: "set JIG_RESPONSIBLE=<id> (or --responsible <id>), or land with a token that carries the responsible claim").get(),
             ));
         }
         let declared = |key: &str| -> Result<Option<String>> {
@@ -748,7 +774,15 @@ impl Server {
             true => uploader,
             false => crate::gitbridge::author_for(&dossier, uploader),
         };
-        let base_hash = store.put_manifest(&old)?;
+        // Each tree is stored once: what the store already keeps goes by the name it has.
+        let kept = match group.as_ref().and_then(|g| g.jobs.last()) {
+            Some((job, _)) => Some(job.photo_hash),
+            None => trunk_name_of(store, &old, [Some(tip.0), base])?,
+        };
+        let base_hash = match kept {
+            Some(hash) => hash,
+            None => store.put_manifest(&old)?,
+        };
         let photo_hash = store.put_manifest(&next)?;
         store.sync_blobs()?;
         let base_tx = base.unwrap_or(tip.0);
@@ -757,9 +791,9 @@ impl Server {
             if group.is_some() {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land",
+                    msg!(es: "toca algo que pide la aprobación de una persona y una subida de historia no puede esperarla: entra ese cambio con jig land", en: "this touches something that needs a person’s approval and a history upload cannot wait for it: land that change with jig land").get(),
                 )
-                .with_details(json!({"reason": "needs_approval"})));
+                .with_details(json!({"reason": "needs_approval"})).with_next("jig land"));
             }
             let held = project.open_approval(NewApproval {
                 request_id,
@@ -777,6 +811,7 @@ impl Server {
                 mine: &mine,
                 expect: &expect,
                 dossier: &dossier,
+                task_started_ms: None,
             })?;
             let mut response = change_rows_of(&held);
             response["landed"] = json!(false);
@@ -796,7 +831,7 @@ impl Server {
         }
         // Until the queue answers, only this keeps `gc` off what the change names.
         let _pinned = (
-            project.pin_trees(&[&old, &next])?,
+            project.pin_stored(&[(base_hash, &old), (photo_hash, &next)]),
             project.pin(dossier.notes),
         );
         drop(gate);
@@ -818,6 +853,7 @@ impl Server {
             group: group.as_ref().and_then(|g| g.id),
             judge_exact: false,
             writer: crate::writer::Writer::current(),
+            lang: jig_types::lang::current(),
             enqueued: Instant::now(),
             reply,
         };
@@ -828,6 +864,12 @@ impl Server {
         }
         match project.submit(job, &inbox) {
             Ok(Outcome::Landed(landed)) => {
+                warnings.extend(crate::land::repeated_names(
+                    store,
+                    &cfg,
+                    &mine,
+                    &landed.after,
+                ));
                 let mut response = landed.response;
                 if !warnings.is_empty() {
                     response["warnings"] = Value::Array(warnings);
@@ -855,22 +897,23 @@ impl Server {
     pub(crate) fn land_inline(&self, request_id: &str, args: &Args<'_>) -> Result<Value> {
         for key in ["folder", "paths", "mine", "notes_file"] {
             if args.0.get(key).is_some_and(|v| !v.is_null()) {
-                return Err(JigError::invalid(format!(
-                    "'{key}' no va con 'files': el cambio es lo que trae la petición"
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "'{key}' no va con 'files': el cambio es lo que trae la petición", en: "'{key}' does not go with 'files': the change is what the request carries"
+                    ),
+                ));
             }
         }
         let project = self.project(args.str("project")?)?;
         let motive = args.str("motive")?;
         if motive.trim().is_empty() {
-            return Err(JigError::invalid("el motivo del land no puede estar vacío"));
+            return Err(JigError::invalid(msg!(es: "el motivo del land no puede estar vacío", en: "the land reason cannot be empty").get()));
         }
         let dry_run = args.flag("dry_run");
         let mut files = parse_files(args.0.get("files").unwrap_or(&Value::Null), dry_run)?;
         let base = since_of(args.0.get("base"))?;
         if base.is_none() && files.iter().any(|f| f.base.is_some()) {
             return Err(JigError::invalid(
-                "el 'base' de un archivo pide 'base': \"@N\"",
+                msg!(es: "el 'base' de un archivo pide 'base': \"@N\"", en: "a file’s 'base' needs 'base': \"@N\"").get(),
             ));
         }
         if let Some(response) = self.replay_inline(&project, request_id)? {
@@ -888,7 +931,10 @@ impl Server {
             .collect();
         let label = extras.declared_task.take().unwrap_or_default();
         let label = match label.trim() {
+            // Stored as the task of the change: always the same words.
+            // lang:end
             "" => "en línea",
+            // lang:begin
             declared => declared,
         };
         extras.record_task = Some(label.to_string());
@@ -963,6 +1009,7 @@ impl Server {
         )
     }
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {
@@ -977,6 +1024,10 @@ mod tests {
     }
 
     fn fixture(config: Option<&str>) -> Fixture {
+        fixture_under(config, Default::default())
+    }
+
+    fn fixture_under(config: Option<&str>, policy: crate::policy::ServerPolicy) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let src = tempfile::tempdir().unwrap();
@@ -985,7 +1036,7 @@ mod tests {
         if let Some(text) = config {
             std::fs::write(src.path().join("jig.toml"), text).unwrap();
         }
-        let server = Server::open(home.path(), work.path()).unwrap();
+        let server = Server::open_with(home.path(), work.path(), policy).unwrap();
         let fx = Fixture {
             server,
             _home: home,
@@ -1047,6 +1098,49 @@ mod tests {
             "ok",
             json!({"project": "demo", "motive": "desde la web", "agent": "ana", "files": fine}),
         );
+    }
+
+    #[test]
+    fn a_land_stores_each_tree_once_and_never_rebuilds_what_it_just_stored() {
+        let policy = crate::policy::ServerPolicy {
+            host_only: true,
+            ..Default::default()
+        };
+        let fx = fixture_under(None, policy);
+        let file = |path: &str, text: &str| json!([{"path": path, "content": text}]);
+        fx.ok(
+            "land",
+            "warm",
+            json!({"project": "demo", "motive": "m", "agent": "ana",
+                "files": file("a.txt", "uno\n2\n3\n4\ncinco\n")}),
+        );
+        let project = fx.server.project("demo").unwrap();
+        let store = &project.store;
+        // What `land` leaves, rebuilt from its records on disk and not taken from the cache.
+        let check = |reply: &Value| {
+            let tx = TxId(reply["result"]["tx"].as_u64().unwrap());
+            let hash = store.record(tx).unwrap().manifest;
+            let disk = store.read_manifest(&hash).unwrap();
+            assert_eq!(disk.hash(), hash, "{reply}");
+            assert_eq!(*store.manifest_at(tx).unwrap(), disk);
+            assert_eq!(reply["result"]["manifest"], hash.to_hex());
+        };
+        let counts = || (store.manifest_puts(), store.manifest_reads());
+
+        let (puts, reads) = counts();
+        let reply = fx.land("l1", file("a.txt", "UNO\n2\n3\n4\ncinco\n"), json!({}));
+        project.cfg_cached().unwrap();
+        assert_eq!(counts(), (puts + 1, reads), "{reply}");
+        check(&reply);
+
+        // Behind the tip: the base is the tree of its `@N`, and only the edit and the join are new.
+        let (puts, reads) = counts();
+        let base = json!({"base": "@2"});
+        let reply = fx.land("l2", file("a.txt", "uno\n2\n3\n4\nCINCO\n"), base);
+        project.cfg_cached().unwrap();
+        assert_eq!(counts(), (puts + 2, reads), "{reply}");
+        check(&reply);
+        assert_eq!(fx.text("a.txt"), "UNO\n2\n3\n4\nCINCO\n");
     }
 
     #[test]

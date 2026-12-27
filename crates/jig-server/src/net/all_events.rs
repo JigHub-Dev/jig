@@ -13,6 +13,10 @@
 //! Nothing of a project the token may not read is looked at, named or counted; access is looked at
 //! again for every frame, and a revoked or expired token ends the stream.
 
+// lang:begin
+
+use jig_types::lang::Lang;
+use jig_types::{msg, tr};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +33,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use super::auth::Principal;
-use super::http::{Audit, Body, Shared, refuse};
+use super::http::{Audit, Body, Shared, refuse, said_in};
 use super::policy::{self, Refusal};
 use super::scope::{self, Class, Where};
 use crate::events::{DELETED_KEPT, Leave, deletions, news, news_past, stamp};
@@ -206,7 +210,9 @@ fn record_follow(sh: &Shared, who: &Principal) {
                 "op": "events",
                 "all": true,
                 "project": project.base_name(),
+                // lang:end
                 "tronco": null,
+                // lang:begin
                 "result": "ok",
                 "act": who.act,
                 "time": now,
@@ -391,8 +397,11 @@ pub(super) async fn serve(
     address: Option<String>,
     last: Option<String>,
     types: Option<HashSet<String>>,
+    asked: Lang,
 ) -> Response<Body> {
-    let denied = |status: u16, code: &'static str, message: &str, details: Value| {
+    // Said as the header asks, written down in Spanish.
+    let denied = |status: u16, code: &'static str, message: &dyn Fn() -> String, details: Value| {
+        let kept = said_in(Lang::Es, message);
         sh.audit(Audit {
             who: Some(&who),
             op: "events",
@@ -400,12 +409,12 @@ pub(super) async fn serve(
             folder: None,
             result: code,
             status,
-            reason: Some(message),
+            reason: Some(&kept),
             stream: true,
             anonymous: false,
         });
         refuse(
-            &Refusal::new(status, code, message).with_details(details),
+            &Refusal::new(status, code, said_in(asked, message)).with_details(details),
             Value::Null,
         )
     };
@@ -415,7 +424,11 @@ pub(super) async fn serve(
         return denied(
             403,
             "Forbidden",
-            &format!("el token no tiene el alcance {needed}"),
+            &|| {
+                tr!(
+                    es: "el token no tiene el alcance {needed}",
+                    en: "the token does not have the {needed} scope")
+            },
             json!({"reason": "scope", "needed": needed}),
         );
     }
@@ -424,14 +437,22 @@ pub(super) async fn serve(
             return denied(
                 400,
                 "InvalidArgument",
-                "el cursor no sirve: empieza sin Last-Event-ID y vuelve a leer el estado",
+                &|| {
+                    msg!(
+                        es: "el cursor no sirve: empieza sin Last-Event-ID y vuelve a leer el estado",
+                        en: "the cursor is not valid: start without Last-Event-ID and read the state again"
+                    ).get().to_string()
+                },
                 json!({"reason": "cursor_unusable"}),
             );
         }
         Some(cursor) => cursor,
         None => None,
     };
-    let permit = match super::http::take_place(&sh, &who, "events", true, address) {
+    let taken = said_in(asked, || {
+        super::http::take_place(&sh, &who, "events", true, address)
+    });
+    let permit = match taken {
         Ok(place) => place,
         Err(response) => return response,
     };
@@ -603,6 +624,7 @@ pub(super) async fn serve(
         .expect("a valid response")
 }
 
+// lang:end
 #[cfg(test)]
 mod tests {
     use super::*;

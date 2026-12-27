@@ -14,6 +14,8 @@
 //! has not changed since the change that commit is: otherwise both sides have work of their own and
 //! the pull stops without touching the trunk.
 
+// lang:file
+use jig_types::tr;
 use std::collections::HashMap;
 
 use super::*;
@@ -90,7 +92,9 @@ impl Project {
     pub fn git_pull(&self, gitdir: &str, sha: &str, dry_run: bool) -> Result<Value> {
         let repo = Path::new(gitdir);
         if !repo.is_absolute() {
-            return Err(JigError::invalid("gitdir debe ser una ruta absoluta"));
+            return Err(JigError::invalid(
+                tr!(es: "gitdir debe ser una ruta absoluta", en: "gitdir must be an absolute path"),
+            ));
         }
         let (mirror, _, tip) = self.mirror_sync()?;
         let sha = {
@@ -147,7 +151,7 @@ impl Project {
         let Some((at, base_tx)) = found else {
             return Err(refused(
                 "unrelated",
-                "el remoto y el tronco no tienen ninguna confirmación en común",
+                &tr!(es: "el remoto y el tronco no tienen ninguna confirmación en común", en: "the remote and the trunk have no commit in common"),
                 &records,
                 &line,
             ));
@@ -166,10 +170,7 @@ impl Project {
             line.reverse();
             return Err(refused(
                 "diverged",
-                &format!(
-                    "las historias divergieron desde {} (@{base_tx})",
-                    short(&base)
-                ),
+                &tr!(es: "las historias divergieron desde {} (@{base_tx})", en: "the histories diverged from {} (@{base_tx})", short(&base)),
                 &since,
                 &line,
             ));
@@ -257,20 +258,17 @@ impl Project {
 
 /// A pull that does not enter: what each side has, newest first.
 fn refused(reason: &str, why: &str, jig: &[TxRecord], remote: &[Link]) -> JigError {
-    let mut message = format!("{why}: no se ha cambiado nada en el tronco.\nSolo en jig:");
+    let mut message = tr!(es: "{why}: no se ha cambiado nada en el tronco.\nSolo en jig:", en: "{why}: nothing was changed on the trunk.\nOnly in jig:");
     for r in jig.iter().rev().take(LISTED) {
         let motive = r.motive.lines().next().unwrap_or("");
         message.push_str(&format!("\n  @{} {}", r.id.0, limits::cut(motive, 100)));
     }
-    message.push_str("\nSolo en el remoto:");
+    message.push_str(&tr!(es: "\nSolo en el remoto:", en: "\nOnly on the remote:"));
     for l in remote.iter().take(LISTED) {
         message.push_str(&format!("\n  {} {}", short(&l.sha), l.subject()));
     }
-    message.push_str(&format!(
-        "\n(jig: {} en total; remoto: {} en total). Lleva los cambios de jig al remoto y combínalos allí (git merge en un clon tuyo de jig::<proyecto> y del remoto), o entra los del remoto a mano; jig nunca fuerza ni sobrescribe.",
-        jig.len(),
-        remote.len()
-    ));
+    message.push_str(&tr!(es: "\n(jig: {} en total; remoto: {} en total). Lleva los cambios de jig al remoto y combínalos allí (git merge en un clon tuyo de jig::<proyecto> y del remoto), o entra los del remoto a mano; jig nunca fuerza ni sobrescribe.", en: "\n(jig: {} in total; remote: {} in total). Take the jig changes to the remote and combine them there (git merge in a clone of yours of jig::<project> and of the remote), or land the remote ones by hand; jig never forces or overwrites.", jig.len(),
+        remote.len()));
     JigError::new(ErrorCode::Conflict, message).with_details(json!({
         "reason": reason,
         "jig": jig.iter().rev().take(LISTED).map(|r| json!({"tx": r.id.0, "motive": r.motive})).collect::<Vec<_>>(),

@@ -5,9 +5,12 @@
 //! while anybody works in it and takes a verified backup first. `import_status` says how far a
 //! running `git_import` is, which is the only way to see a project before it appears.
 
+// lang:begin
+
+use jig_fs::os::OpenOptionsExt;
+use jig_types::{msg, tr};
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -52,7 +55,9 @@ impl Imports {
     pub(crate) fn begin(&self, name: &str) -> Result<()> {
         let mut map = lock(&self.0);
         if map.get(name).is_some_and(|p| p.state == "importing") {
-            return Err(busy(format!("ya se está importando {name}")));
+            return Err(busy(
+                tr!(es: "ya se está importando {name}", en: "{name} is already being imported"),
+            ));
         }
         if map.len() >= IMPORTS_KEPT {
             map.retain(|_, p| p.state == "importing");
@@ -114,7 +119,9 @@ fn lock_before<'a>(
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(TryLockError::WouldBlock) => {
-                return Err(busy(format!("{what}; vuelve a intentar")));
+                return Err(busy(
+                    tr!(es: "{what}; vuelve a intentar", en: "{what}; try again"),
+                ));
             }
         }
     }
@@ -123,30 +130,33 @@ fn lock_before<'a>(
 /// Writes the files of a `project_create` request below `dir`, refusing anything that would leave it.
 fn write_inline_files(dir: &Path, files: &[Value]) -> Result<()> {
     for (i, file) in files.iter().enumerate() {
-        let raw = file["path"]
-            .as_str()
-            .ok_or_else(|| JigError::invalid(format!("el archivo {} no tiene 'path'", i + 1)))?;
+        let raw = file["path"].as_str().ok_or_else(|| {
+            JigError::invalid(
+                tr!(es: "el archivo {} no tiene 'path'", en: "file {} has no 'path'", i + 1),
+            )
+        })?;
         let path = RelPath::new(raw)?;
         if path.reaches_rename_temp() {
-            return Err(JigError::invalid(format!(
-                "{raw}: jig reserva ese nombre para renombrar directorios"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "{raw}: jig reserva ese nombre para renombrar directorios", en: "{raw}: jig reserves that name to rename directories"
+                ),
+            ));
         }
         if path.as_str().split('/').any(jig_types::is_jig_dir_name) {
-            return Err(JigError::invalid(format!(
-                "{raw}: .jig es la carpeta de control de jig"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "{raw}: .jig es la carpeta de control de jig", en: "{raw}: .jig is jig’s control folder"
+                ),
+            ));
         }
         let bytes = match (file["content"].as_str(), file["content_base64"].as_str()) {
             (Some(text), None) => text.as_bytes().to_vec(),
             (None, Some(data)) => base64::engine::general_purpose::STANDARD
                 .decode(data)
                 .map_err(|e| {
-                    JigError::invalid(format!("{raw}: content_base64 no es base64 ({e})"))
+                    JigError::invalid(tr!(es: "{raw}: content_base64 no es base64 ({e})", en: "{raw}: content_base64 is not base64 ({e})"))
                 })?,
             _ => {
-                return Err(JigError::invalid(format!(
-                    "{raw}: pon 'content' o 'content_base64' (uno de los dos)"
+                return Err(JigError::invalid(tr!(es: "{raw}: pon 'content' o 'content_base64' (uno de los dos)", en: "{raw}: give 'content' or 'content_base64' (one of the two)"
                 )));
             }
         };
@@ -167,14 +177,14 @@ fn write_inline_files(dir: &Path, files: &[Value]) -> Result<()> {
             .mode(mode)
             .open(&dest)
             .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    JigError::invalid(format!("{raw}: la ruta está repetida"))
-                }
+                std::io::ErrorKind::AlreadyExists => JigError::invalid(
+                    tr!(es: "{raw}: la ruta está repetida", en: "{raw}: the path is repeated"),
+                ),
                 _ => e.into(),
             })?;
         out.write_all(&bytes)?;
         // The umask of the server must not decide the mode of a file of the project.
-        std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        jig_fs::os::set_mode(&dest, mode)?;
     }
     Ok(())
 }
@@ -322,15 +332,15 @@ fn remove_work_dir(root: &Path, key: &str) -> Result<()> {
         (parts.next(), parts.next()),
         (Some(Component::Normal(_)), None)
     ) {
-        return Err(JigError::invalid(format!(
-            "no se borra: {key} no es un nombre de proyecto"
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "no se borra: {key} no es un nombre de proyecto", en: "not deleted: {key} is not a project name"
+            ),
+        ));
     }
     let dir = root.join(key);
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => remove_if_there(&dir),
-        Ok(_) => Err(JigError::invalid(format!(
-            "{} no es una carpeta (¿un enlace?): no se toca",
+        Ok(_) => Err(JigError::invalid(tr!(es: "{} no es una carpeta (¿un enlace?): no se toca", en: "{} is not a folder (a link?): it is left alone",
             dir.display()
         ))
         .server_path(&dir)),
@@ -358,7 +368,11 @@ impl Server {
         let files = match args.0.get("files") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(list)) => list.clone(),
-            Some(_) => return Err(JigError::invalid("'files' debe ser una lista")),
+            Some(_) => {
+                return Err(JigError::invalid(
+                    msg!(es: "'files' debe ser una lista", en: "'files' must be a list").get(),
+                ));
+            }
         };
         let given = |key: &str| -> Result<Option<String>> {
             Ok(args
@@ -385,20 +399,23 @@ impl Server {
             std::fs::create_dir_all(&scratch)?;
             write_inline_files(&scratch, &files)?;
             let slot = self.prepare_new(&staged, args)?;
+            crate::project::init_kit_language(staged.dir())?;
             let (count, manifest, excluded, _) = import_tree(
                 &staged,
                 &scratch,
                 false,
                 TxKind::Import,
+                // Stored as the reason of the first change.
+                // lang:end
                 "proyecto creado",
+                // lang:begin
                 author,
                 self.widens_filter(),
                 self.intake.tree_caps(),
             )?;
             // What the server would ignore or leave out must not vanish in silence.
             if excluded.0 > 0 {
-                return Err(JigError::invalid(format!(
-                    "{} archivo(s) no pueden entrar (solo entra código fuente)",
+                return Err(JigError::invalid(tr!(es: "{} archivo(s) no pueden entrar (solo entra código fuente)", en: "{} file(s) cannot land (only source code lands)",
                     excluded.0
                 ))
                 .with_details(json!({"reason": "not_source", "files": excluded.1})));
@@ -411,10 +428,11 @@ impl Server {
                 .take(10)
                 .collect();
             if !missing.is_empty() {
-                return Err(JigError::invalid(format!(
-                    "estos archivos quedarían fuera por las reglas de exclusión: {}",
-                    missing.join(", ")
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "estos archivos quedarían fuera por las reglas de exclusión: {}", en: "these files would be left out by the exclusion rules: {}",
+                        missing.join(", ")
+                    ),
+                ));
             }
             Ok((count, manifest, slot))
         })();
@@ -454,7 +472,7 @@ impl Server {
         let Some(name) = args.opt_str("project")? else {
             // A folder gives a network token the scope of its project, never the list of them all.
             if args.0.get("folder").is_some_and(|f| !f.is_null()) {
-                return Err(JigError::invalid("falta el argumento 'project'"));
+                return Err(JigError::missing_argument("project"));
             }
             let backups = self.delete_backups.list(&self.home, None, prefix)?;
             return Ok(json!({ "delete_backups": backups }));
@@ -478,8 +496,7 @@ impl Server {
     pub(crate) fn project_delete(&self, args: &Args<'_>) -> Result<Value> {
         let name = args.str("project")?;
         if args.opt_str("confirm")? != Some(name) {
-            return Err(JigError::invalid(format!(
-                "borrar un proyecto es irreversible: repite su nombre en 'confirm' (confirm: \"{name}\")"
+            return Err(JigError::invalid(tr!(es: "borrar un proyecto es irreversible: repite su nombre en 'confirm' (confirm: \"{name}\")", en: "deleting a project is irreversible: repeat its name in 'confirm' (confirm: \"{name}\")"
             ))
             .with_details(json!({"reason": "confirm_required", "project": name})));
         }
@@ -504,22 +521,23 @@ impl Server {
         let mut quiet = Vec::new();
         for (_, p) in &instances {
             if lock(&p.ext.verify.running).is_some() {
-                return Err(busy(format!(
-                    "el verificador de {name} está corriendo: cancélalo (jig verify --cancel) y vuelve a intentar"
-                )));
+                return Err(busy(tr!(es: "el verificador de {name} está corriendo: cancélalo (jig verify --cancel) y vuelve a intentar", en: "the verifier of {name} is running: cancel it (jig verify --cancel) and try again"
+                )).with_next("jig verify --cancel"));
             }
             if p.ext.repair.busy() {
-                return Err(busy(format!("hay una reparación en marcha en {name}")));
+                return Err(busy(
+                    tr!(es: "hay una reparación en marcha en {name}", en: "a repair is running in {name}"),
+                ));
             }
             quiet.push(lock_before(
                 &p.tick,
                 deadline,
-                "el verificador está ocupado",
+                msg!(es: "el verificador está ocupado", en: "the verifier is busy").get(),
             )?);
             quiet.push(lock_before(
                 p.search.update_lock(),
                 deadline,
-                "el índice de búsqueda está trabajando",
+                msg!(es: "el índice de búsqueda está trabajando", en: "the search index is working").get(),
             )?);
         }
         // From here until the project is gone no trunk moves and no change is held: what the
@@ -546,8 +564,7 @@ impl Server {
         if !working.is_empty() {
             return Err(JigError::new(
                 jig_types::ErrorCode::Conflict,
-                format!(
-                    "{name} tiene carpetas ocupadas ({}): entra o libera su trabajo antes de borrarlo",
+                tr!(es: "{name} tiene carpetas ocupadas ({}): entra o libera su trabajo antes de borrarlo", en: "{name} has busy folders ({}): land or release their work before deleting it",
                     working.join(", ")
                 ),
             )
@@ -619,9 +636,9 @@ impl Server {
         }));
         let next = match kept {
             Some(path) => {
-                format!("el nombre queda libre; para recuperarlo: jig restore {path} <hogar nuevo>")
+                tr!(es: "el nombre queda libre; para recuperarlo: jig restore {path} <hogar nuevo>", en: "the name is free; to recover it: jig restore {path} <new home>")
             }
-            None => "el nombre queda libre; no se guardó copia (supera delete_backups_max_mb): no se puede recuperar".to_string(),
+            None => msg!(es: "el nombre queda libre; no se guardó copia (supera delete_backups_max_mb): no se puede recuperar", en: "the name is free; no copy was kept (over delete_backups_max_mb): it cannot be recovered").get().to_string(),
         };
         Ok(json!({
             "project": name,
@@ -652,6 +669,7 @@ impl Server {
                 projects: vec![name.to_string()],
                 quick: false,
                 keep: None,
+                full: false,
             },
         )?;
         let mut projects = self.projects.write().unwrap_or_else(|e| e.into_inner());
@@ -670,6 +688,7 @@ impl Server {
         Ok((dir, report.manifest.created_unix_ms, trash))
     }
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {
@@ -691,7 +710,8 @@ mod tests {
         );
         let p = json!({"project": "demo", "confirm": "demo"});
         let deleted = call(server, &format!("d{i}"), "project_delete", p);
-        PathBuf::from(deleted["result"]["backup"]["path"].as_str().unwrap())
+        let path = deleted["result"]["backup"]["path"].as_str();
+        PathBuf::from(path.unwrap_or_else(|| panic!("the delete kept no backup: {deleted}")))
     }
 
     #[test]

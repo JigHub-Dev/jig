@@ -39,7 +39,7 @@ pub use blobs::{BlobCounters, BlobStore};
 pub use blobs::{BlobUsage, Reservation, Trial};
 pub use cache::ByteLru;
 pub use copy::{CopyOptions, CopyReport};
-pub use log::{Recovery, TxHead};
+pub use log::{Recovery, TxAbout, TxHead};
 pub use manifests::ManifestChain;
 pub use mlist::{
     FULL_EVERY, ManifestBase, ManifestRecord, manifest_from_record, manifest_name, manifest_record,
@@ -276,6 +276,7 @@ pub struct Store {
     /// serves, for as long as it lives.
     origin: std::sync::OnceLock<Box<[u128]>>,
     manifest_reads: std::sync::atomic::AtomicU64,
+    manifest_puts: std::sync::atomic::AtomicU64,
 }
 
 fn path_key(path: &RelPath) -> u128 {
@@ -306,11 +307,12 @@ pub fn release_unused(after: std::time::Duration) -> bool {
     pack::trim_copies();
     let manifests = MANIFESTS.release_unused(after);
     let passing = PASSING.release_unused(after);
+    let about = log::release_unused(after);
     let contents = pack::SHARED_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .release_unused(after);
-    manifests || passing || contents
+    manifests || passing || about || contents
 }
 
 /// What the manifests in use take now, by [`set_manifest_cache_bytes`]'s count.
@@ -492,6 +494,7 @@ impl Store {
             guard: None,
             origin: Default::default(),
             manifest_reads: Default::default(),
+            manifest_puts: Default::default(),
         };
         store.verify_tip()?;
         let mut store = store;
@@ -499,8 +502,7 @@ impl Store {
             store.info.project_id = Some(random_uuid()?);
             let file = store.dir.join("project.json");
             // Keeps the permissions the server may have tightened.
-            let mode =
-                std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file)?.permissions());
+            let mode = jig_fs::os::mode_of(&std::fs::metadata(&file)?);
             jig_fs::write_atomic(
                 &file,
                 &serde_json::to_vec_pretty(&store.info)?,
@@ -655,6 +657,8 @@ impl Store {
         charged: bool,
     ) -> Result<Hash> {
         // A `jigd` that does not know manifest records must refuse the project from now on.
+        self.manifest_puts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.mark_packs_allowed()?;
         let base = match previous {
             Some(hash) => Some(hash),
@@ -662,6 +666,21 @@ impl Store {
             None => None,
         };
         self.blobs.put_manifest(manifest, base.as_ref(), charged)
+    }
+
+    /// How many whole trees have been handed over to be stored: each one is validated, serialised
+    /// and hashed, so tests use it to pin what a request costs.
+    pub fn manifest_puts(&self) -> u64 {
+        self.manifest_puts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Keeps `tree` parsed for [`Store::manifest_shared`], so that it is not rebuilt from its
+    /// records. The caller stored it, and `hash` is its name.
+    pub fn remember_manifest(&self, hash: &Hash, tree: std::sync::Arc<Manifest>) {
+        debug_assert_eq!(*hash, tree.hash());
+        let weight = manifest_weight(&tree);
+        MANIFESTS.insert((self.root.clone(), *hash), tree, weight);
     }
 
     /// Takes a manifest record a client built ([`manifest_record`]): rebuilds its tree over its
@@ -728,6 +747,11 @@ impl Store {
     /// A path from which the blob can be read as a file (see [`BlobStore::readable_path`]).
     pub fn readable_path(&self, hash: &Hash) -> Result<PathBuf> {
         self.blobs.readable_path(hash)
+    }
+
+    /// The file of the blob, when it is loose and whole.
+    pub fn loose_path(&self, hash: &Hash) -> Result<Option<PathBuf>> {
+        self.blobs.loose_path(hash)
     }
 
     /// Reads a blob; `NotFound` if absent.
@@ -927,7 +951,7 @@ impl Store {
             (guard.0)(record)?;
         }
         if record.id.0 == self.tip().0 + 1 {
-            let next = self.read_manifest(&record.manifest)?;
+            let next = self.manifest_shared(&record.manifest)?;
             self.check_new_names(&next, self.tip())?;
         }
         let entries = self.entries_after(record, &[])?;
@@ -988,7 +1012,7 @@ impl Store {
 
     /// The checks of [`Store::append`] for each record, counting what the ones before it add.
     fn admit_all(&self, records: &[TxRecord], names_checked: bool) -> Result<()> {
-        let mut before: Option<Manifest> = None;
+        let mut before: Option<std::sync::Arc<Manifest>> = None;
         for (at, record) in records.iter().enumerate() {
             if !self.blobs.contains(&record.manifest) {
                 return Err(JigError::not_found(format!(
@@ -1002,9 +1026,9 @@ impl Store {
             if !names_checked {
                 let previous = match before.take() {
                     Some(previous) => previous,
-                    None => self.manifest(self.tip())?,
+                    None => self.manifest_at(self.tip())?,
                 };
-                let next = self.read_manifest(&record.manifest)?;
+                let next = self.manifest_shared(&record.manifest)?;
                 if next.has_questionable_names() {
                     next.check_new_names(&previous)?;
                 }
@@ -1041,7 +1065,7 @@ impl Store {
         if !next.has_questionable_names() {
             return Ok(());
         }
-        next.check_new_names(&self.manifest(before)?)
+        next.check_new_names(&*self.manifest_at(before)?)
     }
 
     /// Like [`Store::append`] but without flushing the log: for building a project nobody can open yet
@@ -1073,6 +1097,16 @@ impl Store {
     /// The manifest, time and kind of record `id`, without parsing its changes.
     pub fn record_head(&self, id: TxId) -> Result<TxHead> {
         self.log.head(id)
+    }
+
+    /// What a history search filters record `id` by, kept in memory once read.
+    pub fn record_about(&self, id: TxId) -> Result<std::sync::Arc<TxAbout>> {
+        self.log.about(id)
+    }
+
+    /// How many times [`Store::record_about`] had to read the disk.
+    pub fn about_reads(&self) -> u64 {
+        self.log.about_reads()
     }
 
     /// How many whole records have been parsed (tests use it to pin what a request costs).

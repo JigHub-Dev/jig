@@ -80,7 +80,7 @@ curl -fsSL https://jighub.dev/install.sh | sh
 export PATH="$HOME/.jig/bin:$PATH"
 ```
 
-On Windows, run it inside WSL2.
+On Windows, run it inside WSL2: [step-by-step guide (in Spanish)](docs/WSL.md).
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -183,6 +183,7 @@ the documentation is in Spanish, and so are the messages the programs print toda
 - [docs/PROTOCOLO.md](docs/PROTOCOLO.md): every operation of `jigd`, limits and the network section.
 - [docs/PUESTA-EN-SERVICIO.md](docs/PUESTA-EN-SERVICIO.md): running it as a service, backup and restore.
 - [docs/LINUX.md](docs/LINUX.md): Linux requirements and differences.
+- [docs/WSL.md](docs/WSL.md): using jig on Windows through WSL2.
 - [resolvers/README.md](resolvers/README.md): plugging in a conflict resolver.
 
 ## Contributing

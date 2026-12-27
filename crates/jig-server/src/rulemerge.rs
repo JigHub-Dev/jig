@@ -1,12 +1,14 @@
 //! Content merge in the server: the rule merger over the project's store, regeneration of
 //! generated files and the conflict reports (contract F2 §A.5 to §A.7).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jig_core::{
-    ContentMerge, ContentMerger, SequenceOutcome,
-    Blobs, ConflictHunk, FileConflict, MergeNote, RegenRequest, Renumbered, Rule, RuleMerger,
-    RuleSet, diff, merge_files,
+    Blobs, ConflictHunk, ContentMerge, ContentMerger, FileConflict, MergeNote, RegenRequest,
+    Renumbered, Rule, RuleMerger, RuleSet, SequenceOutcome, diff, merge_files,
 };
 use jig_store::Store;
 use jig_types::{Entry, ErrorCode, Hash, JigError, Manifest, RelPath};
@@ -20,17 +22,21 @@ use crate::util::{Result, conflict_kind};
 /// why (`Project::exec_off`).
 pub(crate) fn no_regeneration(off: &str, requests: &[RegenRequest]) -> JigError {
     let why = if off == "host_only" {
-        "este jigd solo aloja (host_only)"
+        msg!(es: "este jigd solo aloja (host_only)", en: "this jigd only hosts (host_only)").get()
     } else {
-        "este jigd no ejecuta comandos de este proyecto (server_exec; lo permite quien administra con `jig project server-exec <proyecto> on`)"
+        msg!(
+            es: "este jigd no ejecuta comandos de este proyecto (server_exec; lo permite quien administra con `jig project server-exec <proyecto> on`)",
+            en: "this jigd does not run this project's commands (server_exec; the administrator allows it with `jig project server-exec <project> on`)"
+        ).get()
     };
     let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
     // The command is left out: the project wrote it, and an agent told to run it would go around
     // the person's approval.
     JigError::new(
         ErrorCode::Unsupported,
-        format!(
-            "hay que regenerar {} y {why}: la regla regenerate del proyecto no corrió. Su orden viene del servidor, no la corras por tu cuenta: haz jig sync (quedan como choque: jig resolve) y pide a tu persona que la revise en jig.toml (en un clon se aprueba con `jig trust --hash <huella>`), o regenera tú esos archivos; después jig land",
+        tr!(
+                es: "hay que regenerar {} y {why}: la regla regenerate del proyecto no corrió. Su orden viene del servidor, no la corras por tu cuenta: haz jig sync (quedan como choque: jig resolve) y pide a tu persona que la revise en jig.toml (en un clon se aprueba con `jig trust --hash <huella>`), o regenera tú esos archivos; después jig land",
+                en: "{} must be regenerated and {why}: the project's regenerate rule did not run. Its command comes from the server, do not run it on your own: run jig sync (they stay as a clash: jig resolve) and ask your person to review it in jig.toml (in a clone it is approved with `jig trust --hash <fingerprint>`), or regenerate those files yourself; then jig land",
             paths.join(", ")
         ),
     )
@@ -41,8 +47,9 @@ pub(crate) fn no_regeneration(off: &str, requests: &[RegenRequest]) -> JigError 
 /// wants it undone does it in a copy, where the regeneration can run.
 pub(crate) fn revert_by_hand(of: u64, requests: &[RegenRequest]) -> String {
     let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
-    format!(
-        "deshacer @{of} pide regenerar {paths} y este servidor no ejecuta comandos del proyecto. Hazlo en tu copia: jig start, deja los archivos de @{of} como estaban antes (jig show @{of} los lista; jig cat @{before} <ruta>), regenera {paths} y jig land",
+    tr!(
+            es: "deshacer @{of} pide regenerar {paths} y este servidor no ejecuta comandos del proyecto. Hazlo en tu copia: jig start, deja los archivos de @{of} como estaban antes (jig show @{of} los lista; jig cat @{before} <ruta>), regenera {paths} y jig land",
+            en: "undoing @{of} requires regenerating {paths} and this server does not run the project's commands. Do it in your copy: jig start, put the files of @{of} back as they were before (jig show @{of} lists them; jig cat @{before} <path>), regenerate {paths} and jig land",
         paths = paths.join(", "),
         before = of.saturating_sub(1),
     )
@@ -346,13 +353,15 @@ impl FolderCtx<'_> {
                 continue;
             }
             let message = if out.timed_out {
-                format!(
-                    "el comando de regeneración superó el límite de {} s y se detuvo",
+                tr!(
+                        es: "el comando de regeneración superó el límite de {} s y se detuvo",
+                        en: "the regenerate command went over the {} s limit and was stopped",
                     limit.as_secs()
                 )
             } else {
-                format!(
-                    "el comando de regeneración falló con código {}",
+                tr!(
+                        es: "el comando de regeneración falló con código {}",
+                        en: "the regenerate command failed with code {}",
                     out.exit_code
                 )
             };

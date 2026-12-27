@@ -1,7 +1,9 @@
+// lang:file
 //! Copies of a project and who may read a project without a token (P6, P11):
 //! `jig copy`, `jig derivatives`, `jig project show`, `jig project public` and
 //! `jig project server-exec`.
 
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::App;
@@ -61,17 +63,15 @@ impl Flags {
         }
         match flag {
             "--as" => {
-                self.to = Some(
-                    rest.next()
-                        .cloned()
-                        .ok_or("--as necesita el nombre nuevo")?,
-                );
+                self.to = Some(rest.next().cloned().ok_or(
+                    msg!(es: "--as necesita el nombre nuevo", en: "--as needs the new name").get(),
+                )?);
             }
             "--share-store" => {
                 self.share = Some(
                     rest.next()
                         .cloned()
-                        .ok_or("--share-store necesita clone, link o none")?,
+                        .ok_or(msg!(es: "--share-store necesita clone, link o none", en: "--share-store needs clone, link or none").get())?,
                 );
             }
             "--no-notes" => self.no_notes = true,
@@ -112,7 +112,7 @@ pub fn parse(
                 no_notes: flags.no_notes,
                 share: flags.share,
             }),
-            None => Err("falta --as <nombre nuevo>: jig copy <origen> --as <nuevo>".into()),
+            None => Err(msg!(es: "falta --as <nombre nuevo>: jig copy <origen> --as <nuevo>", en: "missing --as <new name>: jig copy <source> --as <new>").get().into()),
         },
         ("derivatives", []) => Ok(DeriveCmd::Derivatives { project: None }),
         ("derivatives", [p]) => Ok(DeriveCmd::Derivatives {
@@ -145,9 +145,9 @@ pub fn parse(
             project: p.clone(),
             set: Some(group.clone()),
         }),
-        ("copy", _) => Err("uso: jig copy <origen> --as <nuevo> [--until @N] [--no-notes] [--share-store=clone|link|none]".into()),
-        ("derivatives", _) => Err("uso: jig derivatives [<proyecto>]".into()),
-        _ => Err("uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project group <proyecto> [<grupo>] | jig project unlink <proyecto>".into()),
+        ("copy", _) => Err(msg!(es: "uso: jig copy <origen> --as <nuevo> [--until @N] [--no-notes] [--share-store=clone|link|none]", en: "usage: jig copy <source> --as <new> [--until @N] [--no-notes] [--share-store=clone|link|none]").get().into()),
+        ("derivatives", _) => Err(msg!(es: "uso: jig derivatives [<proyecto>]", en: "usage: jig derivatives [<project>]").get().into()),
+        _ => Err(msg!(es: "uso: jig project show [<proyecto>] | jig project public [<proyecto>] [--off] | jig project server-exec <proyecto> on|off | jig project group <proyecto> [<grupo>] | jig project unlink <proyecto>", en: "usage: jig project show [<project>] | jig project public [<project>] [--off] | jig project server-exec <project> on|off | jig project group <project> [<group>] | jig project unlink <project>").get().into()),
     }
 }
 
@@ -158,11 +158,15 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 fn copy_text(r: &Value) -> String {
     let d = &r["derived_from"];
     let rep = &r["report"];
-    format!(
-        "Copiado {} @1..@{} como {} ({} registros).\n\
+    tr!(
+        es: "Copiado {} @1..@{} como {} ({} registros).\n\
          Contenidos: {} compartidos, {} copiados ({} bytes nuevos), {} paquetes compartidos. Modo {}.\n\
          Notas: {}. El derivado nace sin verificar y sin carpetas.\n\
          Siguiente paso: {}\n",
+        en: "Copied {} @1..@{} as {} ({} records).\n\
+             Contents: {} shared, {} copied ({} new bytes), {} packs shared. Mode {}.\n\
+             Notes: {}. The fork starts unverified and with no folders.\n\
+             Next step: {}\n",
         s(d, "project"),
         d["tx"],
         s(r, "project"),
@@ -173,30 +177,32 @@ fn copy_text(r: &Value) -> String {
         rep["packs_shared"],
         s(r, "share_store"),
         if r["notes_copied"] == true {
-            "copiadas"
+            msg!(es: "copiadas", en: "copied").get()
         } else {
-            "no copiadas (solo su hash)"
+            msg!(es: "no copiadas (solo su hash)", en: "not copied (only their hash)").get()
         },
         s(r, "next"),
     )
 }
 
 fn info_text(r: &Value) -> String {
-    let mut text = format!(
-        "{} · punta @{} · {}\n",
+    let mut text = tr!(
+        es: "{} · punta @{} · {}\n",
+        en: "{} · tip @{} · {}\n",
         s(r, "project"),
         r["tip"],
         if r["public"] == true {
-            "pública (se lee sin token)"
+            msg!(es: "pública (se lee sin token)", en: "public (readable without a token)").get()
         } else {
-            "privada"
+            msg!(es: "privada", en: "private").get()
         }
     );
     if let Some(o) = r.get("origin").filter(|o| o["private"] == true) {
-        text.push_str(&format!("Es {}.\n", s(o, "text")));
+        text.push_str(&tr!(es: "Es {}.\n", en: "It is {}.\n", s(o, "text")));
     } else if let Some(o) = r.get("origin").filter(|o| !o.is_null()) {
-        text.push_str(&format!(
-            "Copia de {}:{} hasta @{} (los @N hasta ahí son los mismos cambios), por {}, modo {}.\n",
+        text.push_str(&tr!(
+            es: "Copia de {}:{} hasta @{} (los @N hasta ahí son los mismos cambios), por {}, modo {}.\n",
+            en: "Copy of {}:{} up to @{} (the @N up to there are the same changes), by {}, mode {}.\n",
             s(o, "project"),
             s(o, "trunk"),
             o["cut_tx"],
@@ -214,8 +220,11 @@ fn info_text(r: &Value) -> String {
             .join(", ")
     };
     for (label, key) in [
-        ("Derivados", "derivatives"),
-        ("Comparte contenidos con", "shares_store_with"),
+        (msg!(es: "Derivados", en: "Forks").get(), "derivatives"),
+        (
+            msg!(es: "Comparte contenidos con", en: "Shares contents with").get(),
+            "shares_store_with",
+        ),
     ] {
         let names = list(key);
         if !names.is_empty() {
@@ -265,11 +274,11 @@ impl App {
                 self.finish(r, |r| {
                     let list = r["derivatives"].as_array().map_or(&[][..], Vec::as_slice);
                     if list.is_empty() {
-                        return format!("{} no tiene derivados.\n", s(r, "project"));
+                        return tr!(es: "{} no tiene derivados.\n", en: "{} has no forks.\n", s(r, "project"));
                     }
                     list.iter()
                         .map(|d| {
-                            format!("{} (hasta @{})\n", s(d, "project"), d["origin"]["cut_tx"])
+                            tr!(es: "{} (hasta @{})\n", en: "{} (up to @{})\n", s(d, "project"), d["origin"]["cut_tx"])
                         })
                         .collect()
                 })
@@ -289,14 +298,16 @@ impl App {
                 );
                 self.finish(r, |r| {
                     if r["server_exec"] == true {
-                        format!(
-                            "{}: el servidor ejecuta sus comandos.\nOjo: {}.\n",
+                        tr!(
+                            es: "{}: el servidor ejecuta sus comandos.\nOjo: {}.\n",
+                            en: "{}: the server runs its commands.\nCareful: {}.\n",
                             s(r, "project"),
                             s(r, "note")
                         )
                     } else {
-                        format!(
-                            "{}: el servidor no ejecuta sus comandos.\n",
+                        tr!(
+                            es: "{}: el servidor no ejecuta sus comandos.\n",
+                            en: "{}: the server does not run its commands.\n",
                             s(r, "project")
                         )
                     }
@@ -308,9 +319,11 @@ impl App {
                     json!({"project": project, "confirm": project}),
                 );
                 self.finish(r, |r| {
-                    format!(
-                        "{}: desenlazado en @{} (último @ del origen: {}). Ya admite cambios propios y \
-                         no más subidas; server_exec sigue apagado.\n",
+                    tr!(
+                        es: "{}: desenlazado en @{} (último @ del origen: {}). Ya admite cambios propios y \
+                             no más subidas; server_exec sigue apagado.\n",
+                        en: "{}: unlinked at @{} (last @ of the source: {}). It now takes its own changes and \
+                             no more pushes; server_exec stays off.\n",
                         s(r, "project"),
                         r["tip"],
                         r["last_origin_tx"]
@@ -324,12 +337,14 @@ impl App {
                 }
                 let r = self.request("project_group", args);
                 self.finish(r, |r| match r["group"].as_str() {
-                    Some(group) => format!(
-                        "{}: {group}; sus trabajos van a los runners de ese grupo.\n",
+                    Some(group) => tr!(
+                        es: "{}: {group}; sus trabajos van a los runners de ese grupo.\n",
+                        en: "{}: {group}; its jobs go to the runners of that group.\n",
                         s(r, "project")
                     ),
-                    None => format!(
-                        "{p} no tiene grupo. Para darle uno: jig project group {p} <grupo>\n",
+                    None => tr!(
+                        es: "{p} no tiene grupo. Para darle uno: jig project group {p} <grupo>\n",
+                        en: "{p} has no group. To give it one: jig project group {p} <group>\n",
                         p = s(r, "project")
                     ),
                 })
@@ -342,12 +357,13 @@ impl App {
                 let r = self.request("project_access", json!({"project": project, "public": on}));
                 self.finish(r, |r| {
                     if r["public"] == true {
-                        format!(
-                            "{} es pública: cualquiera la lee sin token (solo lectura).\n",
+                        tr!(
+                            es: "{} es pública: cualquiera la lee sin token (solo lectura).\n",
+                            en: "{} is public: anyone can read it without a token (read only).\n",
                             s(r, "project")
                         )
                     } else {
-                        format!("{} es privada.\n", s(r, "project"))
+                        tr!(es: "{} es privada.\n", en: "{} is private.\n", s(r, "project"))
                     }
                 })
             }

@@ -1,3 +1,4 @@
+// lang:file
 //! `jig hook probe [--inject]`: records what Claude Code really hands a hook (P14 criterion P0). It writes one JSON
 //! line per call to `$JIG_PROBE_LOG` (default `<tmp>/jig-probe.jsonl`) with the identifiers, the working directory and
 //! the relevant environment, and never blocks anything. With `--inject` it also exercises the three channels the
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use jig_types::{msg, tr};
 use serde_json::{Map, Value, json};
 
 const INPUT_MAX: u64 = 4 * 1024 * 1024;
@@ -79,7 +81,7 @@ pub fn record(input: &Value, injected: bool) -> Value {
     json!({
         "ts_ms": ts,
         "pid": std::process::id(),
-        "ppid": std::os::unix::process::parent_id(),
+        "ppid": jig_fs::os::parent_id(),
         "inject": injected,
         "event": input["hook_event_name"],
         "session_id": input["session_id"],
@@ -176,7 +178,13 @@ pub fn report(lines: &[Value]) -> String {
         .filter(|l| l["event"] == "SessionStart")
         .filter_map(|l| l["session_id"].as_str())
         .collect();
-    let yes = |b: bool| if b { "SÍ" } else { "NO / sin datos" };
+    let yes = |b: bool| {
+        if b {
+            msg!(es: "SÍ", en: "YES").get()
+        } else {
+            msg!(es: "NO / sin datos", en: "NO / no data").get()
+        }
+    };
     let pre_bash_sub = sub
         .iter()
         .any(|l| l["event"] == "PreToolUse" && l["tool_name"] == "Bash");
@@ -195,20 +203,20 @@ pub fn report(lines: &[Value]) -> String {
                 .as_str()
                 .is_some_and(|s| root_sessions.contains(&s))
         });
-    let mut out = String::from("Informe de jig hook probe (criterio P0)\n");
-    out += &format!(
-        "  llamadas registradas: {}, de subagentes: {}\n",
+    let mut out = String::from(msg!(es: "Informe de jig hook probe (criterio P0)\n", en: "jig hook probe report (criterion P0)\n").get());
+    out += &tr!(
+        es: "  llamadas registradas: {}, de subagentes: {}\n", en: "  calls recorded: {}, from sub-agents: {}\n",
         lines.len(),
         sub.len()
     );
-    out += &format!(
-        "  (a) agent_id/agent_type en PreToolUse Bash: {}; PostToolUse Bash: {}; Write/Edit: {}\n",
+    out += &tr!(
+        es: "  (a) agent_id/agent_type en PreToolUse Bash: {}; PostToolUse Bash: {}; Write/Edit: {}\n", en: "  (a) agent_id/agent_type in PreToolUse Bash: {}; PostToolUse Bash: {}; Write/Edit: {}\n",
         yes(pre_bash_sub),
         yes(post_bash_sub),
         yes(edit_sub)
     );
-    out += &format!(
-        "  (b) session_id del subagente = el del padre: {}\n",
+    out += &tr!(
+        es: "  (b) session_id del subagente = el del padre: {}\n", en: "  (b) the sub-agent's session_id = the parent's: {}\n",
         yes(same_session)
     );
     let envfile = sub
@@ -219,8 +227,8 @@ pub fn report(lines: &[Value]) -> String {
                 .as_str()
                 .is_some_and(|r| r.contains("envfile=from-session-start"))
         });
-    out += &format!(
-        "  (c) el Bash del subagente ve lo escrito en CLAUDE_ENV_FILE: {}\n",
+    out += &tr!(
+        es: "  (c) el Bash del subagente ve lo escrito en CLAUDE_ENV_FILE: {}\n", en: "  (c) the sub-agent's Bash sees what was written in CLAUDE_ENV_FILE: {}\n",
         yes(envfile)
     );
     let upd = sub
@@ -231,8 +239,8 @@ pub fn report(lines: &[Value]) -> String {
                 .as_str()
                 .is_some_and(|r| r.contains("inj=agent") || r.contains("inj=a"))
         });
-    out += &format!(
-        "  (d) updatedInput antepuso el export en el Bash del subagente: {}\n",
+    out += &tr!(
+        es: "  (d) updatedInput antepuso el export en el Bash del subagente: {}\n", en: "  (d) updatedInput put the export first in the sub-agent's Bash: {}\n",
         yes(upd)
     );
     let ctx = lines.iter().any(|l| {
@@ -241,8 +249,8 @@ pub fn report(lines: &[Value]) -> String {
                 .as_str()
                 .is_some_and(|m| m.contains("JIG_PROBE_CONTEXT_MARKER="))
     });
-    out += &format!(
-        "  (e) additionalContext de SubagentStart llegó al subagente: {}\n",
+    out += &tr!(
+        es: "  (e) additionalContext de SubagentStart llegó al subagente: {}\n", en: "  (e) the additionalContext of SubagentStart reached the sub-agent: {}\n",
         yes(ctx)
     );
     let root_cwd = lines
@@ -250,12 +258,12 @@ pub fn report(lines: &[Value]) -> String {
         .find(|l| l["event"] == "SessionStart")
         .and_then(|l| l["cwd"].as_str());
     let sub_cwds: Vec<&str> = sub.iter().filter_map(|l| l["cwd"].as_str()).collect();
-    out +=
-        &format!("  (f) cwd del padre: {root_cwd:?}; cwd en hooks del subagente: {sub_cwds:?}\n");
-    out += "  Variables de entorno del proceso del hook en el subagente (primera llamada): ";
-    out += &sub
-        .first()
-        .map_or("sin datos".to_string(), |l| l["env"].to_string());
+    out += &tr!(es: "  (f) cwd del padre: {root_cwd:?}; cwd en hooks del subagente: {sub_cwds:?}\n", en: "  (f) parent cwd: {root_cwd:?}; cwd in the sub-agent's hooks: {sub_cwds:?}\n");
+    out += msg!(es: "  Variables de entorno del proceso del hook en el subagente (primera llamada): ", en: "  Environment variables of the hook process in the sub-agent (first call): ").get();
+    out += &sub.first().map_or(
+        msg!(es: "sin datos", en: "no data").get().to_string(),
+        |l| l["env"].to_string(),
+    );
     out.push('\n');
     out
 }
@@ -285,14 +293,14 @@ fn setup(dir: &str) -> String {
     if let Some(d) = path.parent()
         && std::fs::create_dir_all(d).is_err()
     {
-        return format!("no se pudo crear {}\n", d.display());
+        return tr!(es: "no se pudo crear {}\n", en: "could not create {}\n", d.display());
     }
     let text = serde_json::to_string_pretty(&json!({"hooks": hooks})).unwrap_or_default();
     if let Err(e) = std::fs::write(&path, text) {
         return format!("{}: {e}\n", path.display());
     }
-    format!(
-        "Escrito {}.\nDesde esa carpeta, en una terminal con sesión de Claude Code:\n  export JIG_PROBE_LOG={dir}/probe.jsonl\n  claude -p \"Lanza con la herramienta Agent un subagente general-purpose que ejecute con Bash: echo PROBE_ME inj=$JIG_PROBE_INJECTED envfile=$JIG_PROBE_ENVFILE pwd=$(pwd); que cree {dir}/sub.txt con Write; y que repita cualquier texto JIG_PROBE_CONTEXT_MARKER que vea en su contexto. Luego ejecuta tú el mismo echo.\" --allowedTools \"Bash,Agent,Write\"\ny después:  jig hook probe --report {dir}/probe.jsonl\n",
+    tr!(
+        es: "Escrito {}.\nDesde esa carpeta, en una terminal con sesión de Claude Code:\n  export JIG_PROBE_LOG={dir}/probe.jsonl\n  claude -p \"Lanza con la herramienta Agent un subagente general-purpose que ejecute con Bash: echo PROBE_ME inj=$JIG_PROBE_INJECTED envfile=$JIG_PROBE_ENVFILE pwd=$(pwd); que cree {dir}/sub.txt con Write; y que repita cualquier texto JIG_PROBE_CONTEXT_MARKER que vea en su contexto. Luego ejecuta tú el mismo echo.\" --allowedTools \"Bash,Agent,Write\"\ny después:  jig hook probe --report {dir}/probe.jsonl\n", en: "Wrote {}.\nFrom that folder, in a terminal with a Claude Code session:\n  export JIG_PROBE_LOG={dir}/probe.jsonl\n  claude -p \"With the Agent tool, launch a general-purpose sub-agent that runs with Bash: echo PROBE_ME inj=$JIG_PROBE_INJECTED envfile=$JIG_PROBE_ENVFILE pwd=$(pwd); creates {dir}/sub.txt with Write; and repeats any JIG_PROBE_CONTEXT_MARKER text it sees in its context. Then run the same echo yourself.\" --allowedTools \"Bash,Agent,Write\"\nand then:  jig hook probe --report {dir}/probe.jsonl\n",
         path.display()
     )
 }

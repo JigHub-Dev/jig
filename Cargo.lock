@@ -494,6 +494,7 @@ dependencies = [
 name = "jig-affected"
 version = "0.1.0"
 dependencies = [
+ "jig-types",
  "tempfile",
  "toml",
 ]
@@ -502,6 +503,7 @@ dependencies = [
 name = "jig-agentkit"
 version = "0.1.0"
 dependencies = [
+ "jig-types",
  "serde",
  "serde_json",
 ]
@@ -512,6 +514,7 @@ version = "0.1.0"
 dependencies = [
  "jig-fs",
  "jig-types",
+ "memchr",
  "regex",
  "serde",
  "tempfile",
@@ -532,9 +535,11 @@ dependencies = [
 name = "jig-fs"
 version = "0.1.0"
 dependencies = [
+ "jig-types",
  "libc",
  "tempfile",
  "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -610,6 +615,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]
@@ -632,6 +638,8 @@ name = "jig-search"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "jig-fs",
+ "jig-types",
  "serde",
  "serde_json",
  "tempfile",

@@ -2,7 +2,10 @@
 //! scope check, the identity taken from the token (never from the arguments), and the HTTP status of
 //! each error code. Pure functions, so the rules are tested without a socket.
 
+// lang:file
+
 use jig_types::trunk::{PRINCIPAL, TxRef};
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use super::auth::Principal;
@@ -37,6 +40,12 @@ impl Refusal {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Refusal {
         Refusal::new(400, "InvalidArgument", message)
+    }
+
+    /// The same refusal as [`jig_types::JigError::unknown_op`].
+    pub(crate) fn unknown_op(op: &str) -> Refusal {
+        let e = jig_types::JigError::unknown_op(op);
+        Refusal::invalid(e.message).with_details(e.details)
     }
 
     /// The response object, the same shape the socket answers.
@@ -175,36 +184,45 @@ pub(crate) fn prepare(
     body: Value,
 ) -> Result<Prepared, Refusal> {
     let Some(mut request) = body.as_object().cloned() else {
-        return Err(Refusal::invalid("el cuerpo debe ser un objeto JSON"));
+        return Err(Refusal::invalid(
+            msg!(es: "el cuerpo debe ser un objeto JSON", en: "the body must be a JSON object")
+                .get(),
+        ));
     };
     let op = request
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| Refusal::invalid("falta 'op'"))?
+        .ok_or_else(|| Refusal::invalid(msg!(es: "falta 'op'", en: "'op' is missing").get()))?
         .to_string();
     if op != route_op {
-        return Err(Refusal::invalid(format!(
-            "la operación del cuerpo ({op}) no es la de la ruta ({route_op})"
+        return Err(Refusal::invalid(tr!(
+                es: "la operación del cuerpo ({op}) no es la de la ruta ({route_op})",
+                en: "the operation in the body ({op}) is not the route's ({route_op})"
         )));
     }
     if scope::class_of(&op).is_none() {
-        return Err(Refusal::invalid(format!("operación desconocida: {op}")));
+        return Err(Refusal::unknown_op(&op));
     }
     if scope::local_only(&op) {
         return Err(Refusal::new(
             403,
             "Forbidden",
-            format!("la operación {op} solo se atiende por el socket local"),
+            tr!(
+                es: "la operación {op} solo se atiende por el socket local",
+                en: "operation {op} is only served on the local socket"),
         )
         .with_details(json!({"reason": "local_only"})));
     }
     let mut args = match request.remove("args") {
         None | Some(Value::Null) => json!({}),
         Some(v) if v.is_object() => v,
-        Some(_) => return Err(Refusal::invalid("'args' debe ser un objeto")),
+        Some(_) => {
+            return Err(Refusal::invalid(
+                msg!(es: "'args' debe ser un objeto", en: "'args' must be an object").get(),
+            ));
+        }
     };
-    let class = scope::class_of_request(&op, &args)
-        .ok_or_else(|| Refusal::invalid(format!("operación desconocida: {op}")))?;
+    let class = scope::class_of_request(&op, &args).ok_or_else(|| Refusal::unknown_op(&op))?;
     drop_unreadable_lookups(who, &op, class, &mut args);
     // The scope is checked against one project and operations with a folder act on the folder's:
     // they must be the same, or a token of one project would reach another's folders.
@@ -214,14 +232,20 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            format!("la carpeta no es del proyecto {named}"),
+            tr!(
+                es: "la carpeta no es del proyecto {named}",
+                en: "the folder does not belong to project {named}"),
         )
         .with_details(json!({"reason": "folder_project_mismatch"})));
     }
     // A folder authorizes its project only, and this one answers for all without `project`.
     if op == "runner_list" && str_arg(&args, "project").is_none() && project_of(&args).is_some() {
         return Err(Refusal::invalid(
-            "'folder' no va sin 'project' en runner_list",
+            msg!(
+                es: "'folder' no va sin 'project' en runner_list",
+                en: "'folder' cannot go without 'project' in runner_list"
+            )
+            .get(),
         ));
     }
     if op == "cuts_report" {
@@ -234,7 +258,9 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             401,
             "Unauthenticated",
-            format!("la reclamación paths del token no vale: {e}"),
+            tr!(
+                es: "la reclamación paths del token no vale: {e}",
+                en: "the token's paths claim is not valid: {e}"),
         ));
     }
     let project = project_of(&args);
@@ -243,7 +269,9 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            format!("el token no tiene el alcance {}", scope::needed(class, at)),
+            tr!(
+                es: "el token no tiene el alcance {}",
+                en: "the token does not have the {} scope", scope::needed(class, at)),
         )
         .with_details(json!({"reason": "scope", "needed": scope::needed(class, at)})));
     }
@@ -254,7 +282,9 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            format!("el token no tiene el alcance {needed}"),
+            tr!(
+                es: "el token no tiene el alcance {needed}",
+                en: "the token does not have the {needed} scope"),
         )
         .with_details(json!({"reason": "scope", "needed": needed})));
     }
@@ -264,7 +294,9 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            format!("el token no tiene el alcance {needed}"),
+            tr!(
+                es: "el token no tiene el alcance {needed}",
+                en: "the token does not have the {needed} scope"),
         )
         .with_details(json!({"reason": "scope", "needed": needed})));
     }
@@ -286,7 +318,9 @@ pub(crate) fn prepare(
             return Err(Refusal::new(
                 403,
                 "Forbidden",
-                format!("decir el grupo de un proyecto pide el alcance {needed}"),
+                tr!(
+                    es: "decir el grupo de un proyecto pide el alcance {needed}",
+                    en: "naming a project's group requires the {needed} scope"),
             )
             .with_details(json!({"reason": "scope", "needed": needed})));
         }
@@ -365,7 +399,10 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            "decidir una aprobación exige una identidad con una persona autenticada (claim human)",
+            msg!(
+                es: "decidir una aprobación exige una identidad con una persona autenticada (claim human)",
+                en: "deciding an approval requires an identity with an authenticated person (claim human)"
+            ).get(),
         )
         .with_details(json!({"reason": "human_required"})));
     }
@@ -373,7 +410,10 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            "cerrar un incidente o una sospecha exige una identidad con una persona autenticada (claim human)",
+            msg!(
+                es: "cerrar un incidente o una sospecha exige una identidad con una persona autenticada (claim human)",
+                en: "closing an incident or a suspicion requires an identity with an authenticated person (claim human)"
+            ).get(),
         )
         .with_details(json!({"reason": "human_required"})));
     }
@@ -381,7 +421,10 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            "aceptar reglas de verde exige una identidad con una persona autenticada (claim human)",
+            msg!(
+                es: "aceptar reglas de verde exige una identidad con una persona autenticada (claim human)",
+                en: "accepting green rules requires an identity with an authenticated person (claim human)"
+            ).get(),
         )
         .with_details(json!({"reason": "human_required"})));
     }
@@ -390,7 +433,10 @@ pub(crate) fn prepare(
         return Err(Refusal::new(
             403,
             "Forbidden",
-            "admitir un runner exige una identidad con una persona autenticada (claim human)",
+            msg!(
+                es: "admitir un runner exige una identidad con una persona autenticada (claim human)",
+                en: "admitting a runner requires an identity with an authenticated person (claim human)"
+            ).get(),
         )
         .with_details(json!({"reason": "human_required"})));
     }
@@ -401,7 +447,11 @@ pub(crate) fn prepare(
             return Err(Refusal::new(
                 403,
                 "Forbidden",
-                "revertir exige una identidad con una persona autenticada (claim human)",
+                msg!(
+                    es: "revertir exige una identidad con una persona autenticada (claim human)",
+                    en: "reverting requires an identity with an authenticated person (claim human)"
+                )
+                .get(),
             )
             .with_details(json!({"reason": "human_required"})));
         }
@@ -792,7 +842,7 @@ pub(crate) fn hide_private_origin(
     let hide = |origin: &mut Value| {
         let named = origin["project"].as_str();
         if named.is_some_and(|p| !scope::can_read(&who.scopes, p) && !is_public(p)) {
-            *origin = json!({"private": true, "text": PRIVATE_ORIGIN});
+            *origin = json!({"private": true, "text": PRIVATE_ORIGIN.get()});
             return true;
         }
         false
@@ -817,7 +867,8 @@ pub(crate) fn hide_private_origin(
     }
 }
 
-const PRIVATE_ORIGIN: &str = "copia de un proyecto privado";
+const PRIVATE_ORIGIN: jig_types::lang::Text =
+    msg!(es: "copia de un proyecto privado", en: "copy of a private project");
 
 /// Removes from an answer what a network caller must not learn or see: the server's own paths, and
 /// projects its token cannot read.
@@ -918,7 +969,10 @@ pub(crate) fn finish(prepared: &Prepared, who: &Principal, response: &mut Value)
             if let Some(backup) = result.get_mut("backup").and_then(Value::as_object_mut) {
                 backup.remove("path");
                 result["next"] = json!(
-                    "el nombre queda libre; la copia la recupera quien administra el servidor"
+                    msg!(
+                        es: "el nombre queda libre; la copia la recupera quien administra el servidor",
+                        en: "the name is free now; the server administrator can recover the copy"
+                    ).get()
                 );
             }
         }
@@ -959,24 +1013,38 @@ pub(crate) fn prepare_anonymous(
     body: Value,
     is_public: &dyn Fn(&str) -> bool,
 ) -> Result<(Prepared, u32), Refusal> {
-    let denied = || Refusal::new(401, "Unauthenticated", "no autenticado");
+    let denied = || {
+        Refusal::new(
+            401,
+            "Unauthenticated",
+            msg!(es: "no autenticado", en: "not authenticated").get(),
+        )
+    };
     let Some(mut request) = body.as_object().cloned() else {
-        return Err(Refusal::invalid("el cuerpo debe ser un objeto JSON"));
+        return Err(Refusal::invalid(
+            msg!(es: "el cuerpo debe ser un objeto JSON", en: "the body must be a JSON object")
+                .get(),
+        ));
     };
     let op = request
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| Refusal::invalid("falta 'op'"))?
+        .ok_or_else(|| Refusal::invalid(msg!(es: "falta 'op'", en: "'op' is missing").get()))?
         .to_string();
     if op != route_op {
-        return Err(Refusal::invalid(format!(
-            "la operación del cuerpo ({op}) no es la de la ruta ({route_op})"
+        return Err(Refusal::invalid(tr!(
+                es: "la operación del cuerpo ({op}) no es la de la ruta ({route_op})",
+                en: "the operation in the body ({op}) is not the route's ({route_op})"
         )));
     }
     let mut args = match request.remove("args") {
         None | Some(Value::Null) => json!({}),
         Some(v) if v.is_object() => v,
-        Some(_) => return Err(Refusal::invalid("'args' debe ser un objeto")),
+        Some(_) => {
+            return Err(Refusal::invalid(
+                msg!(es: "'args' debe ser un objeto", en: "'args' must be an object").get(),
+            ));
+        }
     };
     // As in `prepare`: local-only, and the server's refusal of them names its own paths.
     if let Some(map) = args.as_object_mut() {

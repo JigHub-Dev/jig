@@ -15,6 +15,7 @@
 //! neither more nor less, and a push only touches the paths its commits mention, so the empty
 //! directories and exact permissions jig keeps stay where they are.
 
+use jig_types::tr;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -192,6 +193,7 @@ pub(crate) fn merged_by_of(dossier: &Dossier) -> Option<String> {
     capped_message(&origin.message).0.merged_by
 }
 
+// lang:begin
 /// The `git` object of a `land` request, when it carries one.
 pub(crate) fn origin_arg(args: &Args<'_>) -> Result<Option<GitOrigin>> {
     let Some(v) = args.0.get("git").filter(|v| !v.is_null()) else {
@@ -201,7 +203,7 @@ pub(crate) fn origin_arg(args: &Args<'_>) -> Result<Option<GitOrigin>> {
         v.get(k)
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| JigError::invalid(format!("'git' sin '{k}'")))
+            .ok_or_else(|| JigError::invalid(tr!(es: "'git' sin '{k}'", en: "'git' without '{k}'")))
     };
     Ok(Some(GitOrigin {
         commit: text("commit")?,
@@ -216,9 +218,12 @@ pub(crate) fn origin_arg(args: &Args<'_>) -> Result<Option<GitOrigin>> {
 /// Runs a `git diff-tree -z` and reads its changes as they come (see [`read_raws`]).
 pub(crate) fn raws_of(mut cmd: std::process::Command, max_changes: usize) -> Result<Vec<Raw>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| git_err("diff-tree", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        git_err(
+            "diff-tree",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let raws = read_raws(child.stdout.take().expect("stdout was piped"), max_changes);
     if raws.is_err() {
         let _ = child.kill();
@@ -226,10 +231,14 @@ pub(crate) fn raws_of(mut cmd: std::process::Command, max_changes: usize) -> Res
     let status = child.wait()?;
     let raws = raws?;
     if !status.success() {
-        return Err(git_err("diff-tree", "git no pudo leer el árbol"));
+        return Err(git_err(
+            "diff-tree",
+            &tr!(es: "git no pudo leer el árbol", en: "git could not read the tree"),
+        ));
     }
     Ok(raws)
 }
+// lang:end
 
 /// What an import already stored of its source.
 #[derive(Default)]
@@ -243,12 +252,13 @@ struct Contents {
 /// Stores the content of a Git object of the source: its hash and its size.
 pub(crate) type Fetch<'f> = dyn FnMut(&str) -> Result<(Hash, u64)> + 'f;
 
+// lang:begin
 /// The error of one commit of an import, with its details.
 fn in_commit(sha: &str, id: TxId, e: JigError) -> JigError {
     let short = &sha[..12.min(sha.len())];
     JigError::new(
         e.code,
-        format!("confirmación {short} ({id}): {}", e.message),
+        tr!(es: "confirmación {short} ({id}): {}", en: "commit {short} ({id}): {}", e.message),
     )
     .with_server_paths(&e)
     .with_details(e.details)
@@ -309,10 +319,9 @@ fn apply_raw(
                 continue;
             }
             other => {
-                return Err(JigError::invalid(format!(
-                    "{}: modo Git {other} no soportado",
-                    raw.path
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "{}: modo Git {other} no soportado", en: "{}: Git mode {other} not supported", raw.path),
+                ));
             }
         };
         contents.names.add(&raw.path)?;
@@ -393,14 +402,12 @@ fn resolve_commit(repo: &Path, branch: Option<&str>) -> Result<(String, String)>
         }
     }
     Err(JigError::not_found(match branch {
-        Some(b) => format!("la rama {b} no existe en {}", repo.display()),
-        None => format!(
-            "{} no tiene main, master ni HEAD con confirmaciones",
-            repo.display()
-        ),
+        Some(b) => tr!(es: "la rama {b} no existe en {}", en: "branch {b} does not exist in {}", repo.display()),
+        None => tr!(es: "{} no tiene main, master ni HEAD con confirmaciones", en: "{} has no main, master or HEAD with commits", repo.display()),
     })
     .server_path(repo))
 }
+// lang:end
 
 /// For each merge on the first-parent line of `tip`, the commits it brought in (those reachable from
 /// its other parents and not from anything before it), oldest first.
@@ -460,6 +467,7 @@ struct Report {
     skipped: Vec<String>,
 }
 
+// lang:begin
 /// Builds `@1..` of the staged project `store` from the first-parent history of `branch` in `repo`
 /// (or, without `history`, a single `@1` with the tip's tree). Returns the response of the request.
 #[allow(clippy::too_many_arguments)]
@@ -478,7 +486,7 @@ pub(crate) fn import_history(
     let started = Instant::now();
     if !repo.is_absolute() {
         return Err(JigError::invalid(
-            "el repositorio debe ser una ruta absoluta",
+            tr!(es: "el repositorio debe ser una ruta absoluta", en: "the repository must be an absolute path"),
         ));
     }
     let (branch, tip_sha) = resolve_commit(repo, branch)?;
@@ -533,7 +541,7 @@ pub(crate) fn import_history(
     let mut child = log.spawn().map_err(|e| {
         git_err(
             "log",
-            &format!("no se pudo ejecutar git ({e}); ¿está instalado?"),
+            &tr!(es: "no se pudo ejecutar git ({e}); ¿está instalado?", en: "could not run git ({e}); is it installed?"),
         )
     })?;
     let stderr = child.stderr.take();
@@ -599,14 +607,12 @@ pub(crate) fn import_history(
         return Err(jig_git::on_command(git_err("log", &stderr_text), &log));
     }
     if build.commits() == 0 {
-        return Err(JigError::invalid(format!(
-            "{} no tiene confirmaciones en {branch}",
-            repo.display()
-        ))
+        return Err(JigError::invalid(tr!(es: "{} no tiene confirmaciones en {branch}", en: "{} has no commits on {branch}", repo.display()))
         .server_path(repo));
     }
     build.finish(&branch, history, started)
 }
+// lang:end
 
 /// The `jig.toml` of the commit `sha`: the default without one, `None` when it cannot be read.
 pub(crate) fn config_at(
@@ -907,13 +913,14 @@ impl Project {
         self.mirrors().join(format!("{}.git", self.name))
     }
 
+    // lang:begin
     /// Brings the server's bare mirror of the trunk up to date: `(path, head sha, tip)`.
     pub(crate) fn mirror_sync(&self) -> Result<(PathBuf, String, u64)> {
         let dir = self.mirror_dir();
         let tip = self.store.tip();
         if tip.0 == 0 {
             return Err(JigError::invalid(
-                "el proyecto no tiene cambios que mostrar",
+                tr!(es: "el proyecto no tiene cambios que mostrar", en: "the project has no changes to show"),
             ));
         }
         let opts = MirrorOpts {
@@ -940,7 +947,9 @@ impl Project {
     pub fn git_push(&self, gitdir: &str, sha: &str, base: &str) -> Result<Value> {
         let repo = Path::new(gitdir);
         if !repo.is_absolute() {
-            return Err(JigError::invalid("gitdir debe ser una ruta absoluta"));
+            return Err(JigError::invalid(
+                tr!(es: "gitdir debe ser una ruta absoluta", en: "gitdir must be an absolute path"),
+            ));
         }
         self.push_commits(repo, sha, base, &git, u64::MAX)
     }
@@ -958,9 +967,9 @@ impl Project {
         // Object names only: no reference of the foreign repository is looked up.
         for (name, value) in [("sha", sha), ("base", base)] {
             if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(JigError::invalid(format!(
-                    "{name} es el SHA de 40 caracteres de una confirmación"
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "{name} es el SHA de 40 caracteres de una confirmación", en: "{name} is the 40-character SHA of a commit"),
+                ));
             }
         }
         let outside = crate::sources::borrow_objects(intake, gitdir)?;
@@ -987,9 +996,7 @@ impl Project {
         if head != base {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el tronco avanzó (ahora llega a @{tip}): trae los cambios con git fetch, combínalos (git rebase o git merge) y vuelve a empujar"
-                ),
+                tr!(es: "el tronco avanzó (ahora llega a @{tip}): trae los cambios con git fetch, combínalos (git rebase o git merge) y vuelve a empujar", en: "the trunk moved (it is now at @{tip}): bring the changes with git fetch, combine them (git rebase or git merge) and push again"),
             )
             .with_details(json!({"reason": "stale", "tip": tip, "head": head})));
         }
@@ -1009,17 +1016,21 @@ impl Project {
         let nff = |why: &str| {
             JigError::new(
                 ErrorCode::Conflict,
-                format!("{why}: trae el tronco con git fetch y vuelve a empujar"),
+                tr!(es: "{why}: trae el tronco con git fetch y vuelve a empujar", en: "{why}: bring the trunk with git fetch and push again"),
             )
             .with_details(json!({"reason": "non_fast_forward"}))
         };
         if !has(base) {
-            return Err(nff("tu repositorio no tiene el último estado del tronco"));
+            return Err(nff(
+                &tr!(es: "tu repositorio no tiene el último estado del tronco", en: "your repository does not have the latest state of the trunk"),
+            ));
         }
         let mut anc = git_in(Some(repo));
         anc.args(["merge-base", "--is-ancestor", base, &sha]);
         if !anc.output().is_ok_and(|o| o.status.success()) {
-            return Err(nff("no es un avance directo del tronco (non-fast-forward)"));
+            return Err(nff(
+                &tr!(es: "no es un avance directo del tronco (non-fast-forward)", en: "it is not a direct advance of the trunk (non-fast-forward)"),
+            ));
         }
         // Counted before their messages are read.
         let mut count = git_in(Some(repo));
@@ -1033,9 +1044,7 @@ impl Project {
         let count: u64 = run_git(count, "rev-list")?.trim().parse().unwrap_or(0);
         let max = self.tree_caps.push_commits;
         if count > max {
-            return Err(JigError::invalid(format!(
-                "el push trae {count} confirmaciones y el máximo por push es {max} ([intake] push_commits de jigd.toml): empuja por partes"
-            ))
+            return Err(JigError::invalid(tr!(es: "el push trae {count} confirmaciones y el máximo por push es {max} ([intake] push_commits de jigd.toml): empuja por partes", en: "the push brings {count} commits and the maximum per push is {max} ([intake] push_commits in jigd.toml): push in parts"))
             .with_details(json!({"reason": "too_many_commits", "max": max, "count": count})));
         }
         // Before anything writes their trees out.
@@ -1062,7 +1071,7 @@ impl Project {
         let commits = push_headers(log, false)?;
         if commits.is_empty() {
             return Err(nff(
-                "no hay confirmaciones nuevas en la historia de primer padre",
+                &tr!(es: "no hay confirmaciones nuevas en la historia de primer padre", en: "there are no new commits in the first-parent history"),
             ));
         }
         crate::identity_caps::check(self.base_name(), &vec![0; commits.len()])?;
@@ -1085,6 +1094,7 @@ impl Project {
         response["entered"] = Value::Array(entered);
         Ok(response)
     }
+    // lang:end
 
     /// Replays `commits` over `base` (the trunk at `@tip`) from a folder of its own, one `land` each.
     #[allow(clippy::too_many_arguments)]
@@ -1106,7 +1116,7 @@ impl Project {
         let result = if started["base_tx"].as_u64().is_some_and(|b| b != tip) {
             Err(JigError::new(
                 ErrorCode::Conflict,
-                "el tronco avanzó mientras se preparaba la entrada: vuelve a intentarlo",
+                tr!(es: "el tronco avanzó mientras se preparaba la entrada: vuelve a intentarlo", en: "the trunk moved while the landing was being prepared: try again"),
             )
             .with_details(json!({"reason": "stale", "tip": started["base_tx"]})))
         } else {
@@ -1190,12 +1200,9 @@ impl Project {
                 .map_err(|e| not_entered(&c.sha, entered.len(), e))?;
             if !ignored.is_empty() {
                 let paths: Vec<&str> = ignored.iter().map(RelPath::as_str).collect();
-                return Err(JigError::invalid(format!(
-                    "la confirmación {} no entró: {} lo cubre un archivo de ignorar del proyecto. Quítalo de la confirmación (git rm --cached) o quita la regla (las {} anteriores sí entraron)",
-                    &c.sha[..12.min(c.sha.len())],
+                return Err(JigError::invalid(tr!(es: "la confirmación {} no entró: {} lo cubre un archivo de ignorar del proyecto. Quítalo de la confirmación (git rm --cached) o quita la regla (las {} anteriores sí entraron)", en: "commit {} did not land: an ignore file of the project covers {}. Remove it from the commit (git rm --cached) or remove the rule (the {} before it did land)", &c.sha[..12.min(c.sha.len())],
                     paths.join(", "),
-                    entered.len()
-                ))
+                    entered.len()))
                 .with_details(json!({"reason": "ignored_path", "paths": paths})));
             }
             let parsed = capped_message(&c.message).0;
@@ -1235,7 +1242,7 @@ impl Project {
             if r["pending"] == true {
                 return Err(wrap(JigError::new(
                     ErrorCode::Conflict,
-                    "queda pendiente de aprobación de una persona (jig approvals); el push no puede esperar",
+                    tr!(es: "queda pendiente de aprobación de una persona (jig approvals); el push no puede esperar", en: "it is waiting for a person’s approval (jig approvals); the push cannot wait"),
                 )));
             }
             if r["nothing_to_land"] == true {
@@ -1271,15 +1278,13 @@ pub(crate) fn headers_in(
     push_headers(log, cut_identity)
 }
 
+// lang:begin
 /// The refusal of the commit `sha` of a push, after `done` of them entered.
 pub(crate) fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
-    let mut msg = format!(
-        "la confirmación {} no entró: {}",
-        &sha[..12.min(sha.len())],
-        e.message
-    );
+    let mut msg = tr!(es: "la confirmación {} no entró: {}", en: "commit {} did not land: {}", &sha[..12.min(sha.len())],
+        e.message);
     if done > 0 {
-        msg.push_str(&format!(" (las {done} anteriores sí entraron)"));
+        msg.push_str(&tr!(es: " (las {done} anteriores sí entraron)", en: " (the {done} before it did land)"));
     }
     JigError::new(e.code, msg)
         .with_server_paths(&e)
@@ -1290,9 +1295,12 @@ pub(crate) fn not_entered(sha: &str, done: usize, e: JigError) -> JigError {
 /// its author can still amend it.
 fn push_headers(mut log: std::process::Command, cut_identity: bool) -> Result<Vec<Header>> {
     log.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = log
-        .spawn()
-        .map_err(|e| git_err("log", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = log.spawn().map_err(|e| {
+        git_err(
+            "log",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     let mut commits = Vec::new();
     let mut held = 0usize;
     let stdout = child.stdout.take().expect("stdout was piped");
@@ -1300,22 +1308,16 @@ fn push_headers(mut log: std::process::Command, cut_identity: bool) -> Result<Ve
     let read = stream_commits(stdout, 0, |header, _| {
         let short = &header.sha[..12.min(header.sha.len())];
         if header.message_length.is_some() {
-            return Err(JigError::invalid(format!(
-                "la confirmación {short} tiene un mensaje de más de {MAX_TOKEN_BYTES} bytes: acórtalo y vuelve a empujar"
-            ))
+            return Err(JigError::invalid(tr!(es: "la confirmación {short} tiene un mensaje de más de {MAX_TOKEN_BYTES} bytes: acórtalo y vuelve a empujar", en: "commit {short} has a message of more than {MAX_TOKEN_BYTES} bytes: shorten it and push again"))
             .with_details(json!({"reason": "message_too_long", "max": MAX_TOKEN_BYTES})));
         }
         if !cut_identity && (header.author_length.is_some() || header.committer_length.is_some()) {
-            return Err(JigError::invalid(format!(
-                "la confirmación {short} tiene un autor o confirmador de más de {IDENT_NAME_MAX} caracteres de nombre o {IDENT_EMAIL_MAX} de correo: acórtalo y vuelve a empujar"
-            ))
+            return Err(JigError::invalid(tr!(es: "la confirmación {short} tiene un autor o confirmador de más de {IDENT_NAME_MAX} caracteres de nombre o {IDENT_EMAIL_MAX} de correo: acórtalo y vuelve a empujar", en: "commit {short} has an author or committer of more than {IDENT_NAME_MAX} characters of name or {IDENT_EMAIL_MAX} of email: shorten it and push again"))
             .with_details(json!({"reason": "identity_too_long"})));
         }
         held += header.message.len() + header.author.len() + header.committer.len();
         if held > MAX_PUSH_MESSAGE_BYTES {
-            return Err(JigError::invalid(format!(
-                "los mensajes del push suman más de {MAX_PUSH_MESSAGE_BYTES} bytes: empuja por partes"
-            ))
+            return Err(JigError::invalid(tr!(es: "los mensajes del push suman más de {MAX_PUSH_MESSAGE_BYTES} bytes: empuja por partes", en: "the messages of the push add up to more than {MAX_PUSH_MESSAGE_BYTES} bytes: push in parts"))
             .with_details(json!({"reason": "messages_too_long", "max": MAX_PUSH_MESSAGE_BYTES})));
         }
         commits.push(header);
@@ -1329,7 +1331,7 @@ fn push_headers(mut log: std::process::Command, cut_identity: bool) -> Result<Ve
     if !status.success() {
         return Err(git_err(
             "log",
-            "git no pudo leer las confirmaciones del push",
+            &tr!(es: "git no pudo leer las confirmaciones del push", en: "git could not read the commits of the push"),
         ));
     }
     Ok(commits)
@@ -1343,12 +1345,13 @@ pub(crate) fn safe_path(raw: &str) -> Result<RelPath> {
     let path = RelPath::new(raw)?;
     jig_types::check_path_bounds(path.as_str())?;
     if path.reaches_reserved() {
-        return Err(JigError::invalid(format!(
-            "{raw:?}: una ruta no puede pasar por .git ni por .jig, ni usar un nombre que jig reserva"
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "{raw:?}: una ruta no puede pasar por .git ni por .jig, ni usar un nombre que jig reserva", en: "{raw:?}: a path cannot go through .git or .jig, or use a name jig reserves"),
+        ));
     }
     Ok(path)
 }
+// lang:end
 
 /// Whether every directory above `rel` is a real directory, so that nothing is reached through a link.
 fn parents_are_dirs(root: &Path, rel: &str) -> bool {
@@ -1362,6 +1365,7 @@ fn parents_are_dirs(root: &Path, rel: &str) -> bool {
     })
 }
 
+// lang:begin
 /// Makes the directories above `rel`, from the root down. A file in the way gives way; a link is
 /// refused, because what is under it is wherever it points.
 fn make_parents(root: &Path, rel: &str) -> Result<()> {
@@ -1374,9 +1378,9 @@ fn make_parents(root: &Path, rel: &str) -> Result<()> {
         match std::fs::symlink_metadata(&at) {
             Ok(m) if m.is_dir() => continue,
             Ok(m) if m.file_type().is_symlink() => {
-                return Err(JigError::invalid(format!(
-                    "{rel:?}: pasa por un enlace simbólico"
-                )));
+                return Err(JigError::invalid(
+                    tr!(es: "{rel:?}: pasa por un enlace simbólico", en: "{rel:?}: it goes through a symbolic link"),
+                ));
             }
             Ok(_) => std::fs::remove_file(&at)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1386,13 +1390,13 @@ fn make_parents(root: &Path, rel: &str) -> Result<()> {
     }
     Ok(())
 }
+// lang:end
 
 /// Writes the effect of one commit into the working folder: deletions (and the directories they
 /// leave empty), then the new contents with the permissions Git can express.
 fn write_into_folder(root: &Path, record: &Path, cat: &mut CatFile, raws: &[Raw]) -> Result<()> {
+    use jig_fs::os::OsStrExt;
     use std::io::Write as _;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
     // Every path is checked before the first write.
     for raw in raws {
         safe_path(&raw.path)?;
@@ -1463,7 +1467,7 @@ fn write_into_folder(root: &Path, record: &Path, cat: &mut CatFile, raws: &[Raw]
         let old_mode = std::fs::symlink_metadata(&path)
             .ok()
             .filter(|m| m.is_file())
-            .map(|m| m.permissions().mode() & 0o7777);
+            .map(|m| jig_fs::os::mode_of(&m) & 0o7777);
         // A path that was a directory (or a file) of another kind gives way.
         if let Ok(m) = std::fs::symlink_metadata(&path) {
             if m.is_dir() {
@@ -1475,7 +1479,7 @@ fn write_into_folder(root: &Path, record: &Path, cat: &mut CatFile, raws: &[Raw]
         let bytes = cat.read(&raw.new_sha)?;
         if raw.new_mode == "120000" {
             let target = std::ffi::OsStr::from_bytes(&bytes);
-            std::os::unix::fs::symlink(target, &path)?;
+            jig_fs::os::symlink(target, &path)?;
             continue;
         }
         std::fs::OpenOptions::new()
@@ -1490,7 +1494,7 @@ fn write_into_folder(root: &Path, record: &Path, cat: &mut CatFile, raws: &[Raw]
             _ if exec => 0o755,
             _ => 0o644,
         };
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        jig_fs::os::set_mode(&path, mode)?;
     }
     let written = raws
         .iter()

@@ -123,9 +123,7 @@ fn gc_verify_finds_a_content_of_zeros_that_has_the_right_length() {
         .home
         .path()
         .join(format!("projects/demo/blobs/{}/{}", &hex[..2], &hex[2..]));
-    let mut mode = std::fs::metadata(&blob).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
-    std::fs::set_permissions(&blob, mode).unwrap();
+    jig_fs::os::set_mode(&blob, 0o644).unwrap();
     zero(&blob);
 
     d.restart();

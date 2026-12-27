@@ -134,6 +134,7 @@ fn baseline(d: &Daemon) {
     wait_status(d, "the import is green", |s| s["green"]["tx"] == 1);
 }
 
+#[cfg(unix)]
 /// A battery that is plain `pytest`, with neither `failure_format` nor `rerun`: a `python` of the
 /// project's stands for it. It fails `t.py::test_c` while `src/c.txt` holds BREAK.
 #[test]

@@ -6,6 +6,8 @@
 //! (token validation), `scope` (what a token may do), `policy` (request rewriting and status codes),
 //! `http` (the server) and `audit` (`access.log`).
 
+// lang:file
+
 mod all_events;
 mod anonymous;
 mod audit;
@@ -16,6 +18,7 @@ pub(crate) use jig_net::dpop;
 pub(crate) mod hold;
 mod http;
 use jig_net::{jwks, jwt};
+use jig_types::tr;
 mod limit;
 mod policy;
 mod scope;
@@ -153,8 +156,11 @@ impl Server {
         self.set_send_pace(cfg.send_window, cfg.send_min);
         // A second listener of the same server would leave the first one's: both see one clock.
         let _ = self.dpop_clock.set(auth.clock_notice());
-        auth.check_keys(http::wall_clock_ms())
-            .map_err(|e| JigError::invalid(format!("configuración de red inválida: {e}")))?;
+        auth.check_keys(http::wall_clock_ms()).map_err(|e| {
+            JigError::invalid(tr!(
+                es: "configuración de red inválida: {e}",
+                en: "invalid network configuration: {e}"))
+        })?;
         let access = audit::Access::open(self.home())?;
         let _ = self.net_limits.set(cfg.limits.clone());
         let issuers = cfg.issuers.iter().map(|i| (i.name.clone(), i.iss.clone()));

@@ -1,5 +1,6 @@
 //! The protocol side of F4: new operations, and what the existing ones gain (contract §10).
 
+use jig_types::tr;
 use std::time::Duration;
 
 use jig_heal::redo_change;
@@ -15,6 +16,7 @@ use crate::rulemerge::MergeKit;
 use crate::server::{Server, tx_arg};
 use crate::util::{Args, Result, lock};
 
+// lang:begin
 /// Runs `core` (the server's own dispatch) around F4: handles the new operations and annotates the
 /// answers of the old ones.
 pub(crate) fn around(
@@ -35,9 +37,9 @@ pub(crate) fn around(
                     args.str("reason")?,
                 );
             }
-            let id = args
-                .opt_u64("incident")?
-                .ok_or_else(|| JigError::invalid("falta 'incident'"))?;
+            let id = args.opt_u64("incident")?.ok_or_else(|| {
+                JigError::invalid(tr!(es: "falta 'incident'", en: "'incident' is missing"))
+            })?;
             return server.project(args.str("project")?)?.dismiss_incident(
                 id,
                 args.opt_str("agent")?.unwrap_or("desconocido"),
@@ -46,7 +48,8 @@ pub(crate) fn around(
             );
         }
         "verify_accept_rules" => {
-            let tx = tx_arg(args)?.ok_or_else(|| JigError::invalid("falta 'tx'"))?;
+            let tx = tx_arg(args)?
+                .ok_or_else(|| JigError::invalid(tr!(es: "falta 'tx'", en: "'tx' is missing")))?;
             let project = server.project(args.str("project")?)?;
             if args.flag("preview") {
                 return project.accept_preview(tx);
@@ -81,7 +84,8 @@ pub(crate) fn around(
             }));
         }
         "repair" => {
-            let tx = tx_arg(args)?.ok_or_else(|| JigError::invalid("falta 'tx'"))?;
+            let tx = tx_arg(args)?
+                .ok_or_else(|| JigError::invalid(tr!(es: "falta 'tx'", en: "'tx' is missing")))?;
             return server.project(args.str("project")?)?.repair_request(
                 TxId(tx),
                 args.flag("once"),
@@ -89,7 +93,8 @@ pub(crate) fn around(
             );
         }
         "reapply" => {
-            let tx = tx_arg(args)?.ok_or_else(|| JigError::invalid("falta 'tx'"))?;
+            let tx = tx_arg(args)?
+                .ok_or_else(|| JigError::invalid(tr!(es: "falta 'tx'", en: "'tx' is missing")))?;
             return server.project(args.str("project")?)?.reapply(
                 TxId(tx),
                 args.opt_str("agent")?,
@@ -129,9 +134,9 @@ pub(crate) fn around(
                 Some("full") => Some(GreenLevel::Full),
                 Some("fast" | "any") => None,
                 Some(other) => {
-                    return Err(JigError::invalid(format!(
-                        "--green={other} no existe: usa --green=full (verde completo) o --green=fast (cualquier verde, también el rápido)"
-                    )));
+                    return Err(JigError::invalid(
+                        tr!(es: "--green={other} no existe: usa --green=full (verde completo) o --green=fast (cualquier verde, también el rápido)", en: "--green={other} does not exist: use --green=full (full green) or --green=fast (any green, fast ones too)"),
+                    ));
                 }
                 None => Some(project.effective_rules(&cfg.rules()).green),
             };
@@ -173,6 +178,7 @@ pub(crate) fn around(
     decorate(server, op, args, &mut result);
     Ok(result)
 }
+// lang:end
 
 /// Adds `trunk`, `notices`, and the reversion links to the answers that carry them.
 fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
@@ -291,6 +297,7 @@ fn marker_for(s: &super::state::State, want: Option<GreenLevel>) -> Option<&supe
     }
 }
 
+// lang:begin
 /// The error of `export --green` when the level it needs has no green yet (F13).
 fn missing_green(
     want: Option<GreenLevel>,
@@ -306,34 +313,38 @@ fn missing_green(
     });
     let message = if want_full {
         match green {
-            Some(g) => format!(
-                "todavía no hay @verde-completo que exportar: el único verde es rápido (@{}, {}). Pide uno completo con jig verify --now --full --wait (tarda lo que dura la batería), o exporta el verde rápido con jig export --green=fast <carpeta>",
-                g.tx, g.scope
-            ),
-            None => "todavía no hay @verde-completo que exportar. Pídelo con jig verify --now --full --wait (tarda lo que dura la batería)".to_string(),
+            Some(g) => {
+                tr!(es: "todavía no hay @verde-completo que exportar: el único verde es rápido (@{}, {}). Pide uno completo con jig verify --now --full --wait (tarda lo que dura la batería), o exporta el verde rápido con jig export --green=fast <carpeta>", en: "there is no @verde-completo (full green) to export yet: the only green is a fast one (@{}, {}). Ask for a full one with jig verify --now --full --wait (it takes as long as the test suite), or export the fast green with jig export --green=fast <folder>", g.tx, g.scope)
+            }
+            None => {
+                tr!(es: "todavía no hay @verde-completo que exportar. Pídelo con jig verify --now --full --wait (tarda lo que dura la batería)", en: "there is no @verde-completo (full green) to export yet. Ask for one with jig verify --now --full --wait (it takes as long as the test suite)")
+            }
         }
     } else {
         match green {
-            Some(g) => format!(
-                "todavía no hay un verde con pruebas que exportar: el único es @{} ({}). Pide uno con jig verify --now --wait",
-                g.tx, g.kind
-            ),
-            None => "todavía no hay @verde que exportar".to_string(),
+            Some(g) => {
+                tr!(es: "todavía no hay un verde con pruebas que exportar: el único es @{} ({}). Pide uno con jig verify --now --wait", en: "there is no green with tests to export yet: the only one is @{} ({}). Ask for one with jig verify --now --wait", g.tx, g.kind)
+            }
+            None => {
+                tr!(es: "todavía no hay @verde que exportar", en: "there is no @verde to export yet")
+            }
         }
     };
     JigError::not_found(message).with_details(details)
 }
+// lang:end
 
 /// How many times the verification of an export is asked again after a reversion moved the tip.
 const EXPORT_FORCES: usize = 4;
 /// How long an export waits, by default, for a connected runner to take its verification.
 const QUEUE_TIMEOUT_S: u64 = 600;
 
-fn left_queued(message: &str, reason: &str) -> JigError {
+fn left_queued(message: impl Into<String>, reason: &str) -> JigError {
     JigError::new(ErrorCode::Busy, message).with_details(json!({"reason": reason}))
 }
 
 impl Project {
+    // lang:begin
     /// `export --green --verify`: runs the battery on the tip when it is not verified yet and waits for
     /// the answer; an error when the tip does not pass (contract F6 §3), when nothing can run it, or
     /// when no runner takes it within `queue_timeout`.
@@ -355,7 +366,7 @@ impl Project {
         let cfg = self.cfg_cached()?;
         let Some(v) = self.resolved(&cfg) else {
             return Err(JigError::invalid(
-                "no hay con qué verificar: el verificador está apagado ([verify] enabled = false) o falta [commands] test (o [commands] check con [verify] green = \"check\")",
+                tr!(es: "no hay con qué verificar: el verificador está apagado ([verify] enabled = false) o falta [commands] test (o [commands] check con [verify] green = \"check\")", en: "there is nothing to verify with: the verifier is off ([verify] enabled = false) or [commands] test is missing (or [commands] check with [verify] green = \"check\")"),
             )
             .with_details(json!({"reason": "verify_unavailable"})));
         };
@@ -376,7 +387,7 @@ impl Project {
             if rt.cancelled.load(std::sync::atomic::Ordering::SeqCst) != cancelled {
                 return Err(JigError::new(
                     ErrorCode::Busy,
-                    "la verificación se canceló (jig verify --cancel); no se exporta",
+                    tr!(es: "la verificación se canceló (jig verify --cancel); no se exporta", en: "the verification was cancelled (jig verify --cancel); nothing is exported"),
                 ));
             }
             match waiting_for {
@@ -401,12 +412,12 @@ impl Project {
             if lock(&rt.running).is_none() && !self.can_verify(&cfg) {
                 return Err(if self.exec_off() == Some("server_exec_off") {
                     left_queued(
-                        "este servidor no ejecuta comandos de este proyecto (server_exec; `jig project server-exec <proyecto> on`, quien administra) y no hay runner: la verificación queda en cola",
+                        tr!(es: "este servidor no ejecuta comandos de este proyecto (server_exec; `jig project server-exec <proyecto> on`, quien administra) y no hay runner: la verificación queda en cola", en: "this server does not run commands for this project (server_exec; `jig project server-exec <project> on`, by whoever administers it) and there is no runner: the verification stays queued"),
                         "server_exec_off",
                     )
                 } else {
                     left_queued(
-                        "no hay runner: la verificación queda en cola; `jig runner list`",
+                        tr!(es: "no hay runner: la verificación queda en cola; `jig runner list`", en: "there is no runner: the verification stays queued; `jig runner list`"),
                         "no_runner",
                     )
                 });
@@ -419,26 +430,24 @@ impl Project {
                 >= queue_timeout
             {
                 return Err(left_queued(
-                    "ningún runner tomó la verificación a tiempo: queda en cola; `jig runner list` (--queue-timeout <segundos> cambia la espera)",
+                    tr!(es: "ningún runner tomó la verificación a tiempo: queda en cola; `jig runner list` (--queue-timeout <segundos> cambia la espera)", en: "no runner took the verification in time: it stays queued; `jig runner list` (--queue-timeout <seconds> changes the wait)"),
                     "queue_timeout",
                 ));
             }
             if std::time::Instant::now() > deadline {
                 return Err(JigError::new(
                     ErrorCode::Busy,
-                    "la verificación tarda más de lo esperado; vuelve a intentar jig export --green --verify",
-                ));
+                    tr!(es: "la verificación tarda más de lo esperado; vuelve a intentar jig export --green --verify", en: "the verification is taking longer than expected; try jig export --green --verify again"),
+                ).with_next(tr!(es: "jig export --green --verify <carpeta>", en: "jig export --green --verify <folder>")));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
         let tip = self.store.tip().0;
         Err(JigError::new(
             ErrorCode::CheckFailed,
-            format!(
-                "el tronco @{tip} no pasa las pruebas; no se exporta. jig verify da el estado y jig show @{tip} el informe"
-            ),
+            tr!(es: "el tronco @{tip} no pasa las pruebas; no se exporta. jig verify da el estado y jig show @{tip} el informe", en: "trunk @{tip} does not pass the tests; nothing is exported. jig verify shows the state and jig show @{tip} the report"),
         )
-        .with_details(json!({"reason": "not_verified", "tip": tip, "green": green_at()})))
+        .with_details(json!({"reason": "not_verified", "tip": tip, "green": green_at()})).with_next("jig verify"))
     }
 
     /// `reapply(tx)`: a folder whose draft is the reverted change `tx` laid over the tip (contract §3.2).
@@ -451,7 +460,7 @@ impl Project {
         let (record, list) = match &remote {
             Some((records, ..)) => {
                 let record = records.first().cloned().ok_or_else(|| {
-                    JigError::not_found(format!("{tx}: ese cambio no existe en el tronco"))
+                    JigError::not_found(tr!(es: "{tx}: ese cambio no existe en el tronco", en: "{tx}: that change does not exist on the trunk"))
                 })?;
                 let reverts = records.iter().filter_map(|r| match r.kind {
                     TxKind::Revert { of } => Some((r.id.0, of.0)),
@@ -470,29 +479,30 @@ impl Project {
             TxKind::Land => match list.iter().find(|(_, of)| *of == tx.0) {
                 Some((r, _)) => (tx.0, *r),
                 None => {
-                    return Err(JigError::invalid(format!(
-                        "@{} no fue revertido; solo se reaplican cambios revertidos",
-                        tx.0
-                    )));
+                    return Err(JigError::invalid(
+                        tr!(es: "@{} no fue revertido; solo se reaplican cambios revertidos", en: "@{} was not reverted; only reverted changes can be reapplied", tx.0),
+                    ));
                 }
             },
             TxKind::Import | TxKind::Origin => {
                 return Err(JigError::new(
                     ErrorCode::InvalidArgument,
-                    "el primer cambio de un tronco (importación o nacimiento) no se reaplica",
+                    tr!(es: "el primer cambio de un tronco (importación o nacimiento) no se reaplica", en: "the first change of a trunk (import or birth) cannot be reapplied"),
                 ));
             }
         };
         let (original, before, after) = match (&self.replica(), remote) {
             (Some(_), Some((records, before, after))) if of == tx.0 => {
                 let original = records.first().cloned();
-                let original = original.ok_or_else(|| JigError::internal("sin registro"))?;
+                let original = original
+                    .ok_or_else(|| JigError::internal(tr!(es: "sin registro", en: "no record")))?;
                 (original, before, after)
             }
             (Some(replica), _) => {
                 let (records, before, after) = self.fetch_change(replica, of)?;
                 let original = records.first().cloned();
-                let original = original.ok_or_else(|| JigError::internal("sin registro"))?;
+                let original = original
+                    .ok_or_else(|| JigError::internal(tr!(es: "sin registro", en: "no record")))?;
                 (original, before, after)
             }
             (None, _) => (
@@ -505,7 +515,11 @@ impl Project {
         let started = self.start(&task, agent, model)?;
         let folder = started["folder"]
             .as_str()
-            .ok_or_else(|| JigError::internal("start no devolvió la carpeta"))?
+            .ok_or_else(|| {
+                JigError::internal(
+                    tr!(es: "start no devolvió la carpeta", en: "start did not return the folder"),
+                )
+            })?
             .to_string();
         self.note_reapply(&folder, &task, of);
         self.with_folder(&folder, |ctx| {
@@ -530,6 +544,7 @@ impl Project {
             }))
         })
     }
+    // lang:end
 }
 
 /// How many of the latest reversions a `land` looks at for content that comes back.
@@ -566,6 +581,7 @@ impl Project {
 }
 
 impl FolderCtx<'_> {
+    // lang:begin
     /// A content the verifier reverted does not enter again without passing the test that failed
     /// (contract F4 §3.2, review): when the draft holds, for any path, the very content a reverted
     /// change had put there, the server runs the project's battery on the folder before the change
@@ -609,8 +625,8 @@ impl FolderCtx<'_> {
                 crate::affected::run_steps(&line, timeout, |l, t| self.run(l, &cfg, Some(t)))?;
             if self.scan()?.hash != photo.hash {
                 return Err(crate::util::busy(
-                    "la carpeta cambió mientras corrían las pruebas del contenido revertido; repite jig land",
-                ));
+                    tr!(es: "la carpeta cambió mientras corrían las pruebas del contenido revertido; repite jig land", en: "the folder changed while the tests of the reverted content ran; run jig land again"),
+                ).with_next("jig land"));
             }
             receipts::store_run(
                 &receipts_dir,
@@ -632,6 +648,7 @@ impl FolderCtx<'_> {
         }
         Ok(())
     }
+    // lang:end
 
     /// The commands the gate runs, as `(what, command)`.
     fn gate_steps(
@@ -738,15 +755,12 @@ impl FolderCtx<'_> {
         } else {
             jig_heal::summarize(&out.output, &tests)
         };
-        let mut message = format!(
-            "este cambio vuelve a poner contenido que el verificador revirtió ({}) y {}",
-            culprits.join(", "),
-            if inconclusive {
-                "las pruebas no dieron resultado"
-            } else {
-                "la prueba que falló sigue fallando"
-            }
-        );
+        let mut message = tr!(es: "este cambio vuelve a poner contenido que el verificador revirtió ({}) y {}", en: "this change brings back content that the verifier reverted ({}) and {}", culprits.join(", "),
+        if inconclusive {
+            tr!(es: "las pruebas no dieron resultado", en: "the tests gave no result")
+        } else {
+            tr!(es: "la prueba que falló sigue fallando", en: "the test that failed still fails")
+        });
         if let Some(t) = tests.first() {
             message.push_str(&format!(": {t}"));
         }

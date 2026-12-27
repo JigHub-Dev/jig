@@ -68,7 +68,10 @@ fn the_server_runs_with_the_allocator_returning_memory_under_the_same_pid() {
     assert!(shown.contains("MallocSpaceEfficient=1"), "{shown:.200}");
     assert!(inherited.contains("PATH="), "no child ran");
     assert!(!inherited.contains("MallocLargeCache"), "a child got it");
-    assert!(!inherited.contains("MallocSpaceEfficient"), "a child got it");
+    assert!(
+        !inherited.contains("MallocSpaceEfficient"),
+        "a child got it"
+    );
     assert!(
         !inherited.contains("JIG_MALLOC_SET"),
         "a child got the mark"

@@ -8,6 +8,8 @@
 //! (a helper process that runs a real model, installed separately). Nothing here knows about the server,
 //! the store or Git: the caller hands over file paths, content hashes and card texts.
 
+// lang:file
+
 mod chunk;
 mod embed;
 mod index;
@@ -19,6 +21,7 @@ pub use index::{
     Ask, Card, Hit, Index, Item, ItemKind, Loaded, Progress, SourceFile, UpdateStats, is_outdated,
     load, remove, update,
 };
+use jig_types::tr;
 pub use process::ProcessEmbedder;
 
 /// Why a search operation failed; the message is Spanish and ready to show.
@@ -35,7 +38,9 @@ impl std::error::Error for SearchError {}
 
 impl From<std::io::Error> for SearchError {
     fn from(e: std::io::Error) -> Self {
-        SearchError(format!("error de disco en el índice de búsqueda: {e}"))
+        SearchError(
+            tr!(es: "error de disco en el índice de búsqueda: {e}", en: "disk error in the search index: {e}"),
+        )
     }
 }
 

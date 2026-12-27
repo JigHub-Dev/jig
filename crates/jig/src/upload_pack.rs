@@ -1,3 +1,4 @@
+// lang:file
 //! The contents of a history upload (blobs, trees and commits) as the records the server keeps
 //! (`history_pack`): a version of a file as a delta against the one before it at its path, each
 //! compressed here, several lots at once. Trees, commits and the history file go instead as one
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use crate::git_history::History;
 use crate::term::err;
 use crate::{App, Fail};
+use jig_types::tr;
 
 /// Lots in flight.
 const AT_ONCE: usize = 4;
@@ -39,13 +41,25 @@ const WINDOW_LOG: u32 = 25;
 const DELTA: u8 = 1;
 const ZSTD: u8 = 2;
 
-/// The largest `data` of a lot, if the server takes lots.
-pub(crate) fn lot_max(ping: &Value) -> Option<usize> {
-    let able = (ping["result"]["capabilities"].as_array())
-        .is_some_and(|c| c.iter().any(|c| c == "history_pack"));
-    let max = ping["result"]["history_pack_max_bytes"].as_u64()?;
-    // Never more than 3 MiB, whatever is announced: that is what a proxy in front takes.
-    able.then_some((max as usize).min(REQUEST_MAX))
+/// The lots a server takes: the largest `data` of one, and whether they may also go to a project
+/// that does not exist yet (`history_pack_new`; an older server takes those one content at a
+/// time). `ping` is the `result` of `ping`.
+#[derive(Clone, Copy)]
+pub(crate) struct Lots {
+    pub(crate) max: usize,
+    pub(crate) creating: bool,
+}
+
+pub(crate) fn lots_of(ping: &Value) -> Option<Lots> {
+    let able = |wanted: &str| {
+        (ping["capabilities"].as_array()).is_some_and(|c| c.iter().any(|c| c == wanted))
+    };
+    let max = ping["history_pack_max_bytes"].as_u64()?;
+    able("history_pack").then(|| Lots {
+        // Never more than 3 MiB, whatever is announced: that is what a proxy in front takes.
+        max: (max as usize).min(REQUEST_MAX),
+        creating: able("history_pack_new"),
+    })
 }
 
 /// How far the upload is, said on stderr at most four times a second: with `--json`, one object
@@ -74,11 +88,12 @@ impl Progress {
                 "{}\n",
                 json!({"progress": {"sent_bytes": sent, "objects": done, "of": self.of}})
             ),
-            false => format!(
-                "Subiendo: {done} de {} objetos, {:.1} MB enviados\n",
-                self.of,
-                sent as f64 / 1e6
-            ),
+            false => {
+                tr!(es: "Subiendo: {done} de {} objetos, {:.1} MB enviados\n", en: "Uploading: {done} of {} objects, {:.1} MB sent\n",
+                    self.of,
+                    sent as f64 / 1e6
+                )
+            }
         });
     }
 }
@@ -209,19 +224,21 @@ impl App {
     pub(crate) fn send_lot(
         &self,
         project: &str,
+        new: bool,
         items: &[Item],
         max: usize,
         progress: &Progress,
     ) -> Result<(), Fail> {
-        let records =
-            encode(items).map_err(|e| Fail::Down(format!("no se pudo comprimir: {e}")))?;
+        let records = encode(items).map_err(|e| {
+            Fail::Down(tr!(es: "no se pudo comprimir: {e}", en: "could not compress: {e}"))
+        })?;
         let (mut at, mut most) = (0, usize::MAX);
         while at < records.len() {
             let n = fitting(&records[at..], max).min(most);
             if n > 0 {
                 let data = STANDARD.encode(records[at..at + n].concat());
                 let size = data.len() as u64;
-                let args = json!({"project": project, "new": false, "data": data});
+                let args = json!({"project": project, "new": new, "data": data});
                 match self.request("history_pack", args) {
                     Ok(_) => {
                         progress.sent_bytes.fetch_add(size, Ordering::Relaxed);
@@ -238,7 +255,7 @@ impl App {
                 }
             }
             let one = &items[at];
-            self.put_parts(project, false, &one.hash.to_hex(), &one.bytes, max)?;
+            self.put_parts(project, new, &one.hash.to_hex(), &one.bytes, max)?;
             progress.add(1);
             at += 1;
         }
@@ -246,7 +263,7 @@ impl App {
     }
 
     /// Whether the server took `bytes` as a compressed lot of one.
-    pub(crate) fn put_framed(&self, project: &str, bytes: &[u8], max: usize) -> bool {
+    pub(crate) fn put_framed(&self, project: &str, new: bool, bytes: &[u8], max: usize) -> bool {
         let item = Item {
             hash: Hash::of(bytes),
             bytes: bytes.to_vec(),
@@ -258,7 +275,7 @@ impl App {
         if data.len() + 512 > max {
             return false;
         }
-        let args = json!({"project": project, "new": false, "frame": true, "data": data});
+        let args = json!({"project": project, "new": new, "frame": true, "data": data});
         self.request("history_pack", args).is_ok()
     }
 
@@ -267,15 +284,18 @@ impl App {
     fn send_frame(
         &self,
         project: &str,
+        new: bool,
         items: &[Item],
         max: usize,
         progress: &Progress,
     ) -> Result<(), Fail> {
-        let data = frame(items).map_err(|e| Fail::Down(format!("no se pudo comprimir: {e}")))?;
+        let data = frame(items).map_err(|e| {
+            Fail::Down(tr!(es: "no se pudo comprimir: {e}", en: "could not compress: {e}"))
+        })?;
         // The rest of the body: the id, the operation and the project.
         if data.len() + 512 <= max {
             let size = data.len() as u64;
-            let args = json!({"project": project, "new": false, "frame": true, "data": data});
+            let args = json!({"project": project, "new": new, "frame": true, "data": data});
             match self.request("history_pack", args) {
                 Ok(_) => {
                     progress.sent_bytes.fetch_add(size, Ordering::Relaxed);
@@ -288,23 +308,25 @@ impl App {
         }
         match items {
             [one] => {
-                self.put_parts(project, false, &one.hash.to_hex(), &one.bytes, max)?;
+                self.put_parts(project, new, &one.hash.to_hex(), &one.bytes, max)?;
                 progress.add(1);
                 Ok(())
             }
             _ => {
                 let (first, rest) = items.split_at(items.len() / 2);
-                self.send_frame(project, first, max, progress)?;
-                self.send_frame(project, rest, max, progress)
+                self.send_frame(project, new, first, max, progress)?;
+                self.send_frame(project, new, rest, max, progress)
             }
         }
     }
 
     /// The contents `missing` of `history` (and its file) in lots, [`AT_ONCE`] in flight. The
     /// first failure stops the rest and is the one returned.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn put_lots(
         &self,
         project: &str,
+        new: bool,
         dir: &Path,
         history: &History,
         (file_hash, file): (&str, &[u8]),
@@ -335,8 +357,8 @@ impl App {
                             continue;
                         }
                         let sent = match framed {
-                            true => self.send_frame(project, &lot, max, &progress),
-                            false => self.send_lot(project, &lot, max, &progress),
+                            true => self.send_frame(project, new, &lot, max, &progress),
+                            false => self.send_lot(project, new, &lot, max, &progress),
                         };
                         if let Err(fail) = sent {
                             (failed.lock().unwrap_or_else(|e| e.into_inner())).get_or_insert(fail);
@@ -358,7 +380,7 @@ impl App {
                 let (oid, kind) = &history.objects[*hash];
                 let bytes = cat.read_object(oid, kind).map_err(|e| e.message)?;
                 if bytes.len() > OBJECT_MAX {
-                    if let Err(fail) = self.put_parts(project, false, hash, &bytes, max) {
+                    if let Err(fail) = self.put_parts(project, new, hash, &bytes, max) {
                         (failed.lock().unwrap_or_else(|e| e.into_inner())).get_or_insert(fail);
                     }
                     continue;
@@ -406,7 +428,7 @@ impl App {
             }
             if missing.contains(file_hash) {
                 if file.len() > OBJECT_MAX {
-                    if let Err(fail) = self.put_parts(project, false, file_hash, file, max) {
+                    if let Err(fail) = self.put_parts(project, new, file_hash, file, max) {
                         (failed.lock().unwrap_or_else(|e| e.into_inner())).get_or_insert(fail);
                     }
                 } else {

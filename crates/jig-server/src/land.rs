@@ -1,5 +1,8 @@
 //! `land`: bringing a folder's change onto the trunk.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -11,10 +14,11 @@ use jig_types::{
 };
 use serde_json::{Value, json};
 
+use crate::background;
 use crate::batch::{Job, Outcome};
 use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::ledger;
-use crate::project::{FolderCtx, Project};
+use crate::project::{FolderCtx, Project, StoredAs};
 use crate::settings::{DEFAULT_MASS_DELETE_MIN, DEFAULT_MASS_DELETE_PERCENT, LandSettings};
 use crate::util::Result;
 
@@ -29,10 +33,11 @@ pub(crate) fn check_unchanged(store: &Store, expect: &[(RelPath, u64)], tip: TxI
         return Ok(());
     };
     if let Some((_, since)) = expect.iter().find(|(_, since)| *since > tip.0) {
-        return Err(JigError::invalid(format!(
-            "if_unchanged_since @{since}: el tronco va por @{}",
-            tip.0
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "if_unchanged_since @{since}: el tronco va por @{}", en: "if_unchanged_since @{since}: the trunk is at @{}",
+                tip.0
+            ),
+        ));
     }
     if oldest == tip.0 {
         return Ok(());
@@ -53,12 +58,12 @@ pub(crate) fn check_unchanged(store: &Store, expect: &[(RelPath, u64)], tip: TxI
     }
     let list = changed
         .iter()
-        .map(|(p, tx)| format!("{} (en @{tx})", p.as_str()))
+        .map(|(p, tx)| tr!(es: "{} (en @{tx})", en: "{} (in @{tx})", p.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
     Err(JigError::new(
         ErrorCode::Conflict,
-        format!("cambió desde la versión que se pedía: {list}"),
+        tr!(es: "cambió desde la versión que se pedía: {list}", en: "changed since the version you asked for: {list}"),
     )
     .with_details(json!({
         "reason": "changed_since",
@@ -91,8 +96,8 @@ struct DeleteLoss {
 fn folder_not_updated(tx: u64, e: &JigError) -> Value {
     let said = json!({
         "code": "folder_not_updated",
-        "message": format!("el cambio entró como @{tx}, pero la carpeta no se pudo poner al día: {}", e.message),
-        "next": "arregla lo que dice y haz jig sync",
+        "message": tr!(es: "el cambio entró como @{tx}, pero la carpeta no se pudo poner al día: {}", en: "the change landed as @{tx}, but the folder could not be brought up to date: {}", e.message),
+        "next": msg!(es: "arregla lo que dice y haz jig sync", en: "fix what it says and run jig sync").get(),
     });
     crate::server::kept_error(said, e)
 }
@@ -160,8 +165,7 @@ pub(crate) fn guard_mass_delete(
         .mass_delete_percent
         .unwrap_or(DEFAULT_MASS_DELETE_PERCENT);
     let moved = loss.deleted - loss.lost;
-    Err(JigError::invalid(format!(
-        "el borrador pierde {lost} archivos de los {base_files} de la base de la carpeta (borra {deleted}; {moved} se contaron como movimientos o reemplazos); el límite sin confirmar es {limit} (el mayor entre {min} y el {percent} % de la base). Si es intencional, repite con jig land --allow-mass-delete; si el límite no te sirve, ajusta [land] mass_delete_min, mass_delete_percent o mass_delete_guard en jig.toml del tronco",
+    Err(JigError::invalid(tr!(es: "el borrador pierde {lost} archivos de los {base_files} de la base de la carpeta (borra {deleted}; {moved} se contaron como movimientos o reemplazos); el límite sin confirmar es {limit} (el mayor entre {min} y el {percent} % de la base). Si es intencional, repite con jig land --allow-mass-delete; si el límite no te sirve, ajusta [land] mass_delete_min, mass_delete_percent o mass_delete_guard en jig.toml del tronco", en: "the draft loses {lost} of the {base_files} files in the folder’s base (it deletes {deleted}; {moved} were counted as moves or replacements); the limit without confirmation is {limit} (the larger of {min} and {percent} % of the base). If this is intended, run jig land --allow-mass-delete again; if the limit does not suit you, set [land] mass_delete_min, mass_delete_percent or mass_delete_guard in jig.toml on the trunk",
         lost = loss.lost,
         deleted = loss.deleted,
     ))
@@ -172,7 +176,7 @@ pub(crate) fn guard_mass_delete(
         "moved": moved,
         "base_files": base_files,
         "limit": limit,
-    })))
+    })).with_next("jig land --allow-mass-delete"))
 }
 
 /// A change to `jig.toml` must leave a configuration that parses and validates completely.
@@ -189,8 +193,12 @@ pub(crate) fn validate_config_change(
     ProjectConfig::from_manifest(store, new_trunk)
         .and_then(|cfg| cfg.validate())
         .map_err(|e| {
-            JigError::invalid(format!("el cambio a jig.toml no se acepta: {}", e.message))
-                .with_details(json!({"reason": "invalid_config"}))
+            let mut details = json!({"reason": "invalid_config", "why": e.message});
+            if let Some(line) = e.details["line"].as_u64() {
+                details["line"] = json!(line);
+            }
+            JigError::invalid(tr!(es: "el cambio a jig.toml no se acepta: {}", en: "the change to jig.toml is not accepted: {}", e.message))
+                .with_details(details)
         })
 }
 
@@ -223,7 +231,7 @@ impl Project {
     ) -> Result<Value> {
         let motive = motive.trim();
         if motive.is_empty() {
-            return Err(JigError::invalid("el motivo del land no puede estar vacío"));
+            return Err(JigError::invalid(msg!(es: "el motivo del land no puede estar vacío", en: "the land reason cannot be empty").get()));
         }
         let trial = jig_store::Trial::new(false);
         let landed = trial.run(|| {
@@ -314,6 +322,70 @@ impl Project {
     }
 }
 
+/// What the last looks at packages read, given back after a while without one.
+static NAMES: std::sync::LazyLock<jig_core::NameCache> = std::sync::LazyLock::new(Default::default);
+/// How long [`NAMES`] stays without being used.
+const NAMES_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Puts off the moment [`NAMES`] is emptied.
+fn keep_names() {
+    static USED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    static TASK: std::sync::OnceLock<background::Handle> = std::sync::OnceLock::new();
+    *crate::util::lock(&USED) = Some(Instant::now());
+    let task = TASK.get_or_init(|| {
+        background::spawn(background::Lane::Approvals, 0, None, || {
+            let idle = crate::util::lock(&USED).map(|used| used.elapsed());
+            match idle {
+                Some(idle) if idle < NAMES_IDLE => background::Next::After(NAMES_IDLE - idle),
+                _ => {
+                    NAMES.clear();
+                    background::Next::Sleep
+                }
+            }
+        })
+    });
+    task.wake_in(NAMES_IDLE);
+}
+
+/// The warnings of the Go names `mine` declares that `after`, the trunk with the change in, declares
+/// again in the same package. It only says so: the change is already in.
+pub(crate) fn repeated_names(
+    store: &Store,
+    cfg: &crate::config::ProjectConfig,
+    mine: &[Change],
+    after: &Manifest,
+) -> Vec<Value> {
+    if cfg.names.repeated == Some(false) {
+        return Vec::new();
+    }
+    let found = jig_core::repeated_go_names(mine, after, &NAMES, &mut |hash| store.read(hash).ok());
+    if NAMES.bytes() > 0 {
+        keep_names();
+    }
+    found
+        .iter()
+        .map(|r| {
+            let only = if r.tests_only {
+                msg!(es: " (falla go test, no go build)", en: " (fails go test, not go build)").get()
+            } else {
+                ""
+            };
+            json!({
+                "code": "repeated_name",
+                "path": r.path,
+                "line": r.line,
+                "other_path": r.other_path,
+                "other_line": r.other_line,
+                "name": r.name,
+                "message": tr!(es: "«{}» queda declarado dos veces en el mismo paquete: {}:{} (tu cambio) y {}:{}{only}", en: "“{}” is declared twice in the same package: {}:{} (your change) and {}:{}{only}",
+                    r.name, r.path, r.line, r.other_path, r.other_line
+                ),
+                "next": msg!(es: "renombra o quita una de las dos y vuelve a hacer jig land", en: "rename or remove one of the two and run jig land again").get(),
+            })
+        })
+        .collect()
+}
+
 /// How many different areas (first two path components) a draft touches before the server says so.
 const MIXED_AREAS: usize = 5;
 
@@ -334,18 +406,16 @@ impl FolderCtx<'_> {
                 .tip_config()
                 .map(|c| c.start.mismatch_policy().to_string())
                 .unwrap_or_else(|_| "warn".into());
-            let next = format!(
-                "separa lo que no es de «{own}» con jig split --paths <rutas> --task \"{declared}\", o entra con la tarea de la carpeta"
+            let next = tr!(es: "separa lo que no es de «{own}» con jig split --paths <rutas> --task \"{declared}\", o entra con la tarea de la carpeta", en: "split off what does not belong to “{own}” with jig split --paths <paths> --task \"{declared}\", or land with the folder’s task"
             );
             if policy == "refuse" {
-                return Err(JigError::invalid(format!(
-                    "este land dice ser de «{declared}» pero la carpeta {} es de «{own}»: {next}",
+                return Err(JigError::invalid(tr!(es: "este land dice ser de «{declared}» pero la carpeta {} es de «{own}»: {next}", en: "this land says it is for “{declared}” but folder {} is for “{own}”: {next}",
                     self.card.id
                 ))
                 .with_details(json!({"reason": "task_mismatch", "folder_task": own, "declared": declared, "next": next})));
             }
             if policy == "warn" {
-                out.push(json!({"code": "task_mismatch", "message": format!("dices «{declared}» pero la carpeta es de «{own}»"), "next": next}));
+                out.push(json!({"code": "task_mismatch", "message": tr!(es: "dices «{declared}» pero la carpeta es de «{own}»", en: "you say “{declared}” but the folder is for “{own}”"), "next": next}));
             }
         }
         let areas: std::collections::BTreeSet<String> = mine
@@ -362,9 +432,9 @@ impl FolderCtx<'_> {
         if areas.len() >= MIXED_AREAS {
             out.push(json!({
                 "code": "mixed_areas",
-                "message": format!("el borrador toca {} áreas distintas; si son tareas distintas, sepáralas", areas.len()),
+                "message": tr!(es: "el borrador toca {} áreas distintas; si son tareas distintas, sepáralas", en: "the draft touches {} different areas; if they are different tasks, split them", areas.len()),
                 "areas": areas.iter().take(12).collect::<Vec<_>>(),
-                "next": "jig split --paths <rutas> --task \"otra tarea\"",
+                "next": msg!(es: "jig split --paths <rutas> --task \"otra tarea\"", en: "jig split --paths <paths> --task \"another task\"").get(),
             }));
         }
         Ok(out)
@@ -592,7 +662,7 @@ impl FolderCtx<'_> {
         else {
             return Ok(None);
         };
-        let (_, tip_manifest) = self.p.store.tip_manifest()?;
+        let (_, tip_manifest) = self.p.store.tip_manifest_shared()?;
         if photo.manifest.get(&rel).is_none()
             || base.get(&rel).is_some()
             || tip_manifest.get(&rel).is_some()
@@ -617,21 +687,20 @@ impl FolderCtx<'_> {
         if !left.is_empty() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "{} todavía tiene marcas de choque de jig sin resolver: edita cada tramo marcado y cierra con jig resolve <ruta> (o elige --mine / --theirs)",
+                tr!(es: "{} todavía tiene marcas de choque de jig sin resolver: edita cada tramo marcado y cierra con jig resolve <ruta> (o elige --mine / --theirs)", en: "{} still has unresolved jig clash markers: edit each marked section and finish with jig resolve <path> (or choose --mine / --theirs)",
                     left.join(", ")
                 ),
             )
-            .with_details(json!({"reason": "marks_left", "paths": left})));
+            .with_details(json!({"reason": "marks_left", "paths": left})).with_next(msg!(es: "jig resolve <ruta>", en: "jig resolve <path>").get()));
         }
         let base = self.base()?;
         // Entering brings the trunk's changes into the folder afterwards: refused now if it cannot.
-        self.check_respelling(&base, &self.p.store.tip_manifest()?.1)?;
+        self.check_respelling(&base, &self.p.store.tip_manifest_shared()?.1)?;
         let notes_file = self.leave_out_notes_file(&mut photo, &base)?;
         let (motive, note) = self.motive_with_note(&photo.manifest, motive);
         let motive = motive.as_str();
         let extras = self.p.dossier.extras_for(&self.card.id).unwrap_or_default();
-        let full = photo.manifest.clone();
+        let (full, full_hash) = (photo.manifest.clone(), photo.hash);
         let mut mine = draft(&base, &photo.manifest);
         let mut kept_back: Vec<Change> = Vec::new();
         let mut warnings = self.land_warnings(&extras, &mine)?;
@@ -645,8 +714,7 @@ impl FolderCtx<'_> {
                 chosen.retain(|p| wanted.contains(p.as_str()));
             }
             if chosen.is_empty() {
-                return Err(JigError::invalid(format!(
-                    "nada del borrador es atribuible a {who} (compartidos: {}, sin atribuir: {}, de otros: {}); mira jig status",
+                return Err(JigError::invalid(tr!(es: "nada del borrador es atribuible a {who} (compartidos: {}, sin atribuir: {}, de otros: {}); mira jig status", en: "nothing in the draft can be attributed to {who} (shared: {}, unattributed: {}, others’: {}); see jig status",
                     sel.shared.len(),
                     sel.unattributed.len(),
                     sel.others.len()
@@ -656,8 +724,8 @@ impl FolderCtx<'_> {
                     "shared": sel.shared,
                     "unattributed": sel.unattributed,
                     "others": sel.others,
-                    "next": "jig land --mine --with-shared entra también lo que tocaste junto con otros; lo sin atribuir se entra con jig land --paths <ruta>",
-                })));
+                    "next": msg!(es: "jig land --mine --with-shared entra también lo que tocaste junto con otros; lo sin atribuir se entra con jig land --paths <ruta>", en: "jig land --mine --with-shared also lands what you touched along with others; what is unattributed lands with jig land --paths <path>").get(),
+                })).with_next("jig status"));
             }
             shared_report = Some(json!({
                 "agent": who,
@@ -669,10 +737,10 @@ impl FolderCtx<'_> {
         } else if !extras.paths.is_empty() {
             let chosen = crate::subagent::select_paths(&mine, &extras.paths)?;
             if chosen.is_empty() {
-                return Err(JigError::invalid(format!(
-                    "ninguna ruta del borrador coincide con {}; mira jig status",
+                return Err(JigError::invalid(tr!(es: "ninguna ruta del borrador coincide con {}; mira jig status", en: "no path in the draft matches {}; see jig status",
                     extras.paths.join(", ")
-                )));
+                ))
+                .with_next("jig status"));
             }
             Some(chosen)
         } else {
@@ -844,6 +912,7 @@ impl FolderCtx<'_> {
             group: None,
             judge_exact: false,
             writer: crate::writer::Writer::current(),
+            lang: jig_types::lang::current(),
             enqueued: Instant::now(),
             reply,
         };
@@ -860,11 +929,17 @@ impl FolderCtx<'_> {
                 // The change is in the trunk: the folder takes the trunk as of its own `@N`. What
                 // the agent edited meanwhile stays (`apply` skips it and the base keeps its entry).
                 // It is in: what fails from here on is said beside that, never instead of it.
+                warnings.extend(repeated_names(
+                    &self.p.store,
+                    &tip_config,
+                    &mine,
+                    &landed.after,
+                ));
                 let updated = if let Some(base_copy) = &base_copy {
                     // Only part of the draft entered: the rest stays as draft, still measured against the old
                     // base, so a later `sync` merges it with whatever the trunk did to those paths.
-                    let mut to = landed.after.clone();
-                    let mut new_base = landed.after.clone();
+                    let mut to = (*landed.after).clone();
+                    let mut new_base = (*landed.after).clone();
                     for c in &kept_back {
                         match full.entries.get(&c.path) {
                             Some(e) => to.entries.insert(c.path.clone(), *e),
@@ -875,13 +950,24 @@ impl FolderCtx<'_> {
                             None => new_base.entries.remove(&c.path),
                         };
                     }
-                    self.rebase_apply(&full, &to, &new_base, TxId(landed.tx))
+                    let known = StoredAs {
+                        from: Some(full_hash),
+                        to: None,
+                    };
+                    self.rebase_apply_stored(&full, &to, &new_base, TxId(landed.tx), known)
                 } else {
-                    self.rebase_apply(
+                    // The scan stored the one and the batch the other.
+                    let known = StoredAs {
+                        from: Some(photo.hash),
+                        to: (landed.response["manifest"].as_str())
+                            .and_then(|h| Hash::from_hex(h).ok()),
+                    };
+                    self.rebase_apply_stored(
                         &photo.manifest,
                         &landed.after,
                         &landed.after,
                         TxId(landed.tx),
+                        known,
                     )
                 };
                 if let Err(e) = updated {

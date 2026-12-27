@@ -15,15 +15,19 @@
 //! one by one as loose blobs, so nothing past the cut and no withheld notes travel inside a pack.
 //! The trunk log is never shared: it is written record by record.
 
-use std::collections::HashSet;
+// lang:file
+
+use jig_fs::os::OpenOptionsExt;
+use jig_types::tr;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jig_types::{EntryKind, Hash, JigError, NotesRedacted, TxId};
-use serde::Serialize;
+use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, NotesRedacted, RelPath, TxId};
+use serde::{Deserialize, Serialize};
 
 use crate::Store;
 use crate::origin::ShareMode;
@@ -136,6 +140,325 @@ fn plain_copy(from: &Path, to: &Path) -> Result<u64> {
     Ok(io::copy(&mut input, &mut out)?)
 }
 
+/// The most links a [`Trees`] can step back to follow a manifest that hangs from an earlier one.
+const UNDO_STEPS: usize = 256;
+
+/// What [`Trees::visit`] found the manifest kept as.
+pub(crate) enum Seen {
+    /// Records, with the length of its canonical JSON.
+    Record,
+    /// Its whole JSON, of this length.
+    Whole(u64),
+}
+
+/// A link applied to the tree of a [`Trees`]: what it was before, and the paths it touched.
+struct Step {
+    from: Option<Hash>,
+    before: Vec<(RelPath, Option<Entry>)>,
+}
+
+/// Walks the manifests of a history and hands over the entries of their trees without building each
+/// one: a single tree follows the chains of records, and only what changed since the last manifest
+/// handed over is looked at. Every entry of every tree visited is handed over at least once, and
+/// nothing that is in none of them.
+///
+/// With `verify`, the canonical JSON of each link is put together from the piece of each entry and
+/// hashed, which checks what rebuilding the tree checks. It holds one tree and the last
+/// [`UNDO_STEPS`] changes, for as long as the walk lasts.
+pub(crate) struct Trees<R, W> {
+    /// The record of a manifest; `None` when it is kept whole.
+    record: R,
+    /// The verified bytes of a manifest kept whole.
+    whole: W,
+    verify: bool,
+    at: Option<Hash>,
+    entries: BTreeMap<RelPath, Entry>,
+    pieces: BTreeMap<RelPath, Box<[u8]>>,
+    json: Vec<u8>,
+    undo: Vec<Step>,
+    all_dirty: bool,
+    dirty: BTreeSet<RelPath>,
+    /// Paths of whole manifests already found to be valid.
+    paths: HashSet<Box<str>>,
+}
+
+fn piece(path: &RelPath, entry: &Entry) -> Result<Box<[u8]>> {
+    let mut out = serde_json::to_vec(path)?;
+    out.push(b':');
+    serde_json::to_writer(&mut out, entry)?;
+    Ok(out.into_boxed_slice())
+}
+
+impl<R, W> Trees<R, W>
+where
+    R: Fn(&Hash) -> Result<Option<Vec<u8>>>,
+    W: Fn(&Hash) -> Result<Vec<u8>>,
+{
+    pub(crate) fn new(record: R, whole: W, verify: bool) -> Self {
+        Trees {
+            record,
+            whole,
+            verify,
+            at: None,
+            entries: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+            json: Vec::new(),
+            undo: Vec::new(),
+            all_dirty: true,
+            dirty: BTreeSet::new(),
+            paths: HashSet::new(),
+        }
+    }
+
+    /// Hands to `entry`, in path order, those of the tree of `hash` that were not handed over
+    /// before (and possibly some that were), directories left out. `proven` is told of each record
+    /// found to rebuild what its name says, with the length of its JSON. After an error nothing was
+    /// handed over: the caller reads the manifest the long way, which says what is wrong.
+    pub(crate) fn visit(
+        &mut self,
+        hash: &Hash,
+        proven: &mut impl FnMut(Hash, u64),
+        entry: &mut impl FnMut(&str, &Entry),
+    ) -> Result<Seen> {
+        let Some(top) = (self.record)(hash)? else {
+            let bytes = (self.whole)(hash)?;
+            for (path, e) in whole_entries(&bytes, &mut self.paths)? {
+                if e.kind != EntryKind::Dir {
+                    entry(&path, &e);
+                }
+            }
+            return Ok(Seen::Whole(bytes.len() as u64));
+        };
+        if let Err(e) = self.walk_to(*hash, top, proven) {
+            self.forget();
+            return Err(e);
+        }
+        if std::mem::take(&mut self.all_dirty) {
+            for (path, e) in &self.entries {
+                if e.kind != EntryKind::Dir {
+                    entry(path.as_str(), e);
+                }
+            }
+        } else {
+            for path in &self.dirty {
+                if let Some(e) = self.entries.get(path)
+                    && e.kind != EntryKind::Dir
+                {
+                    entry(path.as_str(), e);
+                }
+            }
+        }
+        self.dirty.clear();
+        Ok(Seen::Record)
+    }
+
+    fn forget(&mut self) {
+        self.at = None;
+        self.entries.clear();
+        self.pieces.clear();
+        self.undo.clear();
+        self.dirty.clear();
+        self.all_dirty = true;
+    }
+
+    fn walk_to(
+        &mut self,
+        hash: Hash,
+        top: Vec<u8>,
+        proven: &mut impl FnMut(Hash, u64),
+    ) -> Result<()> {
+        // Down until the tree held, or one it came through, or the bottom of the chain.
+        let mut chain = Vec::new();
+        let mut next = (self.at != Some(hash)).then(|| (hash, top.clone()));
+        let mut held = self.at == Some(hash);
+        let mut whole = None;
+        while let Some((name, record)) = next.take() {
+            if chain.len() > usize::from(u8::MAX) {
+                return Err(JigError::corrupt(format!(
+                    "manifest {hash}: chain of records too long"
+                )));
+            }
+            let base = crate::mlist::header(&record)?.base;
+            chain.push((name, record));
+            let Some(base) = base else { break };
+            if self.at == Some(base) || self.undo.iter().any(|s| s.from == Some(base)) {
+                self.rewind(&base)?;
+                held = true;
+            } else if let Some(record) = (self.record)(&base)? {
+                next = Some((base, record));
+            } else {
+                whole = Some(base);
+            }
+        }
+        if !held {
+            self.forget();
+            if let Some(base) = whole {
+                self.entries = Manifest::from_bytes(&(self.whole)(&base)?)?.entries;
+                if self.verify {
+                    for (path, e) in &self.entries {
+                        self.pieces.insert(path.clone(), piece(path, e)?);
+                    }
+                }
+                self.at = Some(base);
+            }
+        }
+        for (name, record) in chain.into_iter().rev() {
+            let mut before = Vec::new();
+            for (path, e) in crate::mlist::changes(&record)? {
+                let old = match e {
+                    Some(e) => {
+                        if self.verify {
+                            self.pieces.insert(path.clone(), piece(&path, &e)?);
+                        }
+                        self.entries.insert(path.clone(), e)
+                    }
+                    None => {
+                        self.pieces.remove(&path);
+                        self.entries.remove(&path)
+                    }
+                };
+                if !self.all_dirty {
+                    self.dirty.insert(path.clone());
+                }
+                before.push((path, old));
+            }
+            if self.undo.len() >= UNDO_STEPS {
+                self.undo.drain(..UNDO_STEPS / 2);
+            }
+            let from = self.at;
+            self.undo.push(Step { from, before });
+            self.at = Some(name);
+            // The links under the one asked for that the walk passes anyway are proven on the way;
+            // one that does not check is left to whoever reads it. Not those of a chain read from
+            // its bottom: most were proven by whoever proved what is under them.
+            if self.verify && held && name != hash {
+                let size = crate::mlist::header(&record)?.size;
+                if self.named(&name, size) {
+                    proven(name, size);
+                }
+            }
+        }
+        if self.verify {
+            let size = crate::mlist::header(&top)?.size;
+            if !self.named(&hash, size) {
+                return Err(JigError::corrupt(format!(
+                    "manifest {hash} does not match its hash (rebuilt from its records)"
+                )));
+            }
+            proven(hash, size);
+        }
+        Ok(())
+    }
+
+    /// Takes back links until the tree held is that of `to`.
+    fn rewind(&mut self, to: &Hash) -> Result<()> {
+        while self.at != Some(*to) {
+            let Some(step) = self.undo.pop() else {
+                return Err(JigError::internal("a tree to go back to is not held"));
+            };
+            for (path, old) in step.before.into_iter().rev() {
+                match old {
+                    Some(e) => {
+                        if self.verify {
+                            self.pieces.insert(path.clone(), piece(&path, &e)?);
+                        }
+                        self.entries.insert(path.clone(), e);
+                    }
+                    None => {
+                        self.pieces.remove(&path);
+                        self.entries.remove(&path);
+                    }
+                }
+                if !self.all_dirty {
+                    self.dirty.insert(path);
+                }
+            }
+            self.at = step.from;
+        }
+        Ok(())
+    }
+
+    /// Whether the tree held is the manifest `hash`, `size` bytes of canonical JSON.
+    fn named(&mut self, hash: &Hash, size: u64) -> bool {
+        self.json.clear();
+        self.json.extend_from_slice(b"{\"entries\":{");
+        for (i, piece) in self.pieces.values().enumerate() {
+            if i > 0 {
+                self.json.push(b',');
+            }
+            self.json.extend_from_slice(piece);
+        }
+        self.json.extend_from_slice(b"}}");
+        self.json.len() as u64 == size && Hash::of(&self.json) == *hash
+    }
+}
+
+/// A key of a JSON object, borrowed when it has nothing escaped.
+#[derive(Deserialize)]
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Deserialize)]
+struct WholeTree<'a> {
+    #[serde(borrow)]
+    entries: Pairs<'a>,
+}
+
+struct Pairs<'a>(Vec<(Cow<'a, str>, Entry)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Pairs<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visit<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Visit<'a> {
+            type Value = Pairs<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the entries of a manifest")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut out = Vec::new();
+                while let Some((Key(path), entry)) = map.next_entry::<Key<'a>, Entry>()? {
+                    out.push((path, entry));
+                }
+                Ok(Pairs(out))
+            }
+        }
+        d.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
+/// The entries of a whole manifest as its JSON lists them, its paths checked as
+/// [`Manifest::from_bytes`] does, each distinct one once.
+fn whole_entries<'a>(
+    bytes: &'a [u8],
+    valid: &mut HashSet<Box<str>>,
+) -> Result<Vec<(Cow<'a, str>, Entry)>> {
+    let bad = |m: String| JigError::corrupt(format!("invalid manifest: {m}"));
+    let tree: WholeTree<'a> = serde_json::from_slice(bytes).map_err(|e| bad(e.to_string()))?;
+    for (path, _) in &tree.entries.0 {
+        if !valid.contains(path.as_ref()) {
+            RelPath::new(path).map_err(|e| bad(e.message))?;
+            valid.insert(path.as_ref().into());
+        }
+    }
+    Ok(tree.entries.0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Takes, on this thread, the way that opens every tree, to compare with.
+    pub(crate) static LONG_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether to open every tree instead of walking the changes; only tests do.
+pub(crate) fn long_way() -> bool {
+    #[cfg(test)]
+    return LONG_WAY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 impl crate::BlobStore {
     /// Looks the packs up again, after files were added to `blobs/packs/` by something other than a repack.
     pub(crate) fn reload_packs(&self) {
@@ -168,12 +491,15 @@ impl Store {
         let tip = self.tip().0;
         let cut = o.until.unwrap_or(tip);
         if tip == 0 {
-            return Err(JigError::invalid("el proyecto no tiene cambios que copiar"));
+            return Err(JigError::invalid(
+                tr!(es: "el proyecto no tiene cambios que copiar", en: "the project has no changes to copy"),
+            ));
         }
         if cut == 0 || cut > tip {
-            return Err(JigError::not_found(format!(
-                "@{cut} no existe: el tronco llega a @{tip}"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "@{cut} no existe: el tronco llega a @{tip}", en: "@{cut} does not exist: the trunk reaches @{tip}"
+                ),
+            ));
         }
         let records = self.records(1..=cut)?;
 
@@ -209,7 +535,27 @@ impl Store {
             }
             manifests.extend(chain.into_iter().rev());
         }
+        let mut trees = Trees::new(
+            |h: &Hash| self.blobs().manifest_record(h),
+            |h: &Hash| self.blobs().read(h),
+            // Each manifest a copied record names must hash to its name, as a rebuild would check: a
+            // record with a sound CRC can still hold another tree.
+            true,
+        );
+        let mut opened = HashSet::new();
         for manifest_hash in records.iter().map(|r| &r.manifest) {
+            if !opened.insert(*manifest_hash) {
+                continue;
+            }
+            let walked = !long_way()
+                && trees
+                    .visit(manifest_hash, &mut |_, _| {}, &mut |_, entry| {
+                        want(&mut needed, &mut seen, entry.hash)
+                    })
+                    .is_ok();
+            if walked {
+                continue;
+            }
             let manifest = self.manifest_shared(manifest_hash)?;
             for entry in manifest.entries.values() {
                 if !matches!(entry.kind, EntryKind::Dir) {
@@ -271,6 +617,24 @@ impl Store {
                     } else {
                         report.blobs_copied += 1;
                     }
+                } else if let Some(record) =
+                    self.blobs().manifest_record(hash)?.filter(|_| !long_way())
+                {
+                    // A packed record goes as it is kept: what it rests on went before it.
+                    let to = crate::manifests::record_path(&dest.blobs().root, hash);
+                    if let Some(parent) = to.parent() {
+                        sync.dir(parent)?;
+                    }
+                    dest.mark_packs_allowed()?;
+                    let mut out = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o444)
+                        .open(&to)?;
+                    io::Write::write_all(&mut out, &record)?;
+                    sync.files.push(to);
+                    report.bytes_copied += record.len() as u64;
+                    report.blobs_copied += 1;
                 } else {
                     let tree = self.manifest_shared(hash)?;
                     match previous {

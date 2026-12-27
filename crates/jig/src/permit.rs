@@ -1,9 +1,11 @@
+// lang:file
 //! The permission rules `jig` proposes, for Claude Code and Cursor, so that agents are not asked about
 //! each working command. It only reads settings and prints: the person adds the rules, `jig` never
 //! writes them.
 
 use std::path::{Path, PathBuf};
 
+use jig_types::{msg, tr};
 use serde_json::Value;
 
 /// Those that write, on the folder they run in: the only ones proposed. Never `start` (it runs the
@@ -73,8 +75,8 @@ fn proposal(settings: &[Option<String>], bins: &[String]) -> Option<String> {
                 .map(move |c| format!("    \"Bash({b} {c} *)\""))
         })
         .collect();
-    Some(format!(
-        "\nSugerencia: para que tus agentes no pidan permiso al entrar su trabajo, puedes añadir a mano estas reglas a ~/.claude/settings.json (jig no las escribe):\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\nNo van las de lectura (status, log, show, diff, cat, why): `agent_reads` solo limita a los agentes que trabajan dentro de una carpeta, así que esa regla dejaría a cualquiera leer todos los proyectos de esta máquina sin preguntar.\n",
+    Some(tr!(
+        es: "\nSugerencia: para que tus agentes no pidan permiso al entrar su trabajo, puedes añadir a mano estas reglas a ~/.claude/settings.json (jig no las escribe):\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\nNo van las de lectura (status, log, show, diff, cat, why): `agent_reads` solo limita a los agentes que trabajan dentro de una carpeta, así que esa regla dejaría a cualquiera leer todos los proyectos de esta máquina sin preguntar.\n", en: "\nTip: so your agents do not ask for permission when they land their work, you can add these rules by hand to ~/.claude/settings.json (jig does not write them):\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\nThe read ones are not included (status, log, show, diff, cat, why): `agent_reads` only limits the agents that work inside a folder, so that rule would let anyone read every project on this machine without asking.\n",
         rules.join(",\n")
     ))
 }
@@ -96,7 +98,9 @@ fn installed_bin(home: Option<&Path>) -> Option<PathBuf> {
 /// jig folder it runs in.
 pub fn print(folder: Option<(&str, &Path)>, project: Option<&str>) -> String {
     let home = home_dir();
-    let project = project.or(folder.map(|f| f.0)).unwrap_or("<proyecto>");
+    let project = project
+        .or(folder.map(|f| f.0))
+        .unwrap_or(msg!(es: "<proyecto>", en: "<project>").get());
     let folders = folder
         .filter(|f| f.0 == project)
         .and_then(|f| f.1.parent().map(Path::to_path_buf))
@@ -129,24 +133,24 @@ fn suggestion(bins: &[String], folders: &Path, home: Option<&Path>) -> String {
         .collect();
     let mut claude = vec![format!("Edit({claude_dir}/**)")];
     claude.extend(commands.iter().map(|c| format!("Bash({c} *)")));
-    let mut text = format!(
-        "Reglas propuestas. jig no las escribe: revísalas y añade a mano las que quieras.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n",
+    let mut text = tr!(
+        es: "Reglas propuestas. jig no las escribe: revísalas y añade a mano las que quieras.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n", en: "Proposed rules. jig does not write them: review them and add by hand the ones you want.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n",
         quoted_list(&claude)
     );
     if !commands.is_empty() {
-        text.push_str(&format!(
-            "\nCursor (editor), ~/.cursor/permissions.json. Ojo: esta clave sustituye a la lista que tengas en los ajustes del editor:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n",
+        text.push_str(&tr!(
+            es: "\nCursor (editor), ~/.cursor/permissions.json. Ojo: esta clave sustituye a la lista que tengas en los ajustes del editor:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n", en: "\nCursor (editor), ~/.cursor/permissions.json. Note: this key replaces the list you have in the editor settings:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n",
             quoted_list(&commands)
         ));
     }
-    text.push_str(&format!(
-        "\nCursor CLI, ~/.cursor/cli-config.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n  No se propone ninguna regla Shell(...): la forma documentada solo mira la primera palabra y dejaría pasar cualquier orden de jig, también trust y approve.\n",
+    text.push_str(&tr!(
+        es: "\nCursor CLI, ~/.cursor/cli-config.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n  No se propone ninguna regla Shell(...): la forma documentada solo mira la primera palabra y dejaría pasar cualquier orden de jig, también trust y approve.\n", en: "\nCursor CLI, ~/.cursor/cli-config.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n  No Shell(...) rule is proposed: the documented form only looks at the first word and would let any jig command through, trust and approve too.\n",
         quoted_list(&[format!("Write({full}/**)")])
     ));
     if bins.is_empty() {
-        text.push_str("\nLa ruta de jig tiene caracteres que una regla no puede expresar: no se proponen reglas de órdenes.\n");
+        text.push_str(msg!(es: "\nLa ruta de jig tiene caracteres que una regla no puede expresar: no se proponen reglas de órdenes.\n", en: "\nThe path of jig has characters a rule cannot express: no command rules are proposed.\n").get());
     }
-    text.push_str("\nLas reglas de escritura cubren todas las carpetas de este proyecto, también las de otros agentes.\n");
+    text.push_str(msg!(es: "\nLas reglas de escritura cubren todas las carpetas de este proyecto, también las de otros agentes.\n", en: "\nThe write rules cover all the folders of this project, those of other agents too.\n").get());
     text
 }
 

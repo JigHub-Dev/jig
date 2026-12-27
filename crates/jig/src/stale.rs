@@ -1,3 +1,4 @@
+// lang:file
 //! A `jigd` of an older release keeps running after an update and silently ignores what the newer CLI
 //! sends it (a request field it does not know). The CLI asks such a `jigd` to stop, as `SIGTERM`
 //! does (what is running is waited for), and the next connection starts the new one.
@@ -12,6 +13,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::{Client, IDLE_EXIT_S, SERVER_FILE, jigd_path};
@@ -76,10 +78,12 @@ fn why_not(home: &Path, pid: u32) -> Option<&'static str> {
     let served = std::fs::read_to_string(home.join("jigd.toml"))
         .is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("[net")));
     if served {
-        return Some("sirve por red");
+        return Some(msg!(es: "sirve por red", en: "it serves over the network").get());
     }
     if jig_fs::has_ancestor(std::process::id(), |p| p == pid) {
-        return Some("este comando lo ejecuta él mismo");
+        return Some(
+            msg!(es: "este comando lo ejecuta él mismo", en: "this command is run by it").get(),
+        );
     }
     let command = Command::new("ps")
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
@@ -88,7 +92,7 @@ fn why_not(home: &Path, pid: u32) -> Option<&'static str> {
         .unwrap_or_default();
     let clones = home.join(SERVER_FILE).is_file();
     (!started_on_demand(&command, home, clones))
-        .then_some("no lo arrancó jig: lo lleva un servicio o alguien a mano")
+        .then_some(msg!(es: "no lo arrancó jig: lo lleva un servicio o alguien a mano", en: "jig did not start it: a service or someone runs it by hand").get())
 }
 
 /// Stops the `jigd` of `client`'s home if it is of an older release and it is ours. Looks once per
@@ -124,12 +128,14 @@ pub fn replace_older(client: &Client) {
         return;
     }
     let named = match old {
-        0 => "de una versión anterior".to_string(),
+        0 => msg!(es: "de una versión anterior", en: "from an older version")
+            .get()
+            .to_string(),
         n => format!("@{n}"),
     };
     let warn = |why: &str| {
-        err(&format!(
-            "Aviso: el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca: reinícialo para usar la versión nueva.\n"
+        err(&tr!(
+            es: "Aviso: el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca: reinícialo para usar la versión nueva.\n", en: "Warning: the running jigd is {named} and this jig is @{own}; {why}. It is left alone: restart it to use the new version.\n"
         ));
     };
     if let Some(why) = why_not(&client.home, pid) {
@@ -144,18 +150,20 @@ pub fn replace_older(client: &Client) {
     let tried = format!("{own} {old} {binary}");
     let marker = client.home.join("jigd.replaced");
     if std::fs::read_to_string(&marker).is_ok_and(|t| t == tried) {
-        return warn("el jigd que hay para arrancar es igual de viejo");
+        return warn(msg!(es: "el jigd que hay para arrancar es igual de viejo", en: "the jigd there is to start is just as old").get());
     }
-    err(&format!(
-        "jig: sustituyo el jigd {named} por el de @{own} (espero a lo que esté haciendo).\n"
+    err(&tr!(
+        es: "jig: sustituyo el jigd {named} por el de @{own} (espero a lo que esté haciendo).\n", en: "jig: replacing jigd {named} with the one of @{own} (waiting for what it is doing).\n"
     ));
     if !jig_fs::terminate(pid) {
-        return warn("no se le pudo pedir que pare");
+        return warn(
+            msg!(es: "no se le pudo pedir que pare", en: "could not ask it to stop").get(),
+        );
     }
     let started = Instant::now();
     while jig_fs::process_alive(pid) && jig_fs::connect_socket(&client.socket).is_ok() {
         if started.elapsed() > STOP_WAIT {
-            return warn("no ha parado todavía");
+            return warn(msg!(es: "no ha parado todavía", en: "it has not stopped yet").get());
         }
         std::thread::sleep(Duration::from_millis(50));
     }

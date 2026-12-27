@@ -4,12 +4,15 @@
 mod dossier;
 mod error;
 mod hash;
+pub mod lang;
 pub mod limits;
 mod manifest;
 mod model;
 mod name;
 mod path;
+pub mod refusal;
 mod secrets;
+pub mod stored;
 pub mod trunk;
 
 pub use dossier::{
@@ -27,7 +30,9 @@ pub use model::{
     TxId, TxKind, TxRecord,
 };
 pub use name::{name_key, zone_key};
-pub use path::{RelPath, is_git_dir_name, is_jig_dir_name, is_rename_temp_name};
+pub use path::{
+    RelPath, is_git_dir_name, is_jig_dir_name, is_rename_temp_name, slashed, windows_name_problem,
+};
 pub use secrets::secret_like;
 
 /// Result alias used across jig crates.

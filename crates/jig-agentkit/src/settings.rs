@@ -1,5 +1,6 @@
 //! The `[agent_kit]` table of `jig.toml` (contract F6 §1.2).
 
+use jig_types::tr;
 use serde::Deserialize;
 
 /// The pieces the kit can install.
@@ -58,39 +59,46 @@ impl AgentKitSettings {
                 .is_none_or(|p| p.iter().any(|x| x == name))
     }
 
+    // lang:begin
     /// Checks the values; the message names the key.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(l) = &self.language
             && l != "es"
             && l != "en"
         {
-            return Err(format!(
-                "[agent_kit] language debe ser \"es\" o \"en\", no {l:?}"
-            ));
+            return Err(
+                tr!(es: "[agent_kit] language debe ser \"es\" o \"en\", no {l:?}", en: "[agent_kit] language must be \"es\" or \"en\", not {l:?}"
+                ),
+            );
         }
         for p in self.pieces.iter().flatten() {
             if !PIECES.contains(&p.as_str()) {
-                return Err(format!(
-                    "[agent_kit] pieces: {p:?} no existe (hay {})",
-                    PIECES.join(", ")
-                ));
+                return Err(
+                    tr!(es: "[agent_kit] pieces: {p:?} no existe (hay {})", en: "[agent_kit] pieces: {p:?} does not exist (there are {})",
+                        PIECES.join(", ")
+                    ),
+                );
             }
         }
         if self.block_test_commands.len() > MAX_PATTERNS {
-            return Err(format!(
-                "[agent_kit] block_test_commands admite hasta {MAX_PATTERNS} patrones"
-            ));
+            return Err(
+                tr!(es: "[agent_kit] block_test_commands admite hasta {MAX_PATTERNS} patrones", en: "[agent_kit] block_test_commands takes up to {MAX_PATTERNS} patterns"
+                ),
+            );
         }
         for p in &self.block_test_commands {
             if p.trim().is_empty() || p.contains('\0') || p.trim() == "$" {
-                return Err(format!(
-                    "[agent_kit] block_test_commands: patrón inválido {p:?}"
-                ));
+                return Err(
+                    tr!(es: "[agent_kit] block_test_commands: patrón inválido {p:?}", en: "[agent_kit] block_test_commands: invalid pattern {p:?}"
+                    ),
+                );
             }
         }
         Ok(())
     }
 }
+
+// lang:end
 
 /// The language of the generated text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

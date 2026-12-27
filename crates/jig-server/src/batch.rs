@@ -6,9 +6,13 @@
 //! `land` still waiting (a message on its channel), so every thread answers its own request as
 //! soon as its batch is done and nothing but this queue is shared between agents.
 
+// lang:file
+
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jig_core::{
@@ -33,7 +37,10 @@ use crate::util::{Result, busy, change_summary, lock, now_ms};
 pub(crate) const BATCH_ID: &str = "_batch";
 /// Name of the batch folder inside the project's folders root.
 /// What an agent does after `land`: the folder stays busy until it says it is done (F9).
-const NEXT_STEP: &str = "¿Terminaste la tarea? Ejecuta jig release (jig land no libera tu carpeta). ¿Sigues? Sigue editando y entra con jig land.";
+const NEXT_STEP: Text = msg!(
+    es: "¿Terminaste la tarea? Ejecuta jig release (jig land no libera tu carpeta). ¿Sigues? Sigue editando y entra con jig land.",
+    en: "Task done? Run jig release (jig land does not release your folder). Still going? Keep editing and land with jig land."
+);
 
 pub(crate) const BATCH_DIR: &str = ".batch";
 /// How many paths or entries a report lists.
@@ -91,6 +98,8 @@ pub(crate) struct Job {
     pub judge_exact: bool,
     /// Who asked, for the append point: the batch may be led by another request's thread.
     pub writer: crate::writer::Writer,
+    /// The language who asked wants the verdict in. A batch holds one language only.
+    pub lang: jig_types::lang::Lang,
     pub enqueued: Instant,
     pub reply: Sender<Msg>,
 }
@@ -129,7 +138,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Landed {
     pub tx: u64,
     /// What the folder must hold now: the trunk as of its own `@N`.
-    pub after: Manifest,
+    pub after: Arc<Manifest>,
     pub response: Value,
 }
 
@@ -245,12 +254,11 @@ struct Member {
 
 pub(crate) fn check_failure(command: &str, out: &CommandOutcome, limit: Duration) -> JigError {
     let message = if out.timed_out {
-        format!(
-            "el comando check superó el límite de {} s y se detuvo",
+        tr!(es: "el comando check superó el límite de {} s y se detuvo", en: "the check command ran past the {} s limit and was stopped",
             limit.as_secs()
         )
     } else {
-        format!("el comando check falló con código {}", out.exit_code)
+        tr!(es: "el comando check falló con código {}", en: "the check command failed with code {}", out.exit_code)
     };
     JigError::new(ErrorCode::CheckFailed, message).with_details(json!({
         "gate": "check",
@@ -263,14 +271,12 @@ pub(crate) fn check_failure(command: &str, out: &CommandOutcome, limit: Duration
 
 pub(crate) fn zone_failure(zone: &Zone, command: &str, out: &CommandOutcome) -> JigError {
     let message = if out.timed_out {
-        format!(
-            "el comando de la zona «{}» superó el límite de {} s y se detuvo",
+        tr!(es: "el comando de la zona «{}» superó el límite de {} s y se detuvo", en: "the command of zone “{}” ran past the {} s limit and was stopped",
             zone.name,
             zone.timeout.as_secs()
         )
     } else {
-        format!(
-            "el comando de la zona «{}» falló con código {}",
+        tr!(es: "el comando de la zona «{}» falló con código {}", en: "the command of zone “{}” failed with code {}",
             zone.name, out.exit_code
         )
     };
@@ -432,8 +438,9 @@ impl Gate<'_, '_, '_> {
             self.batch.answer(
                 tail[i].job,
                 Err(busy(
-                    "el lote cambió al salir el cambio de otra carpeta; vuelve a intentar jig land",
-                )),
+                    msg!(es: "el lote cambió al salir el cambio de otra carpeta; vuelve a intentar jig land", en: "the batch changed when another folder’s change left it; try jig land again").get(),
+                )
+                .with_next("jig land")),
             );
         }
         for planned in plan.members {
@@ -495,7 +502,7 @@ impl BatchOps for Gate<'_, '_, '_> {
         let culprit = self.members.remove(pos);
         if self.fatal.is_none() {
             let failure = self.failed.remove(&(pos + 1)).unwrap_or_else(|| {
-                JigError::internal("el lote señaló un culpable sin una corrida que fallara")
+                JigError::internal(msg!(es: "el lote señaló un culpable sin una corrida que fallara", en: "the batch named a culprit without a failed run").get())
             });
             let error = self.culprit_error(failure);
             self.batch.answer(culprit.job, Err(error));
@@ -512,7 +519,7 @@ impl Project {
         if self.ext.hooks.upstream.written_elsewhere(self) {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                "este proyecto es una copia: su tronco solo lo escribe el servidor",
+                msg!(es: "este proyecto es una copia: su tronco solo lo escribe el servidor", en: "this project is a copy: only the server writes its trunk").get(),
             ));
         }
         let charge = crate::identity_caps::charge(self.base_name(), &[job.mine.len()])?;
@@ -594,7 +601,9 @@ impl Project {
                         let mut refused = who.clone();
                         refused["code"] = json!(e.code);
                         refused["reason"] = e.details.get("reason").cloned().unwrap_or(Value::Null);
-                        refused["message"] = json!(crate::dossier::brief(&e.message));
+                        refused["message"] = json!(crate::dossier::brief(
+                            &crate::stored::to_spanish(&e.message)
+                        ));
                         refused = crate::server::kept_error(refused, e);
                         self.emit("land_rejected", refused);
                         if e.code == ErrorCode::Conflict {
@@ -615,8 +624,9 @@ impl Project {
                 Ok(Msg::Lead) => self.lead(false),
                 Err(_) => {
                     return Err(JigError::internal(
-                        "el lote se interrumpió antes de contestar; repite jig land",
-                    ));
+                        msg!(es: "el lote se interrumpió antes de contestar; repite jig land", en: "the batch was interrupted before answering; run jig land again").get(),
+                    )
+                    .with_next("jig land"));
                 }
             }
         }
@@ -647,7 +657,9 @@ impl Project {
                         .0;
                 }
             }
-            // A group is a batch of its own, whole, whatever the size limit says.
+            // A group is a batch of its own, whole, whatever the size limit says. And the leader says
+            // every verdict of its batch, so a batch stops at the first job in another language.
+            let lang = st.queue.front().map(|j| j.lang);
             let group = st.queue.front().and_then(|j| j.group);
             let n = match group {
                 Some(g) => st.queue.iter().take_while(|j| j.group == Some(g)).count(),
@@ -655,7 +667,7 @@ impl Project {
                     .queue
                     .iter()
                     .take(max)
-                    .take_while(|j| j.group.is_none())
+                    .take_while(|j| j.group.is_none() && Some(j.lang) == lang)
                     .count(),
             };
             st.queue.drain(..n).collect()
@@ -675,6 +687,7 @@ impl Project {
     /// Gives every job its verdict.
     fn process_batch(&self, jobs: &[Job], batch_id: u64) {
         let _gate = self.ext.gate.enter();
+        let _lang = jig_types::lang::enter(jobs.first().map(|j| j.lang));
         self.batcher.view_start(batch_id, jobs);
         self.emit(
             "land_batch_started",
@@ -695,8 +708,8 @@ impl Project {
         };
         let limit = self.replan_limit.load(std::sync::atomic::Ordering::Relaxed);
         let mut failure = busy(
-            "el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentar jig land",
-        );
+            msg!(es: "el tronco avanzó demasiado rápido para confirmar el cambio; vuelve a intentar jig land", en: "the trunk moved too fast to confirm the change; try jig land again").get(),
+        ).with_next("jig land");
         for attempt in 0..limit {
             match self.batch_pass(&mut batch, attempt, attempt + 1 < limit) {
                 Ok(Pass::Done) => {
@@ -775,9 +788,10 @@ impl Project {
                 } else {
                     batch.answer(
                         i,
-                        Err(busy(
-                            "el lote cambió mientras tanto; vuelve a intentar jig land",
-                        )),
+                        Err(
+                            busy(msg!(es: "el lote cambió mientras tanto; vuelve a intentar jig land", en: "the batch changed in the meantime; try jig land again").get())
+                                .with_next("jig land"),
+                        ),
                     );
                 }
                 continue;
@@ -815,7 +829,7 @@ impl Project {
             let (pos, rejection) = rejected.swap_remove(at);
             let verdict = self.refusal(tip, jobs, &undecided, undecided[pos], rejection);
             let error = verdict.err().unwrap_or_else(|| {
-                JigError::internal("un paso del grupo no entró y no dijo por qué")
+                JigError::internal(msg!(es: "un paso del grupo no entró y no dijo por qué", en: "a step of the group did not land and did not say why").get())
             });
             for i in undecided {
                 batch.answer(i, Err(error.clone()));
@@ -868,7 +882,10 @@ impl Project {
         // it is. A member that needs a file regenerated cannot.
         if let Some(off) = self.exec_off() {
             if members.iter().any(|m| !m.planned.regenerate.is_empty()) {
-                let again = || busy("el lote cambió mientras tanto; vuelve a intentar jig land");
+                let again = || {
+                    busy(msg!(es: "el lote cambió mientras tanto; vuelve a intentar jig land", en: "the batch changed in the meantime; try jig land again").get())
+                        .with_next("jig land")
+                };
                 for m in members {
                     let error = if m.planned.regenerate.is_empty() {
                         again()
@@ -939,8 +956,8 @@ impl Project {
             gate.batch.answer(
                 m.job,
                 Err(busy(
-                    "lote demasiado roto: se agotaron las corridas de check sin dar un veredicto; vuelve a intentar jig land",
-                )),
+                    msg!(es: "lote demasiado roto: se agotaron las corridas de check sin dar un veredicto; vuelve a intentar jig land", en: "batch too broken: the check runs ran out without a verdict; try jig land again").get(),
+                ).with_next("jig land")),
             );
         }
         if atomic && members.len() < size {
@@ -949,7 +966,7 @@ impl Project {
                 gate.batch.answer(
                     m.job,
                     Err(busy(
-                        "otro paso del mismo grupo no pasó la comprobación: no entra ninguno",
+                        msg!(es: "otro paso del mismo grupo no pasó la comprobación: no entra ninguno", en: "another step of the same group failed the check: none of them lands").get(),
                     )),
                 );
             }
@@ -972,9 +989,10 @@ impl Project {
                 } else {
                     batch.answer(
                         i,
-                        Err(busy(
-                            "el lote cambió mientras tanto; vuelve a intentar jig land",
-                        )),
+                        Err(
+                            busy(msg!(es: "el lote cambió mientras tanto; vuelve a intentar jig land", en: "the batch changed in the meantime; try jig land again").get())
+                                .with_next("jig land"),
+                        ),
                     );
                 }
             }
@@ -1054,13 +1072,13 @@ impl Project {
         }
         let with_batch = !blocking.is_empty();
         let what = if with_batch {
-            "chocan con el tronco o con otro cambio del mismo lote"
+            msg!(es: "chocan con el tronco o con otro cambio del mismo lote", en: "clash with the trunk or with another change in the same batch").get()
         } else {
-            "chocan con el tronco"
+            msg!(es: "chocan con el tronco", en: "clash with the trunk").get()
         };
         JigError::new(
             ErrorCode::Conflict,
-            format!("{} archivo(s) {what}", conflicts.len()),
+            tr!(es: "{} archivo(s) {what}", en: "{} file(s) {what}", conflicts.len()),
         )
         .with_details(json!({
             "reason": "file_conflict",
@@ -1104,13 +1122,17 @@ impl Project {
             // The regeneration may have written a new name.
             last.check_new_names(c.tip_manifest)?;
         }
+        let trees: Vec<Arc<Manifest>> = trees.into_iter().map(Arc::new).collect();
         let mut hashes = Vec::with_capacity(size);
         let mut changes: Vec<Vec<Change>> = Vec::with_capacity(size);
         let mut previous = c.tip_manifest;
-        for tree in &trees {
+        for (tree, member) in trees.iter().zip(&c.members) {
             changes.push(diff(previous, tree));
-            // Each enters after the one before, so it is kept as its changes against it.
+            let job = &jobs[member.job];
+            // Who asked stored its photo: a tree that is that photo is not stored again. Any other
+            // enters after the one before, so it is kept as its changes against it.
             let hash = match hashes.last() {
+                _ if **tree == job.photo && self.store.contains(&job.photo_hash) => job.photo_hash,
                 Some(before) => self.store.put_manifest_after(before, tree)?,
                 None => self.store.put_manifest(tree)?,
             };
@@ -1228,7 +1250,7 @@ impl Project {
                 "check": c.gate_evidence.check.as_ref().map(|r| json!({"command": r.command, "duration_ms": r.duration_ms})),
                 "rechecks": 0,
                 "replans": c.attempt,
-                "next_step": format!("{} Ficha: jig show @{}.", NEXT_STEP, tx.0),
+                "next_step": tr!(es: "{} Ficha: jig show @{}.", en: "{} Details: jig show @{}.", NEXT_STEP.get(), tx.0),
                 "batch": {
                     "id": batch.id,
                     "size": size,
@@ -1282,7 +1304,7 @@ impl Project {
                 .into_iter()
                 .map(|h| {
                     h.join()
-                        .unwrap_or_else(|_| Err(JigError::internal("no se pudo guardar el libro")))
+                        .unwrap_or_else(|_| Err(JigError::internal(msg!(es: "no se pudo guardar el libro", en: "the ledger could not be saved").get())))
                 })
                 .collect()
         });
@@ -1299,7 +1321,7 @@ impl Project {
                 for member in &c.members {
                     ledger::forget(&self.home, &jobs[member.job].request_id);
                 }
-                return Err(busy("el proyecto se está borrando: no entra nada"));
+                return Err(busy(msg!(es: "el proyecto se está borrando: no entra nada", en: "the project is being deleted: nothing lands").get()));
             }
             crate::util::crash_point("land_before_append");
             if self.store.tip() != c.tip {
@@ -1312,13 +1334,20 @@ impl Project {
             // The steps of one group go in with one write: a `jigd` killed midway keeps none.
             if jobs[c.members[0].job].group.is_some() {
                 let _as = jobs[c.members[0].job].writer.clone().enter();
+                for (record, tree) in records.iter().zip(&trees) {
+                    self.store
+                        .remember_manifest(&record.manifest, Arc::clone(tree));
+                }
                 match self.store.append_all(&records) {
                     Ok(()) => appended = records.len(),
                     Err(e) => failure = Some(e),
                 }
             } else {
-                for (member, record) in c.members.iter().zip(&records) {
+                for ((member, record), tree) in c.members.iter().zip(&records).zip(&trees) {
                     let _as = jobs[member.job].writer.clone().enter();
+                    // Just stored: `append`, and whoever reads the new tip, need not rebuild it.
+                    self.store
+                        .remember_manifest(&record.manifest, Arc::clone(tree));
                     match self.store.append(record) {
                         Ok(()) => appended += 1,
                         Err(e) => {
@@ -1381,9 +1410,12 @@ impl Project {
                     response,
                 }))
             } else {
-                Err(failure
-                    .clone()
-                    .unwrap_or_else(|| JigError::internal("el registro no se escribió")))
+                Err(failure.clone().unwrap_or_else(|| {
+                    JigError::internal(
+                        msg!(es: "el registro no se escribió", en: "the record was not written")
+                            .get(),
+                    )
+                }))
             };
             batch.answer(member.job, verdict);
         }
@@ -1402,7 +1434,7 @@ impl Project {
         }
         let _critical = lock(&self.commit);
         if self.is_retired() {
-            return Err(busy("el proyecto se está borrando: no entra nada"));
+            return Err(busy(msg!(es: "el proyecto se está borrando: no entra nada", en: "the project is being deleted: nothing lands").get()));
         }
         let tip = self.store.tip();
         if records.first().is_some_and(|r| r.parent != tip) {
@@ -1450,7 +1482,7 @@ impl Project {
 
     /// The path of the batch folder.
     pub(crate) fn batch_dir(&self) -> std::path::PathBuf {
-        self.work_default.join(&self.name).join(BATCH_DIR)
+        self.scratch_root().join(BATCH_DIR)
     }
 }
 
@@ -1636,6 +1668,7 @@ pub(crate) mod tests {
             group: None,
             judge_exact: false,
             writer: crate::writer::Writer::current(),
+            lang: jig_types::lang::current(),
             enqueued: Instant::now(),
             reply: tx,
         };

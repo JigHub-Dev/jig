@@ -2,14 +2,19 @@
 //! contents it lacks and the records that entered since. Everything comes in pages that fit a
 //! response, and these bulk reads take turns so that they never slow a `land` down.
 
-use std::collections::{HashMap, VecDeque};
+// lang:file
+
+use jig_types::{msg, tr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jig_types::{ErrorCode, Evidence, Hash, JigError, TxId, TxRecord};
+use jig_store::{ByteLru, Store};
+use jig_types::{ErrorCode, Evidence, Hash, JigError, Manifest, TxId, TxRecord};
 use serde_json::{Value, json};
 
 use crate::server::Server;
@@ -25,6 +30,43 @@ const SMALL_BLOBS: usize = 32;
 const SMALL_RECORDS: u64 = 64;
 /// How long a read waits for its turn before it is answered `Busy`.
 const WAIT: Duration = Duration::from_secs(2);
+
+/// The contents each tree lists, by project directory and manifest hash, so that the hundreds of
+/// pages of a clone do not build the set again. Ceiling: [`CONTENTS_BYTES`] for all projects, the
+/// least used leaving first (a bigger set is not kept). It is never emptied otherwise: a manifest
+/// does not change under its name. It shows nobody anything new: only the whole tree's set is kept,
+/// used only by a request that was just allowed to see all of it (a reader with hidden paths has
+/// its set built from its own tree every time).
+static CONTENTS: LazyLock<ByteLru<(PathBuf, Hash), HashSet<Hash>>> =
+    LazyLock::new(|| ByteLru::new(CONTENTS_BYTES));
+const CONTENTS_BYTES: u64 = 32 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// How many sets of contents this thread has built.
+    static BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn contents_of(tree: &Manifest) -> Arc<HashSet<Hash>> {
+    #[cfg(test)]
+    BUILT.set(BUILT.get() + 1);
+    Arc::new(tree.entries.values().map(|e| e.hash).collect())
+}
+
+/// [`contents_of`] the whole tree of `@tx`, remembered in [`CONTENTS`].
+fn whole_contents(store: &Store, tx: TxId) -> Result<Arc<HashSet<Hash>>> {
+    if tx.0 == 0 {
+        return Ok(Default::default());
+    }
+    let key = (store.dir().to_path_buf(), store.record_head(tx)?.manifest);
+    if let Some(kept) = CONTENTS.get(&key) {
+        return Ok(kept);
+    }
+    let set = contents_of(&*store.manifest_at(tx)?);
+    // A slot of the table is a hash and a control byte.
+    CONTENTS.insert(key, Arc::clone(&set), set.capacity() as u64 * 33);
+    Ok(set)
+}
 
 /// Who asks for a turn.
 #[derive(Debug, Clone, Default)]
@@ -130,9 +172,15 @@ impl ReadSlots {
         self.freed.notify_all();
         if !next {
             let why = if self.capped(&turns, &ask) {
-                "ya estás copiando todo lo que se permite a la vez; vuelve a intentarlo en un momento"
+                msg!(
+                    es: "ya estás copiando todo lo que se permite a la vez; vuelve a intentarlo en un momento",
+                    en: "you are already copying as much as is allowed at once; try again in a moment"
+                ).get()
             } else {
-                "el servidor está sirviendo otras copias; vuelve a intentarlo en un momento"
+                msg!(
+                    es: "el servidor está sirviendo otras copias; vuelve a intentarlo en un momento",
+                    en: "the server is serving other copies; try again in a moment"
+                ).get()
             };
             return Err(JigError::new(ErrorCode::Busy, why));
         }
@@ -243,7 +291,7 @@ impl Server {
         let tx = number(args, "tx").unwrap_or(tip);
         let record = project.store.record(TxId(tx))?;
         let hidden = project.hidden_from(args.flag("public_view"), &[Some(tx)])?;
-        let manifest = hidden.tree(project.store.read_manifest(&record.manifest)?);
+        let manifest = hidden.tree_shared(project.store.manifest_shared(&record.manifest)?);
         // A copy checks its tree against this: it is the one of what it was sent.
         let hash = if hidden.is_empty() {
             record.manifest
@@ -312,10 +360,15 @@ impl Server {
         let bulk = wanted.is_some_and(|h| h.len() > SMALL_BLOBS);
         let _turn = self.reads.take(ask(args, bulk), WAIT)?;
         let project = self.project(args.str("project")?)?;
-        let tx = number(args, "tx").ok_or_else(|| JigError::invalid("falta 'tx'"))?;
+        let tx = number(args, "tx").ok_or_else(|| {
+            JigError::invalid(msg!(es: "falta 'tx'", en: "'tx' is missing").get())
+        })?;
         let hidden = project.hidden_from(args.flag("public_view"), &[Some(tx)])?;
-        let tree = hidden.tree(project.store.manifest(TxId(tx))?);
-        let mine: std::collections::HashSet<Hash> = tree.entries.values().map(|e| e.hash).collect();
+        let mine = if hidden.is_empty() {
+            whole_contents(&project.store, TxId(tx))?
+        } else {
+            contents_of(&hidden.tree_shared(project.store.manifest_at(TxId(tx))?))
+        };
         let mut offset = usize::try_from(number(args, "offset").unwrap_or(0)).unwrap_or(0);
         let mut room = PAGE;
         let mut blobs = Vec::new();
@@ -332,8 +385,9 @@ impl Server {
             }
             let hash = Hash::from_hex(text)?;
             if !mine.contains(&hash) {
-                return Err(JigError::not_found(format!(
-                    "ese contenido no es del árbol de @{tx}"
+                return Err(JigError::not_found(tr!(
+                        es: "ese contenido no es del árbol de @{tx}",
+                        en: "that content is not in the tree of @{tx}"
                 )));
             }
             let bytes = project.store.blobs().read_verified(&hash)?;
@@ -402,6 +456,57 @@ mod tests {
         );
         // It is still a record a copy can read.
         serde_json::from_value::<TxRecord>(seen).unwrap();
+    }
+
+    #[test]
+    fn a_copy_takes_the_tree_from_the_cache_and_is_answered_the_same() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let call = |id: &str, op: &str, args: Value| {
+            let line = json!({"id": id, "op": op, "args": args}).to_string();
+            server.handle_line(line.as_bytes())
+        };
+        let files = json!([
+            {"path": "a.txt", "content": "uno\n"},
+            {"path": "d/b.txt", "content": ""}
+        ]);
+        let p = json!({"project": "demo", "files": files});
+        assert_eq!(call("c", "project_create", p)["ok"], true);
+        let tree = json!({"project": "demo", "tx": 1});
+        let hashes = [Hash::of(b"uno\n").to_hex(), Hash::of(b"").to_hex()];
+        let blobs = json!({"project": "demo", "tx": 1, "hashes": hashes});
+        let first_tree = call("t1", "trunk_tree", tree.clone());
+        let built = BUILT.get();
+        let first_blobs = call("b1", "trunk_blobs", blobs.clone());
+        assert_eq!(BUILT.get(), built + 1);
+
+        let project = server.project("demo").unwrap();
+        let read = project.store.manifest_reads();
+        let again_tree = call("t2", "trunk_tree", tree);
+        let again_blobs = call("b2", "trunk_blobs", blobs);
+        assert_eq!(project.store.manifest_reads(), read, "read again from disk");
+        assert_eq!(
+            BUILT.get(),
+            built + 1,
+            "the set of contents was built again"
+        );
+        let not_its = json!({"project": "demo", "tx": 1, "hashes": [Hash::of(b"otro").to_hex()]});
+        assert_eq!(
+            call("b3", "trunk_blobs", not_its)["error"]["code"],
+            "NotFound"
+        );
+        assert_eq!(again_tree["result"], first_tree["result"]);
+        assert_eq!(again_blobs["result"], first_blobs["result"]);
+
+        let direct = project.store.manifest(TxId(1)).unwrap();
+        assert_eq!(
+            first_tree["result"]["data"],
+            STANDARD.encode(direct.canonical_bytes())
+        );
+        let sent = &first_blobs["result"]["blobs"];
+        assert_eq!(sent[0]["data"], STANDARD.encode(b"uno\n"));
+        assert_eq!(sent[1]["data"], "");
     }
 
     fn read(who: &str, bulk: bool) -> Ask {

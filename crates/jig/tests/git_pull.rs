@@ -2,8 +2,8 @@
 //! real `jig`, `jigd` and `git` processes; skipped (with a notice) when `git` is not installed.
 //! Nothing here reaches the network or a repository outside the temporary directories.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;

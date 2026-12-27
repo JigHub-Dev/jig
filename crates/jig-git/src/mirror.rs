@@ -14,7 +14,10 @@
 //! * Git has no empty directories and only the modes 100644, 100755 and 120000: empty directories
 //!   and finer permission bits do not exist in the mirror (jig keeps them; see `jig export`).
 
+// lang:begin
+
 use crate::stop::check_stop;
+use jig_types::tr;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -95,11 +98,11 @@ pub fn run_git(mut cmd: Command, what: &str) -> Result<String> {
     let out = cmd.output().map_err(|e| {
         git_err(
             what,
-            &format!("no se pudo ejecutar git ({e}); ¿está instalado?"),
+            &tr!(es: "no se pudo ejecutar git ({e}); ¿está instalado?", en: "could not run git ({e}); is it installed?"),
         )
     })?;
     if !out.status.success() {
-        let signal = std::os::unix::process::ExitStatusExt::signal(&out.status);
+        let signal = jig_fs::os::ExitStatusExt::signal(&out.status);
         let said = git_err(
             what,
             &format!(
@@ -216,6 +219,9 @@ pub fn commit_head(r: &TxRecord) -> CommitHead {
     }
 }
 
+// lang:end
+
+// Stored in the mirror's commits: never translated.
 /// The commit message of a change: the motive, then the `Jig-*` trailers.
 pub fn commit_message(r: &TxRecord) -> String {
     let motive = r.motive.trim();
@@ -277,6 +283,8 @@ pub fn commit_message(r: &TxRecord) -> String {
     }
     msg
 }
+
+// lang:begin
 
 /// The value of the last `key: value` trailer line of a commit message.
 fn trailer<'a>(message: &'a str, key: &str) -> Option<&'a str> {
@@ -347,8 +355,7 @@ fn open_or_init(dir: &Path, want_bare: bool) -> Result<bool> {
             if entries.next().is_some() {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "{} no está vacío y no es un repositorio Git: usa una carpeta nueva",
+                    tr!(es: "{} no está vacío y no es un repositorio Git: usa una carpeta nueva", en: "{} is not empty and is not a Git repository: use a new folder",
                         dir.display()
                     ),
                 )
@@ -394,18 +401,21 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if !dest.is_absolute() {
         return Err(JigError::invalid(
-            "el destino del espejo debe ser una ruta absoluta",
+            tr!(es: "el destino del espejo debe ser una ruta absoluta", en: "the mirror destination must be an absolute path"),
         ));
     }
     if opts.push.is_some_and(|remote| remote.starts_with('-')) {
-        return Err(JigError::invalid("el remoto no puede empezar por '-'"));
+        return Err(JigError::invalid(
+            tr!(es: "el remoto no puede empezar por '-'", en: "the remote cannot start with '-'"),
+        ));
     }
     let upto = opts.upto;
     if upto.0 == 0 || upto > store.tip() {
-        return Err(JigError::not_found(format!(
-            "la transacción {upto} no existe; el tronco llega a {}",
-            store.tip()
-        )));
+        return Err(JigError::not_found(
+            tr!(es: "la transacción {upto} no existe; el tronco llega a {}", en: "transaction {upto} does not exist; the trunk reaches {}",
+                store.tip()
+            ),
+        ));
     }
     let bare = open_or_init(dest, bare)?;
     if !bare {
@@ -430,11 +440,12 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         let foreign = || {
             JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)",
+                tr!(es: "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)", en: "the main branch of {} is not a mirror of this project (it does not match the trunk)",
                     dest.display()
                 ),
-            ).server_path(dest)
+            )
+            .with_details(serde_json::json!({"reason": "not_a_mirror"}))
+            .server_path(dest)
         };
         if n == 0 {
             return Err(foreign());
@@ -443,8 +454,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         if done > store.tip() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el espejo llega a {done} y el tronco solo a {}: es de otro proyecto",
+                tr!(es: "el espejo llega a {done} y el tronco solo a {}: es de otro proyecto", en: "the mirror reaches {done} and the trunk only {}: it belongs to another project",
                     store.tip()
                 ),
             ));
@@ -466,8 +476,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         if done > upto {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el espejo ya llega a {done}, más allá de {upto}: un espejo solo avanza (usa una carpeta nueva)"
+                tr!(es: "el espejo ya llega a {done}, más allá de {upto}: un espejo solo avanza (usa una carpeta nueva)", en: "the mirror already reaches {done}, past {upto}: a mirror only moves forward (use a new folder)"
                 ),
             ));
         }
@@ -483,7 +492,7 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         let mut child = cmd.spawn().map_err(|e| {
             git_err(
                 "fast-import",
-                &format!("no se pudo ejecutar git ({e}); ¿está instalado?"),
+                &tr!(es: "no se pudo ejecutar git ({e}); ¿está instalado?", en: "could not run git ({e}); is it installed?"),
             )
         })?;
         let mut stderr = child.stderr.take();
@@ -589,9 +598,12 @@ fn apply_marks(dest: &Path, upto: TxId, marks: &[(String, u64)]) -> Result<Vec<S
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| git_err("update-ref", &format!("no se pudo ejecutar git ({e})")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        git_err(
+            "update-ref",
+            &tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"),
+        )
+    })?;
     child
         .stdin
         .take()
@@ -606,6 +618,8 @@ fn apply_marks(dest: &Path, upto: TxId, marks: &[(String, u64)]) -> Result<Vec<S
     }
     Ok(written)
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,6 @@
 //! The name rule against the disk the tests run on. It says something on a disk that folds names
 //! (APFS on a Mac); on a case-sensitive one there is nothing to take for something else.
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::io::ErrorKind;

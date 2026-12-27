@@ -3,6 +3,7 @@
 //! server can check that same result again, without calling any model, and enter it like a normal repair.
 
 use super::*;
+use jig_types::tr;
 
 /// Why an attempt may be checked again: the model declared the fix and the server refused what it left.
 const RECHECKABLE: &[&str] = &[
@@ -85,6 +86,7 @@ impl Project {
         })
     }
 
+    // lang:begin
     /// Opens the kept result of the last attempt of `rec`, or says why it cannot be checked again: no
     /// attempt, the model did not declare the fix, no package, or the trunk moved so that it no longer
     /// applies cleanly.
@@ -96,27 +98,24 @@ impl Project {
         cfg: &ProjectConfig,
     ) -> std::result::Result<Opened, JigError> {
         let of = rec.of;
-        let again = format!("para un intento nuevo con el modelo: jig repair @{of}");
+        let again = tr!(es: "para un intento nuevo con el modelo: jig repair @{of}", en: "for a new attempt with the model: jig repair @{of}");
         let Some(last) = rec.attempts.last() else {
             return Err(refuse(
                 of,
                 "no_attempt",
-                format!("@{of} no tiene ningún intento de reparación que recomprobar; {again}"),
+                tr!(es: "@{of} no tiene ningún intento de reparación que recomprobar; {again}", en: "@{of} has no repair attempt to recheck; {again}"),
             ));
         };
         if !recheckable(last) {
             return Err(refuse(
                 of,
                 "not_recheckable",
-                format!(
-                    "el último intento de @{of} (el {}) terminó como «{}»{}: no hay un resultado del modelo que el servidor haya rechazado y se pueda recomprobar; {again}",
-                    last.attempt,
-                    last.reason,
-                    match last.verdict.as_deref() {
-                        Some(v) => format!(" con veredicto «{v}»"),
-                        None => " sin veredicto «resuelto»".to_string(),
-                    }
-                ),
+                tr!(es: "el último intento de @{of} (el {}) terminó como «{}»{}: no hay un resultado del modelo que el servidor haya rechazado y se pueda recomprobar; {again}", en: "the last attempt of @{of} (number {}) ended as “{}”{}: there is no result of the model that the server rejected and that can be rechecked; {again}", last.attempt,
+                last.reason,
+                match last.verdict.as_deref() {
+                    Some(v) => tr!(es: " con veredicto «{v}»", en: " with verdict “{v}”"),
+                    None => tr!(es: " sin veredicto «resuelto»", en: " without a “resolved” verdict"),
+                }),
             ));
         }
         let origin = last.recheck_of.unwrap_or(last.attempt);
@@ -124,9 +123,7 @@ impl Project {
             return Err(refuse(
                 of,
                 "no_package",
-                format!(
-                    "el paquete del intento {origin} de @{of} ya no existe (keep_failed = false, o se limpió): no hay resultado que recomprobar; {again}"
-                ),
+                tr!(es: "el paquete del intento {origin} de @{of} ya no existe (keep_failed = false, o se limpió): no hay resultado que recomprobar; {again}", en: "the package of attempt {origin} of @{of} no longer exists (keep_failed = false, or it was cleaned up): there is no result to recheck; {again}"),
             ));
         };
         let id = dir
@@ -145,7 +142,7 @@ impl Project {
             return Err(refuse(
                 of,
                 "bad_package",
-                format!("el paquete {id} no es legible o no es el de @{of}; {again}"),
+                tr!(es: "el paquete {id} no es legible o no es el de @{of}; {again}", en: "package {id} cannot be read or is not the one of @{of}; {again}"),
             ));
         };
         match read_verdict_at(&rdir.join("verdict.json")) {
@@ -154,7 +151,7 @@ impl Project {
                 return Err(refuse(
                     of,
                     "bad_package",
-                    format!("el paquete {id} ya no trae el veredicto «resuelto»; {again}"),
+                    tr!(es: "el paquete {id} ya no trae el veredicto «resuelto»; {again}", en: "package {id} no longer carries the “resolved” verdict; {again}"),
                 ));
             }
         }
@@ -162,10 +159,7 @@ impl Project {
             refuse(
                 of,
                 "bad_package",
-                format!(
-                    "el tronco @{package_tip} del paquete no se pudo leer: {}",
-                    e.message
-                ),
+                tr!(es: "el tronco @{package_tip} del paquete no se pudo leer: {}", en: "trunk @{package_tip} of the package could not be read: {}", e.message),
             )
         })?;
         let mut cache = StatCache::default();
@@ -176,7 +170,7 @@ impl Project {
                 refuse(
                     of,
                     "bad_package",
-                    format!("no se pudo leer el paquete {id}: {}", e.message),
+                    tr!(es: "no se pudo leer el paquete {id}: {}", en: "could not read package {id}: {}", e.message),
                 )
             })?
             .manifest;
@@ -188,21 +182,15 @@ impl Project {
             return Err(refuse(
                 of,
                 "trunk_moved",
-                format!(
-                    "el tronco avanzó de @{package_tip} a @{} y el resultado conservado ya no aplica sin choque en {}; no se recomprueba. {again}",
-                    tip.0,
-                    paths.join(", ")
-                ),
+                tr!(es: "el tronco avanzó de @{package_tip} a @{} y el resultado conservado ya no aplica sin choque en {}; no se recomprueba. {again}", en: "the trunk moved from @{package_tip} to @{} and the kept result no longer applies without a clash in {}; it is not rechecked. {again}", tip.0,
+                    paths.join(", ")),
             ));
         }
         if diff(tip_manifest, &redo.tree).is_empty() {
             return Err(refuse(
                 of,
                 "already_in_trunk",
-                format!(
-                    "el tronco @{} ya contiene el resultado conservado de @{of}",
-                    tip.0
-                ),
+                tr!(es: "el tronco @{} ya contiene el resultado conservado de @{of}", en: "trunk @{} already contains the kept result of @{of}", tip.0),
             ));
         }
         Ok(Opened {
@@ -214,6 +202,7 @@ impl Project {
             cache,
         })
     }
+    // lang:end
 
     /// The job of a recheck: one attempt, without the repairer.
     pub(super) fn recheck_loop(&self, job: &Job, rec: &mut JobRecord) -> Result<()> {
@@ -253,11 +242,11 @@ impl Project {
         let started = Instant::now();
         let started_ms = now_ms();
         let of = job.of;
-        let last = rec
-            .attempts
-            .last()
-            .cloned()
-            .ok_or_else(|| JigError::internal("no hay intento que recomprobar"))?;
+        let last = rec.attempts.last().cloned().ok_or_else(|| {
+            JigError::internal(
+                tr!(es: "no hay intento que recomprobar", en: "there is no attempt to recheck"),
+            )
+        })?;
         let origin = last.recheck_of.unwrap_or(last.attempt);
         let log = |outcome: &str,
                    reason: &str,

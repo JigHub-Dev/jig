@@ -1,3 +1,4 @@
+use crate::msg;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,43 @@ pub fn is_rename_temp_name(component: &str) -> bool {
     let key = crate::zone_key(component);
     key.starts_with(".jr-") || (key.starts_with('.') && key.contains(".jig-rename-"))
 }
+
+/// A relative path of the disk as a tree writes it: with `/`. Only on Windows is `\` a separator;
+/// elsewhere it is part of a name.
+pub fn slashed(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        path.replace('\\', "/").into()
+    } else {
+        path.into()
+    }
+}
+
+/// Why Windows cannot hold a file at the `/`-separated `path`, `None` when it can. A name it cannot
+/// hold is not an error of the tree: other systems do.
+pub fn windows_name_problem(path: &str) -> Option<&'static str> {
+    const DEVICES: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    // lang:begin
+    path.split('/').find_map(|name| {
+        if name.chars().any(|c| c < ' ' || "<>:\"|?*\\".contains(c)) {
+            return Some(
+                msg!(es: "tiene un carácter que Windows no admite (< > : \" | ? * \\ o de control)", en: "it has a character Windows does not allow (< > : \" | ? * \\ or control)").get(),
+            );
+        }
+        if name.ends_with(['.', ' ']) {
+            return Some(msg!(es: "termina en punto o en espacio", en: "it ends with a dot or a space").get());
+        }
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        DEVICES
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(stem))
+            .then_some(msg!(es: "es un nombre reservado de Windows (CON, NUL, COM1…)", en: "it is a name reserved by Windows (CON, NUL, COM1…)").get())
+    })
+}
+
+// lang:end
 
 /// A validated project-relative path: `/` separators, NFC, no `.`/`..`, never under `.jig/`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,7 +139,7 @@ impl RelPath {
         let s = rel
             .to_str()
             .ok_or_else(|| JigError::invalid(format!("path is not valid UTF-8: {rel:?}")))?;
-        RelPath::new(s)
+        RelPath::new(&slashed(s))
     }
 
     /// The path as a `/`-separated string.
@@ -354,5 +392,26 @@ mod tests {
             "a/b"
         );
         assert!(RelPath::from_path(Path::new("/a")).is_err());
+    }
+
+    #[test]
+    fn names_windows_cannot_hold_are_told_apart() {
+        for ok in ["a/b.rs", "console.log", "a/.env", "nul-x", "COM10", "a b/c"] {
+            assert_eq!(windows_name_problem(ok), None, "{ok:?}");
+        }
+        for bad in [
+            "con",
+            "a/NUL.txt",
+            "Aux/x",
+            "lpt1 .c",
+            "a:b",
+            "what?",
+            "a\\b",
+            "x.",
+            "d /f",
+            "a\tb",
+        ] {
+            assert!(windows_name_problem(bad).is_some(), "{bad:?}");
+        }
     }
 }

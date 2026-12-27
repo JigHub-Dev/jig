@@ -1,16 +1,19 @@
+// lang:file
 //! `jig runner`: this machine runs the verification of the projects its token allows (P16 §2).
 
+use jig_fs::os::OpenOptionsExt;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jig_runner::client::{Client, Endpoint, Key};
 use jig_runner::login::{Https, LoginRequest, RUNNER_CLIENT_ID, Session, login};
 use jig_runner::worker::{Limits, Worker, backoff, revoked};
-use jig_types::{JigError, Result};
+use jig_types::lang::Text;
+use jig_types::{JigError, Result, msg, tr};
 
-const USAGE: &str = "uso:
+const USAGE: Text = msg!(
+    es: "uso:
   jig runner key                      muestra la huella (jkt) de la clave de este runner
   jig runner login <https://servidor> [--issuer URL] [--ca <pem>] [--name X]
              aprueba esta máquina en el emisor y guarda la sesión (0600)
@@ -22,18 +25,35 @@ los que piden secretos. Sin ellas esta máquina solo verifica. Las órdenes de u
 --tasks no arranca sin --tasks-unconfined. El buzón de un trabajo solo puede ser https a una dirección
 pública, salvo con --allow-local-outbox.
 Sin --token-file usa la sesión de jig runner login. La clave, la sesión y las carpetas de trabajo viven en
-~/.jig/runner (o --dir). Sale con 10 si el runner o su sesión están revocados.";
+~/.jig/runner (o --dir). Sale con 10 si el runner o su sesión están revocados.",
+    en: "usage:
+  jig runner key                      shows the thumbprint (jkt) of this runner's key
+  jig runner login <https://server> [--issuer URL] [--ca <pem>] [--name X]
+             approves this machine at the issuer and saves the session (0600)
+  jig runner [<https://server>] [--token-file <file>] [--ca <pem>] [--connect host:port]
+             [--label X]... [--project P]... [--allow-env NAME]... [--cpus N] [--once]
+             [--tasks] [--tasks-unconfined] [--secrets] [--allow-local-outbox]
+--tasks accepts the [tasks] jobs someone asks for (deploys, publications); --secrets, also the ones
+that ask for secrets. Without them this machine only verifies. The commands of a task are not isolated yet:
+--tasks does not start without --tasks-unconfined. The outbox of a job can only be https to a public
+address, except with --allow-local-outbox.
+Without --token-file it uses the session of jig runner login. The key, the session and the work folders live in
+~/.jig/runner (or --dir). Exits with 10 if the runner or its session are revoked."
+);
 
 /// The longest a claim waits for work.
 const WAIT_MS: u64 = 25_000;
 /// Exit code of a runner that was revoked (the one of `Forbidden`).
 const REVOKED: u8 = 10;
 
-const UNCONFINED: &str = "jig runner: AVISO: --tasks-unconfined: las órdenes de las tareas corren sin aislamiento, con los permisos y los archivos de este usuario";
+const UNCONFINED: Text = msg!(
+    es: "jig runner: AVISO: --tasks-unconfined: las órdenes de las tareas corren sin aislamiento, con los permisos y los archivos de este usuario",
+    en: "jig runner: WARNING: --tasks-unconfined: task commands run without isolation, with the permissions and files of this user"
+);
 
 /// Says on stderr, and leaves in `<dir>/runner.log`, that this runner does not confine tasks.
 fn warn_unconfined(dir: &Path) {
-    crate::err(&format!("{UNCONFINED}\n"));
+    crate::err(&format!("{}\n", UNCONFINED.get()));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -42,10 +62,10 @@ fn warn_unconfined(dir: &Path) {
         .create(true)
         .mode(0o600)
         .open(dir.join("runner.log"))
-        .and_then(|mut log| writeln!(log, "{now} {UNCONFINED}"));
+        .and_then(|mut log| writeln!(log, "{now} {}", UNCONFINED.es));
     if let Err(e) = logged {
-        crate::err(&format!(
-            "jig runner: no pude anotar el aviso en runner.log: {e}\n"
+        crate::err(&tr!(
+            es: "jig runner: no pude anotar el aviso en runner.log: {e}\n", en: "jig runner: could not note the warning in runner.log: {e}\n"
         ));
     }
 }
@@ -59,15 +79,15 @@ pub fn run(args: &[String]) -> u8 {
     match start(args) {
         Ok(()) => 0,
         Err(e) if revoked(&e) => {
-            crate::err(&format!(
-                "jig runner: me detengo, este runner ya no está autorizado: {}\n",
+            crate::err(&tr!(
+                es: "jig runner: me detengo, este runner ya no está autorizado: {}\n", en: "jig runner: stopping, this runner is no longer authorized: {}\n",
                 crate::term::line(&e.message)
             ));
             REVOKED
         }
         Err(e) => {
             let usage = if e.details["usage"] == true {
-                format!("\n{USAGE}")
+                format!("\n{}", USAGE.get())
             } else {
                 String::new()
             };
@@ -96,7 +116,7 @@ fn start(args: &[String]) -> Result<()> {
         let mut value = || {
             rest.next()
                 .cloned()
-                .ok_or_else(|| usage(format!("{arg} necesita un valor")))
+                .ok_or_else(|| usage(tr!(es: "{arg} necesita un valor", en: "{arg} needs a value")))
         };
         match arg.as_str() {
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
@@ -109,11 +129,11 @@ fn start(args: &[String]) -> Result<()> {
             "--project" => limits.projects.push(value()?),
             "--allow-env" => limits.allow_env.push(value()?),
             "--cpus" => {
-                limits.cpus = Some(
-                    value()?
-                        .parse()
-                        .map_err(|_| JigError::invalid("--cpus es un número"))?,
-                );
+                limits.cpus = Some(value()?.parse().map_err(|_| {
+                    JigError::invalid(
+                        msg!(es: "--cpus es un número", en: "--cpus is a number").get(),
+                    )
+                })?);
             }
             "--once" => once = true,
             "--tasks" => limits.tasks = true,
@@ -121,23 +141,25 @@ fn start(args: &[String]) -> Result<()> {
             "--tasks-unconfined" => limits.tasks_unconfined = true,
             "--allow-local-outbox" => limits.local_outbox = true,
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{}", USAGE.get());
                 return Ok(());
             }
             other if url.is_none() && !other.starts_with('-') => url = Some(other.to_string()),
             other => {
-                return Err(usage(format!("no se entiende {other}")));
+                return Err(usage(
+                    tr!(es: "no se entiende {other}", en: "cannot understand {other}"),
+                ));
             }
         }
     }
     limits.check()?;
     let dir = match dir {
         Some(dir) => dir,
-        None => {
-            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| JigError::invalid("falta HOME"))?)
-                .join(".jig")
-                .join("runner")
-        }
+        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| {
+            JigError::invalid(msg!(es: "falta HOME", en: "HOME is not set").get())
+        })?)
+        .join(".jig")
+        .join("runner"),
     };
     let key = Key::load_or_create(&dir.join("key"))?;
     if url.as_deref() == Some("key") {
@@ -145,7 +167,8 @@ fn start(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if logging_in {
-        let server = url.ok_or_else(|| usage("faltan argumentos"))?;
+        let server =
+            url.ok_or_else(|| usage(msg!(es: "faltan argumentos", en: "missing arguments").get()))?;
         let request = LoginRequest {
             server,
             issuer,
@@ -159,8 +182,8 @@ fn start(args: &[String]) -> Result<()> {
             &dir,
             &request,
             &mut |p| {
-                crate::out(&format!(
-                    "Para aprobar esta máquina entra en {} y escribe el código {}\nHuella de su clave: {}\nEsperando…\n",
+                crate::out(&tr!(
+                    es: "Para aprobar esta máquina entra en {} y escribe el código {}\nHuella de su clave: {}\nEsperando…\n", en: "To approve this machine go to {} and enter the code {}\nThumbprint of its key: {}\nWaiting…\n",
                     crate::term::line(&p.verification_uri),
                     crate::term::line(&p.user_code),
                     p.fingerprint
@@ -168,7 +191,10 @@ fn start(args: &[String]) -> Result<()> {
             },
             &mut std::thread::sleep,
         )?;
-        println!("Máquina aprobada. Ahora: jig runner");
+        println!(
+            "{}",
+            msg!(es: "Máquina aprobada. Ahora: jig runner", en: "Machine approved. Now: jig runner").get()
+        );
         return Ok(());
     }
     if limits.tasks_unconfined {
@@ -180,12 +206,12 @@ fn start(args: &[String]) -> Result<()> {
     };
     let url = url
         .or_else(|| session.as_ref().map(|s| s.login().server.clone()))
-        .ok_or_else(|| usage("faltan argumentos"))?;
+        .ok_or_else(|| usage(msg!(es: "faltan argumentos", en: "missing arguments").get()))?;
     // A session's token is only for the server it was approved for.
     if let Some(s) = &session {
         if s.login().server != url.trim_end_matches('/') {
-            return Err(JigError::invalid(format!(
-                "la sesión guardada es de {}: repite jig runner login para {url}",
+            return Err(JigError::invalid(tr!(
+                es: "la sesión guardada es de {}: repite jig runner login para {url}", en: "the saved session belongs to {}: repeat jig runner login for {url}",
                 s.login().server
             )));
         }
@@ -196,7 +222,7 @@ fn start(args: &[String]) -> Result<()> {
         (None, Some(_)) => Session::token_file(&dir),
         (None, None) => {
             return Err(usage(
-                "falta --token-file, o entra antes con jig runner login",
+                msg!(es: "falta --token-file, o entra antes con jig runner login", en: "--token-file is missing, or sign in first with jig runner login").get(),
             ));
         }
     };
@@ -224,8 +250,8 @@ fn start(args: &[String]) -> Result<()> {
             Ok(done) => {
                 failures = 0;
                 if let Some(done) = done {
-                    crate::out(&format!(
-                        "{} {} @{}: código {}{}\n",
+                    crate::out(&tr!(
+                        es: "{} {} @{}: código {}{}\n", en: "{} {} @{}: code {}{}\n",
                         crate::term::line(&done.job.job_id),
                         crate::term::line(&done.job.project),
                         done.job.tx,
@@ -233,7 +259,7 @@ fn start(args: &[String]) -> Result<()> {
                         if done.accepted {
                             ""
                         } else {
-                            " (ya no se quería)"
+                            msg!(es: " (ya no se quería)", en: " (no longer wanted)").get()
                         }
                     ));
                 }
@@ -242,8 +268,8 @@ fn start(args: &[String]) -> Result<()> {
             Err(e) => {
                 let pause = backoff(failures, jitter());
                 failures = failures.saturating_add(1);
-                crate::err(&format!(
-                    "jig runner: {} (reintento en {} s)\n",
+                crate::err(&tr!(
+                    es: "jig runner: {} (reintento en {} s)\n", en: "jig runner: {} (retry in {} s)\n",
                     crate::term::line(&e.message),
                     pause.as_secs().max(1)
                 ));

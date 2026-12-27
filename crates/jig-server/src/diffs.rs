@@ -6,6 +6,9 @@
 //! says where the following page starts) or for `stat` (no text at all). Renames are paired between
 //! deleted and added files: exact by content hash, then by line similarity under a hard budget.
 
+// lang:file
+
+use jig_types::msg;
 use std::collections::HashMap;
 
 use jig_core::{diff, draft, line_hunks, split_lines};
@@ -49,13 +52,23 @@ pub struct DiffOpts {
     pub hunks: bool,
 }
 
+/// The `note` of a row and, next to it, what it is in a word that no translation changes.
+fn set_note(item: &mut Value, code: &str, note: &str) {
+    item["note"] = json!(note);
+    item["note_code"] = json!(code);
+}
+
 impl DiffOpts {
     pub(crate) fn from_args(args: &Args<'_>) -> Result<DiffOpts> {
         let (stat, all) = (args.flag("stat"), args.flag("all"));
         let limit = match args.opt_u64("limit")? {
             Some(_) if !stat || all => {
                 return Err(JigError::invalid(
-                    "el argumento 'limit' de diff solo va con stat: true y sin all",
+                    msg!(
+                        es: "el argumento 'limit' de diff solo va con stat: true y sin all",
+                        en: "the 'limit' argument of diff only goes with stat: true and without all"
+                    )
+                    .get(),
                 ));
             }
             limit => limit.map(list_limit).transpose()?,
@@ -497,7 +510,11 @@ impl Project {
             .flatten()
             .any(|e| matches!(e.kind, EntryKind::Dir))
         {
-            item["note"] = json!("carpeta vacía");
+            set_note(
+                &mut item,
+                "empty_dir",
+                msg!(es: "carpeta vacía", en: "empty folder").get(),
+            );
             return item;
         }
         let symlink = [old, new]
@@ -516,13 +533,41 @@ impl Project {
         let binary =
             bytes.0.as_deref().is_some_and(is_binary) || bytes.1.as_deref().is_some_and(is_binary);
         if symlink {
-            item["note"] = json!("enlace simbólico: jig cat muestra el destino");
+            set_note(
+                &mut item,
+                "symlink",
+                msg!(
+                    es: "enlace simbólico: jig cat muestra el destino",
+                    en: "symbolic link: jig cat shows the target"
+                )
+                .get(),
+            );
         } else if big {
-            item["note"] = json!("archivo demasiado grande para mostrar su diff");
+            set_note(
+                &mut item,
+                "too_large",
+                msg!(
+                    es: "archivo demasiado grande para mostrar su diff",
+                    en: "file too large to show its diff"
+                )
+                .get(),
+            );
         } else if binary {
-            item["note"] = json!("archivo binario");
+            set_note(
+                &mut item,
+                "binary",
+                msg!(es: "archivo binario", en: "binary file").get(),
+            );
         } else if (old.is_some() && bytes.0.is_none()) || (new.is_some() && bytes.1.is_none()) {
-            item["note"] = json!("contenido no disponible en el almacén");
+            set_note(
+                &mut item,
+                "unavailable",
+                msg!(
+                    es: "contenido no disponible en el almacén",
+                    en: "content not available in the store"
+                )
+                .get(),
+            );
         } else if let Some((diff, added, removed)) =
             unified_named(it.old_path, it.path, bytes.0.as_deref(), bytes.1.as_deref())
         {
@@ -530,8 +575,19 @@ impl Project {
             item["removed"] = json!(removed);
             item["diff"] = json!(diff);
         } else {
-            item["note"] =
-                json!("sin diferencias de contenido (solo cambió el permiso de ejecución)");
+            let mode_changed = old
+                .zip(new)
+                .is_some_and(|(a, b)| a.hash == b.hash && (a.kind != b.kind || a.mode != b.mode));
+            let code = if mode_changed { "mode_only" } else { "no_diff" };
+            set_note(
+                &mut item,
+                code,
+                msg!(
+                    es: "sin diferencias de contenido (solo cambió el permiso de ejecución)",
+                    en: "no content differences (only the executable bit changed)"
+                )
+                .get(),
+            );
         }
         item
     }

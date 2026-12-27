@@ -1,5 +1,8 @@
 //! Operations of contract F5 on the protocol: approvals, reclaim and the board (`dash`).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -86,12 +89,12 @@ impl Server {
             "dash" => {
                 let port = args.opt_u64("port")?.unwrap_or(0);
                 let port = u16::try_from(port)
-                    .map_err(|_| JigError::invalid("el puerto debe estar entre 0 y 65535"))?;
+                    .map_err(|_| JigError::invalid(msg!(es: "el puerto debe estar entre 0 y 65535", en: "the port must be between 0 and 65535").get()))?;
                 let me = self
                     .me
                     .get()
                     .and_then(std::sync::Weak::upgrade)
-                    .ok_or_else(|| JigError::internal("el servidor aún no atiende peticiones"))?;
+                    .ok_or_else(|| JigError::internal(msg!(es: "el servidor aún no atiende peticiones", en: "the server is not serving requests yet").get()))?;
                 let (port, token) = me.start_dash(port)?;
                 Ok(json!({
                     "url": format!("http://127.0.0.1:{port}/"),
@@ -99,7 +102,7 @@ impl Server {
                     "token": token,
                 }))
             }
-            other => Err(JigError::invalid(format!("operación desconocida: {other}"))),
+            other => Err(JigError::unknown_op(other)),
         }
     }
 
@@ -107,7 +110,7 @@ impl Server {
     /// every open trunk, newest first; `limit` caps the total.
     fn approvals_of_all_trunks(&self, args: &Args<'_>) -> Result<Value> {
         if args.flag("ack") {
-            return Err(JigError::invalid("approvals: 'ack' no va con 'all_trunks'"));
+            return Err(JigError::invalid(msg!(es: "approvals: 'ack' no va con 'all_trunks'", en: "approvals: 'ack' does not go with 'all_trunks'").get()));
         }
         let name = args.str("project")?;
         let (state, agent) = (args.opt_str("state")?, args.opt_str("agent")?);
@@ -172,7 +175,7 @@ impl Server {
         let token = jig_dash::random_hex(32);
         if token.bytes().all(|b| b == b'0') {
             return Err(JigError::internal(
-                "el sistema no dio números aleatorios para el token del tablero",
+                msg!(es: "el sistema no dio números aleatorios para el token del tablero", en: "the system gave no random numbers for the dashboard token").get(),
             ));
         }
         write_atomic(
@@ -185,8 +188,7 @@ impl Server {
         )?;
         let dash = jig_dash::start(Arc::new(DashBackend(Arc::clone(self))), port, token.clone())
             .map_err(|e| {
-                JigError::invalid(format!(
-                    "no se pudo abrir el tablero en 127.0.0.1:{port}: {e}"
+                JigError::invalid(tr!(es: "no se pudo abrir el tablero en 127.0.0.1:{port}: {e}", en: "the dashboard could not be opened on 127.0.0.1:{port}: {e}"
                 ))
             })?;
         *running = Some((dash.port(), token.clone()));

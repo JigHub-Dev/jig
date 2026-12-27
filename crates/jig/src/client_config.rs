@@ -1,5 +1,7 @@
+// lang:file
 //! The warning about files of a server's tree that tools outside jig may run.
 
+use jig_types::{msg, tr};
 use serde_json::Value;
 
 use crate::term::line;
@@ -15,20 +17,22 @@ fn warning(result: &Value) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
-    let mut text = format!(
-        "Aviso: el árbol de {} trae, nuevos o cambiados, archivos que tu editor, tu agente o tu shell pueden ejecutar por su cuenta, fuera del control de jig:\n",
-        line(found["server"].as_str().unwrap_or("el servidor"))
+    let mut text = tr!(
+        es: "Aviso: el árbol de {} trae, nuevos o cambiados, archivos que tu editor, tu agente o tu shell pueden ejecutar por su cuenta, fuera del control de jig:\n",
+        en: "Notice: the tree of {} brings, new or changed, files that your editor, your agent or your shell may run on their own, outside jig's control:\n",
+        line(found["server"].as_str().unwrap_or(msg!(es: "el servidor", en: "the server").get()))
     );
     for path in &paths {
         text.push_str(&format!("  {}\n", line(path)));
     }
     if let Some(more) = found["more"].as_u64().filter(|&n| n > 0) {
-        text.push_str(&format!(
-            "  y faltan {more}: ejecuta `jig sync` en tu carpeta de trabajo (sin carpeta, `jig start \"tarea\"`) para ver los siguientes, hasta que este aviso no salga.\n"
+        text.push_str(&tr!(
+            es: "  y faltan {more}: ejecuta `jig sync` en tu carpeta de trabajo (sin carpeta, `jig start \"tarea\"`) para ver los siguientes, hasta que este aviso no salga.\n",
+            en: "  and {more} more: run `jig sync` in your work folder (without one, `jig start \"task\"`) to see the next ones, until this notice stops showing.\n"
         ));
     }
     text.push_str(
-        "Revísalos antes de abrir la carpeta con esas herramientas. jig no los bloquea.\n",
+        msg!(es: "Revísalos antes de abrir la carpeta con esas herramientas. jig no los bloquea.\n", en: "Review them before opening the folder with those tools. jig does not block them.\n").get(),
     );
     Some(text)
 }

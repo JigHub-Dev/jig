@@ -6,6 +6,8 @@
 //! mirror (`<project>.git/jig-bundles`), so every piece of one download comes from the same bytes and
 //! rebuilding the mirror drops them.
 
+// lang:file
+use jig_types::tr;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -32,67 +34,73 @@ const KEPT: usize = 4;
 /// The name of the reference a bundle carries.
 const REF: &str = "refs/heads/main";
 
-/// One bundle at a time: two requests for the same one must not write it together. `git_mirror`
-/// takes the same turn for what loads every record.
-static BUILDING: Mutex<()> = Mutex::new(());
 /// The longest a request waits for that turn before it is told to come back.
 pub(crate) const TURN_WAIT: Duration = Duration::from_secs(10);
 const COME_BACK_S: u64 = 5;
 
 /// The most requests waiting for that turn: each holds a thread, also when its caller has gone.
 const QUEUE: usize = 8;
-static WAITING: AtomicUsize = AtomicUsize::new(0);
 
-/// The turn, which lasts one request: a caller that stops asking for pieces holds nothing.
-pub(crate) fn turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
-    let until = Instant::now() + wait;
-    let busy = || {
-        JigError::new(
-            ErrorCode::Busy,
-            "el servidor está preparando otra descarga (van de una en una): espera y reintenta",
-        )
-        .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S}))
-    };
-    let mut queued = None;
-    loop {
-        jig_git::check_stop()?;
-        match BUILDING.try_lock() {
-            Ok(held) => return Ok(held),
-            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-            Err(TryLockError::WouldBlock) if Instant::now() < until => {
-                if queued.is_none() {
-                    let place = Queued::take().ok_or_else(busy)?;
-                    queued = Some(place);
+/// The turn of one server: one bundle at a time, as two requests for the same one must not write it
+/// together. `git_mirror` takes the same turn for what loads every record.
+#[derive(Default)]
+pub(crate) struct Turn {
+    building: Mutex<()>,
+    waiting: AtomicUsize,
+}
+
+impl Turn {
+    /// The turn, which lasts one request: a caller that stops asking for pieces holds nothing.
+    pub(crate) fn take(&self, wait: Duration) -> Result<MutexGuard<'_, ()>> {
+        let until = Instant::now() + wait;
+        let busy = || {
+            JigError::new(
+                ErrorCode::Busy,
+                tr!(es: "el servidor está preparando otra descarga (van de una en una): espera y reintenta", en: "the server is preparing another download (they go one at a time): wait and retry"),
+            )
+            .with_details(json!({"reason": "bundle_busy", "retry_after_s": COME_BACK_S}))
+        };
+        let mut queued = None;
+        loop {
+            jig_git::check_stop()?;
+            match self.building.try_lock() {
+                Ok(held) => return Ok(held),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    if queued.is_none() {
+                        let place = Queued::take(&self.waiting).ok_or_else(busy)?;
+                        queued = Some(place);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                Err(TryLockError::WouldBlock) => return Err(busy()),
             }
-            Err(TryLockError::WouldBlock) => return Err(busy()),
         }
+    }
+
+    /// How many wait for the turn now.
+    #[cfg(feature = "test-rig")]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 }
 
-/// How many wait for the turn now.
-#[cfg(feature = "test-rig")]
-pub(crate) fn waiting() -> usize {
-    WAITING.load(Ordering::SeqCst)
-}
-
 /// A place in the line for the turn, until it is dropped.
-struct Queued;
+struct Queued<'a>(&'a AtomicUsize);
 
-impl Queued {
-    fn take() -> Option<Queued> {
-        if WAITING.fetch_add(1, Ordering::SeqCst) < QUEUE {
-            return Some(Queued);
+impl<'a> Queued<'a> {
+    fn take(waiting: &'a AtomicUsize) -> Option<Self> {
+        if waiting.fetch_add(1, Ordering::SeqCst) < QUEUE {
+            return Some(Queued(waiting));
         }
-        WAITING.fetch_sub(1, Ordering::SeqCst);
+        waiting.fetch_sub(1, Ordering::SeqCst);
         None
     }
 }
 
-impl Drop for Queued {
+impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        WAITING.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -106,9 +114,10 @@ impl Project {
         tip: Option<u64>,
         offset: u64,
         length: Option<u64>,
+        turn: &Turn,
         pieces: &Pieces,
     ) -> Result<Value> {
-        let _turn = turn(TURN_WAIT)?;
+        let _turn = turn.take(TURN_WAIT)?;
         let synced = match tip {
             Some(_) => None,
             None => Some(self.mirror_sync()?),
@@ -119,9 +128,9 @@ impl Project {
         };
         let base = base.unwrap_or(0);
         if base > upto.0 {
-            return Err(JigError::invalid(format!(
-                "'base' (@{base}) va después de 'tip' ({upto})"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "'base' (@{base}) va después de 'tip' ({upto})", en: "'base' (@{base}) comes after 'tip' ({upto})"),
+            ));
         }
         // The fixed markers, which `git export` writes as tags: their names leave the server too.
         let marks: Vec<(String, u64)> = self
@@ -169,7 +178,7 @@ impl Project {
                 if at != upto.0 {
                     return Err(JigError::new(
                         ErrorCode::Conflict,
-                        "esa descarga ya no está en el servidor: vuelve a pedirla sin 'tip'",
+                        tr!(es: "esa descarga ya no está en el servidor: vuelve a pedirla sin 'tip'", en: "that download is no longer on the server: ask for it again without 'tip'"),
                     )
                     .with_details(json!({"reason": "bundle_expired", "tip": at})));
                 }
@@ -282,10 +291,7 @@ impl Project {
         let shown: Vec<&String> = found.iter().take(5).collect();
         Err(JigError::new(
             ErrorCode::Forbidden,
-            format!(
-                "la historia lleva {} ruta(s) privadas ([export] private de jig.toml) y no sale por Git",
-                found.len()
-            ),
+            tr!(es: "la historia lleva {} ruta(s) privadas ([export] private de jig.toml) y no sale por Git", en: "the history carries {} private path(s) ([export] private in jig.toml) and does not leave through Git", found.len()),
         )
         .with_details(json!({"reason": "private_paths", "paths": shown})))
     }
@@ -337,7 +343,7 @@ fn build(dir: &Path, file: &Path, head: &str, base: u64, upto: u64, rules: &str)
         let _ = std::fs::remove_file(&part);
         return Err(JigError::new(
             ErrorCode::Busy,
-            "el tronco avanzó mientras se preparaba la descarga: vuelve a pedirla",
+            tr!(es: "el tronco avanzó mientras se preparaba la descarga: vuelve a pedirla", en: "the trunk moved while the download was being prepared: ask for it again"),
         ));
     }
     let hash = Hash::of_reader(std::fs::File::open(&part)?)?.to_hex();
@@ -371,10 +377,10 @@ mod tests {
 
     #[test]
     fn a_second_export_waits_a_bounded_time_and_is_told_why() {
-        // The turn is the process's: other tests of this binary export too.
-        let held = turn(Duration::from_secs(120)).unwrap();
+        let turn = Turn::default();
+        let held = turn.take(Duration::from_secs(120)).unwrap();
         let refused = std::thread::scope(|s| {
-            s.spawn(|| turn(Duration::from_millis(60)).map(|_| ()))
+            s.spawn(|| turn.take(Duration::from_millis(60)).map(|_| ()))
                 .join()
                 .unwrap()
         })
@@ -386,7 +392,9 @@ mod tests {
             "{}",
             refused.message
         );
+        // Another server of the same process has its own.
+        drop(Turn::default().take(Duration::ZERO).unwrap());
         drop(held);
-        drop(turn(Duration::from_secs(120)).unwrap());
+        drop(turn.take(Duration::from_secs(120)).unwrap());
     }
 }

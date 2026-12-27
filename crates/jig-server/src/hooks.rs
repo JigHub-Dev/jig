@@ -14,6 +14,9 @@
 //!
 //! `Hooks::hosting_only` is all of the above. `jigd` sets its own in `local_exec.rs`.
 
+// lang:file
+
+use jig_types::msg;
 use std::sync::Arc;
 
 use crate::batch::{GateRun, Regenerated};
@@ -77,11 +80,23 @@ impl Executor for NoExecutor {
     }
 
     fn shell(&self, _spec: &RunSpec<'_>) -> Result<CommandOutcome> {
-        Err(JigError::internal("este programa no ejecuta comandos"))
+        Err(JigError::internal(
+            msg!(
+                es: "este programa no ejecuta comandos",
+                en: "this program does not run commands"
+            )
+            .get(),
+        ))
     }
 
     fn verify(&self, _: &Project, _: &ProjectConfig, _: ExecPlan<'_>) -> Result<Executed> {
-        Err(JigError::internal("este programa no ejecuta comandos"))
+        Err(JigError::internal(
+            msg!(
+                es: "este programa no ejecuta comandos",
+                en: "this program does not run commands"
+            )
+            .get(),
+        ))
     }
 }
 

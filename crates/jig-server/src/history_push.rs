@@ -3,6 +3,9 @@
 //! file of records (one per `@N`, a "ficha") says what each change was and carries its manifest.
 //! Nothing runs here, and nobody is who the origin says: the author is who uploads.
 
+// lang:file
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -32,7 +35,10 @@ use crate::usage::{check_staged_records, size_of_records};
 use crate::util::{Args, Result};
 
 const NOT_PUBLISHED: &str = "no publicado";
-const LINK_LEAVES: &str = "lleva un enlace simbólico que sale del proyecto";
+const LINK_LEAVES: Text = msg!(
+    es: "lleva un enlace simbólico que sale del proyecto",
+    en: "it carries a symbolic link that leaves the project",
+);
 
 fn invalid(reason: &str, message: impl Into<String>) -> JigError {
     refused(ErrorCode::InvalidArgument, reason, message)
@@ -45,7 +51,7 @@ fn conflict(reason: &str, message: impl Into<String>) -> JigError {
 fn behind(pushed_up_to: u64) -> JigError {
     JigError::new(
         ErrorCode::Conflict,
-        format!("lo subido no sigue a lo que hay aquí (llega a @{pushed_up_to})"),
+        tr!(es: "lo subido no sigue a lo que hay aquí (llega a @{pushed_up_to})", en: "what you uploaded does not follow what is here (it is at @{pushed_up_to})"),
     )
     .with_details(json!({"reason": "non_fast_forward", "pushed_up_to": pushed_up_to}))
 }
@@ -59,7 +65,7 @@ fn pack_waiting(store: &Store, room: &Path, hashes: &[Hash]) -> Result<()> {
         if blobs.contains(hash) {
             continue;
         }
-        let Some((content, _)) = pack::waiting_content(store, room, hash, u8::MAX)? else {
+        let Some((content, _)) = pack::waiting_content(Some(store), room, hash, u8::MAX)? else {
             continue;
         };
         match pack::record_of(room, hash) {
@@ -90,7 +96,7 @@ impl Upload<'_> {
         last: &Manifest,
         files: &[(Hash, RelPath)],
     ) -> Result<()> {
-        let read = |hash: &Hash| pack::waiting_content(self.store, self.room, hash, u8::MAX);
+        let read = |hash: &Hash| pack::waiting_content(Some(self.store), self.room, hash, u8::MAX);
         let mut arriving = None;
         if !own_rules && let Some(entry) = last.get(&RelPath::new(CONFIG_FILE)?) {
             // One that is not there is asked for below.
@@ -136,10 +142,7 @@ impl Upload<'_> {
         }
         Err(JigError::new(
             ErrorCode::BlockedPath,
-            format!(
-                "[scan] keys = \"block\": hay claves escritas en {}; para que vayan: [[scan.allow]] class = \"keys\" (path, reason) en el jig.toml del destino",
-                paths.join(", ")
-            ),
+            tr!(es: "[scan] keys = \"block\": hay claves escritas en {}; para que vayan: [[scan.allow]] class = \"keys\" (path, reason) en el jig.toml del destino", en: "[scan] keys = \"block\": there are keys written in {}; to let them go: [[scan.allow]] class = \"keys\" (path, reason) in the destination’s jig.toml", paths.join(", ")),
         )
         .with_details(json!({"reason": "scan", "paths": paths, "findings": findings})))
     }
@@ -186,7 +189,10 @@ impl Upload<'_> {
                     if change.path.reaches_git()
                         || (jig_types::secret_like(path) && keeps_name(&scan, path))
                     {
-                        return Err(bad_ficha(line, "lleva una ruta que no puede entrar"));
+                        return Err(bad_ficha(
+                            line,
+                            tr!(es: "lleva una ruta que no puede entrar", en: "it carries a path that cannot come in"),
+                        ));
                     }
                     match e.kind {
                         EntryKind::File { .. } => {
@@ -200,7 +206,7 @@ impl Upload<'_> {
                         }
                         EntryKind::Symlink => {
                             if e.size > jig_scan::MAX_LINK as u64 {
-                                return Err(bad_ficha(line, LINK_LEAVES));
+                                return Err(bad_ficha(line, LINK_LEAVES.get()));
                             }
                             links.push((e.hash, change.path.clone(), line));
                             if seen.insert(e.hash) {
@@ -227,7 +233,7 @@ impl Upload<'_> {
             .collect();
         if !missing.is_empty() {
             return Err(
-                JigError::new(ErrorCode::NotFound, "faltan contenidos: súbelos y repite")
+                JigError::new(ErrorCode::NotFound, tr!(es: "faltan contenidos: súbelos y repite", en: "contents are missing: upload them and retry"))
                     .with_details(json!({"reason": "unknown_blob", "missing": missing})),
             );
         }
@@ -237,14 +243,14 @@ impl Upload<'_> {
                 return Err(push_check::mismatch(
                     n,
                     Some(path.as_str()),
-                    "un tamaño del manifiesto no es el del contenido",
+                    push_check::OTHER_SIZE.es,
                 ));
             }
         }
         // The same rule as a `land`, on the target as it arrived.
         for (hash, path, line) in links {
             if !jig_scan::link_stays_inside(&path, &self.store.read(&hash)?) {
-                return Err(bad_ficha(line, LINK_LEAVES));
+                return Err(bad_ficha(line, LINK_LEAVES.get()));
             }
         }
         built
@@ -310,11 +316,15 @@ impl Server {
         let name = args.str("project")?;
         let origin = args.str("linked_origin")?;
         if origin.is_empty() || origin.len() > 64 {
-            return Err(JigError::invalid("'linked_origin' no es un identificador"));
+            return Err(JigError::invalid(
+                tr!(es: "'linked_origin' no es un identificador", en: "'linked_origin' is not an identifier"),
+            ));
         }
         let rules = args.opt_str("rules")?.unwrap_or("").to_string();
         if rules.len() > 128 {
-            return Err(JigError::invalid("'rules' no es una huella"));
+            return Err(JigError::invalid(
+                tr!(es: "'rules' no es una huella", en: "'rules' is not a fingerprint"),
+            ));
         }
         let expected = args.opt_u64("expect_pushed_up_to")?.unwrap_or(0);
         let linked = match project {
@@ -327,19 +337,22 @@ impl Server {
         let mut replace = false;
         match (&linked, project) {
             (Some(l), _) if l.linked_origin != origin => {
-                return Err(conflict("origin_mismatch", "enlazado a otro origen"));
+                return Err(conflict(
+                    "origin_mismatch",
+                    tr!(es: "enlazado a otro origen", en: "linked to another origin"),
+                ));
             }
             (None, Some(p)) => {
                 if newest_git(p)?.is_some() {
                     return Err(conflict(
                         "from_git",
-                        "el destino se importó de otro formato y no admite subidas",
+                        tr!(es: "el destino se importó de otro formato y no admite subidas", en: "the destination was imported from another format and takes no uploads"),
                     ));
                 }
                 if !(args.flag("replace_initial") && untouched(p)?) {
                     return Err(conflict(
                         "not_linked_or_empty",
-                        "el destino no está enlazado ni es un proyecto recién creado",
+                        tr!(es: "el destino no está enlazado ni es un proyecto recién creado", en: "the destination is not linked nor a newly created project"),
                     ));
                 }
                 replace = true;
@@ -357,7 +370,10 @@ impl Server {
             p.ensure_open()?;
             runs = jig_store::read_server_exec(&dir_of(p)) == Some(true);
             if runs && !replace {
-                return Err(conflict("server_exec_on", "apaga antes server_exec"));
+                return Err(conflict(
+                    "server_exec_on",
+                    tr!(es: "apaga antes server_exec", en: "turn off server_exec first"),
+                ));
             }
         }
         let text = match project {
@@ -368,7 +384,7 @@ impl Server {
                     refused(
                         ErrorCode::NotFound,
                         "unknown_blob",
-                        "falta el archivo de fichas",
+                        tr!(es: "falta el archivo de fichas", en: "the fichas file is missing"),
                     )
                 })?,
         };
@@ -376,7 +392,10 @@ impl Server {
         drop(text);
         for ficha in &fichas {
             if (ficha.declared_origin.as_ref()).is_some_and(|o| o.project_id != origin) {
-                return Err(conflict("origin_mismatch", "una ficha declara otro origen"));
+                return Err(conflict(
+                    "origin_mismatch",
+                    tr!(es: "una ficha declara otro origen", en: "a ficha declares another origin"),
+                ));
             }
         }
         let count = fichas.len() as u64;
@@ -384,7 +403,10 @@ impl Server {
             return match &linked {
                 Some(_) => Ok(json!({"project": name, "tx": after, "created": null,
                                      "pushed_up_to": after, "up_to_date": true})),
-                None => Err(invalid("bad_ficha", "no hay ninguna ficha")),
+                None => Err(invalid(
+                    "bad_ficha",
+                    tr!(es: "no hay ninguna ficha", en: "there is no ficha"),
+                )),
             };
         }
         let pushed = Linked {

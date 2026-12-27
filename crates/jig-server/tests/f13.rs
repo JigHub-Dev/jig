@@ -325,3 +325,162 @@ fn a_fast_green_does_not_close_an_incident_a_full_run_found() {
     assert!(s["incident"].is_object(), "still open: {s}");
     assert_eq!(s["green"]["tx"], b, "{s}");
 }
+
+// ---- the full battery when the queue is quiet (`full_when_idle`) ----
+
+/// [`project`] as a server that verifies every change with a fast green, and runs the whole battery when
+/// there is nothing else to do. The whole battery waits while `hold` exists and exits 127 while `unable` does.
+fn idle_full_project(scratch: &Path) -> tempfile::TempDir {
+    let dir = project(
+        scratch,
+        "green = \"affected\"\nfull_when_idle = true\nauto_revert = false\nincident_recheck_s = 1",
+    );
+    let toml = std::fs::read_to_string(dir.path().join("jig.toml")).unwrap();
+    write(
+        dir.path(),
+        "jig.toml",
+        &toml.replace("mode = \"manual\"", "mode = \"continuous\""),
+    );
+    let script = std::fs::read_to_string(dir.path().join("tests.sh")).unwrap();
+    let wait = format!(
+        "if [ -z \"$*\" ]; then\n  while [ -f \"{}\" ]; do sleep 0.05; done\n  [ -f \"{}\" ] && exit 127\nfi\nnames=",
+        scratch.join("hold").display(),
+        scratch.join("unable").display(),
+    );
+    write(dir.path(), "tests.sh", &script.replacen("names=", &wait, 1));
+    dir
+}
+
+fn full_runs(scratch: &Path) -> usize {
+    run_lines(scratch)
+        .iter()
+        .filter(|l| l.trim() == "run")
+        .count()
+}
+
+/// The server has had time to do anything more it was going to do (past `incident_recheck_s` too).
+fn settle(d: &Daemon) -> Value {
+    std::thread::sleep(Duration::from_millis(2500));
+    wait_status(d, "quiet", |s| s["running"].is_null())
+}
+
+fn idle_baseline(d: &Daemon) {
+    wait_status(d, "baseline green", |s| {
+        s["green_full"]["tx"] == 1 && s["running"].is_null()
+    });
+}
+
+#[test]
+fn a_quiet_queue_gets_one_full_run_after_the_fast_green() {
+    let scratch = tempfile::tempdir().unwrap();
+    let d = Daemon::launch();
+    d.import("demo", idle_full_project(scratch.path()).path(), true);
+    idle_baseline(&d);
+    assert_eq!(full_runs(scratch.path()), 1);
+    let b = land_fine(&d, "a1", "b");
+    let s = wait_status(&d, "the full green follows", |s| s["green_full"]["tx"] == b);
+    assert_eq!(s["green"]["scope"], "full", "{s}");
+    settle(&d);
+    let lines = run_lines(scratch.path());
+    assert_eq!(full_runs(scratch.path()), 2, "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l == "run seed::checks"),
+        "the fast level ran first: {lines:?}"
+    );
+}
+
+#[test]
+fn a_red_full_run_of_a_quiet_queue_is_not_repeated_on_the_same_tip() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut d = Daemon::launch();
+    d.import("demo", idle_full_project(scratch.path()).path(), true);
+    idle_baseline(&d);
+    let b = land_broken(&d, "a1", "b");
+    wait_status(&d, "the full run finds it", |s| {
+        s["incident"].is_object() && s["running"].is_null()
+    });
+    let s = settle(&d);
+    assert_eq!(s["green"]["tx"], b, "the fast green stands: {s}");
+    assert_eq!(s["green_full"]["tx"], 1, "{s}");
+    assert_eq!(
+        full_runs(scratch.path()),
+        2,
+        "{:?}",
+        run_lines(scratch.path())
+    );
+    // Not after a restart either.
+    d.crash_and_restart();
+    settle(&d);
+    assert_eq!(
+        full_runs(scratch.path()),
+        2,
+        "{:?}",
+        run_lines(scratch.path())
+    );
+    // A new change is a new tip: it gets its own.
+    let c = land_fine(&d, "a2", "c");
+    wait_status(&d, "the next tip", |s| {
+        s["green"]["tx"] == c && s["incident"]["tip"] == c && s["running"].is_null()
+    });
+    settle(&d);
+    assert_eq!(
+        full_runs(scratch.path()),
+        3,
+        "{:?}",
+        run_lines(scratch.path())
+    );
+}
+
+#[test]
+fn an_inconclusive_full_run_of_a_quiet_queue_is_not_retried() {
+    let scratch = tempfile::tempdir().unwrap();
+    let d = Daemon::launch();
+    d.import("demo", idle_full_project(scratch.path()).path(), true);
+    idle_baseline(&d);
+    std::fs::write(scratch.path().join("unable"), "x").unwrap();
+    let b = land_fine(&d, "a1", "b");
+    wait_status(&d, "without a result", |s| s["inconclusive"]["tip"] == b);
+    let s = settle(&d);
+    assert!(s["incident"].is_null(), "{s}");
+    assert_eq!(
+        full_runs(scratch.path()),
+        2,
+        "{:?}",
+        run_lines(scratch.path())
+    );
+}
+
+#[test]
+fn a_new_change_takes_over_from_the_full_run_of_a_quiet_queue() {
+    let scratch = tempfile::tempdir().unwrap();
+    let d = Daemon::launch();
+    d.import("demo", idle_full_project(scratch.path()).path(), true);
+    idle_baseline(&d);
+    let hold = scratch.path().join("hold");
+    std::fs::write(&hold, "x").unwrap();
+    land_fine(&d, "a1", "b");
+    assert!(
+        wait_until(LONG, || full_runs(scratch.path()) == 2),
+        "{:?}",
+        run_lines(scratch.path())
+    );
+    // The full run of @2 never ends by itself; @3 does not wait for it.
+    let c = land_fine(&d, "a2", "c");
+    let s = wait_status(&d, "fast green of the new tip", |s| s["green"]["tx"] == c);
+    assert_eq!(s["green_full"]["tx"], 1, "{s}");
+    assert!(
+        s["incident"].is_null() && s["inconclusive"].is_null(),
+        "{s}"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    wait_status(&d, "full green of the new tip", |s| {
+        s["green_full"]["tx"] == c
+    });
+    settle(&d);
+    assert_eq!(
+        full_runs(scratch.path()),
+        3,
+        "{:?}",
+        run_lines(scratch.path())
+    );
+}

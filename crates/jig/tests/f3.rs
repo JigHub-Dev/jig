@@ -1,8 +1,8 @@
 //! F3 end to end: `jig board`, the zone notices and the resolver through the real `jig` and `jigd`
 //! (docs/F3-CONTRATO.md §A.13 and §B.4). The resolvers are the `fake-*.sh` scripts: no model is called.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;

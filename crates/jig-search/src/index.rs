@@ -9,11 +9,14 @@
 //! them a piece at a time otherwise. Vectors that do not match their checksum, or a journal that does not parse, are `Damaged`:
 //! the caller rebuilds from scratch. Everything in here can be rebuilt from the trunk.
 
+// lang:file
+
+use jig_fs::os::FileExt;
+use jig_types::tr;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{Seek, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -584,11 +587,19 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
     match serde_json::from_slice::<Version>(&bytes) {
         Ok(v) if v.version != FORMAT_VERSION => return Loaded::Missing,
         Ok(_) => {}
-        Err(e) => return damaged(format!("meta.json no se entiende: {e}")),
+        Err(e) => {
+            return damaged(
+                tr!(es: "meta.json no se entiende: {e}", en: "meta.json cannot be understood: {e}"),
+            );
+        }
     }
     let head: Head = match serde_json::from_slice(&bytes) {
         Ok(h) => h,
-        Err(e) => return damaged(format!("meta.json no se entiende: {e}")),
+        Err(e) => {
+            return damaged(
+                tr!(es: "meta.json no se entiende: {e}", en: "meta.json cannot be understood: {e}"),
+            );
+        }
     };
     if head.embedder != embedder_id || head.dim != dim || head.encoding != ENCODING {
         return Loaded::Missing;
@@ -611,7 +622,11 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
         }
         let delta: Delta = match serde_json::from_slice(line) {
             Ok(d) => d,
-            Err(e) => return damaged(format!("{} no se entiende: {e}", head.journal())),
+            Err(e) => {
+                return damaged(
+                    tr!(es: "{} no se entiende: {e}", en: "{} cannot be understood: {e}", head.journal()),
+                );
+            }
         };
         let from = u64::from(state.slots) * size;
         let Some(len) = (u64::from(delta.slots) * size).checked_sub(from) else {
@@ -620,10 +635,11 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
         match sum_of(&vectors, from, len) {
             Ok(sum) if sum.to_hex().as_str() == delta.sum => {}
             Ok(_) => {
-                return damaged(format!(
-                    "{} no coincide con su suma de control",
-                    head.vectors()
-                ));
+                return damaged(
+                    tr!(es: "{} no coincide con su suma de control", en: "{} does not match its checksum",
+                        head.vectors()
+                    ),
+                );
             }
             Err(e) => return damaged(format!("{}: {e}", head.vectors())),
         }
@@ -632,12 +648,14 @@ fn load_once(dir: &Path, embedder_id: &str, dim: usize) -> Loaded {
         journal_len += line.len() as u64;
     }
     if records == 0 {
-        return damaged(format!("{} está vacío", head.journal()));
+        return damaged(tr!(es: "{} está vacío", en: "{} is empty", head.journal()));
     }
     let (tip, total) = (state.tip, state.slots);
     let (files, items, slots) = state.rows();
     if slots.iter().any(|&s| s >= total) {
-        return damaged(format!("{} apunta fuera de los vectores", head.journal()));
+        return damaged(
+            tr!(es: "{} apunta fuera de los vectores", en: "{} points outside the vectors", head.journal()),
+        );
     }
     Loaded::Ready(Index {
         head,
@@ -711,9 +729,9 @@ impl Appender<'_> {
             file.seek(std::io::SeekFrom::Start(end))?;
             self.file = Some(file);
         }
-        self.file
-            .as_mut()
-            .ok_or_else(|| SearchError("no pude abrir los vectores".into()))
+        self.file.as_mut().ok_or_else(|| {
+            SearchError(tr!(es: "no pude abrir los vectores", en: "could not open the vectors"))
+        })
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -723,10 +741,11 @@ impl Appender<'_> {
         let dim = self.embedder.dim();
         let got = self.embedder.embed(&self.texts, Role::Passage)?;
         if got.len() != self.texts.len() || got.iter().any(|v| v.len() != dim) {
-            return Err(SearchError(format!(
-                "el calculador de vectores {} devolvió vectores que no son de {dim} dimensiones",
-                self.embedder.id()
-            )));
+            return Err(SearchError(
+                tr!(es: "el calculador de vectores {} devolvió vectores que no son de {dim} dimensiones", en: "the vector calculator {} returned vectors that are not of {dim} dimensions",
+                    self.embedder.id()
+                ),
+            ));
         }
         self.texts.clear();
         self.bytes.clear();
@@ -1058,8 +1077,11 @@ fn compact(dir: &Path, index: &mut Index) -> Result<()> {
 }
 
 fn journal_line(delta: &Delta) -> Result<Vec<u8>> {
-    let mut line = serde_json::to_vec(delta)
-        .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?;
+    let mut line = serde_json::to_vec(delta).map_err(|e| {
+        SearchError(
+            tr!(es: "no pude escribir el índice: {e}", en: "could not write the index: {e}"),
+        )
+    })?;
     line.push(b'\n');
     Ok(line)
 }
@@ -1074,8 +1096,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn write_head(dir: &Path, head: &Head) -> Result<()> {
-    let bytes = serde_json::to_vec(head)
-        .map_err(|e| SearchError(format!("no pude escribir el índice: {e}")))?;
+    let bytes = serde_json::to_vec(head).map_err(|e| {
+        SearchError(
+            tr!(es: "no pude escribir el índice: {e}", en: "could not write the index: {e}"),
+        )
+    })?;
     write_atomic(&dir.join(META_FILE), &bytes)
 }
 

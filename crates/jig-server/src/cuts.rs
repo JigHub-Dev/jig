@@ -12,6 +12,9 @@
 //! (resolved ones sooner), then the least recent. No secret is stored: tokens, keys and passwords
 //! that look like one are replaced before anything is kept.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -632,16 +635,24 @@ impl CutsLog {
                 let key = find(&visible_to(&inner.cuts, project), id)?;
                 if !only_of(&inner.cuts[&key], project) {
                     return Err(JigError::forbidden(
-                        format!("el tropiezo {key} no es solo de {project}"),
+                        tr!(
+                            es: "el tropiezo {key} no es solo de {project}",
+                            en: "stumble {key} does not belong to {project} alone"),
                         "all:land",
-                        "pide a quien administra el servidor que lo marque",
+                        msg!(
+                            es: "pide a quien administra el servidor que lo marque",
+                            en: "ask the server administrator to mark it"
+                        )
+                        .get(),
                     ));
                 }
                 key
             }
         };
         let Some(cut) = inner.cuts.get_mut(&key) else {
-            return Err(JigError::not_found(format!("no hay tropiezo {id}")));
+            return Err(JigError::not_found(
+                tr!(es: "no hay tropiezo {id}", en: "there is no stumble {id}"),
+            ));
         };
         match fix {
             Some((tx, project)) => {
@@ -661,9 +672,10 @@ impl CutsLog {
             }
             None => {
                 if cut.resolved.is_none() {
-                    return Err(JigError::invalid(format!(
-                        "el tropiezo {key} ya está abierto"
-                    )));
+                    return Err(JigError::invalid(
+                        tr!(es: "el tropiezo {key} ya está abierto", en: "stumble {key} is already open"
+                        ),
+                    ));
                 }
                 cut.failed_fix = cut.resolved.as_ref().map(|r| r.tx);
                 cut.resolved = None;
@@ -749,17 +761,22 @@ fn find(cuts: &BTreeMap<String, Cut>, id: &str) -> Result<String> {
     let id = id.trim().trim_start_matches('#').to_ascii_lowercase();
     if id.len() < 4 {
         return Err(JigError::invalid(
-            "el identificador de un tropiezo tiene al menos 4 caracteres (jig cuts los muestra)",
+            msg!(
+                es: "el identificador de un tropiezo tiene al menos 4 caracteres (jig cuts los muestra)",
+                en: "a stumble id has at least 4 characters (jig cuts shows them)"
+            ).get(),
         ));
     }
     let hits: Vec<&String> = cuts.keys().filter(|k| k.starts_with(&id)).collect();
     match hits.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Err(JigError::not_found(format!(
-            "no hay tropiezo {id}; jig cuts --all los lista"
+        [] => Err(JigError::not_found(tr!(
+                es: "no hay tropiezo {id}; jig cuts --all los lista",
+                en: "there is no stumble {id}; jig cuts --all lists them"
         ))),
-        _ => Err(JigError::invalid(format!(
-            "{id} coincide con varios tropiezos; escribe más caracteres"
+        _ => Err(JigError::invalid(tr!(
+                es: "{id} coincide con varios tropiezos; escribe más caracteres",
+                en: "{id} matches several stumbles; type more characters"
         ))),
     }
 }
@@ -845,14 +862,16 @@ fn prune(inner: &mut Inner, now: u64) {
 pub(crate) fn cuts_op(log: &CutsLog, args: &Args<'_>) -> Result<Value> {
     let state = args.opt_str("state")?.unwrap_or("open");
     if !["open", "resolved", "all"].contains(&state) {
-        return Err(JigError::invalid(format!(
-            "state {state:?}: usa open, resolved o all"
+        return Err(JigError::invalid(tr!(
+                es: "state {state:?}: usa open, resolved o all",
+                en: "state {state:?}: use open, resolved or all"
         )));
     }
     let order = args.opt_str("order")?.unwrap_or("count");
     if !["count", "recent"].contains(&order) {
-        return Err(JigError::invalid(format!(
-            "order {order:?}: usa count o recent"
+        return Err(JigError::invalid(tr!(
+                es: "order {order:?}: usa count o recent",
+                en: "order {order:?}: use count or recent"
         )));
     }
     let since_ms = match args.opt_str("since")? {
@@ -882,10 +901,15 @@ pub(crate) fn report_op(log: &CutsLog, args: &Args<'_>) -> Result<Value> {
         .0
         .get("events")
         .and_then(Value::as_array)
-        .ok_or_else(|| JigError::invalid("falta 'events' (una lista)"))?;
+        .ok_or_else(|| {
+            JigError::invalid(
+                msg!(es: "falta 'events' (una lista)", en: "'events' is missing (a list)").get(),
+            )
+        })?;
     if events.len() > REPORT_MAX_EVENTS {
-        return Err(JigError::invalid(format!(
-            "un informe lleva a lo sumo {REPORT_MAX_EVENTS} eventos, no {}",
+        return Err(JigError::invalid(tr!(
+                es: "un informe lleva a lo sumo {REPORT_MAX_EVENTS} eventos, no {}",
+                en: "a report carries at most {REPORT_MAX_EVENTS} events, not {}",
             events.len()
         )));
     }
@@ -937,7 +961,10 @@ impl Server {
         }
         let tx = crate::server::tx_arg(args)?.ok_or_else(|| {
             JigError::invalid(
-                "falta 'tx': el @N del cambio que lo arregló (o reopen para abrirlo otra vez)",
+                msg!(
+                    es: "falta 'tx': el @N del cambio que lo arregló (o reopen para abrirlo otra vez)",
+                    en: "'tx' is missing: the @N of the change that fixed it (or reopen to open it again)"
+                ).get(),
             )
         })?;
         let project = match only {
@@ -947,8 +974,9 @@ impl Server {
         if let Some(name) = project {
             let tip = self.project(name)?.store.tip().0;
             if tx == 0 || tx > tip {
-                return Err(JigError::not_found(format!(
-                    "@{tx} no existe en {name}; el tronco llega a @{tip}"
+                return Err(JigError::not_found(tr!(
+                        es: "@{tx} no existe en {name}; el tronco llega a @{tip}",
+                        en: "@{tx} does not exist in {name}; trunk goes up to @{tip}"
                 )));
             }
         }

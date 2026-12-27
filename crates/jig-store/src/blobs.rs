@@ -1,7 +1,10 @@
+// lang:file
+
+use jig_fs::os::OpenOptionsExt;
+use jig_types::tr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -273,13 +276,13 @@ impl BlobStore {
         let (held, max) = (self.entries(), self.entry_max.load(Ordering::SeqCst));
         if held.saturating_add(added) > max {
             let brings = if held == 0 {
-                format!("el repositorio trae {added} archivos")
+                tr!(es: "el repositorio trae {added} archivos", en: "the repository brings {added} files")
             } else {
-                format!("el proyecto tiene {held} archivos y este cambio suma {added}")
+                tr!(es: "el proyecto tiene {held} archivos y este cambio suma {added}", en: "the project has {held} files and this change adds {added}")
             };
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!("{brings}: el tope de este servidor es {max} archivos por proyecto"),
+                tr!(es: "{brings}: el tope de este servidor es {max} archivos por proyecto", en: "{brings}: the limit of this server is {max} files per project"),
             )
             .with_details(serde_json::json!({
                 "reason": "files_per_project", "files": held, "added": added, "max": max,
@@ -315,8 +318,7 @@ impl BlobStore {
         let left = ceiling.saturating_sub(used);
         Err(JigError::new(
             ErrorCode::QuotaExceeded,
-            format!(
-                "no cabe: quedan {left} bytes del espacio del proyecto y este contenido pesa {bytes}; no se guardó y tu trabajo sigue en la carpeta. Quita o ignora lo que no sea código, o pide más espacio"
+            tr!(es: "no cabe: quedan {left} bytes del espacio del proyecto y este contenido pesa {bytes}; no se guardó y tu trabajo sigue en la carpeta. Quita o ignora lo que no sea código, o pide más espacio", en: "it does not fit: {left} bytes of the project's space are left and this content takes {bytes}; it was not saved and your work is still in the folder. Remove or ignore what is not code, or ask for more space"
             ),
         )
         .with_details(
@@ -475,7 +477,7 @@ impl BlobStore {
             if self.intact(&hash, jig_fs::lstat(&tmp)?.size) {
                 return Ok((hash, false));
             }
-            fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o444))?;
+            jig_fs::os::set_mode(&tmp, 0o444)?;
             self.publish(&tmp, &hash, true)?;
             Ok((hash, true))
         };
@@ -722,7 +724,7 @@ impl BlobStore {
     /// Whether a file of this store can share its blocks with one in `dir` (asked once per
     /// filesystem).
     pub fn reflinks_into(&self, dir: &Path) -> bool {
-        let Ok(dev) = fs::metadata(dir).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
+        let Ok(dev) = fs::metadata(dir).map(|m| jig_fs::os::MetadataExt::dev(&m)) else {
             return false;
         };
         if let Some(&known) = locked(&self.reflinks).get(&dev) {

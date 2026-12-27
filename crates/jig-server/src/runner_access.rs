@@ -2,6 +2,9 @@
 //! hand. A group is an opaque string: the `group` claim of the runner's token, and what a project was given.
 //! What an administrator allowed, and every change to it, is in `projects/.runners/`.
 
+// lang:file
+
+use jig_types::msg;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,7 +25,11 @@ fn named_group(args: &Args<'_>) -> Result<Option<String>> {
     };
     if !jig_net::valid_group(group) {
         return Err(JigError::invalid(
-            "'group' es un texto de 1 a 512 bytes sin caracteres de control",
+            msg!(
+                es: "'group' es un texto de 1 a 512 bytes sin caracteres de control",
+                en: "'group' is a string of 1 to 512 bytes without control characters"
+            )
+            .get(),
         ));
     }
     Ok(Some(group.to_string()))
@@ -137,7 +144,7 @@ impl Server {
     pub(crate) fn project_instance(&self, project: &str) -> Result<(String, u64)> {
         let project = self.project(project)?;
         let id = project.store.info().project_id.clone();
-        let id = id.ok_or_else(|| JigError::corrupt("project.json: falta project_id"))?;
+        let id = id.ok_or_else(|| JigError::corrupt(msg!(es: "project.json: falta project_id", en: "project.json: project_id is missing").get()))?;
         Ok((
             id,
             crate::project::group_generation(project.store.root_dir())?,
@@ -192,7 +199,9 @@ impl Server {
         let id = args.str("id")?;
         let project = args.str("project")?;
         if id.is_empty() || id.chars().chain(issuer.chars()).any(char::is_control) {
-            return Err(JigError::invalid("id de runner inválido"));
+            return Err(JigError::invalid(
+                msg!(es: "id de runner inválido", en: "invalid runner id").get(),
+            ));
         }
         let (project_id, group_generation) = self.project_instance(project)?;
         let entry = Allowed {

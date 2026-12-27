@@ -25,6 +25,10 @@ fn under(root: &Path, dir: &str, found: &mut Vec<String>) {
     let entries = std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e}"));
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // What a system or an editor leaves beside a source (`._x.rs`) is not one.
+        if name.starts_with('.') {
+            continue;
+        }
         let path = format!("{dir}/{name}");
         if entry.path().is_dir() {
             under(root, &path, found);
@@ -34,9 +38,9 @@ fn under(root: &Path, dir: &str, found: &mut Vec<String>) {
     }
 }
 
-/// Every source the name is made of, as `(path from the crate, text)`: all of `src/push_*.rs`, the
+/// Every source the name is made of, as `(path from the crate, bytes)`: all of `src/push_*.rs`, the
 /// crates and files above.
-fn sources(root: &Path) -> Vec<(String, String)> {
+fn sources(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
     under(root, "src", &mut files);
     files.retain(|path| path.starts_with("src/push_"));
@@ -48,9 +52,8 @@ fn sources(root: &Path) -> Vec<(String, String)> {
     files
         .into_iter()
         .map(|path| {
-            let text =
-                std::fs::read_to_string(root.join(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
-            (path, text)
+            let bytes = std::fs::read(root.join(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            (path, bytes)
         })
         .collect()
 }
@@ -70,15 +73,15 @@ fn dependencies(lock: &str) -> String {
         .collect()
 }
 
-fn print(sources: &[(String, String)], dependencies: &str) -> String {
+fn print(sources: &[(String, Vec<u8>)], dependencies: &str) -> String {
     let mut hasher = DefaultHasher::new();
     let pairs = sources
         .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()));
-    for (path, text) in pairs.chain([("Cargo.lock", dependencies)]) {
-        for part in [path, text] {
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()));
+    for (path, bytes) in pairs.chain([("Cargo.lock", dependencies.as_bytes())]) {
+        for part in [path.as_bytes(), bytes] {
             hasher.write_usize(part.len());
-            hasher.write(part.as_bytes());
+            hasher.write(part);
         }
     }
     format!("{:016x}", hasher.finish())

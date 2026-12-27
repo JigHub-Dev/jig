@@ -2,6 +2,9 @@
 //! regenerating what a reversion needs) belongs to whoever owns the folder; this is the rest, the same for the
 //! embedded runner of `jigd` and for `jig runner`.
 
+// lang:file
+
+use jig_types::msg;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -148,7 +151,11 @@ pub fn execute(ws: &mut dyn Workspace, task: &Task) -> Result<Ran> {
     match task {
         Task::Job(_) => Err(jig_types::JigError::new(
             jig_types::ErrorCode::Unsupported,
-            "un trabajo de [tasks] no es una verificación: solo lo corre jig runner",
+            msg!(
+                es: "un trabajo de [tasks] no es una verificación: solo lo corre jig runner",
+                en: "a [tasks] job is not a verification: only jig runner runs it"
+            )
+            .get(),
         )),
         Task::Command { line, timeout_ms } => {
             let out = run_steps(line, Duration::from_millis(*timeout_ms), |l, t| {

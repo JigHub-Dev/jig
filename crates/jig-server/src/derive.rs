@@ -8,6 +8,10 @@
 //! The source is not touched; while the contents are read the project's gate is held, so a `gc` of the
 //! source waits instead of moving blobs under the copy.
 
+// lang:file
+
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use std::time::Instant;
 
 use jig_store::{
@@ -24,17 +28,21 @@ use crate::util::{Args, Result, now_ms};
 fn until_arg(args: &Args<'_>) -> Result<Option<u64>> {
     match args.0.get("until") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| JigError::invalid("'until' inválido")),
-        Some(Value::String(s)) => s
-            .trim()
-            .trim_start_matches('@')
-            .parse()
-            .map(Some)
-            .map_err(|_| JigError::invalid(format!("'until' inválido: {s}"))),
-        Some(_) => Err(JigError::invalid("'until' debe ser un número o @N")),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            JigError::invalid(msg!(es: "'until' inválido", en: "invalid 'until'").get())
+        }),
+        Some(Value::String(s)) => {
+            s.trim()
+                .trim_start_matches('@')
+                .parse()
+                .map(Some)
+                .map_err(|_| {
+                    JigError::invalid(tr!(es: "'until' inválido: {s}", en: "invalid 'until': {s}"))
+                })
+        }
+        Some(_) => Err(JigError::invalid(
+            msg!(es: "'until' debe ser un número o @N", en: "'until' must be a number or @N").get(),
+        )),
     }
 }
 
@@ -56,7 +64,10 @@ fn counted_as(args: &Args<'_>) -> (String, Option<usize>) {
 }
 
 /// What whoever turns `server_exec` on is told.
-const SERVER_EXEC_NOTE: &str = "el permiso es por proyecto, no por contenido: mientras esté en on, quien pueda hacer land en este proyecto ejecuta código en el servidor";
+const SERVER_EXEC_NOTE: Text = msg!(
+    es: "el permiso es por proyecto, no por contenido: mientras esté en on, quien pueda hacer land en este proyecto ejecuta código en el servidor",
+    en: "the permission is per project, not per content: while it is on, whoever can land in this project runs code on the server"
+);
 
 impl Server {
     /// `project_copy(project, as, until?, no_notes?, share_store?, trunk?, agent?)`.
@@ -67,8 +78,7 @@ impl Server {
         if trunk != DEFAULT_TRUNK {
             return Err(JigError::new(
                 jig_types::ErrorCode::Unsupported,
-                format!(
-                    "el proyecto {from} no tiene el tronco {trunk}: solo existe {DEFAULT_TRUNK}"
+                tr!(es: "el proyecto {from} no tiene el tronco {trunk}: solo existe {DEFAULT_TRUNK}", en: "project {from} has no trunk {trunk}: only {DEFAULT_TRUNK} exists"
                 ),
             ));
         }
@@ -85,7 +95,7 @@ impl Server {
             if self.project(name).is_ok() {
                 return Err(JigError::new(
                     jig_types::ErrorCode::Conflict,
-                    format!("el proyecto {name} ya existe"),
+                    tr!(es: "el proyecto {name} ya existe", en: "project {name} already exists"),
                 ));
             }
             Ok(source)
@@ -99,7 +109,7 @@ impl Server {
         let collecting = || {
             JigError::new(
                 jig_types::ErrorCode::Busy,
-                format!("{from} está esperando su limpieza; reintenta en un momento"),
+                tr!(es: "{from} está esperando su limpieza; reintenta en un momento", en: "{from} is waiting for its cleanup; retry in a moment"),
             )
             .with_details(json!({"reason": "copies", "waited_s": wait.as_secs()}))
         };
@@ -217,7 +227,7 @@ impl Server {
             "share_store": share.name(),
             "report": report,
             "origin": origin,
-            "next": format!("jig --project {name} start \"tarea\" trabaja en el derivado; jig project show {name} muestra de dónde viene"),
+            "next": tr!(es: "jig --project {name} start \"tarea\" trabaja en el derivado; jig project show {name} muestra de dónde viene", en: "jig --project {name} start \"task\" works in the fork; jig project show {name} shows where it comes from"),
         }))
     }
 
@@ -284,7 +294,7 @@ impl Server {
         if let Some(public) = args.0.get("public").filter(|v| !v.is_null()) {
             let public = public
                 .as_bool()
-                .ok_or_else(|| JigError::invalid("'public' debe ser true o false"))?;
+                .ok_or_else(|| JigError::invalid(msg!(es: "'public' debe ser true o false", en: "'public' must be true or false").get()))?;
             let before = project.is_public();
             project.set_public(public)?;
             if before != public {
@@ -294,7 +304,7 @@ impl Server {
         if let Some(said) = args.0.get("public_project").filter(|v| !v.is_null()) {
             let said = said
                 .as_bool()
-                .ok_or_else(|| JigError::invalid("'public_project' debe ser true o false"))?;
+                .ok_or_else(|| JigError::invalid(msg!(es: "'public_project' debe ser true o false", en: "'public_project' must be true or false").get()))?;
             project.set_public_project(said)?;
         }
         Ok(json!({
@@ -313,7 +323,12 @@ impl Server {
             .0
             .get("allow")
             .and_then(Value::as_bool)
-            .ok_or_else(|| JigError::invalid("'allow' debe ser true o false"))?;
+            .ok_or_else(|| {
+                JigError::invalid(
+                    msg!(es: "'allow' debe ser true o false", en: "'allow' must be true or false")
+                        .get(),
+                )
+            })?;
         project.set_server_exec(allow)?;
         let by = crate::caller::of(args).map(|c| c.id);
         project.emit("server_exec_changed", json!({"allow": allow, "by": by}));
@@ -325,7 +340,7 @@ impl Server {
         }));
         let mut answer = json!({"project": name, "server_exec": allow});
         if allow {
-            answer["note"] = json!(SERVER_EXEC_NOTE);
+            answer["note"] = json!(SERVER_EXEC_NOTE.get());
         }
         Ok(answer)
     }

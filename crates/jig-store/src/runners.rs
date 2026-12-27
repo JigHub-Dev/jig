@@ -1,6 +1,9 @@
 //! What a home keeps about its runners: who is revoked and who has asked for work. The server writes
 //! it; backups carry it and a restore only ever adds revocations.
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -37,10 +40,11 @@ pub fn read_revoked(home: &Path) -> Result<BTreeSet<String>, JigError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(JigError::new(
             ErrorCode::Io,
-            format!(
-                "no se puede leer la lista de runners revocados {}: {e}. Corrige sus permisos o su \
+            tr!(es: "no se puede leer la lista de runners revocados {}: {e}. Corrige sus permisos o su \
                  contenido (texto UTF-8, un runner por línea) y vuelve a intentar; borrarla o vaciarla \
-                 levanta las revocaciones",
+                 levanta las revocaciones", en: "cannot read the list of revoked runners {}: {e}. Fix its permissions or its \
+                 contents (UTF-8 text, one runner per line) and try again; deleting or emptying it \
+                 lifts the revocations",
                 file.display()
             ),
         ).server_path(&file)),

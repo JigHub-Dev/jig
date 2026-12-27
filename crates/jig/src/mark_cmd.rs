@@ -1,11 +1,17 @@
+// lang:file
 //! `jig mark`: names for a change of the trunk (petition P2). `jig mark create|move|delete|list|show`.
 
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::{App, err};
 
 /// Usage of the command.
-pub const USAGE: &str = "uso: jig mark create <nombre> @N (--fixed | --moving) \"motivo\"\n     jig mark move <nombre> @N \"motivo\" [--allow-protected]\n     jig mark delete <nombre> \"motivo\" [--allow-protected]\n     jig mark list\n     jig mark show <nombre>";
+pub const USAGE: Text = msg!(
+    es: "uso: jig mark create <nombre> @N (--fixed | --moving) \"motivo\"\n     jig mark move <nombre> @N \"motivo\" [--allow-protected]\n     jig mark delete <nombre> \"motivo\" [--allow-protected]\n     jig mark list\n     jig mark show <nombre>",
+    en: "usage: jig mark create <name> @N (--fixed | --moving) \"reason\"\n     jig mark move <name> @N \"reason\" [--allow-protected]\n     jig mark delete <name> \"reason\" [--allow-protected]\n     jig mark list\n     jig mark show <name>"
+);
 
 /// What the user asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +58,7 @@ fn reference(s: &str) -> bool {
 
 /// Parses `jig mark <sub> ...`.
 pub fn parse(rest: &[String], flags: &Flags) -> Result<MarkCmd, String> {
-    let usage = || USAGE.to_string();
+    let usage = || USAGE.get().to_string();
     let name = |n: &String| n.trim_start_matches('@').to_string();
     match rest {
         [sub, n, tx, reason @ ..] if sub == "create" && reference(tx) && !reason.is_empty() => {
@@ -63,8 +69,9 @@ pub fn parse(rest: &[String], flags: &Flags) -> Result<MarkCmd, String> {
                     fixed: flags.fixed,
                     reason: reason.join(" "),
                 }),
-                _ => Err(format!(
-                    "jig mark create pide --fixed (una versión que no se mueve) o --moving (un puntero que se mueve): elige uno\n{}",
+                _ => Err(tr!(
+                    es: "jig mark create pide --fixed (una versión que no se mueve) o --moving (un puntero que se mueve): elige uno\n{}",
+                    en: "jig mark create needs --fixed (a version that does not move) or --moving (a pointer that moves): pick one\n{}",
                     usage()
                 )),
             }
@@ -97,7 +104,7 @@ impl App {
         };
         let agent = self.agent_id();
         let Some(agent) = agent.or_else(|| std::env::var("USER").ok()) else {
-            err("jig mark necesita saber quién eres: define JIG_AGENT o usa --agent.\n");
+            err(msg!(es: "jig mark necesita saber quién eres: define JIG_AGENT o usa --agent.\n", en: "jig mark needs to know who you are: set JIG_AGENT or use --agent.\n").get());
             return crate::EXIT_USAGE;
         };
         match cmd {
@@ -154,13 +161,14 @@ fn tx(v: &Value, key: &str) -> u64 {
 
 fn created(r: &Value) -> String {
     let m = &r["marker"];
-    format!(
-        "Marcador @{} ({}) creado en @{}.\nSiguiente paso: jig show @{} · jig export @{} <carpeta> · jig mark list.\n",
+    tr!(
+        es: "Marcador @{} ({}) creado en @{}.\nSiguiente paso: jig show @{} · jig export @{} <carpeta> · jig mark list.\n",
+        en: "Marker @{} ({}) created at @{}.\nNext step: jig show @{} · jig export @{} <folder> · jig mark list.\n",
         m["name"].as_str().unwrap_or(""),
         if m["kind"] == "fixed" {
-            "fijo"
+            msg!(es: "fijo", en: "fixed").get()
         } else {
-            "móvil"
+            msg!(es: "móvil", en: "moving").get()
         },
         tx(m, "tx"),
         m["name"].as_str().unwrap_or(""),
@@ -174,20 +182,23 @@ fn moved(r: &Value) -> String {
     let history = m["history"].as_array();
     let last = history.and_then(|h| h.last());
     match last.and_then(|l| l["from"].as_u64()) {
-        Some(from) if last.is_some_and(|l| l["op"] == "move") => format!(
-            "@{name}: de @{from} a @{}.\nSiguiente paso: jig mark show {name} (la historia de movimientos).\n",
+        Some(from) if last.is_some_and(|l| l["op"] == "move") => tr!(
+            es: "@{name}: de @{from} a @{}.\nSiguiente paso: jig mark show {name} (la historia de movimientos).\n",
+            en: "@{name}: from @{from} to @{}.\nNext step: jig mark show {name} (the history of moves).\n",
             tx(m, "tx")
         ),
-        _ => format!(
-            "@{name} ya apunta a @{}: no hay nada que mover.\n",
+        _ => tr!(
+            es: "@{name} ya apunta a @{}: no hay nada que mover.\n",
+            en: "@{name} already points to @{}: there is nothing to move.\n",
             tx(m, "tx")
         ),
     }
 }
 
 fn deleted(r: &Value) -> String {
-    format!(
-        "Marcador @{} borrado (apuntaba a @{}). Queda en la historia y el nombre no se reutiliza.\n",
+    tr!(
+        es: "Marcador @{} borrado (apuntaba a @{}). Queda en la historia y el nombre no se reutiliza.\n",
+        en: "Marker @{} deleted (it pointed to @{}). It stays in the history and the name is not reused.\n",
         r["deleted"].as_str().unwrap_or(""),
         tx(r, "tx")
     )
@@ -196,11 +207,15 @@ fn deleted(r: &Value) -> String {
 fn list(r: &Value) -> String {
     let mut out = String::new();
     for m in r["reserved"].as_array().into_iter().flatten() {
-        let at = m["tx"]
-            .as_u64()
-            .map_or("todavía no existe".to_string(), |t| format!("@{t}"));
-        out.push_str(&format!(
-            "@{}\t(del servidor)\t{at}\n",
+        let at = m["tx"].as_u64().map_or(
+            msg!(es: "todavía no existe", en: "does not exist yet")
+                .get()
+                .to_string(),
+            |t| format!("@{t}"),
+        );
+        out.push_str(&tr!(
+            es: "@{}\t(del servidor)\t{at}\n",
+            en: "@{}\t(from the server)\t{at}\n",
             m["name"].as_str().unwrap_or("")
         ));
     }
@@ -210,12 +225,12 @@ fn list(r: &Value) -> String {
             "@{}\t{}{}\t@{}\t{}",
             m["name"].as_str().unwrap_or(""),
             if m["kind"] == "fixed" {
-                "fijo"
+                msg!(es: "fijo", en: "fixed").get()
             } else {
-                "móvil"
+                msg!(es: "móvil", en: "moving").get()
             },
             if m["protected"] == true {
-                ", protegido"
+                msg!(es: ", protegido", en: ", protected").get()
             } else {
                 ""
             },
@@ -223,25 +238,26 @@ fn list(r: &Value) -> String {
             m["reason"].as_str().unwrap_or("")
         );
         if let Some(rule) = m["rule"].as_object() {
-            line.push_str(&format!(
-                "  [sigue a @{}{}]",
+            line.push_str(&tr!(
+                es: "  [sigue a @{}{}]",
+                en: "  [follows @{}{}]",
                 rule.get("follow").and_then(Value::as_str).unwrap_or(""),
                 rule.get("min_age")
                     .and_then(Value::as_str)
-                    .map(|a| format!(", al menos {a}"))
+                    .map(|a| tr!(es: ", al menos {a}", en: ", at least {a}"))
                     .unwrap_or_default()
             ));
         }
         out.push_str(&line);
         out.push('\n');
         if let Some(w) = m["warning"].as_str() {
-            out.push_str(&format!("  ATENCIÓN: {w}\n"));
+            out.push_str(&tr!(es: "  ATENCIÓN: {w}\n", en: "  WARNING: {w}\n"));
         }
     }
     if markers.is_empty() {
-        out.push_str("Sin marcadores propios. Crea uno: jig mark create <nombre> @N (--fixed | --moving) \"motivo\".\n");
+        out.push_str(msg!(es: "Sin marcadores propios. Crea uno: jig mark create <nombre> @N (--fixed | --moving) \"motivo\".\n", en: "No markers of your own. Create one: jig mark create <name> @N (--fixed | --moving) \"reason\".\n").get());
     } else {
-        out.push_str("Siguiente paso: jig mark show <nombre> (historia); se usan donde va un @N: jig show @nombre, jig diff @a..@b, jig export @nombre <carpeta>.\n");
+        out.push_str(msg!(es: "Siguiente paso: jig mark show <nombre> (historia); se usan donde va un @N: jig show @nombre, jig diff @a..@b, jig export @nombre <carpeta>.\n", en: "Next step: jig mark show <name> (history); use them where an @N goes: jig show @name, jig diff @a..@b, jig export @name <folder>.\n").get());
     }
     out
 }
@@ -252,26 +268,31 @@ fn show(r: &Value) -> String {
     let mut out = format!(
         "@{name}\t{}\t{}\n",
         match m["kind"].as_str() {
-            Some("fixed") => "fijo",
-            Some("reserved") => "del servidor",
-            _ => "móvil",
+            Some("fixed") => msg!(es: "fijo", en: "fixed").get(),
+            Some("reserved") => msg!(es: "del servidor", en: "from the server").get(),
+            _ => msg!(es: "móvil", en: "moving").get(),
         },
-        m["tx"]
-            .as_u64()
-            .map_or("todavía no existe".into(), |t| format!("@{t}"))
+        m["tx"].as_u64().map_or(
+            msg!(es: "todavía no existe", en: "does not exist yet")
+                .get()
+                .into(),
+            |t| format!("@{t}")
+        )
     );
     if let Some(reason) = m["reason"].as_str() {
         out.push_str(&format!("{reason}\n"));
     }
     if let Some(w) = m["warning"].as_str() {
-        out.push_str(&format!("ATENCIÓN: {w}\n"));
+        out.push_str(&tr!(es: "ATENCIÓN: {w}\n", en: "WARNING: {w}\n"));
     }
     for h in m["history"].as_array().into_iter().flatten() {
         let by = h["by"].as_str().unwrap_or("");
         let why = h["reason"].as_str().unwrap_or("");
         let what = match h["op"].as_str() {
-            Some("create") => format!("creado en @{}", tx(h, "tx")),
-            Some("move") => format!("de @{} a @{}", tx(h, "from"), tx(h, "tx")),
+            Some("create") => tr!(es: "creado en @{}", en: "created at @{}", tx(h, "tx")),
+            Some("move") => {
+                tr!(es: "de @{} a @{}", en: "from @{} to @{}", tx(h, "from"), tx(h, "tx"))
+            }
             Some(other) => format!("{other} @{}", tx(h, "tx")),
             None => format!("@{}", tx(h, "tx")),
         };
@@ -279,11 +300,13 @@ fn show(r: &Value) -> String {
             "  {} {what}{}{}\n",
             h["time_ms"].as_u64().unwrap_or(0),
             if by.is_empty() && r["public_view"] == true {
-                " por «(oculto)»".to_string()
+                msg!(es: " por «(oculto)»", en: " by “(hidden)”")
+                    .get()
+                    .to_string()
             } else if by.is_empty() {
                 String::new()
             } else {
-                format!(" por {by}")
+                tr!(es: " por {by}", en: " by {by}")
             },
             if why.is_empty() {
                 String::new()

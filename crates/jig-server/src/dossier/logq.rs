@@ -1,12 +1,19 @@
 //! Questions of a web: the trunk's log with a cursor and filters that combine (P4.4) and the
 //! attribution of a whole file in one call (P4.2).
 
+// lang:file
+
+use jig_types::{msg, tr};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 
-use jig_types::{ChangeOp, EntryKind, ErrorCode, JigError, RelPath, TxId, TxKind, TxRecord};
+use jig_types::{ChangeOp, Entry, EntryKind, ErrorCode, JigError, RelPath, TxId, TxKind, TxRecord};
 use serde_json::{Value, json};
 
+use jig_store::TxAbout;
+
 use super::{Project, Since, blame, parse_since};
+use crate::gitindex::{Origins, note_origin};
 use crate::util::{Args, Result, list_limit};
 
 /// The most records one `log` page returns.
@@ -23,13 +30,57 @@ const MAX_RENAME_HOPS: usize = 20;
 const BLAME_CACHE: usize = 128;
 
 /// What `tree` knows about one entry: kind, size, mode, content hash and files below (a folder).
-type TreeSlot = (
-    &'static str,
-    u64,
-    Option<String>,
-    Option<jig_types::Hash>,
-    u64,
-);
+type TreeSlot = (&'static str, u64, Option<u32>, Option<jig_types::Hash>, u64);
+
+/// The entries of the folder `prefix` (empty for the root, else ending in `/`) by name. Only what
+/// is under the folder is walked, and the names are those of the tree: nothing is copied.
+fn folder_entries<'a>(
+    entries: &'a BTreeMap<RelPath, Entry>,
+    prefix: &str,
+) -> Result<BTreeMap<&'a str, TreeSlot>> {
+    // What starts with `prefix` is together in path order, from the lowest name it could hold.
+    let from = match prefix {
+        "" => Bound::Unbounded,
+        _ => Bound::Included(RelPath::new(&format!("{prefix}\u{1}"))?),
+    };
+    let mut found: BTreeMap<&'a str, TreeSlot> = BTreeMap::new();
+    // The folder being added up (name, size, files): all it holds comes together.
+    let mut open: Option<(&'a str, u64, u64)> = None;
+    let close = |found: &mut BTreeMap<&'a str, TreeSlot>, open: Option<(&'a str, u64, u64)>| {
+        if let Some((name, size, files)) = open {
+            let slot = found.entry(name).or_insert(("dir", 0, None, None, 0));
+            slot.1 += size;
+            slot.4 += files;
+        }
+    };
+    for (p, e) in entries.range((from, Bound::Unbounded)) {
+        let Some(rest) = p.as_str().strip_prefix(prefix) else {
+            break;
+        };
+        let file = u64::from(!matches!(e.kind, EntryKind::Dir));
+        match rest.split_once('/') {
+            Some((name, _)) => match &mut open {
+                Some((of, size, files)) if *of == name => {
+                    *size += e.size;
+                    *files += file;
+                }
+                _ => close(&mut found, open.replace((name, e.size, file))),
+            },
+            None => {
+                let kind = match e.kind {
+                    EntryKind::File { .. } => "file",
+                    EntryKind::Symlink => "symlink",
+                    EntryKind::Dir => "dir",
+                };
+                let hash = (kind != "dir").then_some(e.hash);
+                // A path sorts before what is below it: nothing was added to this name yet.
+                found.insert(rest, (kind, e.size, e.file_mode(), hash, 0));
+            }
+        }
+    }
+    close(&mut found, open);
+    Ok(found)
+}
 
 /// The arguments of `log` that only the combined query understands.
 const QUERY_KEYS: [&str; 10] = [
@@ -77,7 +128,19 @@ struct Query {
 }
 
 impl Query {
-    fn matches(&self, r: &TxRecord) -> bool {
+    /// Whether any filter looks at what a record says: without one every candidate passes.
+    fn narrows(&self) -> bool {
+        self.floor_ms > 0
+            || self.ceil_ms < u64::MAX
+            || self.agent.is_some()
+            || self.human.is_some()
+            || self.responsible.is_some()
+            || self.task.is_some()
+            || self.kind.is_some()
+            || self.text.is_some()
+    }
+
+    fn matches(&self, r: &TxAbout) -> bool {
         if r.time_unix_ms < self.floor_ms || r.time_unix_ms > self.ceil_ms {
             return false;
         }
@@ -142,14 +205,21 @@ fn tx_number(args: &Args<'_>, key: &str) -> Result<Option<u64>> {
         Some(Value::Number(n)) => n
             .as_u64()
             .map(Some)
-            .ok_or_else(|| JigError::invalid(format!("'{key}' inválido"))),
-        Some(Value::String(s)) => s
-            .trim()
-            .trim_start_matches('@')
-            .parse()
-            .map(Some)
-            .map_err(|_| JigError::invalid(format!("'{key}' inválido: {s}; usa un número @N"))),
-        Some(_) => Err(JigError::invalid(format!("'{key}' inválido"))),
+            .ok_or_else(|| JigError::invalid(tr!(es: "'{key}' inválido", en: "invalid '{key}'"))),
+        Some(Value::String(s)) => {
+            s.trim()
+                .trim_start_matches('@')
+                .parse()
+                .map(Some)
+                .map_err(|_| {
+                    JigError::invalid(tr!(
+                es: "'{key}' inválido: {s}; usa un número @N",
+                en: "invalid '{key}': {s}; use an @N number"))
+                })
+        }
+        Some(_) => Err(JigError::invalid(
+            tr!(es: "'{key}' inválido", en: "invalid '{key}'"),
+        )),
     }
 }
 
@@ -163,7 +233,7 @@ impl Project {
     /// next page, `null` when there is nothing more. A page examines at most [`SCAN_BUDGET`]
     /// records; when a sparse filter exhausts it the answer says `truncated` and its cursor
     /// continues from where it stopped.
-    pub(crate) fn log_query(&self, args: &Args<'_>) -> Result<Value> {
+    pub(crate) fn log_query(&self, args: &Args<'_>, seen: &mut Origins) -> Result<Value> {
         let tip = self.store.tip().0;
         let (mut floor_tx, mut floor_ms) = (0, 0);
         match args.opt_str("since")?.map(parse_since).transpose()? {
@@ -189,8 +259,9 @@ impl Project {
             None | Some("desc") => true,
             Some("asc") => false,
             Some(other) => {
-                return Err(JigError::invalid(format!(
-                    "order {other:?}: usa \"desc\" o \"asc\""
+                return Err(JigError::invalid(tr!(
+                        es: "order {other:?}: usa \"desc\" o \"asc\"",
+                        en: "order {other:?}: use \"desc\" or \"asc\""
                 )));
             }
         };
@@ -198,8 +269,9 @@ impl Project {
         if let Some(k) = &kind
             && !["land", "revert", "import"].contains(&k.as_str())
         {
-            return Err(JigError::invalid(format!(
-                "kind {k:?}: usa land, revert o import"
+            return Err(JigError::invalid(tr!(
+                    es: "kind {k:?}: usa land, revert o import",
+                    en: "kind {k:?}: use land, revert or import"
             )));
         }
         let q = Query {
@@ -258,10 +330,16 @@ impl Project {
                 break;
             }
             last_examined = Some(*tx);
-            let mut r = self.store.record(TxId(*tx))?;
-            if !q.matches(&r) {
+            if !self.passes(&q, *tx)? {
                 continue;
             }
+            // One match beyond the page only says there is more: it is not read whole, unless
+            // whether it counts for a public reader depends on its changes.
+            if records.len() == q.limit && !(public && q.path.is_some()) {
+                more = true;
+                break;
+            }
+            let mut r = self.store.record(TxId(*tx))?;
             if let Some(privacy) = &mut privacy {
                 privacy.strip(&mut r)?;
             }
@@ -284,6 +362,9 @@ impl Project {
         }
         .filter(|_| more);
         let counts = self.post_notes().counts()?;
+        for record in &records {
+            note_origin(seen, record);
+        }
         let mut out = json!({
             "project": self.name,
             "tip": tip,
@@ -302,6 +383,11 @@ impl Project {
             out["total_matching"] = self.count_matching(&q, &candidates, privacy.as_mut())?;
         }
         Ok(out)
+    }
+
+    /// Whether the change `tx` passes the filters of `q`, without reading its changes.
+    fn passes(&self, q: &Query, tx: u64) -> Result<bool> {
+        Ok(!q.narrows() || q.matches(&*self.store.record_about(TxId(tx))?))
     }
 
     /// The changes worth examining for `q`, ascending: the ones that touched the path and/or were
@@ -354,7 +440,7 @@ impl Project {
             {
                 continue;
             }
-            if q.matches(&self.store.record(TxId(*tx))?) {
+            if self.passes(q, *tx)? {
                 total += 1;
             }
         }
@@ -380,7 +466,11 @@ impl Project {
             && (matches!(name, "" | "." | "..") || name.contains(['/', '\0']))
         {
             return Err(JigError::invalid(
-                "el argumento 'after' es el nombre de una entrada, sin '/'",
+                msg!(
+                    es: "el argumento 'after' es el nombre de una entrada, sin '/'",
+                    en: "the 'after' argument is the name of an entry, without '/'"
+                )
+                .get(),
             ));
         }
         let at = self.tx_id(tx)?;
@@ -402,60 +492,29 @@ impl Project {
             if let Some(e) = manifest.get(&here)
                 && !matches!(e.kind, EntryKind::Dir)
             {
-                return Err(JigError::invalid(format!(
-                    "{dir} no es una carpeta en {at}; jig cat la lee"
-                )));
+                return Err(JigError::invalid(tr!(
+                        es: "{dir} no es una carpeta en {at}; jig cat la lee",
+                        en: "{dir} is not a folder at {at}; jig cat reads it"
+                ))
+                .with_next(format!("jig cat {dir}")));
             }
         }
-        // name -> (kind, size, mode, hash, files below)
-        let mut found: std::collections::BTreeMap<String, TreeSlot> =
-            std::collections::BTreeMap::new();
-        for (p, e) in &manifest.entries {
-            let Some(rest) = p.as_str().strip_prefix(prefix.as_str()) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            match rest.split_once('/') {
-                Some((name, _)) => {
-                    let slot = found
-                        .entry(name.to_string())
-                        .or_insert(("dir", 0, None, None, 0));
-                    slot.1 += e.size;
-                    if !matches!(e.kind, EntryKind::Dir) {
-                        slot.4 += 1;
-                    }
-                }
-                None => {
-                    let (kind, mode) = match e.kind {
-                        EntryKind::File { .. } => {
-                            ("file", e.file_mode().map(|m| format!("{m:04o}")))
-                        }
-                        EntryKind::Symlink => ("symlink", None),
-                        EntryKind::Dir => ("dir", None),
-                    };
-                    let hash = (kind != "dir").then_some(e.hash);
-                    let slot = found
-                        .entry(rest.to_string())
-                        .or_insert((kind, 0, None, None, 0));
-                    *slot = (kind, e.size, mode, hash, slot.4);
-                }
-            }
-        }
+        let found = folder_entries(&manifest.entries, &prefix)?;
         if found.is_empty() && !dir.is_empty() && manifest.get(&RelPath::new(dir)?).is_none() {
-            return Err(JigError::not_found(format!("{dir} no existe en {at}")));
+            return Err(JigError::not_found(
+                tr!(es: "{dir} no existe en {at}", en: "{dir} does not exist at {at}"),
+            ));
         }
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut rest = found.range::<str, _>((start, Bound::Unbounded));
-        let page: std::collections::BTreeMap<&str, &TreeSlot> = rest
+        let page: BTreeMap<&str, &TreeSlot> = rest
             .by_ref()
             .take(limit.unwrap_or(usize::MAX))
-            .map(|(name, slot)| (name.as_str(), slot))
+            .map(|(name, slot)| (*name, slot))
             .collect();
         let next = rest.next().and(page.keys().next_back().copied());
-        let last: std::collections::HashMap<String, u64> = self.with_index(|ix| {
-            let mut last = std::collections::HashMap::new();
+        let last: HashMap<&str, u64> = self.with_index(|ix| {
+            let mut last = HashMap::new();
             for (key, txs) in &ix.paths {
                 if hidden.hides(key) {
                     continue;
@@ -464,15 +523,15 @@ impl Project {
                     continue;
                 };
                 let name = rest.split('/').next().unwrap_or(rest);
-                if name.is_empty() || !page.contains_key(name) {
+                let Some((&name, _)) = page.get_key_value(name) else {
                     continue;
-                }
+                };
                 let upto = txs.partition_point(|t| *t <= at.0);
                 if upto == 0 {
                     continue;
                 }
                 let t = txs[upto - 1];
-                let slot = last.entry(name.to_string()).or_insert(0u64);
+                let slot = last.entry(name).or_insert(0u64);
                 *slot = (*slot).max(t);
             }
             last
@@ -485,7 +544,7 @@ impl Project {
                     "path": format!("{prefix}{name}"),
                     "kind": kind,
                     "size": size,
-                    "mode": mode,
+                    "mode": mode.map(|m| format!("{m:04o}")),
                     "hash": hash,
                     "last_tx": last.get(*name),
                 });
@@ -536,22 +595,26 @@ impl Project {
         }
         let manifest = hidden.tree_shared(self.store.manifest_at(at)?);
         let entry = manifest.get(&rel).ok_or_else(|| {
-            JigError::not_found(format!(
-                "{rel} no existe en {at}; jig log --path {rel} dice qué cambios la tocaron"
+            JigError::not_found(tr!(
+                    es: "{rel} no existe en {at}; jig log --path {rel} dice qué cambios la tocaron",
+                    en: "{rel} does not exist at {at}; jig log --path {rel} shows which changes touched it"
             ))
         })?;
         if !matches!(entry.kind, EntryKind::File { .. }) {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!("{rel} no es un archivo: no tiene líneas que atribuir"),
+                tr!(
+                    es: "{rel} no es un archivo: no tiene líneas que atribuir",
+                    en: "{rel} is not a file: it has no lines to attribute"),
             )
             .with_details(json!({"reason": "not_a_file"})));
         }
         if entry.size > BLAME_MAX_BYTES {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!(
-                    "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                tr!(
+                        es: "{rel} pesa {} bytes; la atribución por línea llega a {BLAME_MAX_BYTES}",
+                        en: "{rel} is {} bytes; line attribution goes up to {BLAME_MAX_BYTES}",
                     entry.size
                 ),
             )
@@ -563,7 +626,9 @@ impl Project {
         if current[..current.len().min(8192)].contains(&0) {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!("{rel} es binario: no tiene líneas que atribuir"),
+                tr!(
+                    es: "{rel} es binario: no tiene líneas que atribuir",
+                    en: "{rel} is binary: it has no lines to attribute"),
             )
             .with_details(json!({"reason": "binary"})));
         }
@@ -676,5 +741,343 @@ impl Project {
             cache.insert(key, (out.clone(), std::time::Instant::now()));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read::summary;
+    use crate::server::Server;
+    use jig_types::Hash;
+
+    /// The direct way: every entry of the tree, one name copied for each.
+    fn direct(entries: &BTreeMap<RelPath, Entry>, prefix: &str) -> BTreeMap<String, TreeSlot> {
+        let mut found: BTreeMap<String, TreeSlot> = BTreeMap::new();
+        for (p, e) in entries {
+            let Some(rest) = p.as_str().strip_prefix(prefix) else {
+                continue;
+            };
+            match rest.split_once('/') {
+                Some((name, _)) => {
+                    let slot = found
+                        .entry(name.to_string())
+                        .or_insert(("dir", 0, None, None, 0));
+                    slot.1 += e.size;
+                    if !matches!(e.kind, EntryKind::Dir) {
+                        slot.4 += 1;
+                    }
+                }
+                None => {
+                    let kind = match e.kind {
+                        EntryKind::File { .. } => "file",
+                        EntryKind::Symlink => "symlink",
+                        EntryKind::Dir => "dir",
+                    };
+                    let hash = (kind != "dir").then_some(e.hash);
+                    let slot = found
+                        .entry(rest.to_string())
+                        .or_insert((kind, 0, None, None, 0));
+                    *slot = (kind, e.size, e.file_mode(), hash, slot.4);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_folder_reads_as_when_the_whole_tree_is_walked() {
+        let file = EntryKind::File { executable: false };
+        let paths = [
+            ("a/b", file),
+            ("a/c/d", EntryKind::Symlink),
+            ("a/c/e", file),
+            ("a/empty", EntryKind::Dir),
+            ("a-b/x", file),
+            ("a-b/y/z", file),
+            ("a.txt", file),
+            ("a0", file),
+            ("ab/a/b", file),
+            ("empty", EntryKind::Dir),
+            ("\u{f1}/n", file),
+            ("z", EntryKind::File { executable: true }),
+        ];
+        let entries: BTreeMap<RelPath, Entry> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, (path, kind))| {
+                let entry = Entry {
+                    mode: None,
+                    kind: *kind,
+                    hash: Hash([i as u8; 32]),
+                    size: i as u64 + 1,
+                };
+                (RelPath::new(path).unwrap(), entry)
+            })
+            .collect();
+        let prefixes = [
+            "",
+            "a/",
+            "a-b/",
+            "a-b/y/",
+            "a/c/",
+            "ab/",
+            "a/empty/",
+            "empty/",
+            "no/",
+            "a.txt/",
+            "\u{f1}/",
+            "n\u{303}/",
+        ];
+        for prefix in prefixes {
+            let found: BTreeMap<String, TreeSlot> = folder_entries(&entries, prefix)
+                .unwrap()
+                .into_iter()
+                .map(|(name, slot)| (name.to_string(), slot))
+                .collect();
+            assert_eq!(found, direct(&entries, prefix), "{prefix:?}");
+        }
+        assert_eq!(folder_entries(&entries, "").unwrap().len(), 8);
+    }
+
+    fn ask(server: &Server, op: &str, args: Value) -> Value {
+        let answer = server.handle_value(json!({"id": op, "op": op, "args": args}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["result"].clone()
+    }
+
+    fn query(project: &Project, args: Value) -> Value {
+        project
+            .log_query(&Args(&args), &mut Origins::new())
+            .unwrap()
+    }
+
+    /// What a search answers against what reading every record whole says, and what asking again
+    /// reads from disk.
+    #[test]
+    fn a_search_answers_as_reading_every_record_and_reads_them_once() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("jig.toml"),
+            "[export]\nprivate = [\"secret/**\"]\n",
+        )
+        .unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        ask(
+            &server,
+            "import",
+            json!({"project": "demo", "dir": src.path()}),
+        );
+        for n in 0..12 {
+            let motive = match n % 3 {
+                0 => format!("fix the Needle {n}"),
+                1 => format!("write to someone@example.com {n}"),
+                _ => format!("other {n}"),
+            };
+            let mut files = vec![json!({"path": format!("f{n}.txt"), "content": "x\n"})];
+            if n % 2 == 0 {
+                files.push(json!({"path": format!("secret/s{n}"), "content": "y\n"}));
+            }
+            ask(
+                &server,
+                "land",
+                json!({"project": "demo", "motive": motive, "agent": "a", "files": files}),
+            );
+        }
+        let project = server.project("demo").unwrap();
+        let whole = project.store.records(..).unwrap();
+
+        for public in [false, true] {
+            for text in [
+                None,
+                Some("needle"),
+                Some("example.com"),
+                Some("nothing says this"),
+            ] {
+                for limit in [2, 100] {
+                    let mut expected: Vec<TxRecord> = whole
+                        .iter()
+                        .rev()
+                        .filter(|r| {
+                            text.is_none_or(|t| {
+                                [&r.motive, &r.task].iter().any(|said| {
+                                    let said = if public {
+                                        crate::redact::emails(said)
+                                    } else {
+                                        said.to_string()
+                                    };
+                                    said.to_lowercase().contains(t)
+                                })
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    let total = expected.len();
+                    expected.truncate(limit);
+                    let args = json!({"text": text, "limit": limit, "count": true, "public_view": public, "order": "desc"});
+                    let answer = query(&project, args.clone());
+                    let said = format!("{args}");
+                    assert_eq!(answer["total_matching"], total, "{said}");
+                    assert_eq!(answer["more"], total > limit, "{said}");
+                    let got = answer["records"].as_array().unwrap();
+                    assert_eq!(got.len(), expected.len(), "{said}");
+                    for (got, mut r) in got.iter().zip(expected) {
+                        if public {
+                            r.changes
+                                .retain(|c| !c.path.as_str().starts_with("secret/"));
+                        }
+                        let mut want = summary(&r);
+                        want["post_notes"] = json!(0);
+                        assert_eq!(*got, want, "{said}");
+                    }
+                    let whole_reads = project.store.record_reads();
+                    let about_reads = project.store.about_reads();
+                    let again = query(&project, args);
+                    assert_eq!(again, answer, "{said}");
+                    assert_eq!(project.store.about_reads(), about_reads, "{said}");
+                    assert_eq!(
+                        project.store.record_reads() - whole_reads,
+                        got.len() as u64,
+                        "{said}"
+                    );
+                }
+            }
+        }
+
+        // `health` needs the tip's time only.
+        let reads = project.store.record_reads();
+        let health = ask(&server, "health", json!({}));
+        assert!(health["projects"][0]["tip_age_s"].is_u64(), "{health}");
+        assert_eq!(project.store.record_reads(), reads);
+    }
+
+    /// `cargo test --release -p jig-server --lib history_search_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn history_search_bench() {
+        use jig_types::{Author, Change, Manifest};
+        use std::time::Instant;
+
+        const CHANGES: u64 = 5236;
+        const FILES: u64 = 10_058;
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = jig_store::Store::create(home.path(), "demo").unwrap();
+        let manifest = store.put_manifest(&Manifest::new()).unwrap();
+        let entry = |n: u64| Entry {
+            kind: EntryKind::File { executable: false },
+            hash: Hash([(n % 251) as u8; 32]),
+            size: 1000 + n,
+            mode: None,
+        };
+        let path = |n: u64| {
+            RelPath::new(&format!("crates/part-{}/src/module/file_{n}.rs", n % 40)).unwrap()
+        };
+        let record = |id: u64, changes: Vec<Change>| TxRecord {
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest,
+            changes,
+            kind: TxKind::Land,
+            motive: format!(
+                "change {id}: {}",
+                "why it was done, in a sentence. ".repeat(8)
+            ),
+            task: format!("task number {id}"),
+            author: Author {
+                agent: "agent".into(),
+                model: Some("model".into()),
+                human: Some("someone".into()),
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: id,
+            dossier: Default::default(),
+            by_verifier: false,
+        };
+        let everything = |id| {
+            record(
+                id,
+                (0..FILES)
+                    .map(|n| Change {
+                        path: path(n),
+                        op: ChangeOp::Add(entry(n)),
+                    })
+                    .collect(),
+            )
+        };
+        store.append_unsynced(&everything(1)).unwrap();
+        for id in 2..CHANGES {
+            let changes = (0..1 + id % 7)
+                .map(|n| Change {
+                    path: path((id * 13 + n) % FILES),
+                    op: ChangeOp::Modify {
+                        from: entry(id),
+                        to: entry(id + 1),
+                    },
+                })
+                .collect();
+            store.append_unsynced(&record(id, changes)).unwrap();
+        }
+        // The worst tip there is: one that touches every file.
+        store.append_unsynced(&everything(CHANGES)).unwrap();
+        store.sync_log().unwrap();
+        drop(store);
+
+        let median = |mut run: Box<dyn FnMut() + '_>| {
+            let mut times: Vec<f64> = (0..9)
+                .map(|_| {
+                    let at = Instant::now();
+                    run();
+                    at.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let project = server.project("demo").unwrap();
+        let tip = project.store.tip();
+        let old = median(Box::new(|| {
+            std::hint::black_box(project.store.record(tip).unwrap().time_unix_ms);
+        }));
+        let at = Instant::now();
+        project.store.record_head(tip).unwrap();
+        let first = at.elapsed().as_secs_f64() * 1000.0;
+        let health = median(Box::new(|| {
+            ask(&server, "health", json!({}));
+        }));
+        println!(
+            "tip of {FILES} files: record {old:.3} ms; record_head first {first:.3} ms; health now {health:.3} ms"
+        );
+
+        let needle = "nothing says this";
+        let old = median(Box::new(|| {
+            for n in (1..=tip.0).rev() {
+                let r = project.store.record(TxId(n)).unwrap();
+                std::hint::black_box(
+                    r.motive.to_lowercase().contains(needle)
+                        || r.task.to_lowercase().contains(needle),
+                );
+            }
+        }));
+        let at = Instant::now();
+        query(&project, json!({"text": needle}));
+        let cold = at.elapsed().as_secs_f64() * 1000.0;
+        let warm = median(Box::new(|| {
+            query(&project, json!({"text": needle}));
+        }));
+        let hits = median(Box::new(|| {
+            query(&project, json!({"text": "change 4", "count": true}));
+        }));
+        let public = median(Box::new(|| {
+            query(&project, json!({"text": needle, "public_view": true}));
+        }));
+        println!(
+            "search {} changes: old {old:.2} ms; new cold {cold:.2} ms, warm {warm:.2} ms, with hits and count {hits:.2} ms, public {public:.2} ms",
+            tip.0
+        );
     }
 }

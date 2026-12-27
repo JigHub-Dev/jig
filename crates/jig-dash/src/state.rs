@@ -1,6 +1,7 @@
 //! The data of the board: one JSON object built from the server's operations, its activity log and
 //! the machine (contract F5 §2.4). Every panel is computed on its own and degrades to "no data".
 
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jig_types::secret_like;
+use jig_types::{lang, stored};
 use serde_json::{Value, json};
 
 use crate::Backend;
@@ -79,6 +81,7 @@ fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
+// lang:begin
 /// Builds the whole state for `project` (the first one when `None`).
 pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
     let now = now_ms();
@@ -103,7 +106,7 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
         Some(p) => {
             return json!({
                 "ok": false,
-                "error": {"code": "NotFound", "message": format!("el proyecto {p} no existe")},
+                "error": {"code": "NotFound", "message": tr!(es: "el proyecto {p} no existe", en: "project {p} does not exist")},
                 "now_ms": now, "server": server, "projects": projects,
             });
         }
@@ -150,8 +153,7 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
         if num(f, "idle_s") * 1000 >= IDLE_FOLDER_MS {
             warnings.push(json!({
                 "kind": "idle_folder",
-                "text": format!(
-                    "La carpeta {} ({}) lleva {} sin ninguna orden de jig.",
+                "text": tr!(es: "La carpeta {} ({}) lleva {} sin ninguna orden de jig.", en: "Folder {} ({}) has gone {} without any jig command.",
                     text(f, "folder"), text(f, "task"), human_span(num(f, "idle_s"))
                 ),
             }));
@@ -167,8 +169,7 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
         if now.saturating_sub(num(a, "created_unix_ms")) >= STALE_APPROVAL_MS {
             warnings.push(json!({
                 "kind": "stale_approval",
-                "text": format!(
-                    "El cambio {} espera una decisión desde hace {}.",
+                "text": tr!(es: "El cambio {} espera una decisión desde hace {}.", en: "Change {} has been waiting for a decision for {}.",
                     text(a, "id"), human_span(now.saturating_sub(num(a, "created_unix_ms")) / 1000)
                 ),
             }));
@@ -182,13 +183,13 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
                 let by = text(c, "by");
                 let by_an_agent =
                     !person["act"].is_null() || (person["id"].as_str() != Some(by) && name != by);
-                format!(
-                    "{} [emisor: {}]: {name}",
-                    if by_an_agent {
-                        "en nombre de"
-                    } else {
-                        "persona"
-                    },
+                let who = if by_an_agent {
+                    msg!(es: "en nombre de", en: "on behalf of")
+                } else {
+                    msg!(es: "persona", en: "person")
+                };
+                tr!(es: "{} [emisor: {}]: {name}", en: "{} [issuer: {}]: {name}",
+                    who.get(),
                     person["issuer"].as_str().unwrap_or("local")
                 )
             });
@@ -196,8 +197,7 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
                 "kind": "review_concern",
                 "person": person,
                 "tx": num(c, "tx"),
-                "text": format!(
-                    "Nota de revisión abierta {} sobre @{} (de {}): {}",
+                "text": tr!(es: "Nota de revisión abierta {} sobre @{} (de {}): {}", en: "Open review note {} on @{} (from {}): {}",
                     text(c, "id"), num(c, "tx"), text(c, "by"), text(c, "text")
                 ),
             }));
@@ -211,7 +211,7 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
         .take(10)
         .cloned()
         .collect();
-    json!({
+    let mut state = json!({
         "ok": true,
         "now_ms": now,
         "server": server,
@@ -230,7 +230,15 @@ pub fn build_state(backend: &dyn Backend, project: Option<&str>) -> Value {
         "batches": batches(&records, &activity),
         "resolver": resolver(&activity, resolver_status.as_ref()),
         "verify": verify_panel(verify.as_ref()),
-    })
+    });
+    read_stored(&mut state);
+    state
+}
+
+/// What jig wrote down, in the language of whoever asked for the board.
+pub(crate) fn read_stored(answer: &mut Value) {
+    let tables = &[stored::MOTIVES, stored::NAMES, stored::FIXED];
+    stored::read_answer(answer, lang::current(), tables);
 }
 
 fn human_span(seconds: u64) -> String {
@@ -238,9 +246,11 @@ fn human_span(seconds: u64) -> String {
         0..=89 => format!("{seconds} s"),
         90..=5399 => format!("{} min", (seconds + 30) / 60),
         5400..=172_799 => format!("{} h", (seconds + 1800) / 3600),
-        _ => format!("{} días", (seconds + 43_200) / 86_400),
+        _ => tr!(es: "{} días", en: "{} days", (seconds + 43_200) / 86_400),
     }
 }
+
+// lang:end
 
 fn folder_row(f: &Value, now: u64) -> Value {
     let since = num(f, "busy_since_ms");
@@ -579,6 +589,7 @@ fn read_activity(home: &Path, project: &str) -> Vec<Value> {
         .collect()
 }
 
+// lang:begin
 fn stuck_commands(folders: &[Value], now: u64) -> Vec<Value> {
     let mut dirs: Vec<PathBuf> = folders
         .iter()
@@ -617,9 +628,8 @@ fn stuck_commands(folders: &[Value], now: u64) -> Vec<Value> {
                     .to_string();
                 out.push(json!({
                     "kind": "stuck_command",
-                    "text": format!(
-                        "Un comando del servidor en {} lleva {} corriendo (proceso {pid}).",
-                        if folder == ".batch" { "la carpeta de lotes" } else { &folder },
+                    "text": tr!(es: "Un comando del servidor en {} lleva {} corriendo (proceso {pid}).", en: "A server command in {} has been running for {} (process {pid}).",
+                        if folder == ".batch" { msg!(es: "la carpeta de lotes", en: "the batch folder").get() } else { &folder },
                         human_span(age / 1000)
                     ),
                 }));
@@ -628,6 +638,8 @@ fn stuck_commands(folders: &[Value], now: u64) -> Vec<Value> {
     }
     out
 }
+
+// lang:end
 
 fn process_alive(pid: u32) -> bool {
     Command::new("ps")
@@ -766,6 +778,7 @@ fn health(backend: &dyn Backend, _folders: &[Value], _now: u64) -> Value {
     })
 }
 
+// lang:begin
 fn health_warnings(health: &Value, now: u64) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(used) = health["disk"].get("used_pct").and_then(Value::as_u64)
@@ -773,7 +786,7 @@ fn health_warnings(health: &Value, now: u64) -> Vec<Value> {
     {
         out.push(json!({
             "kind": "low_disk",
-            "text": format!("El disco del almacén está al {used} % de uso."),
+            "text": tr!(es: "El disco del almacén está al {used} % de uso.", en: "The store's disk is at {used} % use."),
         }));
     }
     let backup = &health["backup"];
@@ -781,17 +794,19 @@ fn health_warnings(health: &Value, now: u64) -> Vec<Value> {
         match backup.get("time_ms").and_then(Value::as_u64) {
             Some(t) if now.saturating_sub(t) >= OLD_BACKUP_MS => out.push(json!({
                 "kind": "old_backup",
-                "text": format!("El último respaldo tiene {}.", human_span(now.saturating_sub(t) / 1000)),
+                "text": tr!(es: "El último respaldo tiene {}.", en: "The last backup is {} old.", human_span(now.saturating_sub(t) / 1000)),
             })),
             None => out.push(json!({
                 "kind": "old_backup",
-                "text": "La carpeta de respaldos está vacía.",
+                "text": tr!(es: "La carpeta de respaldos está vacía.", en: "The backup folder is empty."),
             })),
             _ => {}
         }
     }
     out
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {

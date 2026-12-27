@@ -331,6 +331,7 @@ fn an_unlinked_project_takes_changes_and_no_push_also_after_a_restart_and_a_rest
             projects: vec!["p".into()],
             quick: false,
             keep: None,
+            full: false,
         },
     )
     .unwrap();

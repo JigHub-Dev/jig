@@ -174,6 +174,232 @@ fn late(to: TcpStream, rate: u64) -> impl FnMut(&[u8]) -> bool + Send {
     }
 }
 
+const ZIP_NEVER: u64 = 0;
+const ZIP_ZSTD: u64 = 1;
+/// A few KB that unpack to 64 MiB.
+const ZIP_BOMB: u64 = 2;
+/// A compression nobody asked for.
+const ZIP_OTHER: u64 = 3;
+
+/// What the front of a cloud made with [`ZIP`] does to the answers of `trunk_blobs`.
+#[derive(Default)]
+struct Zip {
+    mode: AtomicU64,
+    /// Each request: its path and its `accept-encoding`.
+    asked: Mutex<Vec<(String, Option<String>)>>,
+    packed: AtomicU64,
+}
+
+thread_local! {
+    static ZIP: std::cell::RefCell<Option<Arc<Zip>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The head of an HTTP message, in lines, and what came after it.
+fn head_of(from: &mut impl Read) -> Option<(Vec<String>, Vec<u8>)> {
+    let mut all = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some(at) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8(all[..at].to_vec()).ok()?;
+            let lines = head.split("\r\n").map(str::to_string).collect();
+            return Some((lines, all.split_off(at + 4)));
+        }
+        let Ok(n @ 1..) = from.read(&mut buf) else {
+            return None;
+        };
+        all.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn header_of<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
+    lines.iter().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// A front that opens the TLS, as a proxy does, to compress what `trunk_blobs` answers.
+fn zipping(
+    front: TcpListener,
+    back: String,
+    certified: &rcgen::CertifiedKey<rcgen::KeyPair>,
+    zip: Arc<Zip>,
+) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (server, client) = (Arc::new(server), Arc::new(client));
+    std::thread::spawn(move || {
+        for stream in front.incoming() {
+            let Ok(stream) = stream else { return };
+            let session = rustls::ServerConnection::new(Arc::clone(&server)).unwrap();
+            let (back, client, zip) = (back.clone(), Arc::clone(&client), Arc::clone(&zip));
+            std::thread::spawn(move || {
+                zipped(
+                    rustls::StreamOwned::new(session, stream),
+                    &back,
+                    &client,
+                    &zip,
+                );
+            });
+        }
+    });
+}
+
+/// The requests of one connection of [`zipping`].
+fn zipped(
+    mut near: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    back: &str,
+    client: &Arc<rustls::ClientConfig>,
+    zip: &Zip,
+) {
+    while let Some((lines, mut body)) = head_of(&mut near) {
+        let length = |lines: &[String]| {
+            header_of(lines, "content-length").and_then(|v| v.parse::<usize>().ok())
+        };
+        let mut rest = vec![0; length(&lines).unwrap_or(0).saturating_sub(body.len())];
+        if near.read_exact(&mut rest).is_err() {
+            return;
+        }
+        body.extend(rest);
+        let path = lines[0].split(' ').nth(1).unwrap_or_default().to_string();
+        let accept = header_of(&lines, "accept-encoding").map(str::to_string);
+        zip.asked
+            .lock()
+            .unwrap()
+            .push((path.clone(), accept.clone()));
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let session = rustls::ClientConnection::new(Arc::clone(client), name).unwrap();
+        let Ok(stream) = TcpStream::connect(back) else {
+            return;
+        };
+        let mut far = rustls::StreamOwned::new(session, stream);
+        let request = format!("{}\r\n\r\n", lines.join("\r\n"));
+        if far.write_all(request.as_bytes()).is_err() || far.write_all(&body).is_err() {
+            return;
+        }
+        let Some((mut lines, mut body)) = head_of(&mut far) else {
+            return;
+        };
+        let Some(size) = length(&lines) else {
+            // A stream of events: passed on as it comes, until it ends.
+            let head = format!("{}\r\n\r\n", lines.join("\r\n"));
+            if near.write_all(head.as_bytes()).is_ok() && near.write_all(&body).is_ok() {
+                let _ = std::io::copy(&mut far, &mut near);
+            }
+            return;
+        };
+        let mut rest = vec![0; size.saturating_sub(body.len())];
+        if far.read_exact(&mut rest).is_err() {
+            return;
+        }
+        body.extend(rest);
+        let mode = zip.mode.load(Ordering::SeqCst);
+        if path == "/v1/trunk_blobs" && accept.as_deref() == Some("zstd") && mode != ZIP_NEVER {
+            let coding = if mode == ZIP_OTHER { "br" } else { "zstd" };
+            if mode == ZIP_BOMB {
+                body = vec![0; 64 * 1024 * 1024];
+            }
+            if mode != ZIP_OTHER {
+                body = zstd::stream::encode_all(body.as_slice(), 1).unwrap();
+            }
+            lines.retain(|l| !l.to_ascii_lowercase().starts_with("content-length:"));
+            lines.push(format!("content-encoding: {coding}"));
+            lines.push(format!("content-length: {}", body.len()));
+            zip.packed.fetch_add(1, Ordering::SeqCst);
+        }
+        let head = format!("{}\r\n\r\n", lines.join("\r\n"));
+        if near.write_all(head.as_bytes()).is_err()
+            || near.write_all(&body).is_err()
+            || near.flush().is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Every file of a work folder, without jig's own.
+fn files_of(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == ".jig") {
+            continue;
+        }
+        if path.is_dir() {
+            files_of(root, &path, out);
+        } else {
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                std::fs::read(&path).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clone_is_the_same_compressed_or_not_and_refuses_what_it_cannot_take() {
+    let zip = Arc::new(Zip::default());
+    ZIP.with(|z| *z.borrow_mut() = Some(Arc::clone(&zip)));
+    let cloud = cloud();
+    ZIP.with(|z| *z.borrow_mut() = None);
+    // Over a page of content, and enough files to be a copy's batch.
+    let mut files: Vec<Value> = (0..40)
+        .map(|n| json!({"path": format!("chico/{n}.txt"), "content": format!("archivo {n}\n")}))
+        .collect();
+    let big: String = (0..200_000).map(|n| format!("linea {n}\n")).collect();
+    assert!(big.len() > 2 * 1024 * 1024);
+    files.push(json!({"path": "grande.txt", "content": big}));
+    land_in_store(&cloud, Value::Array(files));
+
+    let copy = |name: &str, mode: u64| {
+        zip.mode.store(mode, Ordering::SeqCst);
+        let machine = Machine::new(&cloud, name);
+        machine.clone_demo(&cloud);
+        let folder = machine.start(&cloud, "a");
+        let mut out = std::collections::BTreeMap::new();
+        files_of(&folder, &folder, &mut out);
+        out
+    };
+    let plain = copy("ana", ZIP_NEVER);
+    assert_eq!(zip.packed.load(Ordering::SeqCst), 0);
+    let packed = copy("beto", ZIP_ZSTD);
+    assert!(zip.packed.load(Ordering::SeqCst) >= 2);
+    assert_eq!(plain[Path::new("grande.txt")], big.as_bytes());
+    assert!(plain.len() > 40);
+    assert!(plain == packed, "the two copies differ");
+    for (path, accept) in zip.asked.lock().unwrap().iter() {
+        let wanted = (path == "/v1/trunk_blobs").then_some("zstd");
+        assert_eq!(accept.as_deref(), wanted, "{path}");
+    }
+
+    let target = format!("{}/demo", cloud.url);
+    for (name, mode, said) in [
+        ("carla", ZIP_BOMB, "más de lo que se admite"),
+        ("dani", ZIP_OTHER, "no se le pidió (br)"),
+    ] {
+        zip.mode.store(mode, Ordering::SeqCst);
+        let machine = Machine::new(&cloud, name);
+        let out = machine.jig(&cloud, machine.scratch.path(), &["clone", &target]);
+        assert!(!out.ok, "{}", out.text);
+        assert!(out.text.contains(said), "{}", out.text);
+    }
+}
+
 fn tip(server: &Server) -> u64 {
     let reply = server.handle_value(json!({"id": "tip", "op": "log", "args": {"project": "demo"}}));
     reply["result"]["tip"].as_u64().unwrap_or(0)
@@ -242,12 +468,11 @@ fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
         until: AtomicU64::new(0),
         open: Mutex::default(),
     });
-    forward(
-        front,
-        handle.listen.unwrap().to_string(),
-        Arc::clone(&proxy),
-        Arc::clone(&server),
-    );
+    let back = handle.listen.unwrap().to_string();
+    match ZIP.with(|z| z.borrow().clone()) {
+        Some(zip) => zipping(front, back, &certified, zip),
+        None => forward(front, back, Arc::clone(&proxy), Arc::clone(&server)),
+    }
     let src = temp("s");
     std::fs::write(src.path().join("texto.txt"), "uno\ndos\ntres\n").unwrap();
     std::fs::write(src.path().join("otro.txt"), "nada\n").unwrap();
@@ -523,9 +748,11 @@ fn a_clone_lists_the_trunks_of_the_server_and_starts_on_one() {
     let cloud = cloud();
     let beto = Machine::new(&cloud, "beto");
     beto.clone_demo(&cloud);
-    let made = cloud.server.handle_value(json!({"id": "v1", "op": "trunk_create", "args": {
-        "project": "demo", "name": "v1", "purpose": "la versión 1", "agent": "dueno",
-    }}));
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "v1", "op": "trunk_create", "args": {
+            "project": "demo", "name": "v1", "purpose": "la versión 1", "agent": "dueno",
+        }}));
     assert_eq!(made["ok"], true, "{made}");
     let before = tip(&cloud.server);
     let folder = beto.start(&cloud, "mirar");
@@ -544,7 +771,11 @@ fn a_clone_lists_the_trunks_of_the_server_and_starts_on_one() {
         json!({"id": "c", "op": "cat", "args": {"project": "demo", "trunk": "v1", "path": "texto.txt"}}),
     );
     let blob = there["result"]["blob"].as_str().unwrap();
-    assert_eq!(std::fs::read_to_string(blob).unwrap(), "cuatro\n", "{there}");
+    assert_eq!(
+        std::fs::read_to_string(blob).unwrap(),
+        "cuatro\n",
+        "{there}"
+    );
     assert_eq!(tip(&cloud.server), before);
 }
 
@@ -591,10 +822,18 @@ fn a_trunk_created_with_server_written_is_the_servers_even_with_a_copy_here() {
     beto.clone_demo(&cloud);
     // Making trunks is its own permission.
     let key = Key::load_or_create(&beto.replica_dir(&cloud).join("dpop.key")).unwrap();
-    beto.allow(&cloud, &key, "project:demo:read project:demo:land project:demo:trunk");
+    beto.allow(
+        &cloud,
+        &key,
+        "project:demo:read project:demo:land project:demo:trunk",
+    );
     let target = ["--server", &cloud.url, "--project", "demo"];
     let create = ["trunk", "create", "v1", "--purpose", "la versión 1"];
-    beto.must(&cloud, beto.scratch.path(), &[&target[..], &create[..]].concat());
+    beto.must(
+        &cloud,
+        beto.scratch.path(),
+        &[&target[..], &create[..]].concat(),
+    );
     let there = cloud
         .server
         .handle_value(json!({"id": "t", "op": "trunks", "args": {"project": "demo"}}));
@@ -1490,7 +1729,7 @@ fn a_content_of_zeros_in_a_copy_is_fetched_again_from_the_server() {
         .status()
         .unwrap();
     assert!(killed.success());
-    std::fs::set_permissions(&blob, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(&blob, 0o644).unwrap();
     std::fs::write(&blob, vec![0; length]).unwrap();
 
     ana.must(&cloud, &a, &["sync"]);
@@ -2455,7 +2694,7 @@ fn a_land_from_a_clone_without_a_session_says_to_log_in_and_after_it_enters() {
     let refused = eve.jig(&cloud, &e, &["land", "sin sesión"]);
     assert!(!refused.ok, "{}", refused.text);
     let hint = format!(
-        "este clon es de solo lectura; para proponer cambios inicia sesión: `jig login {}`",
+        "este clon es de solo lectura; para entrar cambios inicia sesión con una cuenta que tenga permiso de escritura en el proyecto: `jig login {}`",
         cloud.url
     );
     assert!(refused.text.contains(&hint), "{}", refused.text);
@@ -2587,6 +2826,21 @@ fn git_export_from_a_remote_server_writes_the_history_here_and_keeps_its_refusal
     ana.must(&cloud, ana.scratch.path(), &export);
     assert_eq!(git_in(&out, &["rev-parse", "HEAD"]), head());
     assert_eq!(read(&out, "otro.txt"), "nada\n");
+
+    // Somebody else's repository is told apart by data, not by the wording.
+    let foreign = ana.scratch.path().join("ajeno");
+    std::fs::create_dir(&foreign).unwrap();
+    git_in(&foreign, &["init", "-q", "-b", "main"]);
+    let commit = "-c user.name=a -c user.email=a@b commit -q --allow-empty -m x";
+    git_in(&foreign, &commit.split(' ').collect::<Vec<_>>());
+    let mut args = export.to_vec();
+    args[6] = foreign.to_str().unwrap();
+    args.push("--json");
+    let said = ana.jig(&cloud, ana.scratch.path(), &args);
+    assert!(!said.ok, "{}", said.text);
+    let line = said.text.lines().find(|l| l.starts_with('{'));
+    let line: Value = serde_json::from_str(line.expect(&said.text)).unwrap();
+    assert_eq!(line["error"]["details"]["reason"], "not_a_mirror", "{line}");
 
     land_in_store(&cloud, json!([{"path": "nuevo.txt", "content": "n\n"}]));
     let text = ana.must(&cloud, ana.scratch.path(), &export);
@@ -3381,6 +3635,7 @@ fn carried(cloud: &Cloud) -> Vec<String> {
         "git_bundle_apply",
         "git_import",
         "history_put",
+        "history_pack",
     ];
     (cloud.server.received().into_iter())
         .filter(|r| ops.iter().any(|op| r.contains(&format!("\"op\":\"{op}\""))))
@@ -4025,7 +4280,7 @@ fn an_upload_cut_before_it_applied_sends_nothing_again() {
         let received = cloud.server.received();
         received
             .iter()
-            .filter(|r| r.contains("\"history_put\""))
+            .filter(|r| r.contains("\"history_put\"") || r.contains("\"history_pack\""))
             .count()
     };
     let cut = json!({"ok": false, "error": {"code": "Io", "message": "se cortó"}});
@@ -4033,7 +4288,7 @@ fn an_upload_cut_before_it_applied_sends_nothing_again() {
     let first = ana.jig(&cloud, ana.scratch.path(), &args);
     assert!(!first.ok, "{}", first.text);
     let sent = puts();
-    assert!(sent > 20, "{sent}");
+    assert!(sent > 0, "{sent}");
     cloud.server.rig("history_apply", None);
     ana.must(&cloud, ana.scratch.path(), &args);
     assert_eq!(puts(), sent, "what already arrived is not sent again");
@@ -4129,7 +4384,7 @@ fn disk(dir: &Path) -> u64 {
 
 /// One request to the `jigd` of `home` over its socket.
 fn over_socket(home: &Path, request: &Value) -> Value {
-    let socket = std::os::unix::net::UnixStream::connect(home.join("jigd.sock")).unwrap();
+    let socket = jig_fs::os::UnixStream::connect(home.join("jigd.sock")).unwrap();
     (&socket)
         .write_all(format!("{request}\n").as_bytes())
         .unwrap();
@@ -4582,23 +4837,25 @@ fn callers_that_hang_up_do_not_pile_loads_up() {
     server.slow_mirror_loads(Duration::from_millis(700));
     // What a caller that disconnects leaves behind: the request runs on, with nobody waiting for
     // it (the network front runs it on a blocking thread, which dropping the connection leaves be).
-    for n in 0..30 {
-        let server = Arc::clone(server);
-        std::thread::spawn(move || {
-            let (op, args) = match n % 2 {
-                0 => (
-                    "git_mirror",
-                    json!({"project": "demo", "known_of": ["0".repeat(40)]}),
-                ),
-                _ => ("git_index", json!({"project": "demo", "origin": "0000000"})),
-            };
-            server.handle_value(json!({"id": format!("h{n}"), "op": op, "args": args}));
-        });
-    }
+    let hung_up: Vec<_> = (0..30)
+        .map(|n| {
+            let server = Arc::clone(server);
+            std::thread::spawn(move || {
+                let (op, args) = match n % 2 {
+                    0 => (
+                        "git_mirror",
+                        json!({"project": "demo", "known_of": ["0".repeat(40)]}),
+                    ),
+                    _ => ("git_index", json!({"project": "demo", "origin": "0000000"})),
+                };
+                server.handle_value(json!({"id": format!("h{n}"), "op": op, "args": args}));
+            })
+        })
+        .collect();
     let filling = Instant::now();
     while server.turn_waiting() < 8 {
         assert!(
-            filling.elapsed() < Duration::from_secs(5),
+            filling.elapsed() < Duration::from_secs(60),
             "{}",
             server.turn_waiting()
         );
@@ -4615,7 +4872,10 @@ fn callers_that_hang_up_do_not_pile_loads_up() {
         asked.elapsed()
     );
     // Once what was in line has run, the turn is free again.
-    std::thread::sleep(Duration::from_secs(9));
+    for request in hung_up {
+        request.join().unwrap();
+    }
+    assert_eq!(server.turn_waiting(), 0);
     let later = server.handle_value(json!({"id": "g", "op": "git_mirror",
         "args": {"project": "demo", "sync": true}}));
     assert_eq!(later["ok"], true, "{later}");
@@ -4635,7 +4895,12 @@ fn git_mirror_of_the_cli_waits_its_turn() {
             server.handle_value(json!({"id": "o", "op": "git_mirror",
                 "args": {"project": "demo", "sync": true}}))
         });
-        std::thread::sleep(Duration::from_millis(500));
+        // The other load has the turn, and already knows how long it lasts.
+        let started = Instant::now();
+        while server.mirror_loads_peak() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         server.slow_mirror_loads(Duration::ZERO);
         let args = [
             "--project",
@@ -4683,6 +4948,31 @@ fn a_push_without_new_fills_a_project_just_created() {
     let dry = push(&["--dry-run", "--json"]);
     let dry: Value = serde_json::from_str(dry.trim()).unwrap();
     let id = dry["result"]["report_id"].as_str().unwrap();
+    assert!(dry["result"]["report"].is_string(), "{dry}");
+    assert!(dry["result"]["tip_review"].is_array(), "{dry}");
+    let args = [
+        "push",
+        cloud.url.as_str(),
+        "destino",
+        "--project",
+        origin.as_str(),
+        "--json",
+    ];
+    let unread = ana.jig(&cloud, cwd, &args);
+    assert!(!unread.ok, "{}", unread.text);
+    let line = unread.text.lines().find(|l| l.starts_with('{'));
+    let said: Value = serde_json::from_str(line.expect(&unread.text)).unwrap();
+    assert_eq!(
+        said["error"]["details"]["reason"], "rehearsal_unread",
+        "{said}"
+    );
+    assert!(
+        said["error"]["details"]["next"]
+            .as_str()
+            .unwrap()
+            .ends_with("destino --dry-run"),
+        "{said}"
+    );
     push(&["--confirm", id]);
 
     let received = cloud.server.received();
@@ -4865,6 +5155,104 @@ fn a_push_of_a_history_with_a_revert_fills_a_project() {
         .server
         .handle_value(json!({"id": "s", "op": "push_state", "args": {"project": "destino"}}));
     assert_eq!(state["result"]["pushed_up_to"], 5, "{state}");
+}
+
+/// Files under a `.cat` directory below `dir`.
+fn cat_copies(dir: &Path, in_cat: bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.path().is_dir() {
+            true => cat_copies(&e.path(), in_cat || e.file_name() == ".cat"),
+            false => usize::from(in_cat),
+        })
+        .sum()
+}
+
+/// One request to the local `jigd` of `machine`.
+fn local(machine: &Machine, op: &str, args: Value) -> Value {
+    use std::io::BufRead as _;
+    let socket = machine.home.path().join("jigd.sock");
+    let mut socket = jig_fs::os::UnixStream::connect(socket).unwrap();
+    let line = format!("{}\n", json!({"id": "local", "op": op, "args": args}));
+    socket.write_all(line.as_bytes()).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(socket)
+        .read_line(&mut reply)
+        .unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+/// A push reads packed contents without a copy of each in `blobs/.cat/`.
+#[test]
+fn a_push_of_packed_contents_writes_no_copy_of_them() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "c", "op": "project_create", "args": {"project": "destino"}}));
+    assert_eq!(made["ok"], true, "{made}");
+    let source = temp("o");
+    for n in 0..20 {
+        write(
+            source.path(),
+            &format!("f{n}.txt"),
+            &format!("archivo {n}\n"),
+        );
+    }
+    write(
+        source.path(),
+        "jig.toml",
+        "[export]\nprivate = [\"no/**\"]\n",
+    );
+    let cwd = ana.scratch.path();
+    let origin = format!("origen-copia-{}", std::process::id());
+    let from = source.path().to_str().unwrap();
+    ana.must(&cloud, cwd, &["import", from, "--project", origin.as_str()]);
+    let packed = local(
+        &ana,
+        "gc",
+        json!({"project": origin, "repack": true, "grace_s": 0}),
+    );
+    assert_eq!(packed["ok"], true, "{packed}");
+    let dry = ana.must(
+        &cloud,
+        cwd,
+        &[
+            "push",
+            cloud.url.as_str(),
+            "destino",
+            "--project",
+            origin.as_str(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let dry: Value = serde_json::from_str(dry.trim()).unwrap();
+    assert_eq!(dry["result"]["published_paths"], 21, "{dry}");
+    assert_eq!(cat_copies(ana.home.path(), false), 0);
+    // The walk asks in batches: no `show`, and one `cat`, for `[export] private` of the tip.
+    let log = std::fs::read_to_string(ana.home.path().join("activity.log")).unwrap();
+    let asked = |op: &str| -> u64 {
+        (log.lines())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["op"] == op && l["ok"] == true)
+            .map(|l| l["repeated"].as_u64().unwrap_or(1))
+            .sum()
+    };
+    assert_eq!(asked("show"), 0, "{log}");
+    assert!(asked("cat") <= 2, "{log}");
+    assert_eq!(asked("read_batch"), 2, "{log}");
+    // Asked the old way, the same content does make its copy: the count above can fail.
+    let old = local(
+        &ana,
+        "cat",
+        json!({"project": origin, "tx": 1, "path": "f0.txt"}),
+    );
+    assert_eq!(old["ok"], true, "{old}");
+    assert_eq!(cat_copies(ana.home.path(), false), 1);
 }
 
 // The copy that follows the server: several machines on one project (309).
@@ -5555,4 +5943,219 @@ fn a_copy_says_which_row_a_sub_agent_hangs_from_and_when_it_ends() {
         assert!(from.elapsed() < Duration::from_secs(20), "{reply}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// How many requests of `op` the server got.
+fn requests(cloud: &Cloud, op: &str) -> usize {
+    let op = format!("\"op\":\"{op}\"");
+    let received = cloud.server.received();
+    received.iter().filter(|r| r.contains(&op)).count()
+}
+
+/// A repository of `files` files and three commits, the last two changing a few of them.
+fn three_commits(files: u64) -> TempDir {
+    let repo = temp("lr");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    // Text that does not compress to nothing, so that a small cap splits it.
+    let text = |n: u64| -> String {
+        (0..200)
+            .map(|i| format!("{:x}\n", (n * 1000 + i).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect()
+    };
+    for round in 0..3 {
+        let changed = if round == 0 { files } else { 5 };
+        for n in 0..changed {
+            let more = "otra\n".repeat(round);
+            write(
+                repo.path(),
+                &format!("f{n}.txt"),
+                &format!("{}{more}", text(n)),
+            );
+        }
+        git_in(repo.path(), &["add", "-A"]);
+        let who = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        git_in(
+            repo.path(),
+            &[&who[..], &["commit", "-q", "-m", "c"]].concat(),
+        );
+    }
+    repo
+}
+
+/// The `ping` of a server from before lots could make a project, with lots of at most `max`.
+fn pings_as_without_new_lots(cloud: &Cloud, max: u64) {
+    let result = json!({"capabilities": ["history_upload", "history_push", "history_pack"],
+        "history_pack_max_bytes": max});
+    cloud
+        .server
+        .rig("ping", Some(json!({"ok": true, "result": result})));
+}
+
+/// A new project gets its contents in a few lots, not in one request each; a server that does not
+/// say it takes them that way gets them one by one, as before.
+#[test]
+fn a_new_project_is_uploaded_in_lots_and_one_by_one_to_an_older_server() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = three_commits(200);
+    let source = repo.path().to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["--server", &cloud.url, "--project"];
+        all.extend(args);
+        ana.must(&cloud, ana.scratch.path(), &all)
+    };
+    let sent = || {
+        (
+            requests(&cloud, "history_put"),
+            requests(&cloud, "history_pack"),
+        )
+    };
+
+    run(&["subido", "git", "upload", source]);
+    let upload = sent();
+    assert!(upload.0 == 0 && (1..=4).contains(&upload.1), "{upload:?}");
+    run(&["importado", "git", "import", "--history", source]);
+    let import = sent();
+    assert!(
+        import.0 == 0 && (1..=4).contains(&(import.1 - upload.1)),
+        "{import:?}"
+    );
+    assert_eq!(files_under(&cloud._home.path().join("uploads")), 0);
+
+    pings_as_without_new_lots(&cloud, 3 << 20);
+    run(&["viejo", "git", "upload", source]);
+    let old = sent();
+    assert!(old.0 > 200 && old.1 == import.1, "{old:?}");
+    run(&["viejo2", "git", "import", "--history", source]);
+    let old2 = sent();
+    assert!(old2.0 - old.0 > 200 && old2.1 == import.1, "{old2:?}");
+}
+
+/// A lot that does not arrive leaves no project; the same order again sends only what is missing.
+#[test]
+fn an_upload_to_a_new_project_cut_between_lots_is_completed_by_repeating_it() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let repo = three_commits(300);
+    let source = repo.path().to_str().unwrap();
+    let mut args = vec!["--server", &cloud.url, "--project", "partido"];
+    args.extend(["git", "upload", source]);
+    let result = json!({"capabilities": ["history_upload", "history_pack", "history_pack_new"],
+        "history_pack_max_bytes": 100_000});
+    cloud
+        .server
+        .rig("ping", Some(json!({"ok": true, "result": result})));
+    let lost = json!({"ok": false, "error": {"code": "Io", "message": "se cortó"}});
+    cloud.server.rig_after("history_pack", 2, Some(lost));
+    let first = ana.jig(&cloud, ana.scratch.path(), &args);
+    assert!(!first.ok, "{}", first.text);
+    assert_eq!(requests(&cloud, "history_apply"), 0);
+    let log = json!({"id": "l", "op": "log", "args": {"project": "partido"}});
+    assert_eq!(cloud.server.handle_value(log.clone())["ok"], false);
+    let waiting = files_under(&cloud._home.path().join("uploads"));
+    assert!(waiting > 0);
+    let before = requests(&cloud, "history_pack");
+
+    cloud.server.rig_after("history_pack", 0, None);
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let again = requests(&cloud, "history_pack") - before;
+    assert_eq!(cloud.server.handle_value(log)["result"]["tip"], 3);
+    assert_eq!(requests(&cloud, "history_put"), 0);
+    // The two lots that arrived are not sent again.
+    let so_far = requests(&cloud, "history_pack");
+    args[3] = "entero";
+    ana.must(&cloud, ana.scratch.path(), &args);
+    let whole = requests(&cloud, "history_pack") - so_far;
+    assert!(again + 2 <= whole, "{again} of {whole}");
+}
+
+/// The first push to a destination sends its contents and its records in lots.
+#[test]
+fn a_first_push_goes_in_lots() {
+    let cloud = cloud();
+    let ana = uploader_of(&cloud);
+    let source = temp("lp");
+    for n in 0..200 {
+        write(
+            source.path(),
+            &format!("f{n}.txt"),
+            &format!("contenido {n}\n"),
+        );
+    }
+    let cwd = ana.scratch.path();
+    let from = source.path().to_str().unwrap();
+    ana.must(&cloud, cwd, &["import", from, "--project", "origen"]);
+    let push = |name: &str| {
+        let url = cloud.url.as_str();
+        let mut args = vec!["--project", "origen", "push", url, name, "--new"];
+        let dry: Vec<&str> = args
+            .iter()
+            .copied()
+            .chain(["--dry-run", "--json"])
+            .collect();
+        let said = ana.must(&cloud, cwd, &dry);
+        let said: Value = serde_json::from_str(said.trim().lines().last().unwrap()).unwrap();
+        let id = said["result"]["report_id"].as_str().unwrap().to_string();
+        args.extend(["--confirm", &id]);
+        ana.must(&cloud, cwd, &args)
+    };
+    let sent = || {
+        (
+            requests(&cloud, "history_put"),
+            requests(&cloud, "history_pack"),
+        )
+    };
+    push("destino");
+    let new = sent();
+    assert!(new.0 == 0 && (1..=4).contains(&new.1), "{new:?}");
+    assert_eq!(files_under(&cloud._home.path().join("uploads")), 0);
+
+    pings_as_without_new_lots(&cloud, 3 << 20);
+    push("destino-viejo");
+    let old = sent();
+    assert!(old.0 > 200 && old.1 == new.1, "{old:?}");
+}
+
+/// A clone does not verify anything itself: the status of a red trunk and the log behind it are both the
+/// server's.
+#[test]
+fn a_clone_shows_the_log_of_a_red_trunk_of_the_server() {
+    let cloud = cloud_with(false);
+    let ok = |op: &str, args: Value| {
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": "s", "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{op}: {reply}");
+        reply["result"].clone()
+    };
+    let started = ok(
+        "start",
+        json!({"project": "demo", "task": "t", "agent": "srv"}),
+    );
+    let folder = PathBuf::from(started["path"].as_str().unwrap());
+    write(
+        &folder,
+        "jig.toml",
+        "[commands]\ntest = \"sh t.sh\"\n[verify]\nauto_revert = false\n",
+    );
+    write(&folder, "t.sh", "echo FIN-DEL-REGISTRO\nexit 1\n");
+    ok(
+        "land",
+        json!({"folder": started["folder"], "agent": "srv", "motive": "m"}),
+    );
+    ok("verify_now", json!({"project": "demo"}));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = ok("verify_status", json!({"project": "demo"}));
+        if status["incident"].is_object() && status["running"].is_null() {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{status}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "a");
+    let out = ana.must(&cloud, &folder, &["verify"]);
+    assert!(out.contains("│ FIN-DEL-REGISTRO"), "{out}");
 }

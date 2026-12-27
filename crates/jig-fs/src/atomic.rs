@@ -1,8 +1,9 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::os::OpenOptionsExt;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -88,6 +89,7 @@ pub fn write_atomic(path: &Path, data: &[u8], opts: WriteOptions) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -146,6 +148,7 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from("f")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn applies_the_mode() {
         let d = tempfile::tempdir().unwrap();

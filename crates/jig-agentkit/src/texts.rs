@@ -107,15 +107,19 @@ pub fn block_is_kits(text: &str) -> bool {
     let Some(mark) = first.trim_end().strip_prefix(BEGIN) else {
         return false;
     };
-    let only_block = rest.trim_end().ends_with(END)
-        && rest.matches(END).count() == 1
-        && !rest.contains(BEGIN);
+    let only_block =
+        rest.trim_end().ends_with(END) && rest.matches(END).count() == 1 && !rest.contains(BEGIN);
     only_block && (mark.is_empty() || mark == format!(" {SUM}{} -->", short_hash(rest)))
 }
 
 /// The skill file as the kit writes it: [`skill`] and its fingerprint.
 pub fn skill_file(agents: Agents<'_>) -> String {
-    let text = skill(agents);
+    skill_file_in(Lang::Es, agents)
+}
+
+/// [`skill_file`] in the language of the project's kit.
+pub fn skill_file_in(lang: Lang, agents: Agents<'_>) -> String {
+    let text = skill_in(lang, agents);
     let sum = short_hash(&text);
     format!("{text}{SUM}{sum} -->\n")
 }
@@ -186,7 +190,7 @@ const BLOCK_ES: &str = "<!-- jig:begin -->
 Esta carpeta es de jig. No hay Git (ni add, commit, push, ramas ni stash): el servidor `jigd` une, verifica y revierte.
 
 Ciclo, siempre dentro de tu carpeta (la que te dio `jig start`):
-1. `jig start \"tarea\"` si todavía no tienes carpeta. Trabaja solo ahí; nunca edites fuera de ella.
+1. `jig start \"tarea\"` si todavía no tienes carpeta. Trabaja solo ahí; nunca edites fuera de ella. La tarea de `jig start` dice en pocas palabras qué cambia para quien usa el producto, sin nombres de archivos ni de funciones (mal: «aprobaciones: el motivo también cuenta en lo retenido»; bien: «Ver juntos todos los cambios de un encargo»), así se entiende al leer `jig log`. Los subagentes llevan delante el nombre del agente principal, `JIG_AGENT=<principal>/<nombre>`, para que su trabajo se vea junto.
 2. Edita con tus herramientas de siempre.
 3. `jig land \"por qué\"` entra tu cambio como `@N`. Si merece explicación, pasa la nota por la entrada estándar, sin crear un archivo en la carpeta: `jig land \"por qué\" --notes - <<'EOF'` (el porqué, decisiones, mediciones) y `EOF`; enlaces `--follows @N`, `--fixes @N`, `--relates @N`.
 4. Al terminar la tarea, `jig release` libera tu carpeta: `jig land` no lo hace solo. Si sigues trabajando, sigue editando y vuelve a entrar con `jig land`. `jig release` se niega (salida 16) si algo no entró; `--discard` lo suelta y el borrador queda en una foto.
@@ -210,7 +214,7 @@ const BLOCK_EN: &str = "<!-- jig:begin -->
 This folder belongs to jig. There is no Git (no add, commit, push, branches or stash): the `jigd` server merges, verifies and reverts.
 
 The cycle, always inside your folder (the one `jig start` gave you):
-1. `jig start \"task\"` if you do not have a folder yet. Work only there; never edit outside it.
+1. `jig start \"task\"` if you do not have a folder yet. Work only there; never edit outside it. The task of `jig start` says in a few words what changes for whoever uses the product, without names of files or functions (bad: “approvals: the reason also counts in what is held”; good: “See all the changes of one task together”), so it is understood when reading `jig log`. Sub-agents put the name of the main agent first, `JIG_AGENT=<main>/<name>`, so that their work shows together.
 2. Edit with your usual tools.
 3. `jig land \"why\"` enters your change as `@N`. If it deserves an explanation, pass the note on standard input, without creating a file in the folder: `jig land \"why\" --notes - <<'EOF'` (the why, decisions, measurements) and `EOF`; links `--follows @N`, `--fixes @N`, `--relates @N`.
 4. When the task is done, `jig release` frees your folder: `jig land` does not do it by itself. If you carry on, keep editing and `jig land` again. `jig release` refuses (exit 16) if anything did not land; `--discard` drops it and the draft stays in a photo.
@@ -231,16 +235,30 @@ More: `jig help` and `jig help <topic>`.
 /// The skill the kit installs (`.claude/skills/jig-agent-kit/SKILL.md`).
 pub const SKILL: &str = include_str!("../../../agent-kit/skills/jig/SKILL.md");
 
+/// [`SKILL`] in English.
+pub const SKILL_EN: &str = include_str!("../../../agent-kit/skills/jig/SKILL.en.md");
+
 /// The sentence of the skill that depends on the project.
 const SKILL_BUILD: &str =
     "Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró.";
+const SKILL_BUILD_EN: &str =
+    "Build and test as your project asks. The server also verifies what has entered.";
 
 /// [`SKILL`] as this project's agents must read it.
 pub fn skill(agents: Agents<'_>) -> String {
+    skill_in(Lang::Es, agents)
+}
+
+/// [`skill`] in the language of the project's kit.
+pub fn skill_in(lang: Lang, agents: Agents<'_>) -> String {
+    let (text, build) = match lang {
+        Lang::Es => (SKILL, SKILL_BUILD),
+        Lang::En => (SKILL_EN, SKILL_BUILD_EN),
+    };
     if agents.may_test {
-        SKILL.to_string()
+        text.to_string()
     } else {
-        SKILL.replace(SKILL_BUILD, &no_tests(Lang::Es, agents.check))
+        text.replace(build, &no_tests(lang, agents.check))
     }
 }
 
@@ -266,6 +284,9 @@ mod tests {
         let s = skill(off);
         assert!(!s.contains("Compila y prueba como") && s.contains("no corras pruebas"));
         assert_eq!(skill(Agents::default()), SKILL);
+        let s = skill_in(Lang::En, off);
+        assert!(!s.contains("Build and test as") && s.contains("do not run tests"));
+        assert_eq!(skill_in(Lang::En, Agents::default()), SKILL_EN);
     }
 
     #[test]

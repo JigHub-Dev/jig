@@ -681,6 +681,12 @@ fn two_runners_that_disagree_revert_nothing() {
         "{}",
         lab.status()
     );
+    let codes = lab.held()[0]["said_code"].clone();
+    assert!(
+        codes.as_array().unwrap().contains(&"not_confirmed".into()),
+        "{}",
+        lab.status()
+    );
     // Another executor than the one that vetoed passes the whole battery: the suspicion goes.
     lab.land("b", "src/b.txt", "b\n");
     lab.ok("verify_now", json!({"project": "demo"}));
@@ -1333,6 +1339,12 @@ fn runners_of_the_projects_organisation_confirm_by_person_or_by_trust() {
         if !reverts {
             let said = lab.held()[0]["said"].to_string();
             assert_eq!(said.contains(WHY), !trust && !same_key, "{case}: {said}");
+            let codes = lab.held()[0]["said_code"].to_string();
+            assert_eq!(
+                codes.contains("same_responsible"),
+                said.contains(WHY),
+                "{case}"
+            );
         }
     }
 }

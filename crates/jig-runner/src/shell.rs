@@ -1,8 +1,11 @@
 //! Running project commands (`check`, `relocate`, `setup`, the battery) inside a folder.
 
+// lang:file
+
+use jig_fs::os::AsRawFd;
+use jig_fs::os::CommandExt;
+use jig_types::tr;
 use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,8 +223,12 @@ pub fn reap_leftovers(folder: &Path) -> usize {
                 killed += 1;
             } else if process_identity(pid).is_some() {
                 eprintln!(
-                    "jig: no mato el grupo {pid}: el proceso con ese id no es el que anotó {}",
-                    path.display()
+                    "{}",
+                    tr!(
+                            es: "jig: no mato el grupo {pid}: el proceso con ese id no es el que anotó {}",
+                            en: "jig: not killing group {pid}: the process with that id is not the one {} recorded",
+                        path.display()
+                    )
                 );
             }
         }

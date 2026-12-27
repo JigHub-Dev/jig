@@ -6,6 +6,9 @@
 //! the batch another request may lead (`batch::Job::writer`). A thread that entered none is the server
 //! itself: no identity (no freeze window exempts it) and no trunk limit.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -62,7 +65,10 @@ impl std::fmt::Debug for TokenCheck {
 pub(crate) fn lapsed(reason: &str) -> JigError {
     JigError::new(
         ErrorCode::Unauthenticated,
-        "el token dejó de valer antes de aplicar el cambio: renuévalo y repite la misma petición",
+        msg!(
+            es: "el token dejó de valer antes de aplicar el cambio: renuévalo y repite la misma petición",
+            en: "the token stopped being valid before the change was applied: renew it and repeat the same request"
+        ).get(),
     )
     .with_details(json!({"reason": reason}))
 }
@@ -155,7 +161,9 @@ impl Writer {
             let needed = format!("project:{project}:land:{trunk}");
             return Err(JigError::new(
                 ErrorCode::Forbidden,
-                format!("el token no tiene el alcance {needed}"),
+                tr!(
+                    es: "el token no tiene el alcance {needed}",
+                    en: "the token does not have the {needed} scope"),
             )
             .with_details(json!({"reason": "trunk_scope", "trunk": trunk, "needed": needed})));
         }
@@ -195,7 +203,9 @@ impl Writer {
         }
         let count = outside.len();
         let mut details = json!({"reason": "path_scope", "count": count});
-        let mut message = format!("el token no puede cambiar {count} de las rutas de este cambio");
+        let mut message = tr!(
+            es: "el token no puede cambiar {count} de las rutas de este cambio",
+            en: "the token cannot change {count} of this change's paths");
         if limit.show {
             let named = &outside[..count.min(NAMED_PATHS)];
             message = format!("{message}: {}", named.join(", "));

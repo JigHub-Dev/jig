@@ -6,6 +6,9 @@
 //! and otherwise against the system's bundle of root certificates (the first of the usual paths that
 //! exists). There is no way to switch the check off.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,26 +39,45 @@ struct Target {
 
 /// Splits `https://host[:port]/path?query`. No other scheme, no user info, no fragment.
 fn parse_url(url: &str) -> Result<Target, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("la URL debe empezar por https://")?;
+    let rest = url.strip_prefix("https://").ok_or(
+        msg!(es: "la URL debe empezar por https://", en: "the URL must start with https://").get(),
+    )?;
     let (authority, path) = match rest.find(['/', '?']) {
         Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
         Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() || authority.contains('@') {
-        return Err("la URL no trae servidor, o trae usuario (no se admite)".into());
+        return Err(msg!(
+            es: "la URL no trae servidor, o trae usuario (no se admite)",
+            en: "the URL has no host, or has a user (not allowed)"
+        )
+        .get()
+        .into());
     }
     if path.contains('#') || path.chars().any(|c| c.is_control() || c == ' ') {
-        return Err("la URL no puede llevar fragmento, espacios ni caracteres de control".into());
+        return Err(msg!(
+            es: "la URL no puede llevar fragmento, espacios ni caracteres de control",
+            en: "the URL cannot have a fragment, spaces or control characters"
+        )
+        .get()
+        .into());
     }
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (host, after) = inner.split_once(']').ok_or("dirección IPv6 sin cerrar")?;
+        let (host, after) = inner
+            .split_once(']')
+            .ok_or(msg!(es: "dirección IPv6 sin cerrar", en: "unclosed IPv6 address").get())?;
         let port = match after.strip_prefix(':') {
             Some(p) => Some(p),
             None if after.is_empty() => None,
-            None => return Err("texto sobrante tras la dirección IPv6".into()),
+            None => {
+                return Err(msg!(
+                    es: "texto sobrante tras la dirección IPv6",
+                    en: "extra text after the IPv6 address"
+                )
+                .get()
+                .into());
+            }
         };
         (host, port)
     } else {
@@ -65,13 +87,19 @@ fn parse_url(url: &str) -> Result<Target, String> {
         }
     };
     let port = match port {
-        Some(p) => p
-            .parse::<u16>()
-            .map_err(|_| "puerto inválido".to_string())?,
+        Some(p) => p.parse::<u16>().map_err(|_| {
+            msg!(es: "puerto inválido", en: "invalid port")
+                .get()
+                .to_string()
+        })?,
         None => 443,
     };
     if host.is_empty() {
-        return Err("la URL no trae servidor".into());
+        return Err(
+            msg!(es: "la URL no trae servidor", en: "the URL has no host")
+                .get()
+                .into(),
+        );
     }
     Ok(Target {
         host: host.to_string(),
@@ -89,11 +117,14 @@ pub fn check_url(url: &str) -> Result<(), String> {
 async fn get(src: &JwksUrl) -> Check<String> {
     let target = parse_url(&src.url).map_err(Denied::new)?;
     let tls = crate::tls_connector(src.ca_file.as_deref()).map_err(Denied::new)?;
-    let name = ServerName::try_from(target.host.clone())
-        .map_err(|_| Denied::new("nombre de servidor inválido"))?;
+    let name = ServerName::try_from(target.host.clone()).map_err(|_| {
+        Denied::new(msg!(es: "nombre de servidor inválido", en: "invalid host name").get())
+    })?;
     let tcp = TcpStream::connect((target.host.as_str(), target.port))
         .await
-        .map_err(|e| Denied::new(format!("no se pudo conectar: {e}")))?;
+        .map_err(|e| {
+            Denied::new(tr!(es: "no se pudo conectar: {e}", en: "could not connect: {e}"))
+        })?;
     let stream = tls
         .connect(name, tcp)
         .await
@@ -108,18 +139,23 @@ async fn get(src: &JwksUrl) -> Check<String> {
         .header(header::USER_AGENT, "jigd")
         .header(header::CONNECTION, "close")
         .body(Empty::<Bytes>::new())
-        .map_err(|e| Denied::new(format!("petición inválida: {e}")))?;
+        .map_err(|e| Denied::new(tr!(es: "petición inválida: {e}", en: "invalid request: {e}")))?;
     let response = sender
         .send_request(request)
         .await
         .map_err(|e| Denied::new(format!("HTTP: {e}")))?;
     if response.status() != StatusCode::OK {
-        return Err(Denied::new(format!(
-            "el JWKS respondió {}",
-            response.status()
-        )));
+        return Err(Denied::new(
+            tr!(es: "el JWKS respondió {}", en: "the JWKS answered {}",
+                response.status()
+            ),
+        ));
     }
-    let too_big = || Denied::new(format!("el JWKS pasa de {} bytes", src.max_bytes));
+    let too_big = || {
+        Denied::new(
+            tr!(es: "el JWKS pasa de {} bytes", en: "the JWKS is over {} bytes", src.max_bytes),
+        )
+    };
     if response
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -140,7 +176,9 @@ async fn get(src: &JwksUrl) -> Check<String> {
             buf.extend_from_slice(data);
         }
     }
-    String::from_utf8(buf).map_err(|_| Denied::new("el JWKS no es UTF-8"))
+    String::from_utf8(buf).map_err(|_| {
+        Denied::new(msg!(es: "el JWKS no es UTF-8", en: "the JWKS is not UTF-8").get())
+    })
 }
 
 /// Downloads the key set, blocking the calling thread for at most `src.timeout`. The exchange runs on
@@ -150,15 +188,17 @@ pub fn fetch(src: &JwksUrl) -> Check<String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| Denied::new(format!("no se pudo crear el motor: {e}")))?;
+            .map_err(|e| Denied::new(tr!(es: "no se pudo crear el motor: {e}", en: "could not create the runtime: {e}")))?;
         runtime.block_on(async {
             tokio::time::timeout(src.timeout, get(src))
                 .await
-                .map_err(|_| Denied::new("tiempo agotado descargando el JWKS"))?
+                .map_err(|_| Denied::new(msg!(es: "tiempo agotado descargando el JWKS", en: "timed out downloading the JWKS").get()))?
         })
     };
     let result = std::thread::scope(|s| s.spawn(run).join());
-    result.map_err(|_| Denied::new("falló la descarga del JWKS"))?
+    result.map_err(|_| {
+        Denied::new(msg!(es: "falló la descarga del JWKS", en: "the JWKS download failed").get())
+    })?
 }
 
 #[cfg(test)]

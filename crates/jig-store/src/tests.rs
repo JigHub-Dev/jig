@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -384,7 +383,7 @@ fn corrupted_manifest_blob_is_detected_on_read() {
     append_n(&store, 1);
     let hash = store.record(TxId(1)).unwrap().manifest;
     let blob = record_path(&store, &hash);
-    std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(&blob, 0o644).unwrap();
     std::fs::write(&blob, b"{\"entries\":{}}").unwrap();
     assert_eq!(
         store.manifest(TxId(1)).unwrap_err().code,
@@ -428,10 +427,10 @@ fn identical_content_is_one_blob() {
     assert_eq!(store.read(&h1).unwrap(), b"same content");
     assert!(store.contains(&h1));
     let blob = store.get_path(&h1);
-    assert_eq!(
-        std::fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
+    assert!(jig_fs::os::has_mode(
+        &std::fs::metadata(&blob).unwrap(),
         0o444
-    );
+    ));
     assert!(blob.to_str().unwrap().ends_with(&format!(
         "{}/{}",
         &h1.to_hex()[..2],
@@ -449,17 +448,13 @@ fn put_file_keeps_executable_sources_readonly_and_handles_big_files() {
     let big = home.path().join("big.bin");
     let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&big, &data).unwrap();
-    std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+    jig_fs::os::set_mode(&big, 0o755).unwrap();
     let h = store.put_file(&big).unwrap();
     assert_eq!(h, Hash::of(&data));
-    assert_eq!(
-        std::fs::metadata(store.get_path(&h))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
+    assert!(jig_fs::os::has_mode(
+        &std::fs::metadata(store.get_path(&h)).unwrap(),
         0o444
-    );
+    ));
     // Changing the source afterwards leaves the stored blob alone.
     std::fs::write(&big, b"changed").unwrap();
     assert_eq!(store.read(&h).unwrap(), data);
@@ -479,7 +474,7 @@ fn put_file_rejects_non_regular_files() {
     let target = home.path().join("t");
     std::fs::write(&target, "x").unwrap();
     let link = home.path().join("l");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    jig_fs::os::symlink(&target, &link).unwrap();
     assert_eq!(
         store.put_file(&link).unwrap_err().code,
         ErrorCode::InvalidArgument
@@ -716,7 +711,7 @@ fn a_truncated_blob_is_replaced_instead_of_shared() {
     let (_h, store) = setup();
     let h = store.put_bytes(b"precious content").unwrap();
     let path = store.get_path(&h);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(&path, 0o644).unwrap();
     std::fs::write(&path, b"").unwrap();
     assert!(!store.has_content(&h, 16));
     assert_eq!(store.put_bytes(b"precious content").unwrap(), h);
@@ -731,7 +726,7 @@ fn reopening_rejects_a_tip_whose_manifest_blob_is_wrong() {
     let tip_manifest = store.record(TxId(2)).unwrap().manifest;
     let path = record_path(&store, &tip_manifest);
     drop(store);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(&path, 0o644).unwrap();
     std::fs::write(&path, b"").unwrap();
     assert_eq!(
         Store::open(home.path(), "demo").unwrap_err().code,
@@ -746,7 +741,7 @@ fn a_damaged_manifest_under_the_tip_is_corrupt_on_reopen() {
     let old = store.record(TxId(1)).unwrap().manifest;
     let path = record_path(&store, &old);
     drop(store);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    jig_fs::os::set_mode(&path, 0o644).unwrap();
     std::fs::write(&path, b"{}").unwrap();
     // The tip is kept as its changes over that one, so reopening reads it and says so at once.
     assert_eq!(

@@ -1,8 +1,8 @@
 //! F10 end to end: `jig search` with real `jig` and `jigd` processes in a temporary home. No model is
 //! installed there, so the answer is the lexical one and says so.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;

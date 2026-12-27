@@ -2,6 +2,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
@@ -93,11 +94,14 @@ fn round_trip_import_start_edit_status_land_log_show_cat_export() {
     let exported = d.ok("export", json!({"project": "demo", "tx": 2, "dest": dest}));
     assert_eq!(exported["files"], 35);
     assert_eq!(tree(&dest), tree(&path));
-    let mode = std::fs::metadata(dest.join("tools/run.sh"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o111, 0o111, "the executable bit survives export");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(dest.join("tools/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "the executable bit survives export");
+    }
     let args = json!({"project": "demo", "tx": 2, "dest": dest});
     assert_eq!(
         d.ok("export", args.clone()),
@@ -673,8 +677,8 @@ fn the_socket_is_private_and_the_activity_log_has_no_contents() {
     let (f, p) = d.start("demo", "secreta", "a1");
     write(&p, "a.txt", "TOP-SECRET-CONTENT");
     d.ok("land", json!({"folder": f, "motive": "motivo visible"}));
-    let mode = std::fs::metadata(d.socket()).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let meta = std::fs::metadata(d.socket()).unwrap();
+    assert!(jig_fs::os::has_mode(&meta, 0o600));
     let log = std::fs::read_to_string(d.home.path().join("activity.log")).unwrap();
     assert!(
         log.lines()
@@ -858,13 +862,17 @@ fn a_project_without_a_template_materializes_folders_from_the_trunk_and_runs_set
         "// module 3 file 2\nfn f2() {}\n"
     );
     assert_eq!(read(&p, ".jig/setup-done").trim(), "ready");
-    let mode = std::fs::metadata(p.join("tools/run.sh"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o100, 0o100);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(p.join("tools/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o100, 0o100);
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn export_keeps_empty_directories_and_exact_permissions() {
     let d = Daemon::launch();

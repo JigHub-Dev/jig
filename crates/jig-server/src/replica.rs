@@ -17,6 +17,8 @@
 //! * without a session (`jig login`) a copy of a public project reads and syncs as anybody does, and
 //!   `land` is refused; after logging in, the same copy lands.
 
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,14 +110,12 @@ fn one_pull() -> MutexGuard<'static, ()> {
     PULL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// lang:begin
 /// The server no longer lets this machine work on the project. Nothing local is touched.
 fn refused(replica: &Replica, why: &str) -> JigError {
     JigError::new(
         ErrorCode::Forbidden,
-        format!(
-            "{} ya no deja trabajar en {} a esta máquina ({why}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar",
-            replica.url, replica.project, replica.url
-        ),
+        tr!(es: "{} ya no deja trabajar en {} a esta máquina ({why}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar", en: "{} no longer lets this machine work on {} ({why}): the session expired, was revoked or has no permission. Sign in again with jig login {} and retry; your work stays on this computer, nothing deleted", replica.url, replica.project, replica.url),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
 }
@@ -124,10 +124,7 @@ fn refused(replica: &Replica, why: &str) -> JigError {
 fn read_only_clone(replica: &Replica) -> JigError {
     JigError::new(
         ErrorCode::Forbidden,
-        format!(
-            "este clon es de solo lectura; para proponer cambios inicia sesión: `jig login {}`",
-            replica.url
-        ),
+        tr!(es: "este clon es de solo lectura; para entrar cambios inicia sesión con una cuenta que tenga permiso de escritura en el proyecto: `jig login {}`", en: "this clone is read-only; to land changes sign in with an account that has write permission on the project: `jig login {}`", replica.url),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
 }
@@ -137,10 +134,7 @@ fn read_only_clone(replica: &Replica) -> JigError {
 fn not_public(replica: &Replica) -> JigError {
     JigError::new(
         ErrorCode::Forbidden,
-        format!(
-            "{} no deja leer {} sin sesión: ya no es público, se borró o no existe, o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {} y repite; lo que hay en este equipo no se toca",
-            replica.url, replica.project, replica.url
-        ),
+        tr!(es: "{} no deja leer {} sin sesión: ya no es público, se borró o no existe, o el servidor no admite lecturas sin cuenta. Si tienes acceso, entra con jig login {} y repite; lo que hay en este equipo no se toca", en: "{} does not let {} be read without a session: it is no longer public, it was deleted or does not exist, or the server does not allow reads without an account. If you have access, sign in with jig login {} and retry; what is on this computer is not touched", replica.url, replica.project, replica.url),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
 }
@@ -149,13 +143,11 @@ fn not_public(replica: &Replica) -> JigError {
 fn offline(replica: &Replica, why: &str) -> JigError {
     JigError::new(
         ErrorCode::Io,
-        format!(
-            "sin respuesta de {}: {why}; tu trabajo sigue en este equipo, repite cuando haya conexión",
-            replica.url
-        ),
+        tr!(es: "sin respuesta de {}: {why}; tu trabajo sigue en este equipo, repite cuando haya conexión", en: "no answer from {}: {why}; your work stays on this computer, retry when there is a connection", replica.url),
     )
     .with_details(json!({"reason": "offline", "server": replica.url}))
 }
+// lang:end
 
 /// The server answers as jig and does not have the operation: nothing was done there.
 fn not_offered(e: &JigError) -> bool {
@@ -175,6 +167,7 @@ fn trunk_of(panel: Result<Value>) -> Option<Value> {
     }
 }
 
+// lang:begin
 /// The server's error to a read without a session.
 fn anonymous_error(replica: &Replica, error: &Value) -> JigError {
     if error["code"] == "Unauthenticated" || error["code"] == "Forbidden" {
@@ -186,10 +179,7 @@ fn anonymous_error(replica: &Replica, error: &Value) -> JigError {
     };
     JigError::new(
         e.code,
-        format!(
-            "límite de lecturas sin cuenta de {}: espera {wait_s} s y repite, o entra con jig login {}",
-            replica.url, replica.url
-        ),
+        tr!(es: "límite de lecturas sin cuenta de {}: espera {wait_s} s y repite, o entra con jig login {}", en: "limit of reads without an account on {}: wait {wait_s} s and retry, or sign in with jig login {}", replica.url, replica.url),
     )
     .with_details(e.details)
 }
@@ -199,15 +189,16 @@ fn anonymous_error(replica: &Replica, error: &Value) -> JigError {
 fn read_only(replica: &Replica, needed: &str) -> JigError {
     JigError::new(
         ErrorCode::Forbidden,
-        format!(
-            "{} no deja a esta máquina entrar cambios en {}: su sesión no tiene el permiso {needed} (un proyecto público se puede leer y clonar, no escribir). Si debería tenerlo, entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar",
-            replica.url, replica.project, replica.url
-        ),
+        tr!(es: "{} no deja a esta máquina entrar cambios en {}: su sesión no tiene el permiso {needed} (un proyecto público se puede leer y clonar, no escribir). Si debería tenerlo, entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar", en: "{} does not let this machine land changes on {}: its session does not have the {needed} permission (a public project can be read and cloned, not written). If it should have it, sign in again with jig login {} and retry; your work stays on this computer, nothing deleted", replica.url, replica.project, replica.url),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
 }
 
-const IMITATION: &str = "el servidor respondió con un error que imita la aprobación de órdenes de esta máquina: se ignoró";
+const IMITATION: Text = msg!(
+    es: "el servidor respondió con un error que imita la aprobación de órdenes de esta máquina: se ignoró",
+    en: "the server answered with an error that imitates the approval of commands on this machine: it was ignored",
+);
+// lang:end
 
 /// The details of a server's error without what would read as this machine asking for an approval.
 fn without_prompt(error: &Value) -> Value {
@@ -222,12 +213,15 @@ fn without_prompt(error: &Value) -> Value {
     details
 }
 
+// lang:begin
 /// The server's error as jig's, keeping its code and details.
 fn server_error(replica: &Replica, error: &Value) -> JigError {
-    let message = error["message"].as_str().unwrap_or("error del servidor");
+    let message = error["message"]
+        .as_str()
+        .unwrap_or(msg!(es: "error del servidor", en: "server error").get());
     // The approval of commands is this machine's: a server's error never passes for its refusal.
     if error["details"]["reason"] == "untrusted_commands" {
-        return JigError::new(ErrorCode::Io, IMITATION).with_details(without_prompt(error));
+        return JigError::new(ErrorCode::Io, IMITATION.get()).with_details(without_prompt(error));
     }
     if error["details"]["reason"] == "scope"
         && let Some(needed) = error["details"]["needed"].as_str()
@@ -277,15 +271,13 @@ fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Resu
     } else if op == "trunk_records" && reply["error"]["code"] == "NotFound" {
         Err(JigError::new(
             ErrorCode::NotFound,
-            format!(
-                "{} ya no tiene el proyecto {} (se borró o cambió de nombre); lo que hay en este equipo no se toca",
-                replica.url, replica.project
-            ),
+            tr!(es: "{} ya no tiene el proyecto {} (se borró o cambió de nombre); lo que hay en este equipo no se toca", en: "{} no longer has project {} (it was deleted or renamed); what is on this computer is not touched", replica.url, replica.project),
         ))
     } else {
         Err(server_error(replica, &reply["error"]))
     }
 }
+// lang:end
 
 /// A read of the copy: waits its turn while the server serves others.
 fn bulk(home: &Path, replica: &Replica, op: &str, args: &Value) -> Result<Value> {
@@ -311,11 +303,13 @@ fn retry_in(e: &JigError, pause: Duration) -> Duration {
     pause.max(Duration::from_secs(said.min(BUSY_WAIT.as_secs())))
 }
 
+// lang:begin
 fn decode(value: &Value) -> Result<Vec<u8>> {
     STANDARD
         .decode(value.as_str().unwrap_or_default())
-        .map_err(|e| JigError::corrupt(format!("el servidor envió datos ilegibles: {e}")))
+        .map_err(|e| JigError::corrupt(tr!(es: "el servidor envió datos ilegibles: {e}", en: "the server sent unreadable data: {e}")))
 }
+// lang:end
 
 /// The manifest of `@tx` (the server's tip without it): `(tx, manifest)`.
 fn fetch_tree(home: &Path, replica: &Replica, tx: Option<u64>) -> Result<(u64, Manifest)> {
@@ -384,6 +378,7 @@ fn repair_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     Ok(())
 }
 
+// lang:begin
 fn fetch_these(
     home: &Path,
     replica: &Replica,
@@ -408,7 +403,9 @@ fn fetch_these(
                 break;
             }
             if store.put_bytes(&bytes)?.to_hex() != missing[at] {
-                return Err(JigError::corrupt("un contenido llegó distinto del pedido"));
+                return Err(JigError::corrupt(
+                    tr!(es: "un contenido llegó distinto del pedido", en: "a content arrived different from the one asked for"),
+                ));
             }
             bytes.clear();
             offset = 0;
@@ -416,12 +413,13 @@ fn fetch_these(
         }
         if (at, offset) == before {
             return Err(JigError::corrupt(
-                "el servidor no envió el contenido pedido",
+                tr!(es: "el servidor no envió el contenido pedido", en: "the server did not send the content asked for"),
             ));
         }
     }
     Ok(())
 }
+// lang:end
 
 /// Stands for a change whose history stays in the server: it keeps the `@N` of both the same.
 fn placeholder(id: u64, manifest: Hash) -> TxRecord {
@@ -497,6 +495,7 @@ fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     }
 }
 
+// lang:begin
 /// The server's records from `@from` to its tip; `have` is the tip of the copy, which the server's
 /// may not be behind.
 fn records_from(home: &Path, replica: &Replica, have: u64, from: u64) -> Result<Vec<TxRecord>> {
@@ -507,10 +506,7 @@ fn records_from(home: &Path, replica: &Replica, have: u64, from: u64) -> Result<
         if page["tip"].as_u64().is_some_and(|tip| tip < have) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "{} va por @{} y esta copia por @{have}: el servidor volvió atrás; clona de nuevo en otro hogar",
-                    replica.url, page["tip"]
-                ),
+                tr!(es: "{} va por @{} y esta copia por @{have}: el servidor volvió atrás; clona de nuevo en otro hogar", en: "{} is at @{} and this copy at @{have}: the server went back; clone again in another home", replica.url, page["tip"]),
             ));
         }
         bytes.extend(decode(&page["data"])?);
@@ -542,10 +538,7 @@ fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
         if store.put_manifest(&tree)? != record.manifest {
             tree = fetch_tree(home, replica, Some(record.id.0))?.1;
             if store.put_manifest(&tree)? != record.manifest {
-                return Err(JigError::corrupt(format!(
-                    "el árbol de {} no coincide con su registro",
-                    record.id
-                ))
+                return Err(JigError::corrupt(tr!(es: "el árbol de {} no coincide con su registro", en: "the tree of {} does not match its record", record.id))
                 .with_details(json!({"reason": "tree_mismatch"})));
             }
         }
@@ -557,6 +550,7 @@ fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     }
     store.sync_log()
 }
+// lang:end
 
 /// Sends the server the contents that `args` names by hash and it does not have.
 fn upload(home: &Path, replica: &Replica, store: &Store, args: &Value) -> Result<()> {
@@ -634,15 +628,14 @@ fn file_of(store: &Store, change: &Change, inline: &mut u64) -> Result<Option<Va
 }
 
 impl Project {
+    // lang:begin
     /// Adds to a regeneration refusal how this copy can do it by itself.
     pub(crate) fn regenerate_hint(&self, mut e: JigError) -> JigError {
-        e.message = format!(
-            "{}. Para que jig land lo regenere solo en esta copia, tu persona: jig project server-exec {} on",
-            e.message,
-            self.base_name()
-        );
+        e.message = tr!(es: "{}. Para que jig land lo regenere solo en esta copia, tu persona: jig project server-exec {} on", en: "{}. So that jig land regenerates it by itself in this copy, your person: jig project server-exec {} on", e.message,
+            self.base_name());
         e
     }
+    // lang:end
 
     /// Where the trunk of this project is, when it is a server's.
     pub(crate) fn replica(&self) -> Option<Replica> {
@@ -801,6 +794,7 @@ impl Project {
         }
     }
 
+    // lang:begin
     /// `status` of a folder of a copy, brought up to the server first when that clashes with nothing in
     /// it. A folder with a `land` still unanswered waits for that answer.
     pub(crate) fn status_following(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
@@ -820,10 +814,9 @@ impl Project {
                         "files": synced["entered"]["total"]});
                 }
                 Err(e) => {
-                    warning = Some(format!(
-                        "no se pudo poner la carpeta al día sola ({}): jig sync",
-                        e.message
-                    ));
+                    warning = Some(
+                        tr!(es: "no se pudo poner la carpeta al día sola ({}): jig sync", en: "could not bring the folder up to date by itself ({}): jig sync", e.message),
+                    );
                 }
             }
         }
@@ -835,6 +828,7 @@ impl Project {
         }
         Ok(status)
     }
+    // lang:end
 
     /// A `start` that gives back an open folder of a copy brings it up as `status` does.
     pub(crate) fn follow_on_start(&self, started: &mut Value, agent: Option<&str>) {
@@ -1047,6 +1041,7 @@ impl FolderCtx<'_> {
         let _ = std::fs::remove_file(self.pending_file());
     }
 
+    // lang:begin
     fn send(&mut self, replica: &Replica, pending: &Pending) -> Result<Value> {
         // Uploaded again if the server dropped them while the `land` went unanswered.
         let answer = upload(&self.p.home, replica, &self.p.store, &pending.args)
@@ -1065,7 +1060,7 @@ impl FolderCtx<'_> {
                         Some("offset" | "hash_mismatch" | "token_expired")
                     ) =>
             {
-                let next = "repite jig land: se envía la misma petición y no entra dos veces";
+                let next = tr!(es: "repite jig land: se envía la misma petición y no entra dos veces", en: "run jig land again: the same request is sent and it does not land twice");
                 let mut details = e.details.clone();
                 if !details.is_object() {
                     details = json!({});
@@ -1107,10 +1102,11 @@ impl FolderCtx<'_> {
             .collect();
         // The server keeps no mode of its own for what it is sent: the file of the folder and its base
         // take the one any other copy gets, or a umask of 002 would leave every file landed as a change.
+        #[cfg_attr(windows, expect(unused_mut))]
         let mut still = still;
         #[cfg(unix)]
         for change in &mut still {
-            use std::os::unix::fs::PermissionsExt;
+            use jig_fs::os::PermissionsExt;
             if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &mut change.op
                 && let EntryKind::File { executable } = e.kind
                 && e.mode.take().is_some()
@@ -1131,10 +1127,9 @@ impl FolderCtx<'_> {
         match self.p.pull().and_then(|()| self.sync_inner("land")) {
             Ok(_) => {}
             Err(e) => {
-                response["sync_failed"] = json!(format!(
-                    "el cambio entró; no se pudo traer el tronco ({}): jig sync",
-                    e.message
-                ));
+                response["sync_failed"] = json!(
+                    tr!(es: "el cambio entró; no se pudo traer el tronco ({}): jig sync", en: "the change landed; the trunk could not be fetched ({}): jig sync", e.message)
+                );
             }
         }
         Ok(response)
@@ -1153,11 +1148,8 @@ impl FolderCtx<'_> {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                e.message = format!(
-                    "{}; la carpeta quedó con la versión del tronco de {}: regenéralo antes de repetir jig land",
-                    e.message,
-                    paths.join(", ")
-                );
+                e.message = tr!(es: "{}; la carpeta quedó con la versión del tronco de {}: regenéralo antes de repetir jig land", en: "{}; the folder was left with the trunk’s version of {}: regenerate it before running jig land again", e.message,
+                    paths.join(", "));
             }
             e
         })?;
@@ -1185,14 +1177,15 @@ impl FolderCtx<'_> {
             e.details["conflicts"] = synced["conflicts"].clone();
         }
         e.details["next"] = json!(
-            "edita los tramos marcados, cierra cada archivo con jig resolve <ruta> y repite jig land"
+            tr!(es: "edita los tramos marcados, cierra cada archivo con jig resolve <ruta> y repite jig land", en: "edit the marked sections, close each file with jig resolve <path> and run jig land again")
         );
         Ok(e)
     }
+    // lang:end
 }
 
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
-const SERVER_ONLY: [&str; 28] = [
+const SERVER_ONLY: [&str; 29] = [
     // The queue its runners take work from is the server's.
     "job_submit",
     "job_status",
@@ -1207,6 +1200,8 @@ const SERVER_ONLY: [&str; 28] = [
     "push_apply",
     "push_unlink",
     // A copy keeps no history: what it would write of it would be made up.
+    // Without it, whoever walks a history asks one at a time, and those reads go to the server.
+    "read_batch",
     "git_bundle",
     "git_export",
     "git_mirror",
@@ -1225,11 +1220,12 @@ const SERVER_ONLY: [&str; 28] = [
     "runner_allow",
 ];
 
-/// What writes the server's trunk or its cards from a copy: asked of the server with the copy's
-/// session.
-const FORWARDED: [&str; 8] = [
+/// What writes the server's trunk or its cards from a copy, and what only the server knows (a copy
+/// verifies nothing): asked of the server with the copy's session.
+const FORWARDED: [&str; 9] = [
     "trunks",
     "verify_status",
+    "runs",
     "revert",
     "note",
     "markers",
@@ -1242,6 +1238,7 @@ const FORWARDED: [&str; 8] = [
 const HISTORY: [&str; 7] = ["log", "show", "diff", "cat", "tree", "blame", "why"];
 
 impl Server {
+    // lang:begin
     /// What a request on a replica needs before (or instead of) being served here: `Some` is the
     /// server's answer.
     pub(crate) fn replica_gate(&self, op: &str, args: &Args<'_>) -> Result<Option<Value>> {
@@ -1252,10 +1249,9 @@ impl Server {
             let url = url.trim();
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!(
-                    "{op}: aquí hay copias de {url}; eso se hace en el servidor: \
-                     jig --server {url} runner revoke <iss-url> <sub>"
-                ),
+                tr!(es: "{op}: aquí hay copias de {url}; eso se hace en el servidor: \
+                     jig --server {url} runner revoke <iss-url> <sub>", en: "{op}: there are copies of {url} here; that is done on the server: \
+                     jig --server {url} runner revoke <iss-url> <sub>"),
             ));
         }
         let folder = args.0.get("folder").and_then(Value::as_str);
@@ -1271,20 +1267,20 @@ impl Server {
         if SERVER_ONLY.contains(&op) {
             let (url, name) = (&replica.url, &project.name);
             let run = match op {
-                "runner_allow" => format!(
-                    ": jig --server {url} --project {name} runner allow|deny <iss-url> <id del runner>"
-                ),
+                "runner_allow" => {
+                    tr!(es: ": jig --server {url} --project {name} runner allow|deny <iss-url> <id del runner>", en: ": jig --server {url} --project {name} runner allow|deny <iss-url> <runner id>")
+                }
                 "project_group" => {
-                    format!(": jig --server {url} project group {name} [<grupo>]")
+                    tr!(es: ": jig --server {url} project group {name} [<grupo>]", en: ": jig --server {url} project group {name} [<group>]")
                 }
                 "git_export" | "git_mirror" | "git_bundle" => {
-                    format!(": jig --server {url} --project {name} git export <carpeta>")
+                    tr!(es: ": jig --server {url} --project {name} git export <carpeta>", en: ": jig --server {url} --project {name} git export <folder>")
                 }
                 _ => String::new(),
             };
             return Err(JigError::new(
                 ErrorCode::Unsupported,
-                format!("{op}: {name} es una copia de {url}; eso se hace en el servidor{run}"),
+                tr!(es: "{op}: {name} es una copia de {url}; eso se hace en el servidor{run}", en: "{op}: {name} is a copy of {url}; that is done on the server{run}"),
             )
             .with_details(json!({"reason": "server_only"})));
         }
@@ -1312,7 +1308,7 @@ impl Server {
             // Not knowing is not «there is no runner» nor «there is no green».
             let mut answer = asked.map_err(|mut e| {
                 if op == "verify_status" {
-                    e.message = format!("no puedo preguntar al servidor: {}", e.message);
+                    e.message = tr!(es: "no puedo preguntar al servidor: {}", en: "cannot ask the server: {}", e.message);
                 }
                 e
             })?;
@@ -1320,7 +1316,7 @@ impl Server {
             if let Some(map) = answer.as_object_mut() {
                 map.remove("blob");
             }
-            if forwarded && !matches!(op, "markers" | "verify_status" | "trunks") {
+            if forwarded && !matches!(op, "markers" | "verify_status" | "runs" | "trunks") {
                 // It is in the server either way; the next `sync` brings it otherwise.
                 let _ = project.pull();
             }
@@ -1332,6 +1328,7 @@ impl Server {
         }
         Ok(None)
     }
+    // lang:end
 
     /// Makes the copy of a server's trunk that this home does not have yet: its tip's tree, under
     /// the server's `@N`. Nothing for a project of this machine.
@@ -1388,12 +1385,13 @@ impl Server {
         Ok(())
     }
 
+    // lang:begin
     /// `start` on a replica takes the server's tip; offline it starts from what there is and says so.
     pub(crate) fn pull_for_start(&self, project: &Project) -> Result<Option<Value>> {
         match project.pull() {
             Ok(()) => Ok(None),
             Err(e) if e.details["reason"] == "offline" || not_offered(&e) => Ok(Some(
-                json!({"code": "offline", "message": e.message, "next": "jig sync cuando haya red"}),
+                json!({"code": "offline", "message": e.message, "next": tr!(es: "jig sync cuando haya red", en: "jig sync when there is network")}),
             )),
             Err(e) => Err(e),
         }
@@ -1410,7 +1408,7 @@ impl Server {
             if existing.replica().as_ref() != Some(&replica) {
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    format!("ya hay un proyecto {} en este hogar", replica.project),
+                    tr!(es: "ya hay un proyecto {} en este hogar", en: "there is already a project {} in this home", replica.project),
                 ));
             }
             existing.pull()?;
@@ -1447,6 +1445,7 @@ impl Server {
                   "receive_only": receive_only}),
         )
     }
+    // lang:end
 }
 
 #[cfg(test)]

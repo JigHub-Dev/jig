@@ -5,6 +5,9 @@
 //! home and in the folder of the working folders. A record without its marker means the volume is not
 //! mounted: opening that home would start an empty store over the real one.
 
+// lang:file
+
+use jig_types::tr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -85,7 +88,7 @@ impl Volume {
         Volume::from_record(&text).map(Some).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} está incompleto", path.display()),
+                tr!(es: "{} está incompleto", en: "{} is incomplete", path.display()),
             )
         })
     }
@@ -103,19 +106,21 @@ pub fn check_volume(home: &Path) -> Result<(), String> {
     match Volume::of(home) {
         Ok(None) => Ok(()),
         Ok(Some(v)) if v.mounted() => Ok(()),
-        Ok(Some(v)) => Err(format!(
-            "el volumen de jig no está montado: {} y {} viven en el disco {}. No se abre un almacén vacío en su lugar. Móntalo con `sudo mount {}`, `sudo mount {}` y `sudo mount {}` (o `jig disco` para ver su estado).",
-            v.home.display(),
-            v.work.display(),
-            v.image.display(),
-            v.mountpoint.display(),
-            v.home.display(),
-            v.work.display(),
-        )),
-        Err(e) => Err(format!(
-            "no se puede leer el registro del volumen de jig ({}): {e}. No se abre el hogar sin saber dónde está.",
-            record_path(home).display()
-        )),
+        Ok(Some(v)) => Err(
+            tr!(es: "el volumen de jig no está montado: {} y {} viven en el disco {}. No se abre un almacén vacío en su lugar. Móntalo con `sudo mount {}`, `sudo mount {}` y `sudo mount {}` (o `jig disco` para ver su estado).", en: "the jig volume is not mounted: {} and {} live on disk {}. No empty store is opened in its place. Mount it with `sudo mount {}`, `sudo mount {}` and `sudo mount {}` (or `jig disco` to see its state).",
+                v.home.display(),
+                v.work.display(),
+                v.image.display(),
+                v.mountpoint.display(),
+                v.home.display(),
+                v.work.display(),
+            ),
+        ),
+        Err(e) => Err(
+            tr!(es: "no se puede leer el registro del volumen de jig ({}): {e}. No se abre el hogar sin saber dónde está.", en: "cannot read the record of the jig volume ({}): {e}. The home is not opened without knowing where it is.",
+                record_path(home).display()
+            ),
+        ),
     }
 }
 

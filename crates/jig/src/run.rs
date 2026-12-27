@@ -1,8 +1,8 @@
 //! Running the project's test command for `jig test`: output passed through, time limit, whole tree killed.
 
+use jig_fs::os::AsRawFd;
+use jig_fs::os::CommandExt;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

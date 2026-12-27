@@ -2,6 +2,9 @@
 //! token (RFC 9068), with the DPoP binding of RFC 9449. The server only validates tokens another party
 //! issued; it never issues one. Time is always passed in, so tests run on a simulated clock.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,8 +182,11 @@ impl KeyStore {
     fn read(&self) -> Check<Vec<Jwk>> {
         match &self.source {
             KeySource::JwksFile(path) => {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|e| Denied::new(format!("no se pudo leer el JWKS: {e}")))?;
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    Denied::new(
+                        tr!(es: "no se pudo leer el JWKS: {e}", en: "could not read the JWKS: {e}"),
+                    )
+                })?;
                 Jwk::parse_set(&text)
             }
             KeySource::JwksUrl(src) => {
@@ -242,7 +248,13 @@ impl KeyStore {
                 .find(|k| k.kid.as_deref() == Some(kid))
                 .cloned()),
             None if state.keys.len() == 1 => Ok(state.keys.first().cloned()),
-            None => Err(Denied::new("el token no trae kid y hay varias claves")),
+            None => Err(Denied::new(
+                msg!(
+                    es: "el token no trae kid y hay varias claves",
+                    en: "the token has no kid and there are several keys"
+                )
+                .get(),
+            )),
         }
     }
 
@@ -270,7 +282,9 @@ impl KeyStore {
                 return Ok(key);
             }
         }
-        Err(Denied::new("kid desconocido"))
+        Err(Denied::new(
+            msg!(es: "kid desconocido", en: "unknown kid").get(),
+        ))
     }
 }
 
@@ -570,20 +584,32 @@ impl Authenticator {
     ) -> Check<(Principal, Option<Unspent>)> {
         let header = creds
             .authorization
-            .ok_or_else(|| Denied::new("falta la cabecera Authorization"))?;
+            .ok_or_else(|| Denied::new(msg!(es: "falta la cabecera Authorization", en: "the Authorization header is missing").get()))?;
         let (scheme, token) = header
             .split_once(' ')
             .map(|(s, t)| (s, t.trim()))
-            .ok_or_else(|| Denied::new("Authorization mal formada"))?;
+            .ok_or_else(|| {
+                Denied::new(
+                    msg!(es: "Authorization mal formada", en: "malformed Authorization").get(),
+                )
+            })?;
         let dpop_scheme = if scheme.eq_ignore_ascii_case("dpop") {
             true
         } else if scheme.eq_ignore_ascii_case("bearer") {
             false
         } else {
-            return Err(Denied::new("esquema de Authorization no admitido"));
+            return Err(Denied::new(
+                msg!(
+                    es: "esquema de Authorization no admitido",
+                    en: "unsupported Authorization scheme"
+                )
+                .get(),
+            ));
         };
         if token.is_empty() || token.contains(char::is_whitespace) {
-            return Err(Denied::new("token vacío o mal formado"));
+            return Err(Denied::new(
+                msg!(es: "token vacío o mal formado", en: "empty or malformed token").get(),
+            ));
         }
         let max_len = self
             .issuers
@@ -596,8 +622,10 @@ impl Authenticator {
             .payload
             .get("iss")
             .and_then(Value::as_str)
-            .ok_or_else(|| Denied::new("el token no trae iss"))?;
-        let mut last = Denied::new("emisor desconocido");
+            .ok_or_else(|| {
+                Denied::new(msg!(es: "el token no trae iss", en: "the token has no iss").get())
+            })?;
+        let mut last = Denied::new(msg!(es: "emisor desconocido", en: "unknown issuer").get());
         for issuer in self.issuers.iter().filter(|i| i.cfg.iss == iss) {
             match self.check(issuer, token, &parts, dpop_scheme, creds, now_ms) {
                 Ok(verified) => return Ok(verified),
@@ -623,25 +651,41 @@ impl Authenticator {
             .header
             .get("alg")
             .and_then(Value::as_str)
-            .ok_or_else(|| Denied::new("el token no trae alg"))?;
+            .ok_or_else(|| {
+                Denied::new(msg!(es: "el token no trae alg", en: "the token has no alg").get())
+            })?;
         let alg = Alg::from_name(alg_name)
             .filter(|a| cfg.algs.contains(a))
-            .ok_or_else(|| Denied::new(format!("alg {alg_name} fuera de la lista del emisor")))?;
+            .ok_or_else(|| {
+                Denied::new(tr!(
+                es: "alg {alg_name} fuera de la lista del emisor",
+                en: "alg {alg_name} is not in the issuer's list"))
+            })?;
         let typ = parts
             .header
             .get("typ")
             .and_then(Value::as_str)
             .map(normalize_typ)
-            .ok_or_else(|| Denied::new("el token no trae typ"))?;
+            .ok_or_else(|| {
+                Denied::new(msg!(es: "el token no trae typ", en: "the token has no typ").get())
+            })?;
         if !cfg.typ.contains(&typ) {
-            return Err(Denied::new(format!("typ {typ} no admitido")));
+            return Err(Denied::new(
+                tr!(es: "typ {typ} no admitido", en: "typ {typ} is not accepted"),
+            ));
         }
         let kid = parts.header.get("kid").and_then(Value::as_str);
         let jwk = issuer.keys.lookup(kid, now_ms)?;
         if let Some(pinned) = jwk.alg.as_deref()
             && pinned != alg.name()
         {
-            return Err(Denied::new("el alg del token no es el que fija la clave"));
+            return Err(Denied::new(
+                msg!(
+                    es: "el alg del token no es el que fija la clave",
+                    en: "the token's alg is not the one the key fixes"
+                )
+                .get(),
+            ));
         }
         jwt::verify(alg, &jwk.key, parts.signing_input, &parts.signature)?;
 
@@ -652,40 +696,78 @@ impl Authenticator {
             _ => false,
         };
         if !aud_ok {
-            return Err(Denied::new("aud no es este servidor"));
+            return Err(Denied::new(
+                msg!(es: "aud no es este servidor", en: "aud is not this server").get(),
+            ));
         }
-        let exp = claim_u64(claims, "exp").ok_or_else(|| Denied::new("el token no trae exp"))?;
+        let exp = claim_u64(claims, "exp").ok_or_else(|| {
+            Denied::new(msg!(es: "el token no trae exp", en: "the token has no exp").get())
+        })?;
         if exp.saturating_add(cfg.leeway_s) <= now_s {
-            return Err(Denied::new("token caducado"));
+            return Err(Denied::new(
+                msg!(es: "token caducado", en: "expired token").get(),
+            ));
         }
-        let iat = claim_u64(claims, "iat").ok_or_else(|| Denied::new("el token no trae iat"))?;
+        let iat = claim_u64(claims, "iat").ok_or_else(|| {
+            Denied::new(msg!(es: "el token no trae iat", en: "the token has no iat").get())
+        })?;
         if iat > now_s + cfg.leeway_s {
-            return Err(Denied::new("iat en el futuro"));
+            return Err(Denied::new(
+                msg!(es: "iat en el futuro", en: "iat is in the future").get(),
+            ));
         }
         if let Some(nbf) = claim_u64(claims, "nbf")
             && nbf > now_s + cfg.leeway_s
         {
-            return Err(Denied::new("el token todavía no es válido (nbf)"));
+            return Err(Denied::new(
+                msg!(
+                    es: "el token todavía no es válido (nbf)",
+                    en: "the token is not valid yet (nbf)"
+                )
+                .get(),
+            ));
         }
         if exp.saturating_sub(iat) > cfg.max_lifetime_s {
-            return Err(Denied::new("el token vive más de lo permitido"));
+            return Err(Denied::new(
+                msg!(
+                    es: "el token vive más de lo permitido",
+                    en: "the token lives longer than allowed"
+                )
+                .get(),
+            ));
         }
-        let jti = claim_text(claims, "jti").ok_or_else(|| Denied::new("el token no trae jti"))?;
+        let jti = claim_text(claims, "jti").ok_or_else(|| {
+            Denied::new(msg!(es: "el token no trae jti", en: "the token has no jti").get())
+        })?;
         if issuer.revoked.contains(&jti, now_ms) {
-            return Err(Denied::new(format!("jti {jti} revocado")));
+            return Err(Denied::new(
+                tr!(es: "jti {jti} revocado", en: "jti {jti} revoked"),
+            ));
         }
-        let sub = claim_text(claims, "sub").ok_or_else(|| Denied::new("el token no trae sub"))?;
+        let sub = claim_text(claims, "sub").ok_or_else(|| {
+            Denied::new(msg!(es: "el token no trae sub", en: "the token has no sub").get())
+        })?;
         // Both are parts of the names the queue and the records use, joined by a control character.
         let iss = claim_text(claims, "iss").unwrap_or_default();
         if sub.chars().chain(iss.chars()).any(char::is_control) {
-            return Err(Denied::new("sub o iss con caracteres de control"));
+            return Err(Denied::new(
+                msg!(
+                    es: "sub o iss con caracteres de control",
+                    en: "sub or iss with control characters"
+                )
+                .get(),
+            ));
         }
         if self.cutoffs.refuses(&sub, iat) {
-            return Err(Denied::new(format!("tokens de {sub} revocados")));
+            return Err(Denied::new(
+                tr!(es: "tokens de {sub} revocados", en: "tokens of {sub} revoked"),
+            ));
         }
         let client_id = claim_text(claims, "client_id");
         if cfg.require_client_id && client_id.is_none() {
-            return Err(Denied::new("el token no trae client_id"));
+            return Err(Denied::new(
+                msg!(es: "el token no trae client_id", en: "the token has no client_id").get(),
+            ));
         }
 
         let bound = claims
@@ -705,7 +787,11 @@ impl Authenticator {
             && !Responsible::valid_id(id)
         {
             return Err(Denied::new(
-                "la reclamación responsible no es un identificador válido",
+                msg!(
+                    es: "la reclamación responsible no es un identificador válido",
+                    en: "the responsible claim is not a valid identifier"
+                )
+                .get(),
             ));
         }
         let responsible_kind = claim_text(claims, "responsible_kind");
@@ -713,7 +799,11 @@ impl Authenticator {
             && ResponsibleKind::parse(kind).is_none()
         {
             return Err(Denied::new(
-                "la reclamación responsible_kind debe ser person u org",
+                msg!(
+                    es: "la reclamación responsible_kind debe ser person u org",
+                    en: "the responsible_kind claim must be person or org"
+                )
+                .get(),
             ));
         }
         // A group that is not this issuer's own, or is not a group id, is no group.
@@ -731,9 +821,11 @@ impl Authenticator {
         // A cap that cannot be read is a bad token: dropping it would lift the cap.
         let cap = |name: &str| match claims.get(name) {
             None => Ok(None),
-            Some(_) => claim_u64(claims, name)
-                .map(Some)
-                .ok_or_else(|| Denied::new(format!("la reclamación {name} debe ser un entero"))),
+            Some(_) => claim_u64(claims, name).map(Some).ok_or_else(|| {
+                Denied::new(tr!(
+                    es: "la reclamación {name} debe ser un entero",
+                    en: "the {name} claim must be an integer"))
+            }),
         };
         let max_changes_per_hour = cap("max_changes_per_hour")?;
         let max_files_per_change = cap("max_files_per_change")?;
@@ -744,7 +836,13 @@ impl Authenticator {
                 list.as_array()
                     .and_then(|l| l.iter().map(|p| p.as_str().map(str::to_string)).collect())
                     .ok_or_else(|| {
-                        Denied::new("la reclamación paths debe ser una lista de textos")
+                        Denied::new(
+                            msg!(
+                                es: "la reclamación paths debe ser una lista de textos",
+                                en: "the paths claim must be a list of strings"
+                            )
+                            .get(),
+                        )
                     })?,
             ),
         };
@@ -804,7 +902,11 @@ impl Authenticator {
             DpopMode::Off => {
                 if bound.is_some() {
                     return Err(Denied::new(
-                        "token ligado a una clave presentado sin prueba (dpop = off)",
+                        msg!(
+                            es: "token ligado a una clave presentado sin prueba (dpop = off)",
+                            en: "key-bound token presented without a proof (dpop = off)"
+                        )
+                        .get(),
                     ));
                 }
                 false
@@ -815,19 +917,28 @@ impl Authenticator {
         }
         let Some(jkt) = bound else {
             return Err(Denied::new(
-                "el token no trae cnf.jkt y el emisor exige DPoP",
+                msg!(
+                    es: "el token no trae cnf.jkt y el emisor exige DPoP",
+                    en: "the token has no cnf.jkt and the issuer requires DPoP"
+                )
+                .get(),
             ));
         };
         if !dpop_scheme {
             return Err(Denied::new(
-                "token ligado a una clave presentado como Bearer",
+                msg!(
+                    es: "token ligado a una clave presentado como Bearer",
+                    en: "key-bound token presented as Bearer"
+                )
+                .get(),
             ));
         }
         let [proof] = creds.dpop else {
             return Err(Denied::new(if creds.dpop.is_empty() {
-                "falta la cabecera DPoP"
+                msg!(es: "falta la cabecera DPoP", en: "the DPoP header is missing").get()
             } else {
-                "hay más de una cabecera DPoP"
+                msg!(es: "hay más de una cabecera DPoP", en: "there is more than one DPoP header")
+                    .get()
             }));
         };
         let proof = dpop::verify_proof(
@@ -843,7 +954,11 @@ impl Authenticator {
         )?;
         if proof.jkt != jkt {
             return Err(Denied::new(
-                "la prueba DPoP es de otra clave que la del token",
+                msg!(
+                    es: "la prueba DPoP es de otra clave que la del token",
+                    en: "the DPoP proof is from a different key than the token's"
+                )
+                .get(),
             ));
         }
         Ok(Some(proof))

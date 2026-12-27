@@ -1,8 +1,11 @@
+// lang:file
 //! Operation commands (phase 1): `jig backup`, `jig restore`, `jig health` and `jig service`.
 //!
 //! `backup`, `restore` and `service` work on the files of the home and do not need the server (that is
 //! the point of a restore); `health` asks the server and never starts it.
 
+use jig_types::lang::{self, Lang};
+use jig_types::{msg, tr};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -19,11 +22,12 @@ pub const HEALTH_CRIT: u8 = 2;
 /// What the user asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpsCmd {
-    /// `jig backup [<destino>] [--project P] [--keep N] [--quick]`, or `--list`.
+    /// `jig backup [<destino>] [--project P] [--keep N] [--quick] [--full]`, or `--list`.
     Backup {
         dest: Option<String>,
         keep: Option<usize>,
         quick: bool,
+        full: bool,
         list: bool,
     },
     /// `jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from H]`,
@@ -50,6 +54,7 @@ pub enum OpsCmd {
 pub struct Flags {
     keep: Option<usize>,
     quick: bool,
+    full: bool,
     list: bool,
     no_folders: bool,
     server_exec: bool,
@@ -79,17 +84,21 @@ pub fn parse_span(text: &str) -> Result<u64, String> {
         Some((i, _)) => t.split_at(i),
         None => (t, "s"),
     };
-    let n: u64 = digits
-        .parse()
-        .map_err(|_| format!("«{text}» no es una duración (usa 90m, 36h, 2d o segundos)"))?;
+    let n: u64 = digits.parse().map_err(|_| {
+        tr!(
+            es: "«{text}» no es una duración (usa 90m, 36h, 2d o segundos)",
+            en: "“{text}” is not a duration (use 90m, 36h, 2d or seconds)"
+        )
+    })?;
     let mult = match unit {
         "s" => 1,
         "m" => 60,
         "h" => 3600,
         "d" => 86_400,
         _ => {
-            return Err(format!(
-                "«{text}» no es una duración (usa 90m, 36h, 2d o segundos)"
+            return Err(tr!(
+                es: "«{text}» no es una duración (usa 90m, 36h, 2d o segundos)",
+                en: "“{text}” is not a duration (use 90m, 36h, 2d or seconds)"
             ));
         }
     };
@@ -106,16 +115,16 @@ impl Flags {
         let mut value = |what: &str| {
             rest.next()
                 .cloned()
-                .ok_or_else(|| format!("{flag} necesita {what}"))
+                .ok_or_else(|| tr!(es: "{flag} necesita {what}", en: "{flag} needs {what}"))
         };
         match flag {
             "--keep" => {
                 self.keep = Some(
-                    value("un número")?
+                    value(msg!(es: "un número", en: "a number").get())?
                         .parse::<usize>()
                         .ok()
                         .filter(|n| *n >= 1)
-                        .ok_or("--keep necesita un número de respaldos (1 o más)")?,
+                        .ok_or(msg!(es: "--keep necesita un número de respaldos (1 o más)", en: "--keep needs a number of backups (1 or more)").get())?,
                 );
             }
             "--quick" => self.quick = true,
@@ -123,30 +132,52 @@ impl Flags {
             "--no-folders" => self.no_folders = true,
             "--server-exec" => {
                 if value("on")? != "on" {
-                    return Err("--server-exec solo admite on".into());
+                    return Err(msg!(es: "--server-exec solo admite on", en: "--server-exec only accepts on").get().into());
                 }
                 self.server_exec = true;
             }
-            "--revoked-from" => self.revoked_from = Some(value("el hogar original")?),
+            "--revoked-from" => {
+                self.revoked_from = Some(value(
+                    msg!(es: "el hogar original", en: "the original home").get(),
+                )?)
+            }
             "--check" => self.check = true,
-            "--backups" => self.backups = Some(value("una carpeta")?),
-            "--max-backup-age" => self.max_age_s = Some(parse_span(&value("una duración")?)?),
-            "--label" => self.service.label = Some(value("un nombre")?),
+            "--backups" => {
+                self.backups = Some(value(msg!(es: "una carpeta", en: "a folder").get())?)
+            }
+            "--max-backup-age" => {
+                self.max_age_s = Some(parse_span(&value(
+                    msg!(es: "una duración", en: "a duration").get(),
+                )?)?)
+            }
+            "--label" => {
+                self.service.label = Some(value(msg!(es: "un nombre", en: "a name").get())?)
+            }
             "--system" => self.service.system = true,
-            "--work" => self.service.work = Some(value("una carpeta")?),
-            "--bin" => self.service.bin = Some(value("la ruta de jigd")?),
+            "--work" => {
+                self.service.work = Some(value(msg!(es: "una carpeta", en: "a folder").get())?)
+            }
+            "--bin" => {
+                self.service.bin = Some(value(
+                    msg!(es: "la ruta de jigd", en: "the path to jigd").get(),
+                )?)
+            }
             "--dash" => {
                 self.service.dash = Some(
-                    value("un puerto")?
+                    value(msg!(es: "un puerto", en: "a port").get())?
                         .parse::<u16>()
-                        .map_err(|_| "--dash necesita un puerto (0 a 65535)".to_string())?,
+                        .map_err(|_| msg!(es: "--dash necesita un puerto (0 a 65535)", en: "--dash needs a port (0 to 65535)").get().to_string())?,
                 );
             }
             "--no-start" => self.service.no_start = true,
             "--takeover" => self.service.takeover = true,
-            "--unit-dir" => self.service.unit_dir = Some(value("una carpeta")?),
+            "--unit-dir" => {
+                self.service.unit_dir = Some(value(msg!(es: "una carpeta", en: "a folder").get())?)
+            }
             "--linger" => self.service.linger = true,
-            "--run-as" => self.service.run_as = Some(value("un usuario")?),
+            "--run-as" => {
+                self.service.run_as = Some(value(msg!(es: "un usuario", en: "a user").get())?)
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -158,19 +189,22 @@ pub fn is_ours(name: &str) -> bool {
     matches!(name, "backup" | "restore" | "health" | "service")
 }
 
-/// Parses one of our commands.
-pub fn parse(name: &str, rest: &[String], flags: Flags) -> Result<OpsCmd, String> {
+/// Parses one of our commands; `full` is the global `--full`.
+pub fn parse(name: &str, rest: &[String], mut flags: Flags, full: bool) -> Result<OpsCmd, String> {
+    flags.full = full;
     match (name, rest) {
         ("backup", []) => Ok(OpsCmd::Backup {
             dest: None,
             keep: flags.keep,
             quick: flags.quick,
+            full: flags.full,
             list: flags.list,
         }),
         ("backup", [dest]) => Ok(OpsCmd::Backup {
             dest: Some(dest.clone()),
             keep: flags.keep,
             quick: flags.quick,
+            full: flags.full,
             list: flags.list,
         }),
         ("restore", [backup]) if flags.check => Ok(OpsCmd::Restore {
@@ -201,16 +235,24 @@ pub fn parse(name: &str, rest: &[String], flags: Flags) -> Result<OpsCmd, String
                 opts: flags.service,
             })
         }
-        ("backup", _) => Err("uso: jig backup [<destino>] [--project P] [--keep N] [--quick] | jig backup [<destino>] --list".into()),
-        ("restore", _) => Err("uso: jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from <hogar-original>] | jig restore --check <respaldo>  (para descartar cambios de tu carpeta, como `git restore`: jig discard o jig undo <foto>)".into()),
-        ("health", _) => Err("uso: jig health [--json] [--backups <carpeta>] [--max-backup-age 36h]".into()),
-        _ => Err("uso: jig service <install|uninstall|status|print> [--label L] [--work D] [--dash P] [--system] [--no-start] [--takeover] [--linger] [--bin RUTA] [--unit-dir D] [--run-as USUARIO]".into()),
+        ("backup", _) => Err(msg!(es: "uso: jig backup [<destino>] [--project P] [--keep N] [--quick] [--full] | jig backup [<destino>] --list", en: "usage: jig backup [<destination>] [--project P] [--keep N] [--quick] [--full] | jig backup [<destination>] --list").get().into()),
+        ("restore", _) => Err(msg!(es: "uso: jig restore <respaldo> <hogar-nuevo> [--project P] [--no-folders] [--server-exec on] [--revoked-from <hogar-original>] | jig restore --check <respaldo>  (para descartar cambios de tu carpeta, como `git restore`: jig discard o jig undo <foto>)", en: "usage: jig restore <backup> <new-home> [--project P] [--no-folders] [--server-exec on] [--revoked-from <original-home>] | jig restore --check <backup>  (to discard changes in your folder, like `git restore`: jig discard or jig undo <snapshot>)").get().into()),
+        ("health", _) => Err(msg!(es: "uso: jig health [--json] [--backups <carpeta>] [--max-backup-age 36h]", en: "usage: jig health [--json] [--backups <folder>] [--max-backup-age 36h]").get().into()),
+        _ => Err(msg!(es: "uso: jig service <install|uninstall|status|print> [--label L] [--work D] [--dash P] [--system] [--no-start] [--takeover] [--linger] [--bin RUTA] [--unit-dir D] [--run-as USUARIO]", en: "usage: jig service <install|uninstall|status|print> [--label L] [--work D] [--dash P] [--system] [--no-start] [--takeover] [--linger] [--bin PATH] [--unit-dir D] [--run-as USER]").get().into()),
     }
 }
 
 // ------------------------------------------------------------------------------------------------
 // Text helpers.
 // ------------------------------------------------------------------------------------------------
+
+/// A number written with a decimal point, as the language in force writes it.
+pub(crate) fn decimal(number: String) -> String {
+    match lang::current() {
+        Lang::Es => number.replace('.', ","),
+        Lang::En => number,
+    }
+}
 
 /// `1,5 GiB`, `24 MiB`, `300 KiB`, `12 B`.
 pub fn human_bytes(b: u64) -> String {
@@ -226,7 +268,7 @@ pub fn human_bytes(b: u64) -> String {
     } else if v >= 100.0 {
         format!("{v:.0} {}", UNITS[i])
     } else {
-        format!("{v:.1} {}", UNITS[i]).replace('.', ",")
+        decimal(format!("{v:.1} {}", UNITS[i]))
     }
 }
 
@@ -244,7 +286,7 @@ fn ms_text(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
     } else {
-        format!("{:.1} s", ms as f64 / 1000.0).replace('.', ",")
+        decimal(format!("{:.1} s", ms as f64 / 1000.0))
     }
 }
 
@@ -262,8 +304,9 @@ fn resolve_backup(path: &Path) -> Result<PathBuf, String> {
     }
     match jig_store::list_backups(path) {
         Ok(list) => list.last().map(|(name, _)| path.join(name)).ok_or_else(|| {
-            format!(
-                "{} no es un respaldo ni tiene respaldos completos adentro",
+            tr!(
+                es: "{} no es un respaldo ni tiene respaldos completos adentro",
+                en: "{} is not a backup and holds no complete backups",
                 path.display()
             )
         }),
@@ -279,8 +322,9 @@ impl App {
                 dest,
                 keep,
                 quick,
+                full,
                 list,
-            } => self.backup_cmd(dest.as_deref(), *keep, *quick, *list),
+            } => self.backup_cmd(dest.as_deref(), *keep, *quick, *full, *list),
             OpsCmd::Restore {
                 backup,
                 home,
@@ -320,11 +364,18 @@ impl App {
         }
     }
 
-    fn backup_cmd(&self, dest: Option<&str>, keep: Option<usize>, quick: bool, list: bool) -> u8 {
+    fn backup_cmd(
+        &self,
+        dest: Option<&str>,
+        keep: Option<usize>,
+        quick: bool,
+        full: bool,
+        list: bool,
+    ) -> u8 {
         let dest = match dest.map(PathBuf::from).or_else(default_backups_dir) {
             Some(d) => d,
             None => {
-                err("No sé dónde guardar: pasa <destino> o define JIG_BACKUPS.\n");
+                err(msg!(es: "No sé dónde guardar: pasa <destino> o define JIG_BACKUPS.\n", en: "I do not know where to save: pass <destination> or set JIG_BACKUPS.\n").get());
                 return EXIT_USAGE;
             }
         };
@@ -335,6 +386,7 @@ impl App {
             projects: self.cli.project.clone().into_iter().collect(),
             quick,
             keep,
+            full,
         };
         let report = match jig_store::backup(&self.client.home, &dest, &options) {
             Ok(r) => r,
@@ -353,13 +405,15 @@ impl App {
                     "copy_ms": report.copy_ms,
                     "verify_ms": report.verify_ms,
                     "hashed": report.hashed,
+                    "reused": report.reused,
                     "deep": !quick,
                     "removed": report.removed,
                 })
             ));
             return 0;
         }
-        let mut text = format!("Respaldo listo: {}\n", report.dir.display());
+        let mut text =
+            tr!(es: "Respaldo listo: {}\n", en: "Backup ready: {}\n", report.dir.display());
         for p in &report.manifest.projects {
             text.push_str(&format!(
                 "  {} @{}: {} blobs, {}\n",
@@ -369,23 +423,33 @@ impl App {
                 human_bytes(p.blob_bytes)
             ));
         }
-        text.push_str(&format!(
-            "Copia: {} ({} archivos clonados, {} copiados). Verificación: {} ({}).\n",
+        text.push_str(&tr!(
+            es: "Copia: {} ({} archivos clonados, {} copiados). Verificación: {} ({}).\n",
+            en: "Copy: {} ({} files cloned, {} copied). Verification: {} ({}).\n",
             ms_text(report.copy_ms),
             report.cloned,
             report.copied,
             ms_text(report.verify_ms),
             if quick {
-                "solo registro y cierre del tronco; sin hash de cada blob (--quick)".to_string()
+                msg!(es: "solo registro y cierre del tronco; sin hash de cada blob (--quick)", en: "only the log and the trunk closure; blobs not hashed one by one (--quick)").get().to_string()
+            } else if report.reused > 0 {
+                tr!(
+                    es: "registro, cierre del tronco y {} blobs por hash; {} ya comprobados y sin cambios, --full los relee",
+                    en: "log, trunk closure and {} blobs by hash; {} already checked and unchanged, --full reads them again",
+                    report.hashed, report.reused
+                )
             } else {
-                format!(
-                    "registro, cierre del tronco y {} blobs por hash",
+                tr!(
+                    es: "registro, cierre del tronco y {} blobs por hash",
+                    en: "log, trunk closure and {} blobs by hash",
                     report.hashed
                 )
             }
         ));
         for name in &report.removed {
-            text.push_str(&format!("Retención: borrado {name}\n"));
+            text.push_str(
+                &tr!(es: "Retención: borrado {name}\n", en: "Retention: deleted {name}\n"),
+            );
         }
         out(&text);
         0
@@ -407,8 +471,9 @@ impl App {
             return 0;
         }
         if list.is_empty() {
-            out(&format!(
-                "No hay respaldos completos en {}.\n",
+            out(&tr!(
+                es: "No hay respaldos completos en {}.\n",
+                en: "No complete backups in {}.\n",
                 dest.display()
             ));
             return 0;
@@ -416,15 +481,16 @@ impl App {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let mut text = format!("Respaldos en {}:\n", dest.display());
+        let mut text = tr!(es: "Respaldos en {}:\n", en: "Backups in {}:\n", dest.display());
         for (name, m) in &list {
             let tips: Vec<String> = m
                 .projects
                 .iter()
                 .map(|p| format!("{} @{}", p.name, p.tip))
                 .collect();
-            text.push_str(&format!(
-                "  {name}  hace {}  {}\n",
+            text.push_str(&tr!(
+                es: "  {name}  hace {}  {}\n",
+                en: "  {name}  {} ago  {}\n",
                 human_age(now.saturating_sub(m.created_unix_ms) / 1000),
                 tips.join(", ")
             ));
@@ -462,16 +528,18 @@ impl App {
                         "problem_count": report.problem_count, "hashed": report.hashed, "ms": ms})
                 ));
             } else if report.ok() {
-                out(&format!(
-                    "Respaldo íntegro: {} ({} blobs, {} comprobados por hash en {}).\n",
+                out(&tr!(
+                    es: "Respaldo íntegro: {} ({} blobs, {} comprobados por hash en {}).\n",
+                    en: "Backup intact: {} ({} blobs, {} checked by hash in {}).\n",
                     dir.display(),
                     report.hashed,
                     human_bytes(report.hashed_bytes),
                     ms_text(ms)
                 ));
             } else {
-                err(&format!(
-                    "Respaldo DAÑADO: {} ({} problema(s)):\n",
+                err(&tr!(
+                    es: "Respaldo DAÑADO: {} ({} problema(s)):\n",
+                    en: "Backup DAMAGED: {} ({} problem(s)):\n",
                     dir.display(),
                     report.problem_count
                 ));
@@ -502,8 +570,9 @@ impl App {
             ));
             return 0;
         }
-        let mut text = format!(
-            "Restaurado en {} desde {}\n",
+        let mut text = tr!(
+            es: "Restaurado en {} desde {}\n",
+            en: "Restored to {} from {}\n",
             report.home.display(),
             dir.display()
         );
@@ -516,8 +585,9 @@ impl App {
                 human_bytes(p.blob_bytes)
             ));
         }
-        text.push_str(&format!(
-            "Verificado antes de escribir: {} ({} blobs por hash). Copia: {} ({} clonados, {} copiados).\n",
+        text.push_str(&tr!(
+            es: "Verificado antes de escribir: {} ({} blobs por hash). Copia: {} ({} clonados, {} copiados).\n",
+            en: "Verified before writing: {} ({} blobs by hash). Copy: {} ({} cloned, {} copied).\n",
             ms_text(report.verify_ms),
             report.hashed,
             ms_text(report.copy_ms),
@@ -525,27 +595,32 @@ impl App {
             report.copied
         ));
         let revoked = &report.revocations;
-        text.push_str(&format!(
-            "Runners revocados: {} en total. Lista de {}: {}.\n",
+        text.push_str(&tr!(
+            es: "Runners revocados: {} en total. Lista de {}: {}.\n",
+            en: "Revoked runners: {} in total. List from {}: {}.\n",
             revoked.merged,
             revoked.source.display(),
             if revoked.found {
-                format!("encontrada ({} entradas)", revoked.from_source)
+                tr!(es: "encontrada ({} entradas)", en: "found ({} entries)", revoked.from_source)
             } else {
-                "NO encontrada; si ese hogar está en otra ruta, repite con --revoked-from".into()
+                msg!(es: "NO encontrada; si ese hogar está en otra ruta, repite con --revoked-from", en: "NOT found; if that home is at another path, run again with --revoked-from").get().into()
             }
         ));
         if let Some(unread) = &revoked.unread {
-            text.push_str(&format!(
-                "Aviso: no se pudo leer la lista de {}.\n",
+            text.push_str(&tr!(
+                es: "Aviso: no se pudo leer la lista de {}.\n",
+                en: "Note: could not read the list from {}.\n",
                 unread.display()
             ));
         }
-        text.push_str(
-            "Revisa los grupos de los proyectos (jig project group) y repite las revocaciones que falten.\n",
-        );
-        text.push_str(&format!(
-            "Para usarlo: jigd --home {} --work <carpeta de trabajo>\n",
+        text.push_str(msg!(
+            es: "Revisa los grupos de los proyectos (jig project group) y repite las revocaciones que falten.\n",
+            en: "Check the project groups (jig project group) and repeat any missing revocations.\n"
+        )
+        .get());
+        text.push_str(&tr!(
+            es: "Para usarlo: jigd --home {} --work <carpeta de trabajo>\n",
+            en: "To use it: jigd --home {} --work <work folder>\n",
             report.home.display()
         ));
         out(&text);
@@ -587,14 +662,14 @@ impl App {
             Ok(r) => {
                 let message = r["error"]["message"]
                     .as_str()
-                    .unwrap_or("error del servidor");
+                    .unwrap_or(msg!(es: "error del servidor", en: "server error").get());
                 json!({"status": "crit", "server": null,
-                    "problems": [{"level": "crit", "text": format!("jigd respondió con un error: {message}")}]})
+                    "problems": [{"level": "crit", "text": tr!(es: "jigd respondió con un error: {message}", en: "jigd answered with an error: {message}")}]})
             }
             Err(u) => {
                 let who = asked.as_deref().unwrap_or("jigd");
                 json!({"status": "crit", "server": null,
-                    "problems": [{"level": "crit", "text": format!("{who} no responde: {}", u.0)}]})
+                    "problems": [{"level": "crit", "text": tr!(es: "{who} no responde: {}", en: "{who} does not answer: {}", u.0)}]})
             }
         };
         // Standing permissions of cloned projects are files of this user: shown even with `jigd` down.
@@ -619,13 +694,14 @@ impl App {
             out(&format!("{v}\n"));
         } else {
             if let Some(url) = &asked {
-                out(&format!("Servidor consultado: {url}\n"));
+                out(&tr!(es: "Servidor consultado: {url}\n", en: "Server asked: {url}\n"));
             }
             out(&health_text(&health));
             for (server, project) in &grants {
                 let (server, project) = (crate::term::line(server), crate::term::line(project));
-                out(&format!(
-                    "Permiso permanente: las órdenes de {project} de {server} corren sin preguntar (se quita con jig --server {server} --project {project} trust --revoke).\n"
+                out(&tr!(
+                    es: "Permiso permanente: las órdenes de {project} de {server} corren sin preguntar (se quita con jig --server {server} --project {project} trust --revoke).\n",
+                    en: "Standing permission: the commands of {project} from {server} run without asking (remove it with jig --server {server} --project {project} trust --revoke).\n"
                 ));
             }
             if asked.is_none()
@@ -654,15 +730,16 @@ pub fn health_text(h: &Value) -> String {
         "jig health: {}\n",
         match status {
             "ok" => "OK",
-            "warn" => "ATENCIÓN",
-            _ => "CRÍTICO",
+            "warn" => msg!(es: "ATENCIÓN", en: "WARNING").get(),
+            _ => msg!(es: "CRÍTICO", en: "CRITICAL").get(),
         }
     );
     let u = |v: &Value| v.as_u64();
     if h["server"].is_object() {
         let s = &h["server"];
-        text.push_str(&format!(
-            "Servidor: en marcha desde hace {} (pid {}, versión {}, build {}), hogar {}\n",
+        text.push_str(&tr!(
+            es: "Servidor: en marcha desde hace {} (pid {}, versión {}, build {}), hogar {}\n",
+            en: "Server: running for {} (pid {}, version {}, build {}), home {}\n",
             human_age(u(&s["uptime_s"]).unwrap_or(0)),
             u(&s["pid"]).unwrap_or(0),
             s["version"].as_str().unwrap_or("?"),
@@ -670,8 +747,9 @@ pub fn health_text(h: &Value) -> String {
             s["home"].as_str().unwrap_or("?"),
         ));
         if let (Some(open), Some(soft)) = (u(&s["open_files"]), u(&s["nofile_soft"])) {
-            text.push_str(&format!(
-                "Descriptores: {open} abiertos de {soft}; conexiones {} (tope {}).\n",
+            text.push_str(&tr!(
+                es: "Descriptores: {open} abiertos de {soft}; conexiones {} (tope {}).\n",
+                en: "Descriptors: {open} open of {soft}; connections {} (limit {}).\n",
                 u(&s["connections"]).unwrap_or(0),
                 u(&s["max_connections"]).unwrap_or(0)
             ));
@@ -680,24 +758,28 @@ pub fn health_text(h: &Value) -> String {
             text.push_str(&format!("host_only: {why}\n"));
         }
         if let Some(cuts) = u(&s["open_cuts"]).filter(|c| *c > 0) {
-            text.push_str(&format!(
-                "Tropiezos de agentes abiertos: {cuts} (jig cuts los lista).\n"
+            text.push_str(&tr!(
+                es: "Tropiezos de agentes abiertos: {cuts} (jig cuts los lista).\n",
+                en: "Open agent stumbles: {cuts} (jig cuts lists them).\n"
             ));
         }
     } else {
-        text.push_str("Servidor: no responde\n");
+        text.push_str(msg!(es: "Servidor: no responde\n", en: "Server: does not answer\n").get());
     }
     if h["server"].is_object() {
         let d = &h["disk"];
         let disk = match (u(&d["used_pct"]), u(&d["free_bytes"])) {
-            (Some(p), Some(f)) => format!("{p} % usado, {} libres", human_bytes(f)),
-            _ => "sin dato".into(),
+            (Some(p), Some(f)) => {
+                tr!(es: "{p} % usado, {} libres", en: "{p}% used, {} free", human_bytes(f))
+            }
+            _ => msg!(es: "sin dato", en: "no data").get().into(),
         };
-        text.push_str(&format!(
-            "Disco: {disk}. Almacén: {}\n",
-            u(&h["store_bytes"]).map_or("sin dato".into(), human_bytes)
+        text.push_str(&tr!(
+            es: "Disco: {disk}. Almacén: {}\n",
+            en: "Disk: {disk}. Store: {}\n",
+            u(&h["store_bytes"]).map_or(msg!(es: "sin dato", en: "no data").get().into(), human_bytes)
         ));
-        text.push_str("Proyectos:\n");
+        text.push_str(msg!(es: "Proyectos:\n", en: "Projects:\n").get());
         for p in h["projects"].as_array().into_iter().flatten() {
             let v = &p["verify"];
             let marker = |m: &Value, name: &str| match (u(&m["tx"]), u(&m["age_s"])) {
@@ -706,36 +788,41 @@ pub fn health_text(h: &Value) -> String {
                         .as_str()
                         .filter(|k| !k.is_empty() && name == "@verde")
                         .map_or(String::new(), |k| format!(", {k}"));
-                    format!("{name} @{tx} (hace {}{kind})", human_age(age))
+                    tr!(es: "{name} @{tx} (hace {}{kind})", en: "{name} @{tx} ({} ago{kind})", human_age(age))
                 }
-                _ => format!("{name} ninguno"),
+                _ => tr!(es: "{name} ninguno", en: "{name} none"),
             };
             let q = &p["queue"];
-            text.push_str(&format!(
-                "  {:<14} @{}  último cambio hace {}  cola {}{}  {}  {}  sin verificar {} (completo {})  verificador {}{}\n",
+            text.push_str(&tr!(
+                es: "  {:<14} @{}  último cambio hace {}  cola {}{}  {}  {}  sin verificar {} (completo {})  verificador {}{}\n",
+                en: "  {:<14} @{}  last change {} ago  queue {}{}  {}  {}  unverified {} (full {})  verifier {}{}\n",
                 p["name"].as_str().unwrap_or("?"),
                 u(&p["tip"]).unwrap_or(0),
                 u(&p["tip_age_s"]).map_or("?".into(), human_age),
                 u(&q["waiting"]).unwrap_or(0),
-                if q["running"] == true { " (entrando un lote)" } else { "" },
+                if q["running"] == true { msg!(es: " (entrando un lote)", en: " (landing a batch)").get() } else { "" },
                 marker(&v["green"], "@verde"),
                 marker(&v["green_full"], "@verde-completo"),
                 u(&v["unverified"]).unwrap_or(0),
                 u(&v["unfull"]).unwrap_or(0),
                 v["mode"].as_str().unwrap_or("?"),
-                v["running"].as_str().map_or(String::new(), |ph| format!(", corriendo ({ph})")),
+                v["running"].as_str().map_or(String::new(), |ph| tr!(es: ", corriendo ({ph})", en: ", running ({ph})")),
             ));
             if v["incident"].is_object() {
-                text.push_str(&format!(
-                    "    incidente abierto hace {}: {}\n",
+                text.push_str(&tr!(
+                    es: "    incidente abierto hace {}: {}\n",
+                    en: "    incident open for {}: {}\n",
                     human_age(u(&v["incident"]["age_s"]).unwrap_or(0)),
-                    v["incident"]["summary"].as_str().unwrap_or("")
+                    crate::stored::shown_message(
+                        v["incident"]["summary"].as_str().unwrap_or("")
+                    )
                 ));
             }
         }
         for b in h["broken"].as_array().into_iter().flatten() {
-            text.push_str(&format!(
-                "  {:<14} NO ABRIÓ ({})\n",
+            text.push_str(&tr!(
+                es: "  {:<14} NO ABRIÓ ({})\n",
+                en: "  {:<14} DID NOT OPEN ({})\n",
                 b["name"].as_str().unwrap_or("?"),
                 b["code"].as_str().unwrap_or("?")
             ));
@@ -755,15 +842,17 @@ pub fn health_text(h: &Value) -> String {
                 })
                 .collect();
             text.push_str(&match u(&b["latest"]["age_s"]) {
-                Some(age) => format!(
-                    "Respaldos en {}: {}, el último hace {} ({})\n",
+                Some(age) => tr!(
+                    es: "Respaldos en {}: {}, el último hace {} ({})\n",
+                    en: "Backups in {}: {}, latest {} ago ({})\n",
                     b["dir"].as_str().unwrap_or("?"),
                     u(&b["count"]).unwrap_or(0),
                     human_age(age),
                     tips.join(", ")
                 ),
-                None => format!(
-                    "Respaldos en {}: ninguno\n",
+                None => tr!(
+                    es: "Respaldos en {}: ninguno\n",
+                    en: "Backups in {}: none\n",
                     b["dir"].as_str().unwrap_or("?")
                 ),
             });
@@ -771,14 +860,14 @@ pub fn health_text(h: &Value) -> String {
     }
     let problems = h["problems"].as_array().cloned().unwrap_or_default();
     if !problems.is_empty() {
-        text.push_str("Problemas:\n");
+        text.push_str(msg!(es: "Problemas:\n", en: "Problems:\n").get());
         for p in &problems {
             text.push_str(&format!(
                 "  [{}] {}\n",
                 if p["level"] == "crit" {
-                    "crítico"
+                    msg!(es: "crítico", en: "critical").get()
                 } else {
-                    "atención"
+                    msg!(es: "atención", en: "warning").get()
                 },
                 p["text"].as_str().unwrap_or("")
             ));

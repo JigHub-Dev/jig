@@ -229,7 +229,7 @@ fn a_waiting_read_returns_as_soon_as_something_happens_and_empty_when_time_is_up
     let socket = d.socket();
     let waiter = std::thread::spawn(move || {
         use std::io::{BufRead, Write};
-        let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        let mut s = jig_fs::os::UnixStream::connect(socket).unwrap();
         let line = format!(
             "{}\n",
             json!({"id": "w1", "op": "events", "args": {"project": "p", "after": cursor, "wait_ms": 10_000}})

@@ -1,4 +1,8 @@
+// lang:file
 //! Hand-written argument parsing for `jig`.
+
+use jig_types::lang::Text;
+use jig_types::{msg, tr};
 
 /// What the user asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +44,8 @@ pub enum Command {
     Photos,
     /// `jig release`.
     Release,
+    /// `jig config lang [en|es]`: the language of this person's `jig`; `None` asks which it is.
+    Config { lang: Option<jig_types::lang::Lang> },
     /// `jig split --paths P… [--task T] --motive M [--then …] [--dry-run]` (P14): a mixed draft enters as
     /// several changes.
     Split {
@@ -303,8 +309,7 @@ pub struct SplitGroupArg {
     pub motive: Option<String>,
 }
 
-const HOOK_USAGE: &str =
-    "uso: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>";
+const HOOK_USAGE: Text = msg!(es: "uso: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>", en: "usage: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>");
 
 /// The filters of `jig log` that combine with the original ones (P4.4); all optional.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -400,9 +405,21 @@ pub struct Cli {
 }
 
 /// One-line usage summary.
-pub const USAGE: &str = "uso: jig <init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|version|update|help> [argumentos] [--json]";
+macro_rules! usage {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            "<init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|config|version|update|help>",
+            $tail
+        )
+    };
+}
 
-const SPLIT_USAGE: &str = "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--replace <ruta>]... [--dry-run]  (lo que ningún grupo toma queda como borrador)";
+pub const USAGE: &str = usage!("uso: jig ", " [argumentos] [--json]");
+/// The same line in English.
+pub const USAGE_EN: &str = usage!("usage: jig ", " [arguments] [--json]");
+
+const SPLIT_USAGE: Text = msg!(es: "uso: jig split --paths <ruta>... [--task T] --motive \"por qué\" [--then --paths <ruta>... --task U --motive \"…\"] [--replace <ruta>]... [--dry-run]  (lo que ningún grupo toma queda como borrador)", en: "usage: jig split --paths <path>... [--task T] --motive \"why\" [--then --paths <path>... --task U --motive \"…\"] [--replace <path>]... [--dry-run]  (what no group takes stays as draft)");
 
 /// `A3`: a change held for a person (`jig diff A3`).
 pub(crate) fn approval_token(s: &str) -> bool {
@@ -439,14 +456,16 @@ use crate::newcomer::git_hint;
 fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<Command, String> {
     if stat && all {
         return Err(
-            "--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto".into(),
+            msg!(es: "--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto", en: "--stat and --all exclude each other: --stat is only the summary, --all the whole text").get().into(),
         );
     }
     if let Some(bad) = rest
         .first()
         .filter(|t| t.starts_with('@') && t.contains("..") && !range_token(t))
     {
-        return Err(format!("rango inválido: {bad} (usa @A..@B o @A..)"));
+        return Err(tr!(
+            es: "rango inválido: {bad} (usa @A..@B o @A..)",
+            en: "invalid range: {bad} (use @A..@B or @A..)"));
     }
     let (tx, path) = match rest {
         [] => (None, None),
@@ -465,7 +484,14 @@ fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<C
     })
 }
 
-/// Parses `args` (without the program name); the error is a one-line Spanish message.
+const UNKNOWN_COMMAND: Text = msg!(es: "comando desconocido: ", en: "unknown command: ");
+
+/// Whether `message`, what [`parse`] said of `args`, is that there is no such command.
+pub fn is_unknown_command(args: &[String], message: &str) -> bool {
+    message.starts_with(UNKNOWN_COMMAND.get()) || args.iter().any(|a| git_hint(a) == Some(message))
+}
+
+/// Parses `args` (without the program name); the error is a one-line message.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     // Before the options: `git commit -m x` or `git pull --rebase` get the hint, not a complaint.
     // `push` as Git says it is a habit; with a jig address or a flag of ours it is `jig push`.
@@ -565,9 +591,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut passthrough: Vec<String> = Vec::new();
     let mut iter = args.iter();
     let value = |iter: &mut std::slice::Iter<'_, String>, flag: &str| {
-        iter.next()
-            .cloned()
-            .ok_or_else(|| format!("{flag} necesita un valor"))
+        iter.next().cloned().ok_or_else(|| {
+            tr!(
+                es: "{flag} necesita un valor",
+                en: "{flag} needs a value")
+        })
     };
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -614,7 +642,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     cur_group.paths.push(path);
                 }
                 if cur_group.paths.is_empty() {
-                    return Err("--paths necesita al menos una ruta".into());
+                    return Err(msg!(es: "--paths necesita al menos una ruta", en: "--paths needs at least one path").get().into());
                 }
             }
             "--replace" => replace.push(value(&mut iter, "--replace")?),
@@ -646,9 +674,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--markers" => markers_flag = Some(value(&mut iter, "--markers")?),
             "--inline" => inline_flag = true,
             flag @ ("--offset" | "--length") => {
-                let v = value(&mut iter, flag)?
-                    .parse::<u64>()
-                    .map_err(|_| format!("{flag} necesita un número de bytes"))?;
+                let v = value(&mut iter, flag)?.parse::<u64>().map_err(|_| {
+                    tr!(
+                        es: "{flag} necesita un número de bytes",
+                        en: "{flag} needs a number of bytes")
+                })?;
                 if flag == "--offset" {
                     offset_flag = Some(v);
                 } else {
@@ -661,7 +691,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 wait_ms_flag = Some(
                     value(&mut iter, "--wait-ms")?
                         .parse()
-                        .map_err(|_| "--wait-ms necesita un número de milisegundos".to_string())?,
+                        .map_err(|_| msg!(es: "--wait-ms necesita un número de milisegundos", en: "--wait-ms needs a number of milliseconds").get().to_string())?,
                 );
             }
             "--no-autostart" => no_autostart = true,
@@ -671,9 +701,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--mine" => mine = true,
             "--theirs" => theirs = true,
             "-n" => {
-                limit = value(&mut iter, "-n")?
-                    .parse()
-                    .map_err(|_| "-n necesita un número".to_string())?;
+                limit = value(&mut iter, "-n")?.parse().map_err(|_| {
+                    msg!(es: "-n necesita un número", en: "-n needs a number")
+                        .get()
+                        .to_string()
+                })?;
                 n_given = Some(limit);
             }
             "--changes" => only_changes = true,
@@ -685,8 +717,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 green = true;
                 let level = flag.trim_start_matches("--green=");
                 if !matches!(level, "full" | "fast" | "any") {
-                    return Err(format!(
-                        "{flag} no existe: usa --green (lo que pide el proyecto), --green=full o --green=fast (también el verde rápido)"
+                    return Err(tr!(
+                        es: "{flag} no existe: usa --green (lo que pide el proyecto), --green=full o --green=fast (también el verde rápido)",
+                        en: "{flag} does not exist: use --green (what the project asks for), --green=full or --green=fast (also fast green)"
                     ));
                 }
                 green_level = Some(if level == "full" { "full" } else { "fast" }.to_string());
@@ -697,17 +730,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--queue-timeout" => {
                 queue_timeout =
                     Some(value(&mut iter, "--queue-timeout")?.parse().map_err(|_| {
-                        "--queue-timeout necesita un número de segundos".to_string()
+                        msg!(es: "--queue-timeout necesita un número de segundos", en: "--queue-timeout needs a number of seconds").get().to_string()
                     })?);
             }
             "--repack" => repack_flag = true,
             "--verify-blobs" => verify_flag = true,
             "--max-depth" => {
-                max_depth_flag = Some(
-                    value(&mut iter, "--max-depth")?
-                        .parse()
-                        .map_err(|_| "--max-depth necesita un número".to_string())?,
-                );
+                max_depth_flag = Some(value(&mut iter, "--max-depth")?.parse().map_err(|_| {
+                    msg!(es: "--max-depth necesita un número", en: "--max-depth needs a number")
+                        .get()
+                        .to_string()
+                })?);
             }
             "--push" => push_remote = Some(value(&mut iter, "--push")?),
             "--history" => history_flag = true,
@@ -731,16 +764,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--notes" => {
                 let v = value(&mut iter, "--notes")?;
                 if v != "-" {
-                    return Err("--notes solo acepta - (entrada estándar); para un archivo usa --notes-file <ruta>".into());
+                    return Err(msg!(es: "--notes solo acepta - (entrada estándar); para un archivo usa --notes-file <ruta>", en: "--notes only accepts - (standard input); for a file use --notes-file <path>").get().into());
                 }
                 notes_file = Some(v);
             }
             flag @ ("--follows" | "--fixes" | "--relates") => {
                 let v = value(&mut iter, flag)?;
-                let n = v
-                    .trim_start_matches('@')
-                    .parse::<u64>()
-                    .map_err(|_| format!("{flag} necesita un cambio, por ejemplo {flag} @12"))?;
+                let n = v.trim_start_matches('@').parse::<u64>().map_err(|_| {
+                    tr!(
+                        es: "{flag} necesita un cambio, por ejemplo {flag} @12",
+                        en: "{flag} needs a change, for example {flag} @12")
+                })?;
                 links.push((flag.trim_start_matches("--").to_string(), n));
             }
             "--kind" => kind = Some(value(&mut iter, "--kind")?),
@@ -776,7 +810,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             flag if ops_flags.accept(flag, &mut iter)? => {}
             flag if disco_flags.accept(flag, &mut iter)? => {}
             flag if metrics_flags.accept(flag, &mut iter)? => {}
-            flag if flag.starts_with("--") => return Err(format!("opción desconocida: {flag}")),
+            flag if flag.starts_with("--") => {
+                return Err(tr!(
+                es: "opción desconocida: {flag}",
+                en: "unknown option: {flag}"));
+            }
             _ => positional.push(arg.clone()),
         }
     }
@@ -793,8 +831,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         None if version_flag && !help_flag => Command::Version,
         None => Command::Help { topic: None },
-        Some(_) if version_flag => return Err("uso: jig --version (va solo)".into()),
+        Some(_) if version_flag => return Err(msg!(es: "uso: jig --version (va solo)", en: "usage: jig --version (on its own)").get().into()),
         Some("version") => no_args(&rest, Command::Version, "version")?,
+        Some("config") => {
+            let usage = msg!(es: "uso: jig config lang [en|es]", en: "usage: jig config lang [en|es]").get();
+            match rest.as_slice() {
+                [key] if key == "lang" => Command::Config { lang: None },
+                [key, value] if key == "lang" => Command::Config {
+                    lang: Some(jig_types::lang::Lang::parse(value).ok_or(usage)?),
+                },
+                _ => return Err(usage.into()),
+            }
+        }
         Some("init") => match rest.as_slice() {
             [] => Command::Init {
                 dir: None,
@@ -804,7 +852,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 dir: Some(dir.clone()),
                 template,
             },
-            _ => return Err("uso: jig init [<carpeta>] [--project <nombre>] [--template]".into()),
+            _ => return Err(msg!(es: "uso: jig init [<carpeta>] [--project <nombre>] [--template]", en: "usage: jig init [<folder>] [--project <name>] [--template]").get().into()),
         },
         Some("update") => no_args(
             &rest,
@@ -822,7 +870,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 target: Some(target.clone()),
                 editor: only_code,
             },
-            _ => return Err("uso: jig open [<carpeta o tarea>] [--code]".into()),
+            _ => return Err(msg!(es: "uso: jig open [<carpeta o tarea>] [--code]", en: "usage: jig open [<folder or task>] [--code]").get().into()),
         },
         Some("help") => Command::Help {
             topic: rest.first().cloned(),
@@ -832,11 +880,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 dir: dir.clone(),
                 template,
             },
-            _ => return Err("uso: jig import <carpeta> --project <nombre> [--template]".into()),
+            _ => return Err(msg!(es: "uso: jig import <carpeta> --project <nombre> [--template]", en: "usage: jig import <folder> --project <name> [--template]").get().into()),
         },
         Some("start") => {
             if rest.is_empty() {
-                return Err("uso: jig start \"tarea\"".into());
+                return Err(msg!(es: "uso: jig start \"tarea\"", en: "usage: jig start \"task\"").get().into());
             }
             Command::Start {
                 task: rest.join(" "),
@@ -849,7 +897,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("watch") => no_args(&rest, Command::Watch, "watch")?,
         Some("split") => {
             if !rest.is_empty() {
-                return Err(SPLIT_USAGE.into());
+                return Err(SPLIT_USAGE.get().into());
             }
             if cur_group != SplitGroupArg::default() {
                 groups.push(std::mem::take(&mut cur_group));
@@ -859,7 +907,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     .iter()
                     .any(|g| g.paths.is_empty() || g.motive.as_deref().is_none_or(str::is_empty))
             {
-                return Err(SPLIT_USAGE.into());
+                return Err(SPLIT_USAGE.get().into());
             }
             Command::Split {
                 groups,
@@ -870,7 +918,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             [child] => Command::Adopt {
                 child: child.clone(),
             },
-            _ => return Err("uso: jig adopt <carpeta-hija>  (jig status lista las hijas)".into()),
+            _ => return Err(msg!(es: "uso: jig adopt <carpeta-hija>  (jig status lista las hijas)", en: "usage: jig adopt <child-folder>  (jig status lists the children)").get().into()),
         },
         Some("photos") => no_args(&rest, Command::Photos, "photos")?,
         Some("release") => no_args(&rest, Command::Release, "release")?,
@@ -884,11 +932,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 id: id.clone(),
                 remove: verb == "deny",
             },
-            _ => return Err("uso: jig runner allow|deny <iss-url> <id del runner> · jig runner revoke <iss-url> <sub>".into()),
+            _ => return Err(msg!(es: "uso: jig runner allow|deny <iss-url> <id del runner> · jig runner revoke <iss-url> <sub>", en: "usage: jig runner allow|deny <iss-url> <runner id> · jig runner revoke <iss-url> <sub>").get().into()),
         },
         Some("trust") => {
             if trust_revoke && (trust_always || trust_hash.is_some()) {
-                return Err("uso: jig trust [--hash <huella> | --always | --revoke]".into());
+                return Err(msg!(es: "uso: jig trust [--hash <huella> | --always | --revoke]", en: "usage: jig trust [--hash <hash> | --always | --revoke]").get().into());
             }
             let trust = Command::Trust {
                 hash: trust_hash,
@@ -901,7 +949,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("board") => no_args(&rest, Command::Board, "board")?,
         Some("test") => {
             if !rest.is_empty() {
-                return Err("uso: jig test [--full] [-- comando]".into());
+                return Err(msg!(es: "uso: jig test [--full] [-- comando]", en: "usage: jig test [--full] [-- command]").get().into());
             }
             Command::Test {
                 command: passthrough,
@@ -910,7 +958,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         Some("land") => {
             if rest.is_empty() {
-                return Err("uso: jig land \"motivo\" (el motivo es obligatorio)".into());
+                return Err(msg!(es: "uso: jig land \"motivo\" (el motivo es obligatorio)", en: "usage: jig land \"reason\" (the reason is required)").get().into());
             }
             Command::Land {
                 motive: rest.join(" "),
@@ -933,20 +981,20 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 path: path.clone(),
                 take: "edited",
             },
-            _ => return Err("uso: jig resolve <ruta>  (cierra el archivo ya editado)  ·  jig resolve <ruta> --theirs|--mine (descarta una de las dos versiones)".into()),
+            _ => return Err(msg!(es: "uso: jig resolve <ruta>  (cierra el archivo ya editado)  ·  jig resolve <ruta> --theirs|--mine (descarta una de las dos versiones)", en: "usage: jig resolve <path>  (closes the file you edited)  ·  jig resolve <path> --theirs|--mine (discards one of the two versions)").get().into()),
         },
         Some("undo") => match rest.as_slice() {
             [photo] => Command::Undo {
                 photo: photo.trim_start_matches('#').parse().map_err(|_| {
-                    "uso: jig undo <número de foto> (jig photos las lista)".to_string()
+                    msg!(es: "uso: jig undo <número de foto> (jig photos las lista)", en: "usage: jig undo <snapshot number> (jig photos lists them)").get().to_string()
                 })?,
             },
-            _ => return Err("uso: jig undo <número de foto> (jig photos las lista)".into()),
+            _ => return Err(msg!(es: "uso: jig undo <número de foto> (jig photos las lista)", en: "usage: jig undo <snapshot number> (jig photos lists them)").get().into()),
         },
         Some("discard") => {
             let all = approval_flags.all();
             if all != rest.is_empty() {
-                return Err("uso: jig discard <ruta>...  ·  jig discard --all  (devuelve a tu base; rutas relativas a la raíz de la carpeta)".into());
+                return Err(msg!(es: "uso: jig discard <ruta>...  ·  jig discard --all  (devuelve a tu base; rutas relativas a la raíz de la carpeta)", en: "usage: jig discard <path>...  ·  jig discard --all  (puts back to your base; paths relative to the folder root)").get().into());
             }
             Command::Discard {
                 paths: rest.clone(),
@@ -965,7 +1013,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                     let (a, b) = range.split_once("..").unwrap_or_default();
                     let end = |t: &str| t.is_empty() || tx_token(t);
                     if !end(a) || !end(b) || (a.is_empty() && b.is_empty()) {
-                        return Err("uso: jig log [@A..@B | @A.. | ..@B] [filtros] (@A y @B son @N o marcadores)".into());
+                        return Err(msg!(es: "uso: jig log [@A..@B | @A.. | ..@B] [filtros] (@A y @B son @N o marcadores)", en: "usage: jig log [@A..@B | @A.. | ..@B] [filters] (@A and @B are @N or markers)").get().into());
                     }
                     if !a.is_empty() {
                         extra.from = Some(a.to_string());
@@ -974,7 +1022,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                         extra.to = Some(b.to_string());
                     }
                 }
-                _ => return Err("uso: jig log [@A..@B | @A.. | ..@B] [filtros]".into()),
+                _ => return Err(msg!(es: "uso: jig log [@A..@B | @A.. | ..@B] [filtros]", en: "usage: jig log [@A..@B | @A.. | ..@B] [filters]").get().into()),
             }
             Command::Log {
                 limit,
@@ -991,7 +1039,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 Some(n) => Some(
                     n.trim_start_matches('@')
                         .parse::<u64>()
-                        .map_err(|_| "--after necesita el número del último evento visto (o now)".to_string())?,
+                        .map_err(|_| msg!(es: "--after necesita el número del último evento visto (o now)", en: "--after needs the number of the last event seen (or now)").get().to_string())?,
                 ),
             };
             Command::Events {
@@ -1012,20 +1060,20 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 path: path.clone(),
                 follow: follow_flag,
             },
-            _ => return Err("uso: jig blame [@N] <ruta> [--follow]".into()),
+            _ => return Err(msg!(es: "uso: jig blame [@N] <ruta> [--follow]", en: "usage: jig blame [@N] <path> [--follow]").get().into()),
         },
         Some("queue") => no_args(&rest, Command::Queue, "queue")?,
         Some("tests") => match rest.as_slice() {
             [] => Command::Tests { tx: None, detail: detail_flag },
             [tx] if tx_token(tx) => Command::Tests { tx: Some(tx.clone()), detail: detail_flag },
-            _ => return Err("uso: jig tests [@N] [--detail]".into()),
+            _ => return Err(msg!(es: "uso: jig tests [@N] [--detail]", en: "usage: jig tests [@N] [--detail]").get().into()),
         },
         Some("runs") => {
             let before = match extra.before.as_deref() {
                 None => None,
                 Some(n) => Some(
                     n.parse::<u64>()
-                        .map_err(|_| "--before necesita el número de una corrida (run_id)".to_string())?,
+                        .map_err(|_| msg!(es: "--before necesita el número de una corrida (run_id)", en: "--before needs the number of a run (run_id)").get().to_string())?,
                 ),
             };
             no_args(&rest, Command::Runs { before, limit: n_given }, "runs")?
@@ -1033,17 +1081,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("zones") => match rest.as_slice() {
             [] => Command::Zones { path: None },
             [path] => Command::Zones { path: Some(path.clone()) },
-            _ => return Err("uso: jig zones [<ruta>]".into()),
+            _ => return Err(msg!(es: "uso: jig zones [<ruta>]", en: "usage: jig zones [<path>]").get().into()),
         },
         Some("diff") => diff_command(
             &rest,
             stat_flag,
             approval_flags.all(),
-            "uso: jig diff [@N | @A..@B | @A..] [ruta] [--stat | --all]  (sin @N: tu borrador contra su base)",
+            msg!(es: "uso: jig diff [@N | @A..@B | @A..] [ruta] [--stat | --all]  (sin @N: tu borrador contra su base)", en: "usage: jig diff [@N | @A..@B | @A..] [path] [--stat | --all]  (without @N: your draft against its base)").get(),
         )?,
         Some("show") if diff_flag && json && rest.len() <= 2 && rest.first().is_some_and(|t| tx_token(t)) => {
             if stat_flag && approval_flags.all() {
-                return Err("--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto".into());
+                return Err(msg!(es: "--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto", en: "--stat and --all exclude each other: --stat is only the summary, --all the whole text").get().into());
             }
             Command::ShowDiff {
                 tx: rest[0].clone(),
@@ -1056,7 +1104,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             &rest,
             stat_flag,
             approval_flags.all(),
-            "uso: jig show @N --diff [ruta]",
+            msg!(es: "uso: jig show @N --diff [ruta]", en: "usage: jig show @N --diff [path]").get(),
         )?,
         Some("show") => match rest.as_slice() {
             [] => Command::Show { tx: None, full },
@@ -1064,7 +1112,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 tx: Some(tx.clone()),
                 full,
             },
-            _ => return Err("uso: jig show [@N] [--full]".into()),
+            _ => return Err(msg!(es: "uso: jig show [@N] [--full]", en: "usage: jig show [@N] [--full]").get().into()),
         },
         Some("note") => match rest.as_slice() {
             [tx, text @ ..]
@@ -1081,7 +1129,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             _ => {
                 return Err(
-                    "uso: jig note @N \"texto\" [--kind review-ok|review-concern|info] [--notes-file F]  ·  jig note @N --resolve N3"
+                    msg!(es: "uso: jig note @N \"texto\" [--kind review-ok|review-concern|info] [--notes-file F]  ·  jig note @N --resolve N3", en: "usage: jig note @N \"text\" [--kind review-ok|review-concern|info] [--notes-file F]  ·  jig note @N --resolve N3").get()
                         .into(),
                 );
             }
@@ -1090,15 +1138,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             [target] => Command::Why {
                 target: target.clone(),
             },
-            _ => return Err("uso: jig why <ruta>[:línea]".into()),
+            _ => return Err(msg!(es: "uso: jig why <ruta>[:línea]", en: "usage: jig why <path>[:line]").get().into()),
         },
         Some("search") => {
             let query = rest.join(" ");
             if only_changes && only_code {
-                return Err("uso: jig search \"pregunta\" [--changes|--code]: elige una de las dos".into());
+                return Err(msg!(es: "uso: jig search \"pregunta\" [--changes|--code]: elige una de las dos", en: "usage: jig search \"question\" [--changes|--code]: pick one of the two").get().into());
             }
             if query.trim().is_empty() && !reindex && !status_flag {
-                return Err("uso: jig search \"pregunta\" [--changes|--code] [-n N] [--json]  ·  jig search --status  ·  jig search --reindex".into());
+                return Err(msg!(es: "uso: jig search \"pregunta\" [--changes|--code] [-n N] [--json]  ·  jig search --status  ·  jig search --reindex", en: "usage: jig search \"question\" [--changes|--code] [-n N] [--json]  ·  jig search --status  ·  jig search --reindex").get().into());
             }
             Command::Search {
                 query,
@@ -1117,7 +1165,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             [event] => Command::Hook {
                 event: event.clone(),
             },
-            _ => return Err(HOOK_USAGE.into()),
+            _ => return Err(HOOK_USAGE.get().into()),
         },
         Some("agent-kit") => match rest.as_slice() {
             [a] if (a == "install" && !(global && (cursor_flag || print_permissions)))
@@ -1132,12 +1180,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
             }
             _ => {
-                return Err("uso: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show".into());
+                return Err(msg!(es: "uso: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show", en: "usage: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show").get().into());
             }
         },
         Some("cat") if base_flag => match rest.as_slice() {
             [path] if !inline_flag => Command::CatBase { path: path.clone() },
-            _ => return Err("uso: jig cat --base <ruta>".into()),
+            _ => return Err(msg!(es: "uso: jig cat --base <ruta>", en: "usage: jig cat --base <path>").get().into()),
         },
         Some("cat") if inline_flag => match rest.as_slice() {
             [path] => Command::CatInline {
@@ -1152,7 +1200,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 offset: offset_flag,
                 length: length_flag,
             },
-            _ => return Err("uso: jig cat [@N] <ruta> --inline [--offset N] [--length N]".into()),
+            _ => return Err(msg!(es: "uso: jig cat [@N] <ruta> --inline [--offset N] [--length N]", en: "usage: jig cat [@N] <path> --inline [--offset N] [--length N]").get().into()),
         },
         Some("tree") => match rest.as_slice() {
             [] => Command::Tree { tx: None, path: None },
@@ -1162,7 +1210,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 tx: Some(tx.clone()),
                 path: Some(path.clone()),
             },
-            _ => return Err("uso: jig tree [@N] [<carpeta>]".into()),
+            _ => return Err(msg!(es: "uso: jig tree [@N] [<carpeta>]", en: "usage: jig tree [@N] [<folder>]").get().into()),
         },
         Some("cat") => match rest.as_slice() {
             [path] => Command::Cat {
@@ -1173,12 +1221,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 tx: Some(tx.clone()),
                 path: path.clone(),
             },
-            _ => return Err("uso: jig cat [@N] <ruta>".into()),
+            _ => return Err(msg!(es: "uso: jig cat [@N] <ruta>", en: "usage: jig cat [@N] <path>").get().into()),
         },
         Some("export") => match rest.as_slice() {
             [_] | [_, _] if verify && !green => {
                 return Err(
-                    "--verify va con --green: jig export --green --verify <carpeta>".into(),
+                    msg!(es: "--verify va con --green: jig export --green --verify <carpeta>", en: "--verify goes with --green: jig export --green --verify <folder>").get().into(),
                 );
             }
             [dest] => Command::Export {
@@ -1195,13 +1243,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 level: None,
                 verify,
             },
-            _ => return Err("uso: jig export [@N | --green] <carpeta destino>".into()),
+            _ => return Err(msg!(es: "uso: jig export [@N | --green] <carpeta destino>", en: "usage: jig export [@N | --green] <destination folder>").get().into()),
         },
         Some("push") => {
             let target = match rest.as_slice() {
                 [] => None,
                 [url, dest] => Some((url.clone(), dest.clone())),
-                _ => return Err("uso: jig push [<url> <destino>] [--new] [--dry-run | --check-tip | --confirm <id>] [--allow-tip-omissions]".into()),
+                _ => return Err(msg!(es: "uso: jig push [<url> <destino>] [--new] [--dry-run | --check-tip | --confirm <id>] [--allow-tip-omissions]", en: "usage: jig push [<url> <destination>] [--new] [--dry-run | --check-tip | --confirm <id>] [--allow-tip-omissions]").get().into()),
             };
             Command::Push {
                 target,
@@ -1213,13 +1261,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
         }
         Some("git") => {
-            const USO: &str = "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] [--dry-run [--json]] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run";
+            const USO: Text = msg!(es: "uso: jig git export [@N | --green[=full|fast]] [--push <remoto>] [--markers all] <carpeta del repositorio>\n     jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n     jig git upload [--branch <rama>] [--allow-mass-delete] [--dry-run [--json]] <repositorio local> --project <nombre>\n     jig git pull <remoto> [--branch <rama>] [--dry-run]\n     jig git mirror set <remoto> [--when land|green] [--branch <rama>] (solo una persona, en su terminal) · jig git mirror off|status|run", en: "usage: jig git export [@N | --green[=full|fast]] [--push <remote>] [--markers all] <repository folder>\n     jig git import [--history] [--branch <branch>] <repository> --project <name>\n     jig git upload [--branch <branch>] [--allow-mass-delete] [--dry-run [--json]] <local repository> --project <name>\n     jig git pull <remote> [--branch <branch>] [--dry-run]\n     jig git mirror set <remote> [--when land|green] [--branch <branch>] (only a person, in their terminal) · jig git mirror off|status|run");
             let setting = matches!(rest.as_slice(), [a, b, _] if a == "mirror" && b == "set");
             if when_flag.is_some() && !setting {
-                return Err("--when solo va con jig git mirror set".into());
+                return Err(msg!(es: "--when solo va con jig git mirror set", en: "--when only goes with jig git mirror set").get().into());
             }
             if dry_run && rest.first().is_some_and(|c| c == "mirror") {
-                return Err("jig git mirror no tiene --dry-run".into());
+                return Err(msg!(es: "jig git mirror no tiene --dry-run", en: "jig git mirror has no --dry-run").get().into());
             }
             match rest.as_slice() {
                 [sub, remote] if sub == "pull" => Command::GitPull {
@@ -1269,17 +1317,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                         markers: markers_flag,
                     }
                 }
-                _ => return Err(USO.into()),
+                _ => return Err(USO.get().into()),
             }
         }
         Some("verify") if cancel => {
             if now || full || wait || forget || dismiss.is_some() {
-                return Err("uso: jig verify --cancel (va solo)".into());
+                return Err(msg!(es: "uso: jig verify --cancel (va solo)", en: "usage: jig verify --cancel (on its own)").get().into());
             }
             no_args(&rest, Command::VerifyCancel, "verify --cancel")?
         }
         Some("verify") if accept_rules.is_some() => {
-            let usage = "uso: jig verify --accept-rules @N --reason \"motivo\" (solo una persona, en su terminal)";
+            let usage = msg!(es: "uso: jig verify --accept-rules @N --reason \"motivo\" (solo una persona, en su terminal)", en: "usage: jig verify --accept-rules @N --reason \"reason\" (only a person, in their terminal)").get();
             let tx = accept_rules
                 .as_deref()
                 .and_then(|n| n.trim_start_matches('@').parse::<u64>().ok());
@@ -1297,11 +1345,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             [tx] if tx_token(tx) && dismiss.is_none() && !now => Command::VerifyForget {
                 tx: Some(tx.clone()),
             },
-            _ => return Err("uso: jig verify --forget-receipts [@N]".into()),
+            _ => return Err(msg!(es: "uso: jig verify --forget-receipts [@N]", en: "usage: jig verify --forget-receipts [@N]").get().into()),
         },
         Some("verify") => match dismiss {
             Some(n) if n.starts_with('@') => {
-                let usage = "uso: jig verify --dismiss @N \"motivo\" (cierra la sospecha sobre ese cambio)";
+                let usage = msg!(es: "uso: jig verify --dismiss @N \"motivo\" (cierra la sospecha sobre ese cambio)", en: "usage: jig verify --dismiss @N \"reason\" (closes the suspicion on that change)").get();
                 let tx = n[1..].parse::<u64>().map_err(|_| usage.to_string())?;
                 let reason = rest.join(" ");
                 if now || reason.trim().is_empty() {
@@ -1313,25 +1361,25 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 let incident = n
                     .trim_start_matches('#')
                     .parse::<u64>()
-                    .map_err(|_| "uso: jig verify --dismiss <n> \"motivo\" (n es el número del incidente)".to_string())?;
+                    .map_err(|_| msg!(es: "uso: jig verify --dismiss <n> \"motivo\" (n es el número del incidente)", en: "usage: jig verify --dismiss <n> \"reason\" (n is the number of the incident)").get().to_string())?;
                 let reason = rest.join(" ");
                 if now || reason.trim().is_empty() {
-                    return Err("uso: jig verify --dismiss <n> \"motivo\" (el motivo es obligatorio)".into());
+                    return Err(msg!(es: "uso: jig verify --dismiss <n> \"motivo\" (el motivo es obligatorio)", en: "usage: jig verify --dismiss <n> \"reason\" (the reason is required)").get().into());
                 }
                 Command::VerifyDismiss { incident, reason }
             }
             None if (full || wait) && !now => {
-                return Err("--full y --wait van con --now: jig verify --now [--full] [--wait]".into());
+                return Err(msg!(es: "--full y --wait van con --now: jig verify --now [--full] [--wait]", en: "--full and --wait go with --now: jig verify --now [--full] [--wait]").get().into());
             }
             None => no_args(
                 &rest,
                 Command::Verify { now, full, wait },
-                "verify [--now [--full] [--wait] | --dismiss <n> \"motivo\"]",
+                msg!(es: "verify [--now [--full] [--wait] | --dismiss <n> \"motivo\"]", en: "verify [--now [--full] [--wait] | --dismiss <n> \"reason\"]").get(),
             )?,
         },
         Some("reapply") => match rest.as_slice() {
             [tx] if tx_token(tx) => Command::Reapply { tx: tx.clone() },
-            _ => return Err("uso: jig reapply @N (un cambio que fue revertido)".into()),
+            _ => return Err(msg!(es: "uso: jig reapply @N (un cambio que fue revertido)", en: "usage: jig reapply @N (a change that was reverted)").get().into()),
         },
         Some("revert") => match rest.as_slice() {
             [tx] if tx_token(tx) => Command::Revert {
@@ -1339,12 +1387,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 reason: reason_flag,
                 allow_mass_delete,
             },
-            _ => return Err("uso: jig revert @N --reason \"motivo\" [--dry-run]".into()),
+            _ => return Err(msg!(es: "uso: jig revert @N --reason \"motivo\" [--dry-run]", en: "usage: jig revert @N --reason \"reason\" [--dry-run]").get().into()),
         },
         Some("repair") => match rest.as_slice() {
             [_] if recheck && once => {
                 return Err(
-                    "jig repair @N --recheck no lleva --once: no llama a ningún modelo, solo vuelve a comprobar el resultado conservado".into(),
+                    msg!(es: "jig repair @N --recheck no lleva --once: no llama a ningún modelo, solo vuelve a comprobar el resultado conservado", en: "jig repair @N --recheck does not take --once: it calls no model, it only checks the kept result again").get().into(),
                 );
             }
             [tx] if tx_token(tx) => Command::Repair {
@@ -1355,7 +1403,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             },
             _ => {
                 return Err(
-                    "uso: jig repair @N [--once | --recheck] [--wait] (un cambio que el verificador revirtió; --once lo intenta aunque [repair] esté apagado; --recheck vuelve a comprobar, sin modelo, el resultado conservado de un intento rechazado por el servidor)".into(),
+                    msg!(es: "uso: jig repair @N [--once | --recheck] [--wait] (un cambio que el verificador revirtió; --once lo intenta aunque [repair] esté apagado; --recheck vuelve a comprobar, sin modelo, el resultado conservado de un intento rechazado por el servidor)", en: "usage: jig repair @N [--once | --recheck] [--wait] (a change the verifier reverted; --once tries even with [repair] off; --recheck checks again, without a model, the kept result of an attempt the server rejected)").get().into(),
                 );
             }
         },
@@ -1392,7 +1440,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ops_flags.work(),
         )?),
         Some(name) if crate::ops_cmd::is_ours(name) => {
-            Command::Ops(crate::ops_cmd::parse(name, &rest, ops_flags)?)
+            Command::Ops(crate::ops_cmd::parse(name, &rest, ops_flags, full)?)
         }
         Some(name) if crate::metrics_cmd::is_ours(name) => Command::Metrics(crate::metrics_cmd::parse(
             name,
@@ -1415,16 +1463,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         )?),
         Some(other) => {
             return Err(git_hint(other).map_or_else(
-                || format!("comando desconocido: {other}; jig help"),
+                || format!("{}{other}; jig help", UNKNOWN_COMMAND.get()),
                 str::to_string,
             ));
         }
     };
     if discard_flag && command != Command::Release {
-        return Err("--discard solo va con jig release".into());
+        return Err(msg!(es: "--discard solo va con jig release", en: "--discard only goes with jig release").get().into());
     }
     if no_photo && command != Command::Status {
-        return Err("--no-photo solo va con jig status".into());
+        return Err(msg!(es: "--no-photo solo va con jig status", en: "--no-photo only goes with jig status").get().into());
     }
     if review_flag
         && !matches!(
@@ -1432,13 +1480,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Command::Land { .. } | Command::Trunk(crate::trunk_cmd::TrunkCmd::Graft { .. })
         )
     {
-        return Err("--review solo va con jig land y jig graft".into());
+        return Err(msg!(es: "--review solo va con jig land y jig graft", en: "--review only goes with jig land and jig graft").get().into());
     }
     let extra_task_for_land = task_cli;
     if (push_new || check_tip || allow_tip_omissions || confirm_given)
         && !matches!(command, Command::Push { .. })
     {
-        return Err("--new, --check-tip, --confirm y --allow-tip-omissions son de jig push".into());
+        return Err(msg!(es: "--new, --check-tip, --confirm y --allow-tip-omissions son de jig push", en: "--new, --check-tip, --confirm and --allow-tip-omissions belong to jig push").get().into());
     }
     let dry_run_for_cli = dry_run;
     Ok(Cli {
@@ -1479,7 +1527,9 @@ fn no_args(rest: &[String], command: Command, name: &str) -> Result<Command, Str
     if rest.is_empty() {
         Ok(command)
     } else {
-        Err(format!("uso: jig {name} (sin argumentos)"))
+        Err(tr!(
+            es: "uso: jig {name} (sin argumentos)",
+            en: "usage: jig {name} (no arguments)"))
     }
 }
 

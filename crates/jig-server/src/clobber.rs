@@ -6,6 +6,9 @@
 //! removed, and braces and blank lines say nothing. Generated files, binaries and renames are left
 //! alone. Settings come from the trunk's `jig.toml`.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap};
 
 use jig_core::Rule;
@@ -204,14 +207,18 @@ fn refusal(
     limit: usize,
 ) -> JigError {
     let mut message =
-        "parece una pisada: el cambio quita casi todo lo que había en un archivo que ya existía:"
+        msg!(
+            es: "parece una pisada: el cambio quita casi todo lo que había en un archivo que ya existía:",
+            en: "this looks like an overwrite: the change removes almost everything that was in a file that already existed:"
+        ).get()
             .to_string();
     let mut files: Vec<Value> = Vec::new();
     for s in suspects.iter().take(FILES_NAMED) {
         let kept = (s.total - s.removed.len()) * 100 / s.total;
         let who = authors(project, base_tx, s);
-        message.push_str(&format!(
-            "\n- {}: quita {} de {} líneas con texto (conserva el {kept} %)",
+        message.push_str(&tr!(
+                es: "\n- {}: quita {} de {} líneas con texto (conserva el {kept} %)",
+                en: "\n- {}: removes {} of {} lines with text (keeps {kept} %)",
             s.path.as_str(),
             s.removed.len(),
             s.total
@@ -219,9 +226,9 @@ fn refusal(
         if !who.is_empty() {
             let named: Vec<String> = who
                 .iter()
-                .map(|(tx, agent, lines)| format!("{lines} de @{tx} por {agent}"))
+                .map(|(tx, agent, lines)| tr!(es: "{lines} de @{tx} por {agent}", en: "{lines} from @{tx} by {agent}"))
                 .collect();
-            message.push_str(&format!("; líneas {}", named.join(", ")));
+            message.push_str(&tr!(es: "; líneas {}", en: "; lines {}", named.join(", ")));
         }
         files.push(json!({
             "path": s.path.as_str(),
@@ -239,14 +246,17 @@ fn refusal(
         .take(FILES_NAMED)
         .map(|s| format!("--replace {}", s.path.as_str()))
         .collect();
-    message.push_str(&format!(
-        "\nSi creaste un archivo sin ver que el nombre ya existía: guarda tu versión con otro nombre y recupera la anterior con jig discard <ruta>. Si de verdad lo reemplazas: jig land \"motivo\" {}",
+    message.push_str(&tr!(
+            es: "\nSi creaste un archivo sin ver que el nombre ya existía: guarda tu versión con otro nombre y recupera la anterior con jig discard <ruta>. Si de verdad lo reemplazas: jig land \"motivo\" {}",
+            en: "\nIf you created a file without seeing the name was taken: save your version under another name and get the old one back with jig discard <path>. If you really mean to replace it: jig land \"reason\" {}",
         flags.join(" ")
     ));
-    JigError::new(ErrorCode::Clobber, message).with_details(json!({
-        "reason": "likely_clobber",
-        "files": files,
-        "keep_percent": keep,
-        "removed_lines": limit,
-    }))
+    JigError::new(ErrorCode::Clobber, message)
+        .with_details(json!({
+            "reason": "likely_clobber",
+            "files": files,
+            "keep_percent": keep,
+            "removed_lines": limit,
+        }))
+        .with_next("jig discard <ruta>")
 }

@@ -279,7 +279,7 @@ mod tests {
     fn a_link_on_the_way_is_seen() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("real")).unwrap();
-        std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
+        jig_fs::os::symlink("/etc", dir.path().join("link")).unwrap();
         assert!(through_link(dir.path(), "link") && through_link(dir.path(), "link/hosts"));
         assert!(!through_link(dir.path(), "real/new"));
     }

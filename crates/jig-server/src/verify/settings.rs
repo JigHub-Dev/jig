@@ -1,5 +1,7 @@
 //! The `[verify]` table of `jig.toml` (contract F4 §1).
 
+// lang:file
+use jig_types::tr;
 use std::time::Duration;
 
 use jig_core::Glob;
@@ -57,6 +59,10 @@ pub struct VerifySettings {
     pub full_every: Option<u32>,
     /// Seconds the `affected` command may run (default 120).
     pub affected_timeout_s: Option<u64>,
+    /// Runs the whole battery on a tip that is green without it, once per tip, when nothing is being
+    /// landed and no other run is due (default false). A new change takes over from it. Not in
+    /// `mode = "manual"`.
+    pub full_when_idle: Option<bool>,
     /// With an incident open and the tip unchanged, seconds between new looks at the failure
     /// (default 900): an environment that recovers closes the incident by itself.
     pub incident_recheck_s: Option<u64>,
@@ -425,9 +431,7 @@ fn removed_key(value: &toml::Value) -> JigError {
         Some("any") => "green = \"affected\"",
         _ => "green = \"full\"",
     };
-    JigError::invalid(format!(
-        "jig.toml: [verify] export_requires ya no existe (D114): cambia la línea `export_requires = {value}` por `{line}` en [verify]"
-    ))
+    JigError::invalid(tr!(es: "jig.toml: [verify] export_requires ya no existe (D114): cambia la línea `export_requires = {value}` por `{line}` en [verify]", en: "jig.toml: [verify] export_requires no longer exists (D114): change the line `export_requires = {value}` to `{line}` in [verify]"))
     .with_details(json!({"reason": "removed_key", "key": "export_requires", "replacement": line}))
 }
 
@@ -490,6 +494,8 @@ pub struct Verify {
     pub repeat_touched: u32,
     /// Every Nth verification is full.
     pub full_every: u32,
+    /// Whether a quiet queue gets a full run of the tip.
+    pub full_when_idle: bool,
     /// Time limit of `affected`.
     pub affected_timeout: Duration,
     /// How often an open incident on an unchanged tip is looked at again.
@@ -541,9 +547,9 @@ fn check_command(name: &str, command: &Option<String>) -> Result<()> {
     if let Some(c) = command
         && (c.trim().is_empty() || c.contains('\0'))
     {
-        return Err(bad(format!(
-            "[verify] {name} está vacío o contiene un byte nulo"
-        )));
+        return Err(bad(
+            tr!(es: "[verify] {name} está vacío o contiene un byte nulo", en: "[verify] {name} is empty or contains a null byte"),
+        ));
     }
     Ok(())
 }
@@ -552,9 +558,9 @@ fn check_range(name: &str, value: Option<u64>, lo: u64, hi: u64) -> Result<()> {
     if let Some(v) = value
         && !(lo..=hi).contains(&v)
     {
-        return Err(bad(format!(
-            "[verify] {name} debe estar entre {lo} y {hi}, no {v}"
-        )));
+        return Err(bad(
+            tr!(es: "[verify] {name} debe estar entre {lo} y {hi}, no {v}", en: "[verify] {name} must be between {lo} and {hi}, not {v}"),
+        ));
     }
     Ok(())
 }
@@ -588,7 +594,9 @@ impl VerifySettings {
         if let Some(t) = &self.run_touched
             && !t.contains("{}")
         {
-            return Err(bad("[verify] run_touched debe contener {}".into()));
+            return Err(bad(
+                tr!(es: "[verify] run_touched debe contener {{}}", en: "[verify] run_touched must contain {{}}"),
+            ));
         }
         check_range("repeat_touched", self.repeat_touched.map(u64::from), 1, 20)?;
         check_command("rerun", &self.rerun)?;
@@ -598,8 +606,7 @@ impl VerifySettings {
         }
         if self.rerun.is_some() && self.failure_format.is_none() {
             return Err(bad(
-                "[verify] rerun necesita failure_format (sin analizador no hay nombres que poner)"
-                    .into(),
+                tr!(es: "[verify] rerun necesita failure_format (sin analizador no hay nombres que poner)", en: "[verify] rerun needs failure_format (without a parser there are no names to put in)"),
             ));
         }
         if let Some(t) = &self.rerun
@@ -616,7 +623,7 @@ impl VerifySettings {
             .any(|p| t.contains(p))
         {
             return Err(bad(
-                "[verify] rerun debe contener {tests}, {tests_re}, {tests_space}, {test}, {packages}, {package} o {crate}".into(),
+                tr!(es: "[verify] rerun debe contener {{tests}}, {{tests_re}}, {{tests_space}}, {{test}}, {{packages}}, {{package}} o {{crate}}", en: "[verify] rerun must contain {{tests}}, {{tests_re}}, {{tests_space}}, {{test}}, {{packages}}, {{package}} or {{crate}}"),
             ));
         }
         check_range(
@@ -628,7 +635,9 @@ impl VerifySettings {
         if let Some(t) = &self.run_affected
             && !t.contains("{}")
         {
-            return Err(bad("[verify] run_affected debe contener {}".into()));
+            return Err(bad(
+                tr!(es: "[verify] run_affected debe contener {{}}", en: "[verify] run_affected must contain {{}}"),
+            ));
         }
         check_range("timeout_s", self.timeout_s, 1, MAX_SECONDS)?;
         check_range("min_pause_s", self.min_pause_s, 0, 86_400)?;
@@ -645,16 +654,16 @@ impl VerifySettings {
         if let Some(m) = &self.mode
             && !matches!(m.as_str(), "manual" | "idle" | "continuous")
         {
-            return Err(bad(format!(
-                "[verify] mode debe ser \"manual\", \"idle\" o \"continuous\", no {m:?}"
-            )));
+            return Err(bad(
+                tr!(es: "[verify] mode debe ser \"manual\", \"idle\" o \"continuous\", no {m:?}", en: "[verify] mode must be \"manual\", \"idle\" or \"continuous\", not {m:?}"),
+            ));
         }
         if let Some(g) = &self.green
             && !matches!(g.as_str(), "full" | "affected" | "check")
         {
-            return Err(bad(format!(
-                "[verify] green debe ser \"full\", \"affected\" o \"check\", no {g:?}"
-            )));
+            return Err(bad(
+                tr!(es: "[verify] green debe ser \"full\", \"affected\" o \"check\", no {g:?}", en: "[verify] green must be \"full\", \"affected\" or \"check\", not {g:?}"),
+            ));
         }
         let mut names = std::collections::BTreeSet::new();
         for group in &self.group {
@@ -664,23 +673,25 @@ impl VerifySettings {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
             if !valid {
-                return Err(bad(format!(
-                    "[[verify.group]] name debe ser letras, dígitos, '-' o '_', no {name:?}"
-                )));
+                return Err(bad(
+                    tr!(es: "[[verify.group]] name debe ser letras, dígitos, '-' o '_', no {name:?}", en: "[[verify.group]] name must be letters, digits, '-' or '_', not {name:?}"),
+                ));
             }
             if !names.insert(name.as_str()) {
-                return Err(bad(format!("[[verify.group]] '{name}' está repetido")));
+                return Err(bad(
+                    tr!(es: "[[verify.group]] '{name}' está repetido", en: "[[verify.group]] '{name}' is repeated"),
+                ));
             }
             if group.command.trim().is_empty() || group.command.contains('\0') {
-                return Err(bad(format!(
-                    "[[verify.group]] '{name}': command está vacío o contiene un byte nulo"
-                )));
+                return Err(bad(
+                    tr!(es: "[[verify.group]] '{name}': command está vacío o contiene un byte nulo", en: "[[verify.group]] '{name}': command is empty or contains a null byte"),
+                ));
             }
             if let Some(paths) = &group.unless_changed {
                 if paths.is_empty() {
-                    return Err(bad(format!(
-                        "[[verify.group]] '{name}': unless_changed está vacío: quita la clave o da rutas"
-                    )));
+                    return Err(bad(
+                        tr!(es: "[[verify.group]] '{name}': unless_changed está vacío: quita la clave o da rutas", en: "[[verify.group]] '{name}': unless_changed is empty: remove the key or give paths"),
+                    ));
                 }
                 for p in paths {
                     Glob::new(p).map_err(|e| bad(format!("[[verify.group]] '{name}': {e}")))?;
@@ -690,9 +701,9 @@ impl VerifySettings {
         if let Some(l) = self.idle_load_below
             && !(0.1..=1000.0).contains(&l)
         {
-            return Err(bad(format!(
-                "[verify] idle_load_below debe estar entre 0.1 y 1000, no {l}"
-            )));
+            return Err(bad(
+                tr!(es: "[verify] idle_load_below debe estar entre 0.1 y 1000, no {l}", en: "[verify] idle_load_below must be between 0.1 and 1000, not {l}"),
+            ));
         }
         if self
             .busy_when
@@ -700,7 +711,7 @@ impl VerifySettings {
             .is_some_and(|c| c.trim().is_empty())
         {
             return Err(bad(
-                "[verify] busy_when no puede estar vacío: pon un comando o quita la clave"
+                tr!(es: "[verify] busy_when no puede estar vacío: pon un comando o quita la clave", en: "[verify] busy_when cannot be empty: give a command or remove the key")
                     .to_string(),
             ));
         }
@@ -716,10 +727,9 @@ impl VerifySettings {
     /// What `health` and every green say when `full_every` is written but `level` never uses it.
     pub(crate) fn ignored_full_every(&self, level: GreenLevel) -> Option<String> {
         let every = self.full_every.filter(|_| level != GreenLevel::Full)?;
-        Some(format!(
-            "[verify] full_every = {every} no se aplica con green = \"{}\": no hay completos periódicos (jig verify --now --full pide uno)",
-            level.name()
-        ))
+        Some(
+            tr!(es: "[verify] full_every = {every} no se aplica con green = \"{}\": no hay completos periódicos (jig verify --now --full pide uno)", en: "[verify] full_every = {every} does not apply with green = \"{}\": there are no periodic full runs (jig verify --now --full asks for one)", level.name()),
+        )
     }
 
     /// The error `verify` and `export` answer while the removed key is still written.
@@ -829,6 +839,7 @@ impl ProjectConfig {
             run_touched: commands.run_touched,
             repeat_touched: v.repeat_touched.unwrap_or(1),
             full_every: full_every.or(v.full_every).unwrap_or(DEFAULT_FULL_EVERY),
+            full_when_idle: v.full_when_idle.unwrap_or(false),
             affected_timeout: Duration::from_secs(
                 v.affected_timeout_s.unwrap_or(DEFAULT_AFFECTED_TIMEOUT_S),
             ),

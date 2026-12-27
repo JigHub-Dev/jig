@@ -12,6 +12,8 @@ use crate::util::lock;
 
 static ANSWERS: Mutex<Option<HashMap<(PathBuf, String), Value>>> = Mutex::new(None);
 static RECEIVED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+/// Operations that answer `reply` once so many of them went through.
+static AFTER: Mutex<Vec<(PathBuf, String, u64, Value)>> = Mutex::new(Vec::new());
 static STALLS: Mutex<Vec<(PathBuf, Duration, Duration)>> = Mutex::new(Vec::new());
 static STALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// By server: how long each load of the Git mirror lasts longer, how many run and the most at once.
@@ -78,9 +80,9 @@ impl Server {
         load.0 = each;
     }
 
-    /// How many requests of this process wait for the turn of the Git mirrors.
+    /// How many requests wait for the turn of the Git mirrors.
     pub fn turn_waiting(&self) -> usize {
-        crate::gitbundle::waiting()
+        self.turn.waiting()
     }
 
     /// How many loads there have been.
@@ -101,6 +103,16 @@ impl Server {
             .filter(|(home, _)| home == self.home())
             .map(|(_, request)| request.clone())
             .collect()
+    }
+
+    /// The next `passes` requests of `op` are answered for real, and the ones after them with
+    /// `reply`; `None` takes that away.
+    pub fn rig_after(&self, op: &str, passes: u64, reply: Option<Value>) {
+        let mut after = lock(&AFTER);
+        after.retain(|(home, of, ..)| home != self.home() || of != op);
+        if let Some(reply) = reply {
+            after.push((self.home().to_path_buf(), op.to_string(), passes, reply));
+        }
     }
 
     /// From now on `op` is answered with `reply`; `None` puts the real answer back.
@@ -132,7 +144,22 @@ pub(crate) fn rigged(home: &Path, request: &Value) -> Option<Value> {
     lock(&RECEIVED).push((home.to_path_buf(), request.to_string()));
     let op = request.get("op")?.as_str()?;
     let key = (home.to_path_buf(), op.to_string());
-    let mut reply = lock(&ANSWERS).as_ref()?.get(&key)?.clone();
+    let late = {
+        let mut after = lock(&AFTER);
+        let found = after.iter_mut().find(|(h, of, ..)| h == home && of == op);
+        match found {
+            Some((.., passes, reply)) if *passes == 0 => Some(reply.clone()),
+            Some((.., passes, _)) => {
+                *passes -= 1;
+                None
+            }
+            None => None,
+        }
+    };
+    let mut reply = match late {
+        Some(reply) => reply,
+        None => lock(&ANSWERS).as_ref()?.get(&key)?.clone(),
+    };
     reply["id"] = request.get("id").cloned().unwrap_or(Value::Null);
     Some(reply)
 }

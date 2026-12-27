@@ -24,7 +24,11 @@
 //! platforms only the process group is killed.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+/// Pipes are not watched here: the tree of processes is what is swept.
+#[cfg(windows)]
+type OwnedFd = std::os::windows::io::OwnedHandle;
 
 /// What a command's cancellation must find: the leader, the descendants seen, the pipes it holds.
 #[derive(Debug)]
@@ -48,6 +52,10 @@ impl Sweeper {
 
     /// Watches the pipe whose **read end** is `reader` (a descriptor of this process): any process
     /// that holds its write end belongs to the command.
+    #[cfg(windows)]
+    pub fn watch_pipe<T>(&mut self, _reader: T) {}
+
+    #[cfg(unix)]
     pub fn watch_pipe(&mut self, reader: RawFd) {
         // SAFETY: the caller passes a descriptor of this process that is open during the call.
         let Ok(copy) = unsafe { BorrowedFd::borrow_raw(reader) }.try_clone_to_owned() else {
@@ -102,7 +110,7 @@ impl Sweeper {
         let me = std::process::id();
         self.pipes
             .iter()
-            .filter(|(reader, peer)| imp::pipe_peer(me, reader.as_raw_fd()) == Some(*peer))
+            .filter(|(reader, peer)| imp::pipe_peer(me, raw(reader)) == Some(*peer))
             .map(|&(_, peer)| peer)
             .collect()
     }
@@ -128,6 +136,16 @@ impl Sweeper {
         }
         killed
     }
+}
+
+#[cfg(unix)]
+fn raw(fd: &OwnedFd) -> RawFd {
+    fd.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn raw(_fd: &OwnedFd) -> i32 {
+    -1
 }
 
 /// What tells the live process `pid` apart from any other one that had or will have the same id: its
@@ -343,7 +361,54 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+mod imp {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading as th;
+
+    pub(super) fn all_pids() -> Vec<u32> {
+        crate::peer::process_table()
+            .into_iter()
+            .map(|p| p.0)
+            .collect()
+    }
+    pub(super) fn children(parent: u32) -> Vec<u32> {
+        crate::peer::process_table()
+            .into_iter()
+            .filter(|p| p.1 == parent && p.0 != parent)
+            .map(|p| p.0)
+            .collect()
+    }
+    /// When it was created, in 100 ns ticks.
+    pub(super) fn start_time(pid: u32) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: a handle that is checked and closed, and four values the call writes.
+        unsafe {
+            let process = th::OpenProcess(th::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let ok = th::GetProcessTimes(process, &mut made, &mut ended, &mut kernel, &mut user);
+            CloseHandle(process);
+            (ok != 0).then(|| crate::sys::ticks(made))
+        }
+    }
+    pub(super) fn kill(pid: u32) -> bool {
+        crate::terminate(pid)
+    }
+    pub(super) fn pipe_peer(_pid: u32, _fd: i32) -> Option<u64> {
+        None
+    }
+    pub(super) fn holds_pipe(_pid: u32, _handles: &[u64]) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod imp {
     pub(super) fn all_pids() -> Vec<u32> {
         Vec::new()
@@ -365,7 +430,7 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;

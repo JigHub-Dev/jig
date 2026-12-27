@@ -341,9 +341,7 @@ fn damage_is_detected_never_returned() {
     // Flip one byte inside the first (whole) record.
     let mut bytes = std::fs::read(&pack).unwrap();
     bytes[100] ^= 0x55;
-    let mut perm = std::fs::metadata(&pack).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o644);
-    std::fs::set_permissions(&pack, perm).unwrap();
+    jig_fs::os::set_mode(&pack, 0o644).unwrap();
     std::fs::write(&pack, &bytes).unwrap();
     let store = BlobStore::open(dir.path()).unwrap();
     let mut bad = 0;
@@ -366,9 +364,7 @@ fn damage_is_detected_never_returned() {
     let mut ib = std::fs::read(&idx).unwrap();
     let n = ib.len();
     ib[n / 2] ^= 1;
-    let mut perm = std::fs::metadata(&idx).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o644);
-    std::fs::set_permissions(&idx, perm).unwrap();
+    jig_fs::os::set_mode(&idx, 0o644).unwrap();
     std::fs::write(&idx, ib).unwrap();
     let store = BlobStore::open(dir.path()).unwrap();
     assert_eq!(store.pack_problems().len(), 1);

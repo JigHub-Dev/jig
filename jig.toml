@@ -41,6 +41,11 @@ reason = "public documentation"
 
 [[scan.allow]]
 class = "out"
+path = "docs/WSL.md"
+reason = "public documentation"
+
+[[scan.allow]]
+class = "out"
 path = "docs/PUESTA-EN-SERVICIO.md"
 reason = "public documentation"
 
@@ -53,6 +58,11 @@ reason = "images of the public README"
 class = "out"
 path = "tools/install.sh"
 reason = "the install script"
+
+[[scan.allow]]
+class = "out"
+path = "tools/install.ps1"
+reason = "preview install script: copies local programs, downloads nothing"
 
 [[scan.allow]]
 class = "out"

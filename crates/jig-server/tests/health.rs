@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::os::unix::fs::FileExt;
+use jig_fs::os::FileExt;
 
 use common::{Daemon, synthetic_project, write};
 use serde_json::{Value, json};

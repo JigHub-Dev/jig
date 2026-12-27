@@ -110,8 +110,9 @@ are translated in [03-concepts](docs/design/03-concepts.md).
 - Security rules come from the server's configuration and from the trunk's `jig.toml`, never from the draft's.
 - The engine does not depend on any platform built on top of it. See the boundary in
   [docs/design/02-architecture.md](docs/design/02-architecture.md).
-- Code and comments are in English; CLI messages and help are in Spanish today. Dependencies are pinned to exact
-  versions in `Cargo.toml`.
+- Code and comments are in English; what people read is in Spanish and English, both at once (see
+  [docs/design/02-architecture.md](docs/design/02-architecture.md), «Adding a text»). Dependencies are pinned to
+  exact versions in `Cargo.toml`.
 - Tests use temporary homes and folders. Never the real `~/.jig` or `~/jig-work`.
 - If you move or delete a file that `AGENTS.md` or `docs/design/` cites, update the citation.
 

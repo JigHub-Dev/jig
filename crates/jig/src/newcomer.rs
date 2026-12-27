@@ -12,6 +12,9 @@ use unicode_normalization::char::is_combining_mark;
 use crate::client::{Client, new_request_id};
 use crate::discover::find_folder;
 use crate::{App, EXIT_OTHER, EXIT_USAGE, absolute, err, out, render_verify, term};
+use jig_types::{msg, tr};
+
+// lang:begin
 
 /// The trunk change this binary was built from, when whoever built it said so.
 const BUILT_FROM: Option<&str> = option_env!("JIG_BUILD_TX");
@@ -28,34 +31,34 @@ const SOURCES_FILE: &str = "client-sources.json";
 pub fn git_hint(verb: &str) -> Option<&'static str> {
     Some(match verb {
         "add" => {
-            "en jig no hay `git add`: todo lo que cambias en tu carpeta entra con jig land \"por qué\" (solo una parte: jig land --paths <rutas>)."
+            msg!(es: "en jig no hay `git add`: todo lo que cambias en tu carpeta entra con jig land \"por qué\" (solo una parte: jig land --paths <rutas>).", en: "jig has no `git add`: everything you change in your folder goes in with jig land \"why\" (only a part: jig land --paths <paths>).").get()
         }
         "commit" => {
-            "`git commit` en jig es jig land \"por qué\": guarda y entra en el tronco de una vez."
+            msg!(es: "`git commit` en jig es jig land \"por qué\": guarda y entra en el tronco de una vez.", en: "`git commit` in jig is jig land \"why\": it saves and lands in the trunk at once.").get()
         }
         "checkout" | "switch" => {
-            "no se cambia de rama: cada tarea tiene su carpeta, jig start \"tarea\" (jig folders las lista; jig open <carpeta> da su ruta).\nPara descartar cambios: jig discard, o jig undo <foto>."
+            msg!(es: "no se cambia de rama: cada tarea tiene su carpeta, jig start \"tarea\" (jig folders las lista; jig open <carpeta> da su ruta).\nPara descartar cambios: jig discard, o jig undo <foto>.", en: "there is no branch switching: each task has its own folder, jig start \"task\" (jig folders lists them; jig open <folder> gives its path).\nTo discard changes: jig discard, or jig undo <photo>.").get()
         }
-        "pull" | "fetch" => "`git pull` en jig es jig sync: trae el tronco a tu carpeta.",
+        "pull" | "fetch" => msg!(es: "`git pull` en jig es jig sync: trae el tronco a tu carpeta.", en: "`git pull` in jig is jig sync: it brings the trunk into your folder.").get(),
         "push" => {
-            "jig land \"por qué\" ya deja tu cambio en el tronco del servidor; para subir el proyecto a otro servidor jig: jig push (jig help push). Si además quieres un repositorio Git: jig git export."
+            msg!(es: "jig land \"por qué\" ya deja tu cambio en el tronco del servidor; para subir el proyecto a otro servidor jig: jig push (jig help push). Si además quieres un repositorio Git: jig git export.", en: "jig land \"why\" already leaves your change in the server’s trunk; to upload the project to another jig server: jig push (jig help push). If you also want a Git repository: jig git export.").get()
         }
         "stash" => {
-            "no hace falta stash: deja el borrador en su carpeta y abre otra con jig start \"tarea\"; para volver atrás en esta, jig photos y jig undo <foto>."
+            msg!(es: "no hace falta stash: deja el borrador en su carpeta y abre otra con jig start \"tarea\"; para volver atrás en esta, jig photos y jig undo <foto>.", en: "no need for stash: leave the draft in its folder and open another with jig start \"task\"; to go back in this one, jig photos and jig undo <photo>.").get()
         }
         "reset" => {
-            "`git reset` en jig: jig discard descarta los cambios de tu carpeta; jig undo <foto> vuelve a un estado anterior (jig photos); jig revert @N deshace un cambio que ya entró."
+            msg!(es: "`git reset` en jig: jig discard descarta los cambios de tu carpeta; jig undo <foto> vuelve a un estado anterior (jig photos); jig revert @N deshace un cambio que ya entró.", en: "`git reset` in jig: jig discard drops the changes of your folder; jig undo <photo> goes back to an earlier state (jig photos); jig revert @N undoes a change that already landed.").get()
         }
         "branch" => {
-            "en lugar de ramas hay una carpeta por tarea (jig start, jig folders) y, para líneas largas, troncos: jig trunk list (jig help troncos)."
+            msg!(es: "en lugar de ramas hay una carpeta por tarea (jig start, jig folders) y, para líneas largas, troncos: jig trunk list (jig help troncos).", en: "instead of branches there is one folder per task (jig start, jig folders) and, for long lines, trunks: jig trunk list (jig help troncos).").get()
         }
         "merge" | "rebase" => {
-            "no hay merge ni rebase a mano: jig sync trae el tronco a tu carpeta y jig land \"por qué\" une al entrar (jig help choques)."
+            msg!(es: "no hay merge ni rebase a mano: jig sync trae el tronco a tu carpeta y jig land \"por qué\" une al entrar (jig help choques).", en: "there is no merge or rebase by hand: jig sync brings the trunk into your folder and jig land \"why\" merges as it lands (jig help choques).").get()
         }
-        "tag" => "`git tag` en jig es jig mark: jig mark create <nombre> @N (jig mark list).",
+        "tag" => msg!(es: "`git tag` en jig es jig mark: jig mark create <nombre> @N (jig mark list).", en: "`git tag` in jig is jig mark: jig mark create <name> @N (jig mark list).").get(),
         // `clone` reaches the parser only with an option before it.
         "clone" => {
-            "`git clone` en jig es jig clone <https://servidor/proyecto> (antes: jig login)."
+            msg!(es: "`git clone` en jig es jig clone <https://servidor/proyecto> (antes: jig login).", en: "`git clone` in jig is jig clone <https://server/project> (first: jig login).").get()
         }
         _ => return None,
     })
@@ -132,7 +135,7 @@ fn read_sources(home: &Path) -> Map<String, Value> {
 
 /// Notes that `dir` is where `project` was imported from. A convenience: failing to is not an error.
 pub fn remember_source(home: &Path, dir: &Path, project: &str) {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = jig_fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let Some(dir) = dir.to_str() else {
         return;
     };
@@ -148,7 +151,7 @@ pub fn remember_source(home: &Path, dir: &Path, project: &str) {
 
 /// The project, among those the server has, imported from `cwd` or the nearest directory above it.
 pub fn source_project(home: &Path, cwd: &Path, projects: &[&str]) -> Option<String> {
-    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = jig_fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let sources = read_sources(home);
     cwd.ancestors()
         .filter_map(|d| sources.get(d.to_str()?)?.as_str())
@@ -198,26 +201,32 @@ fn pick_folders<'a>(rows: &'a [Value], target: &str) -> Vec<&'a Value> {
 fn open_editor(path: &Path) -> Result<(), String> {
     match Process::new("code").arg(path).status() {
         Ok(s) if s.success() => return Ok(()),
-        Ok(s) => return Err(format!("code terminó con {s}")),
+        Ok(s) => return Err(tr!(es: "code terminó con {s}", en: "code exited with {s}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("no se pudo ejecutar code: {e}")),
+        Err(e) => {
+            return Err(tr!(es: "no se pudo ejecutar code: {e}", en: "could not run code: {e}"));
+        }
     }
     let editor = ["VISUAL", "EDITOR"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .ok_or("no hay `code` en el PATH ni EDITOR definido")?;
+        .ok_or(msg!(es: "no hay `code` en el PATH ni EDITOR definido", en: "there is no `code` in the PATH and EDITOR is not set").get())?;
     let mut words = editor.split_whitespace();
     let program = words.next().unwrap_or_default();
     match Process::new(program).args(words).arg(path).status() {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("{program} terminó con {s}")),
-        Err(e) => Err(format!("no se pudo ejecutar {program}: {e}")),
+        Ok(s) => Err(tr!(es: "{program} terminó con {s}", en: "{program} exited with {s}")),
+        Err(e) => {
+            Err(tr!(es: "no se pudo ejecutar {program}: {e}", en: "could not run {program}: {e}"))
+        }
     }
 }
 
 fn version_line(name: &str, version: &str, built_from: Option<&str>) -> String {
     match built_from {
+        // lang:end
         Some(tx) => format!("{name} {version} (tronco @{})", tx.trim_start_matches('@')),
+        // lang:begin
         None => format!("{name} {version}"),
     }
 }
@@ -260,7 +269,8 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
             server.map(|s| json!({"version": s["version"], "built_from": s["built_from"]}));
         out(&format!(
             "{}\n",
-            json!({"version": own, "built_from": built_from(), "server": server})
+            json!({"name": "jig", "version": own, "trunk_tx": built_from(),
+                "built_from": built_from(), "server": server})
         ));
         return 0;
     }
@@ -269,10 +279,10 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         .zip(crate::stale::own_release())
         .is_some_and(|(s, own)| crate::stale::release_of(s) < own);
     let server = match server {
-        None => "jigd: no responde".to_string(),
+        None => msg!(es: "jigd: no responde", en: "jigd: does not answer").get().to_string(),
         Some(s) => match s["version"].as_str() {
             Some(v) => version_line("jigd", &term::line(v), s["built_from"].as_str()),
-            None => "jigd: en marcha, sin decir su versión (es anterior)".to_string(),
+            None => msg!(es: "jigd: en marcha, sin decir su versión (es anterior)", en: "jigd: running, without saying its version (it is older)").get().to_string(),
         },
     };
     out(&format!(
@@ -281,7 +291,7 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
     ));
     if older {
         out(
-            "El jigd en marcha es anterior a este jig: reinícialo para usar la versión nueva (si lo lleva jig service: jig service install; si no, deténlo y el siguiente comando arranca el nuevo).\n",
+            msg!(es: "El jigd en marcha es anterior a este jig: reinícialo para usar la versión nueva (si lo lleva jig service: jig service install; si no, deténlo y el siguiente comando arranca el nuevo).\n", en: "The running jigd is older than this jig: restart it to use the new version (if jig service runs it: jig service install; if not, stop it and the next command starts the new one).\n").get(),
         );
     }
     0
@@ -314,10 +324,9 @@ fn secrets_text(result: &Value) -> String {
     }
     let more = match names.len().saturating_sub(20) {
         0 => String::new(),
-        n => format!(" y {n} más"),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
     };
-    format!(
-        "Aviso: ENTRARON en el proyecto, con su contenido: {}{more}. Sin [scan] en jig.toml no se frenan .env ni claves. Para que no entren: añádelos a .gitignore (o pon en jig.toml [scan] env = \"block\", keys = \"block\") antes de jig init. Si ya entraron, quedan en la historia: cambia esas claves.\n",
+    tr!(es: "Aviso: ENTRARON en el proyecto, con su contenido: {}{more}. Sin [scan] en jig.toml no se frenan .env ni claves. Para que no entren: añádelos a .gitignore (o pon en jig.toml [scan] env = \"block\", keys = \"block\") antes de jig init. Si ya entraron, quedan en la historia: cambia esas claves.\n", en: "Warning: these ENTERED the project, with their content: {}{more}. Without [scan] in jig.toml, .env files and keys are not stopped. To keep them out: add them to .gitignore (or put [scan] env = \"block\", keys = \"block\" in jig.toml) before jig init. If they already got in, they stay in the history: change those keys.\n",
         names[..names.len().min(20)].join(", ")
     )
 }
@@ -331,7 +340,7 @@ pub(crate) fn left_out_text(result: &Value) -> String {
         return entered;
     }
     let mut out = entered;
-    out += &format!("Aviso: {total} archivo(s) NO entraron en el proyecto:\n");
+    out += &tr!(es: "Aviso: {total} archivo(s) NO entraron en el proyecto:\n", en: "Warning: {total} file(s) did NOT get into the project:\n");
     for left in listed {
         let size = left["size"].as_u64().map_or_else(String::new, |n| {
             format!(" ({})", crate::metrics_cmd::size_text(n))
@@ -344,16 +353,16 @@ pub(crate) fn left_out_text(result: &Value) -> String {
     }
     let more = total.saturating_sub(listed.len() as u64);
     if more > 0 {
-        out.push_str(&format!("  … y {more} más\n"));
+        out.push_str(&tr!(es: "  … y {more} más\n", en: "  … and {more} more\n"));
     }
     if listed.iter().any(|l| l["link"] == true) {
         out.push_str(
-            "Un enlace simbólico entra si apunta dentro del proyecto con una ruta relativa.\n",
+            msg!(es: "Un enlace simbólico entra si apunta dentro del proyecto con una ruta relativa.\n", en: "A symlink gets in if it points inside the project with a relative path.\n").get(),
         );
     }
     if listed.iter().any(|l| l["secret"] == true) {
         out.push_str(
-            "Para que un .env o archivo de clave entre: [scan] env o keys en jig.toml (\"warn\" u \"off\").\n",
+            msg!(es: "Para que un .env o archivo de clave entre: [scan] env o keys en jig.toml (\"warn\" u \"off\").\n", en: "For a .env or key file to get in: [scan] env or keys in jig.toml (\"warn\" or \"off\").\n").get(),
         );
     }
     if listed
@@ -363,7 +372,7 @@ pub(crate) fn left_out_text(result: &Value) -> String {
         return out;
     }
     out.push_str(
-        "Para incluir uno: en jig.toml añade su ruta a [land] allow (o ajusta [land] max_file_bytes, el tope por archivo), entra ese cambio con jig land, copia el archivo a tu carpeta y repite jig land.\n",
+        msg!(es: "Para incluir uno: en jig.toml añade su ruta a [land] allow (o ajusta [land] max_file_bytes, el tope por archivo), entra ese cambio con jig land, copia el archivo a tu carpeta y repite jig land.\n", en: "To include one: in jig.toml add its path to [land] allow (or adjust [land] max_file_bytes, the limit per file), land that change with jig land, copy the file into your folder and run jig land again.\n").get(),
     );
     out
 }
@@ -377,38 +386,41 @@ impl App {
     /// `jig init [<dir>]`: the directory becomes a project and the caller gets a folder of it.
     pub(crate) fn init(&self, dir: Option<&str>, template: bool) -> u8 {
         if self.client.remote.is_some() {
-            err("jig init crea el proyecto en esta máquina: quita --server o JIG_REMOTE.\n");
+            err(msg!(es: "jig init crea el proyecto en esta máquina: quita --server o JIG_REMOTE.\n", en: "jig init creates the project on this machine: remove --server or JIG_REMOTE.\n").get());
             return EXIT_USAGE;
         }
         let asked = absolute(dir.unwrap_or("."));
-        let abs = match std::fs::create_dir_all(&asked).and_then(|()| std::fs::canonicalize(&asked))
+        let abs = match std::fs::create_dir_all(&asked).and_then(|()| jig_fs::canonicalize(&asked))
         {
             Ok(abs) => abs,
             Err(e) => {
-                err(&format!(
-                    "No se puede usar {}: {e}\n",
-                    term::line(&asked.to_string_lossy())
-                ));
+                err(
+                    &tr!(es: "No se puede usar {}: {e}\n", en: "Cannot use {}: {e}\n",
+                        term::line(&asked.to_string_lossy())
+                    ),
+                );
                 return EXIT_OTHER;
             }
         };
         let shown = term::line(&abs.to_string_lossy());
         if find_folder(&abs).is_some() {
-            err(&format!(
-                "{shown} ya es una carpeta de jig: trabaja en ella (jig status).\n"
-            ));
+            err(
+                &tr!(es: "{shown} ya es una carpeta de jig: trabaja en ella (jig status).\n", en: "{shown} is already a jig folder: work in it (jig status).\n"
+                ),
+            );
             return EXIT_USAGE;
         }
-        let user_dir = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+        let user_dir = std::env::var_os("HOME").and_then(|h| jig_fs::canonicalize(h).ok());
         if abs.parent().is_none() || user_dir.as_ref() == Some(&abs) {
-            err(&format!(
-                "jig init no convierte {shown} entera en un proyecto: entra en la carpeta del proyecto o dila: jig init <carpeta>.\n"
-            ));
+            err(
+                &tr!(es: "jig init no convierte {shown} entera en un proyecto: entra en la carpeta del proyecto o dila: jig init <carpeta>.\n", en: "jig init does not turn the whole of {shown} into a project: go into the project folder or name it: jig init <folder>.\n"
+                ),
+            );
             return EXIT_USAGE;
         }
         let Some(project) = self.cli.project.clone().or_else(|| project_name_for(&abs)) else {
             err(
-                "El nombre de la carpeta no sirve para un proyecto: jig init <carpeta> --project <nombre>.\n",
+                msg!(es: "El nombre de la carpeta no sirve para un proyecto: jig init <carpeta> --project <nombre>.\n", en: "The folder name does not work for a project: jig init <folder> --project <name>.\n").get(),
             );
             return EXIT_USAGE;
         };
@@ -419,9 +431,10 @@ impl App {
             Ok(r) => r,
             Err(fail) => {
                 let code = self.report(fail);
-                err(&format!(
-                    "Si el proyecto ya existe: jig start \"tarea\" --project {project}; para crear otro, jig init --project <nombre>.\n"
-                ));
+                err(
+                    &tr!(es: "Si el proyecto ya existe: jig start \"tarea\" --project {project}; para crear otro, jig init --project <nombre>.\n", en: "If the project already exists: jig start \"task\" --project {project}; to create another, jig init --project <name>.\n"
+                    ),
+                );
                 return code;
             }
         };
@@ -429,8 +442,7 @@ impl App {
         size_left_out(&mut imported["result"], &abs);
         let left_out = left_out_text(&imported["result"]);
         let files = imported["result"]["files"].as_u64().unwrap_or(0);
-        let summary = format!(
-            "Proyecto {project} creado desde {shown} (@1, {files} archivo(s)). Esa carpeta queda como está: edita en la de jig.\n"
+        let summary = tr!(es: "Proyecto {project} creado desde {shown} (@1, {files} archivo(s)). Esa carpeta queda como está: edita en la de jig.\n", en: "Project {project} created from {shown} (@1, {files} file(s)). That folder stays as it is: edit in the jig one.\n"
         );
         let (model, human) = (self.declared_model(), self.declared_human());
         let (responsible, responsible_kind) = (
@@ -439,12 +451,15 @@ impl App {
         );
         let started = self.request(
             "start",
+            // lang:end
             json!({"project": project, "task": "primer cambio", "agent": self.start_agent(), "model": model, "human": human, "responsible": responsible, "responsible_kind": responsible_kind}),
+            // lang:begin
         );
         if started.is_err() {
-            err(&format!(
-                "{summary}{left_out}Falta tu carpeta: jig start \"tarea\" --project {project}\n"
-            ));
+            err(
+                &tr!(es: "{summary}{left_out}Falta tu carpeta: jig start \"tarea\" --project {project}\n", en: "{summary}{left_out}Your folder is missing: jig start \"task\" --project {project}\n"
+                ),
+            );
         }
         let started = started.map(|mut started| {
             for key in ["excluded", "excluded_count", "secrets_entered"] {
@@ -522,18 +537,18 @@ impl App {
                     [one] => (PathBuf::from(text(one, "path")), text(one, "folder").into()),
                     [] => {
                         err(
-                            "No hay ninguna carpeta así: jig folders las lista y jig start \"tarea\" crea una.\n",
+                            msg!(es: "No hay ninguna carpeta así: jig folders las lista y jig start \"tarea\" crea una.\n", en: "There is no such folder: jig folders lists them and jig start \"task\" creates one.\n").get(),
                         );
                         return EXIT_USAGE;
                     }
                     many => {
                         let mut list =
-                            String::from("Hay varias carpetas; di cuál con jig open <carpeta>:\n");
+                            String::from(msg!(es: "Hay varias carpetas; di cuál con jig open <carpeta>:\n", en: "There are several folders; say which with jig open <folder>:\n").get());
                         for r in many {
                             list.push_str(&format!(
                                 "  {}  {}\n",
                                 term::line(text(r, "folder")),
-                                term::line(text(r, "task"))
+                                term::line(&jig_types::stored::shown_name(text(r, "task")))
                             ));
                         }
                         err(&list);
@@ -548,12 +563,14 @@ impl App {
             out(&format!("{}\n", term::line(&path.to_string_lossy())));
         }
         if editor && let Err(message) = open_editor(&path) {
-            err(&format!("No se abrió: {}\n", term::line(&message)));
+            err(&tr!(es: "No se abrió: {}\n", en: "Not opened: {}\n", term::line(&message)));
             return EXIT_OTHER;
         }
         0
     }
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {

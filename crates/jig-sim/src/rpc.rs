@@ -1,7 +1,7 @@
 //! A raw protocol client: one request per connection, with a caller-chosen request id.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

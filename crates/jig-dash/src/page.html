@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="es">
+<html lang="__LANG__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>jig · tablero</title>
+<title data-en="jig · dashboard">jig · tablero</title>
 <style nonce="__NONCE__">
 :root {
   --bg: #f6f7f9; --card: #ffffff; --ink: #14181f; --muted: #4f5b6b; --line: #d5dae1;
@@ -59,24 +59,24 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
 </head>
 <body>
 <header>
-  <h1>jig · tablero del enjambre</h1>
+  <h1 data-en="jig · swarm dashboard">jig · tablero del enjambre</h1>
   <div class="row">
-    <span><label for="project">Proyecto</label> <select id="project" aria-label="Proyecto"></select></span>
-    <span id="updated" class="muted" role="status" aria-live="polite">Cargando…</span>
+    <span><label for="project" data-en="Project">Proyecto</label> <select id="project" aria-label="Proyecto" data-en-label="Project"></select></span>
+    <span id="updated" class="muted" role="status" aria-live="polite" data-en="Loading…">Cargando…</span>
   </div>
 </header>
 <div id="errorbar" role="alert" hidden></div>
 <main id="main" aria-busy="true">
-  <section class="wide" aria-labelledby="h-warn" id="s-warn" hidden><h2 id="h-warn">Avisos</h2><div id="warnings"></div></section>
-  <section aria-labelledby="h-trunk"><h2 id="h-trunk">Tronco</h2><div id="trunk">Cargando…</div></section>
-  <section aria-labelledby="h-appr"><h2 id="h-appr">Esperan una persona</h2><div id="approvals">Cargando…</div></section>
-  <section class="wide" aria-labelledby="h-card" id="s-card" hidden><h2 id="h-card">Ficha del cambio</h2><div id="card"></div></section>
-  <section class="wide" aria-labelledby="h-folders"><h2 id="h-folders">Carpetas y agentes</h2><div id="folders">Cargando…</div></section>
-  <section aria-labelledby="h-changes"><h2 id="h-changes">Cambios recientes</h2><div id="changes">Cargando…</div></section>
-  <section aria-labelledby="h-conf"><h2 id="h-conf">Choques recientes</h2><div id="conflicts">Cargando…</div></section>
-  <section aria-labelledby="h-hot"><h2 id="h-hot">Zonas calientes</h2><div id="hot">Cargando…</div></section>
-  <section aria-labelledby="h-batch"><h2 id="h-batch">Lotes y resolutor</h2><div id="batches">Cargando…</div></section>
-  <section aria-labelledby="h-health"><h2 id="h-health">Salud</h2><div id="health">Cargando…</div></section>
+  <section class="wide" aria-labelledby="h-warn" id="s-warn" hidden><h2 id="h-warn" data-en="Notices">Avisos</h2><div id="warnings"></div></section>
+  <section aria-labelledby="h-trunk"><h2 id="h-trunk" data-en="Trunk">Tronco</h2><div id="trunk" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-appr"><h2 id="h-appr" data-en="Waiting for a person">Esperan una persona</h2><div id="approvals" data-en="Loading…">Cargando…</div></section>
+  <section class="wide" aria-labelledby="h-card" id="s-card" hidden><h2 id="h-card" data-en="Change card">Ficha del cambio</h2><div id="card"></div></section>
+  <section class="wide" aria-labelledby="h-folders"><h2 id="h-folders" data-en="Folders and agents">Carpetas y agentes</h2><div id="folders" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-changes"><h2 id="h-changes" data-en="Recent changes">Cambios recientes</h2><div id="changes" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-conf"><h2 id="h-conf" data-en="Recent clashes">Choques recientes</h2><div id="conflicts" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-hot"><h2 id="h-hot" data-en="Hot zones">Zonas calientes</h2><div id="hot" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-batch"><h2 id="h-batch" data-en="Batches and resolver">Lotes y resolutor</h2><div id="batches" data-en="Loading…">Cargando…</div></section>
+  <section aria-labelledby="h-health"><h2 id="h-health" data-en="Health">Salud</h2><div id="health" data-en="Loading…">Cargando…</div></section>
 </main>
 <script nonce="__NONCE__">
 "use strict";
@@ -90,7 +90,32 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
       token = sessionStorage.getItem("jig-token") || "";
     } catch (e) { token = ""; }
   }
+  // The language of who started the board (the server wrote it in the page); `#lang=` says another.
+  var asked = /(?:^|[#&])lang=(es|en)\b/.exec(location.hash);
+  try {
+    if (asked) sessionStorage.setItem("jig-lang", asked[1]);
+    asked = sessionStorage.getItem("jig-lang");
+  } catch (e) { asked = asked && asked[1]; }
+  var LANG = asked === "en" || asked === "es" ? asked : (document.documentElement.lang === "en" ? "en" : "es");
   takeToken();
+  function t(es, en) { return LANG === "en" ? en : es; }
+  document.documentElement.lang = LANG;
+  if (LANG === "en") {
+    document.querySelectorAll("[data-en]").forEach(function (el) { el.textContent = el.getAttribute("data-en"); });
+    document.querySelectorAll("[data-en-label]").forEach(function (el) { el.setAttribute("aria-label", el.getAttribute("data-en-label")); });
+  }
+  // What jig keeps in Spanish is painted in the language of the page; the data stays as it is.
+  function motive(m) {
+    m = String(m);
+    if (LANG !== "en") return m;
+    var tail = "", x;
+    while ((x = / \((injerto de|revierte) ([^()]*)\)$/.exec(m))) {
+      tail = " (" + (x[1] === "revierte" ? "reverts " : "graft of ") + x[2] + ")" + tail;
+      m = m.slice(0, x.index);
+    }
+    return m + tail;
+  }
+  function quoted(s) { return t("«" + s + "»", "“" + s + "”"); }
   var project = "";
   try { project = sessionStorage.getItem("jig-project") || ""; } catch (e) { project = ""; }
   var last = null;
@@ -105,7 +130,7 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
   function personLine(agent, p) {
     if (!p) return null;
     var byAgent = p.act != null || (p.id !== agent && p.name !== agent);
-    return (byAgent ? "en nombre de" : "persona") + " [emisor: " + (p.issuer || "local") + "]: " + p.name;
+    return (byAgent ? t("en nombre de", "on behalf of") : t("persona", "person")) + " [" + t("emisor", "issuer") + ": " + (p.issuer || "local") + "]: " + p.name;
   }
   function h(tag, props, kids) {
     var el = document.createElement(tag);
@@ -121,15 +146,20 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     shown[id] = sig;
     $(id).replaceChildren(node);
   }
-  function empty(text) { return h("p", { class: "muted", text: text || "Todavía sin datos." }); }
+  function empty(text) { return h("p", { class: "muted", text: text || t("Todavía sin datos.", "No data yet.") }); }
   function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function filesOf(n) { return plural(n, t("archivo", "file"), t("archivos", "files")); }
+  function outcomeText(o) {
+    if (LANG !== "en") return o;
+    if (o === "por resolver") return "to be resolved";
+    if (o === "sin resolver") return "unresolved";
+    return String(o).replace(/^entró @/, "landed @");
+  }
   function ago(ms, now) {
     if (!ms) return "—";
     var s = Math.max(0, Math.round((now - ms) / 1000));
-    if (s < 60) return "hace " + s + " s";
-    if (s < 5400) return "hace " + Math.round(s / 60) + " min";
-    if (s < 172800) return "hace " + Math.round(s / 3600) + " h";
-    return "hace " + Math.round(s / 86400) + " días";
+    var d = s < 60 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : s < 172800 ? Math.round(s / 3600) + " h" : Math.round(s / 86400) + t(" días", " days");
+    return t("hace " + d, d + " ago");
   }
   function span(ms) {
     if (ms == null) return "—";
@@ -138,7 +168,7 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     return Math.round(ms / 60000) + " min";
   }
   function bytes(n) {
-    if (n == null) return "no medido";
+    if (n == null) return t("no medido", "not measured");
     var u = ["B", "KB", "MB", "GB", "TB"], i = 0;
     while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
     return (i === 0 ? n : n.toFixed(1)) + " " + u[i];
@@ -147,11 +177,11 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     var items = (paths || []).map(function (p) {
       var name = typeof p === "string" ? p : p.path;
       var secret = typeof p !== "string" && p.secret_like;
-      return name + (secret ? " (parece secreto: solo la ruta)" : "");
+      return name + (secret ? t(" (parece secreto: solo la ruta)", " (looks secret: path only)") : "");
     });
-    var t = items.join(" · ");
-    if (more) t += " … y " + more + " más";
-    return h("div", { class: "paths", text: t });
+    var line = items.join(" · ");
+    if (more) line += t(" … y " + more + " más", " … and " + more + " more");
+    return h("div", { class: "paths", text: line });
   }
 
   function renderWarnings(s) {
@@ -163,30 +193,31 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
   }
 
   function renderTrunk(s) {
-    var t = s.trunk;
-    if (!t) { put("trunk", empty("Este servidor todavía no tiene proyectos.")); return; }
+    var tk = s.trunk;
+    if (!tk) { put("trunk", empty(t("Este servidor todavía no tiene proyectos.", "This server has no projects yet."))); return; }
     var box = h("div");
-    box.appendChild(h("div", { class: "row" }, [h("span", { class: "big", text: "@" + t.tip }), h("span", { class: "muted", text: "último cambio entrado" })]));
-    if (t.last) box.appendChild(h("p", { text: "«" + t.last.motive + "» · " + t.last.agent + " · " + ago(t.last.time, s.now_ms) }));
-    box.appendChild(h("p", { text: plural(t.today, "cambio", "cambios") + (t.today_capped ? " o más" : "") + " hoy · " + plural(t.last_hour, "cambio", "cambios") + " en la última hora" }));
-    var max = Math.max.apply(null, t.per_hour.concat([1]));
-    var bars = h("div", { class: "bars", role: "img", "aria-label": "Cambios por hora en las últimas 24 horas: " + t.per_hour.join(", ") });
-    t.per_hour.forEach(function (n) { var b = h("span"); b.style.height = Math.round((n / max) * 100) + "%"; b.title = n + ""; bars.appendChild(b); });
+    box.appendChild(h("div", { class: "row" }, [h("span", { class: "big", text: "@" + tk.tip }), h("span", { class: "muted", text: t("último cambio entrado", "last change landed") })]));
+    if (tk.last) box.appendChild(h("p", { text: quoted(motive(tk.last.motive)) + " · " + tk.last.agent + " · " + ago(tk.last.time, s.now_ms) }));
+    var changesOf = function (n) { return plural(n, t("cambio", "change"), t("cambios", "changes")); };
+    box.appendChild(h("p", { text: changesOf(tk.today) + (tk.today_capped ? t(" o más", " or more") : "") + t(" hoy · ", " today · ") + changesOf(tk.last_hour) + t(" en la última hora", " in the last hour") }));
+    var max = Math.max.apply(null, tk.per_hour.concat([1]));
+    var bars = h("div", { class: "bars", role: "img", "aria-label": t("Cambios por hora en las últimas 24 horas: ", "Changes per hour in the last 24 hours: ") + tk.per_hour.join(", ") });
+    tk.per_hour.forEach(function (n) { var b = h("span"); b.style.height = Math.round((n / max) * 100) + "%"; b.title = n + ""; bars.appendChild(b); });
     box.appendChild(bars);
-    box.appendChild(h("p", { class: "muted", text: "Ritmo por hora, de hace 24 h a ahora." }));
+    box.appendChild(h("p", { class: "muted", text: t("Ritmo por hora, de hace 24 h a ahora.", "Hourly rate, from 24 h ago to now.") }));
     put("trunk", box);
   }
 
   function tagFor(state) {
-    var map = { pending: ["warn", "espera una persona"], approved: ["warn", "aprobado, entrando"], landed: ["ok", "entró"], rejected: ["bad", "rechazado"], blocked: ["bad", "aprobado pero no pudo entrar"] };
+    var map = { pending: ["warn", t("espera una persona", "waiting for a person")], approved: ["warn", t("aprobado, entrando", "approved, landing")], landed: ["ok", t("entró", "landed")], rejected: ["bad", t("rechazado", "rejected")], blocked: ["bad", t("aprobado pero no pudo entrar", "approved but could not land")] };
     var m = map[state] || ["", state];
     return h("span", { class: "tag " + m[0], text: m[1] });
   }
   function reasonText(r) {
-    if (r.kind === "zone") return "toca la zona «" + r.zone + "»";
-    if (r.kind === "command") return "cambia el comando " + r.what + (r.to ? ": «" + r.to + "»" : "");
-    if (r.kind === "policy") return "cambia las reglas de aprobación";
-    if (r.kind === "review") return "su autor pidió revisión: «" + r.reason + "»";
+    if (r.kind === "zone") return t("toca la zona ", "it touches the zone ") + quoted(r.zone);
+    if (r.kind === "command") return t("cambia el comando ", "it changes the command ") + r.what + (r.to ? ": " + quoted(r.to) : "");
+    if (r.kind === "policy") return t("cambia las reglas de aprobación", "it changes the approval rules");
+    if (r.kind === "review") return t("su autor pidió revisión: ", "its author asked for a review: ") + quoted(r.reason);
     return r.kind;
   }
   function renderApprovals(s, force) {
@@ -194,12 +225,12 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     if (!a) { put("approvals", empty()); return; }
     if (deciding && !force) return;   // a decision form is open: keep what the person is typing
     var box = h("div");
-    if (!a.pending.length) box.appendChild(h("p", { class: "muted", text: "Nada espera una decisión." }));
+    if (!a.pending.length) box.appendChild(h("p", { class: "muted", text: t("Nada espera una decisión.", "Nothing is waiting for a decision.") }));
     var ul = h("ul", { class: "list" });
     a.pending.forEach(function (ap) { ul.appendChild(approvalItem(s, ap, true)); });
     box.appendChild(ul);
     if (a.recent.length) {
-      box.appendChild(h("h3", { text: "Decididos hace poco" }));
+      box.appendChild(h("h3", { text: t("Decididos hace poco", "Decided recently") }));
       var rl = h("ul", { class: "list" });
       a.recent.forEach(function (ap) { rl.appendChild(approvalItem(s, ap, false)); });
       box.appendChild(rl);
@@ -209,73 +240,73 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
   function approvalItem(s, ap, actionable) {
     var li = h("li");
     li.appendChild(h("div", { class: "row" }, [h("strong", { text: ap.id }), tagFor(ap.state), h("span", { class: "muted", text: ago(ap.created_unix_ms, s.now_ms) })]));
-    li.appendChild(h("div", { text: "«" + ap.motive + "» · " + (ap.agent || "agente") + " · " + plural(ap.files_total || 0, "archivo", "archivos") }));
-    (ap.reasons || []).forEach(function (r) { li.appendChild(h("div", { class: "muted", text: "Pide aprobación porque " + reasonText(r) + "." })); });
+    li.appendChild(h("div", { text: quoted(motive(ap.motive)) + " · " + (ap.agent || t("agente", "agent")) + " · " + filesOf(ap.files_total || 0) }));
+    (ap.reasons || []).forEach(function (r) { li.appendChild(h("div", { class: "muted", text: t("Pide aprobación porque ", "Needs approval because ") + reasonText(r) + "." })); });
     if (ap.paths && ap.paths.length) li.appendChild(pathList(ap.paths, Math.max(0, (ap.files_total || 0) - ap.paths.length)));
-    if (ap.decision) li.appendChild(h("div", { class: "muted", text: "Decidió " + ap.decision.by + " " + ago(ap.decision.time, s.now_ms) + (ap.decision.note ? ": " + ap.decision.note : "") }));
-    if (ap.state === "landed" && ap.tx) li.appendChild(h("div", { text: "Entró como @" + ap.tx + "." }));
+    if (ap.decision) li.appendChild(h("div", { class: "muted", text: t("Decidió ", "Decided by ") + (ap.decision.by === "tablero" ? t("tablero", "dashboard") : ap.decision.by) + " " + ago(ap.decision.time, s.now_ms) + (ap.decision.note ? ": " + ap.decision.note : "") }));
+    if (ap.state === "landed" && ap.tx) li.appendChild(h("div", { text: t("Entró como @", "Landed as @") + ap.tx + "." }));
     if (actionable) li.appendChild(decisionBox(ap));
     return li;
   }
   function decisionBox(ap) {
     var box = h("div", { class: "actions" });
-    if (!token) { box.appendChild(h("span", { class: "muted", text: "Para decidir, abre el tablero con «jig dash»." })); return box; }
+    if (!token) { box.appendChild(h("span", { class: "muted", text: t("Para decidir, abre el tablero con «jig dash».", "To decide, open the dashboard with “jig dash”.") })); return box; }
     if (deciding && deciding.id === ap.id) {
       var form = h("div", { class: "decide" });
       var nameId = "n-" + ap.id, reasonId = "r-" + ap.id;
-      form.appendChild(h("label", { for: nameId, text: "Tu nombre (queda registrado)" }));
+      form.appendChild(h("label", { for: nameId, text: t("Tu nombre (queda registrado)", "Your name (it is recorded)") }));
       var name = h("input", { id: nameId, maxlength: "40", autocomplete: "off" });
       try { name.value = localStorage.getItem("jig-name") || ""; } catch (e) { /* no storage */ }
       form.appendChild(name);
       var reason = null;
       if (deciding.kind === "reject") {
-        form.appendChild(h("label", { for: reasonId, text: "Motivo (se lo leerá el agente)" }));
+        form.appendChild(h("label", { for: reasonId, text: t("Motivo (se lo leerá el agente)", "Reason (the agent will read it)") }));
         reason = h("textarea", { id: reasonId, rows: "3" });
         form.appendChild(reason);
       }
       var msg = h("span", { class: "muted", role: "status", "aria-live": "polite" });
-      var go = h("button", { class: deciding.kind === "approve" ? "primary" : "danger", type: "button", text: deciding.kind === "approve" ? "Confirmar: aprobar " + ap.id : "Confirmar: rechazar " + ap.id });
-      var cancel = h("button", { type: "button", text: "Cancelar" });
+      var go = h("button", { class: deciding.kind === "approve" ? "primary" : "danger", type: "button", text: deciding.kind === "approve" ? t("Confirmar: aprobar ", "Confirm: approve ") + ap.id : t("Confirmar: rechazar ", "Confirm: reject ") + ap.id });
+      var cancel = h("button", { type: "button", text: t("Cancelar", "Cancel") });
       cancel.addEventListener("click", function () { deciding = null; draw(true); });
       go.addEventListener("click", function () {
-        if (reason && !reason.value.trim()) { msg.textContent = "Escribe el motivo."; reason.focus(); return; }
-        go.disabled = true; cancel.disabled = true; msg.textContent = "Enviando… (aprobar espera a que el cambio entre)";
+        if (reason && !reason.value.trim()) { msg.textContent = t("Escribe el motivo.", "Write the reason."); reason.focus(); return; }
+        go.disabled = true; cancel.disabled = true; msg.textContent = t("Enviando… (aprobar espera a que el cambio entre)", "Sending… (approving waits for the change to land)");
         try { localStorage.setItem("jig-name", name.value); } catch (e) { /* no storage */ }
         decide(deciding.kind, ap.id, name.value, reason ? reason.value : "").then(function (r) {
           if (r && r.ok) { deciding = null; poll(); }
-          else { go.disabled = false; cancel.disabled = false; msg.textContent = "No se pudo: " + ((r && r.error && r.error.message) || "error desconocido"); }
-        }, function () { go.disabled = false; cancel.disabled = false; msg.textContent = "No se pudo hablar con jigd."; });
+          else { go.disabled = false; cancel.disabled = false; msg.textContent = t("No se pudo: ", "It failed: ") + ((r && r.error && r.error.message) || t("error desconocido", "unknown error")); }
+        }, function () { go.disabled = false; cancel.disabled = false; msg.textContent = t("No se pudo hablar con jigd.", "Could not reach jigd."); });
       });
       var row = h("div", { class: "actions" }, [go, cancel, msg]);
       form.appendChild(row);
       box.appendChild(form);
       return box;
     }
-    var ok = h("button", { class: "primary", type: "button", text: "Aprobar", "data-key": "approve-" + ap.id });
-    var no = h("button", { class: "danger", type: "button", text: "Rechazar", "data-key": "reject-" + ap.id });
-    ok.setAttribute("aria-label", "Aprobar " + ap.id); no.setAttribute("aria-label", "Rechazar " + ap.id);
+    var ok = h("button", { class: "primary", type: "button", text: t("Aprobar", "Approve"), "data-key": "approve-" + ap.id });
+    var no = h("button", { class: "danger", type: "button", text: t("Rechazar", "Reject"), "data-key": "reject-" + ap.id });
+    ok.setAttribute("aria-label", t("Aprobar ", "Approve ") + ap.id); no.setAttribute("aria-label", t("Rechazar ", "Reject ") + ap.id);
     ok.addEventListener("click", function () { deciding = { id: ap.id, kind: "approve" }; draw(true); var f = $("n-" + ap.id); if (f) f.focus(); });
     no.addEventListener("click", function () { deciding = { id: ap.id, kind: "reject" }; draw(true); var f = $("n-" + ap.id); if (f) f.focus(); });
     box.appendChild(ok); box.appendChild(no);
     return box;
   }
   function decide(kind, id, by, reason) {
-    return fetch("/api/" + kind, { method: "POST", headers: { "Content-Type": "application/json", "X-Jig-Token": token },
+    return fetch("/api/" + kind + "?lang=" + LANG, { method: "POST", headers: { "Content-Type": "application/json", "X-Jig-Token": token },
       body: JSON.stringify({ project: (last && last.project) || project, id: id, by: by, reason: reason }) })
-      .then(function (r) { if (r.status === 401) return { ok: false, error: { message: "el token no vale: vuelve a abrir el tablero con «jig dash»" } }; return r.json(); });
+      .then(function (r) { if (r.status === 401) return { ok: false, error: { message: t("el token no vale: vuelve a abrir el tablero con «jig dash»", "the token is not valid: open the dashboard again with “jig dash”") } }; return r.json(); });
   }
 
   function renderFolders(s) {
     if (!s.project) { put("folders", empty()); return; }
     var box = h("div");
-    box.appendChild(h("p", { class: "muted", text: plural(s.folders.length, "carpeta ocupada", "carpetas ocupadas") + " de " + s.folders_total + "; " + s.folders_free + " libres." }));
-    if (!s.folders.length) { box.appendChild(h("p", { text: "Ningún agente está trabajando ahora." })); }
+    box.appendChild(h("p", { class: "muted", text: plural(s.folders.length, t("carpeta ocupada", "busy folder"), t("carpetas ocupadas", "busy folders")) + t(" de ", " of ") + s.folders_total + "; " + s.folders_free + t(" libres.", " free.") }));
+    if (!s.folders.length) { box.appendChild(h("p", { text: t("Ningún agente está trabajando ahora.", "No agent is working right now.") })); }
     var ul = h("ul", { class: "list" });
     s.folders.forEach(function (f) {
       var li = h("li");
-      li.appendChild(h("div", { class: "row" }, [h("strong", { text: f.folder }), h("span", { text: (f.agent || "agente sin nombre") + (f.model ? " (" + f.model + ")" : "") }), h("span", { class: "muted", text: "desde " + ago(f.since_ms, s.now_ms).replace("hace ", "hace ") })]));
-      li.appendChild(h("div", { text: "Tarea: " + f.task }));
-      li.appendChild(h("div", { class: "muted", text: plural(f.draft_total, "archivo", "archivos") + " sin entrar · última orden de jig " + ago(Date.now() - f.idle_s * 1000, Date.now()) }));
+      li.appendChild(h("div", { class: "row" }, [h("strong", { text: f.folder }), h("span", { text: (f.agent || t("agente sin nombre", "unnamed agent")) + (f.model ? " (" + f.model + ")" : "") }), h("span", { class: "muted", text: t("desde ", "since ") + ago(f.since_ms, s.now_ms) })]));
+      li.appendChild(h("div", { text: t("Tarea: ", "Task: ") + f.task }));
+      li.appendChild(h("div", { class: "muted", text: filesOf(f.draft_total) + t(" sin entrar · última orden de jig ", " not landed · last jig command ") + ago(Date.now() - f.idle_s * 1000, Date.now()) }));
       if (f.paths.length) li.appendChild(pathList(f.paths, Math.max(0, f.draft_total - f.paths.length)));
       ul.appendChild(li);
     });
@@ -284,14 +315,14 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
   }
 
   function renderChanges(s) {
-    if (!s.changes || !s.changes.length) { put("changes", empty("Todavía no ha entrado ningún cambio.")); return; }
+    if (!s.changes || !s.changes.length) { put("changes", empty(t("Todavía no ha entrado ningún cambio.", "No change has landed yet."))); return; }
     var ul = h("ul", { class: "list" });
     s.changes.forEach(function (c) {
       var li = h("li");
-      li.appendChild(h("div", { class: "row" }, [h("strong", { text: "@" + c.tx }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), c.human ? h("span", { class: "tag ok", text: "aprobó " + c.human }) : null]));
-      li.appendChild(h("div", { text: "«" + c.motive + "»" }));
-      li.appendChild(h("div", { class: "muted", text: c.agent + " · " + plural(c.files, "archivo", "archivos") + " · tardó en entrar " + span(c.entry_ms) }));
-      var more = h("button", { type: "button", text: "Ver la ficha de @" + c.tx });
+      li.appendChild(h("div", { class: "row" }, [h("strong", { text: "@" + c.tx }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), c.human ? h("span", { class: "tag ok", text: t("aprobó ", "approved by ") + c.human }) : null]));
+      li.appendChild(h("div", { text: quoted(motive(c.motive)) }));
+      li.appendChild(h("div", { class: "muted", text: c.agent + " · " + filesOf(c.files) + t(" · tardó en entrar ", " · time to land ") + span(c.entry_ms) }));
+      var more = h("button", { type: "button", text: t("Ver la ficha de @", "See the card of @") + c.tx });
       more.addEventListener("click", function () { openCard(c.tx); });
       li.appendChild(more);
       ul.appendChild(li);
@@ -301,7 +332,7 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
 
   // The card of a change. Everything in it was written by agents: it only ever goes in as text nodes.
   function openCard(tx) {
-    var url = "/api/tx/" + encodeURIComponent(tx) + "?project=" + encodeURIComponent(project || ((last && last.project) || ""));
+    var url = "/api/tx/" + encodeURIComponent(tx) + "?lang=" + LANG + "&project=" + encodeURIComponent(project || ((last && last.project) || ""));
     fetch(url, { headers: { "Accept": "application/json", "X-Jig-Token": token } }).then(function (r) {
       if (!r.ok) throw new Error("http " + r.status);
       return r.json();
@@ -309,93 +340,95 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
       var box = h("div");
       var says = c.agent_says || {};
       box.appendChild(h("h3", { text: "@" + c.tx + " · " + (c.agent || "") }));
-      box.appendChild(h("p", { text: "Motivo (palabra del agente): " + (says.motive || "") }));
+      box.appendChild(h("p", { text: t("Motivo (palabra del agente): ", "Reason (as the agent says): ") + motive(says.motive || "") }));
       if (says.notes && says.notes.text) { box.appendChild(h("pre", { text: says.notes.text })); }
       var ls = c.links || {};
-      (ls.out || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: l.kind + " → @" + l.tx + " «" + (l.motive || "") + "»" })); });
-      (ls["in"] || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: "@" + l.tx + " (" + l.kind + ") → este cambio" })); });
+      (ls.out || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: l.kind + " → @" + l.tx + " " + quoted(motive(l.motive || "")) })); });
+      (ls["in"] || []).forEach(function (l) { box.appendChild(h("div", { class: "muted", text: "@" + l.tx + " (" + l.kind + t(") → este cambio", ") → this change") })); });
       var saw = c.server_saw || {};
       var facts = [];
-      if (saw.check) facts.push("check pasó (" + span(saw.check.duration_ms) + ")"); else facts.push("el servidor no corrió check para este cambio");
-      (saw.zones || []).forEach(function (z) { facts.push("zona " + z.command + " pasó"); });
-      if (saw.agent_test) facts.push("jig test del agente (reportado, no verificado): código " + saw.agent_test.exit_code);
-      if (saw.approved_by) facts.push("aprobó " + saw.approved_by);
-      facts.push(saw.verified ? "verificado hasta @" + saw.verified.green_tx : "todavía sin verificar");
-      if (saw.reverted_by) facts.push("revertido por @" + saw.reverted_by);
-      box.appendChild(h("h3", { text: "Lo que comprobó el servidor" }));
+      if (saw.check) facts.push(t("check pasó (", "check passed (") + span(saw.check.duration_ms) + ")"); else facts.push(t("el servidor no corrió check para este cambio", "the server did not run check for this change"));
+      (saw.zones || []).forEach(function (z) { facts.push(t("zona " + z.command + " pasó", "zone " + z.command + " passed")); });
+      if (saw.agent_test) facts.push(t("jig test del agente (reportado, no verificado): código ", "agent’s jig test (reported, not verified): code ") + saw.agent_test.exit_code);
+      if (saw.approved_by) facts.push(t("aprobó ", "approved by ") + saw.approved_by);
+      facts.push(saw.verified ? t("verificado hasta @", "verified up to @") + saw.verified.green_tx : t("todavía sin verificar", "not verified yet"));
+      if (saw.reverted_by) facts.push(t("revertido por @", "reverted by @") + saw.reverted_by);
+      box.appendChild(h("h3", { text: t("Lo que comprobó el servidor", "What the server checked") }));
       facts.forEach(function (f) { box.appendChild(h("div", { text: f })); });
       var post = c.post_notes || [];
       if (post.length) {
-        box.appendChild(h("h3", { text: "Notas posteriores" }));
+        box.appendChild(h("h3", { text: t("Notas posteriores", "Later notes") }));
         post.forEach(function (n) {
-          box.appendChild(h("div", { text: n.id + " [" + n.kind + "] " + n.agent + (n.kind === "review-concern" ? (n.closed_by ? " (cerrada por " + n.closed_by + ")" : " (ABIERTA)") : "") }));
+          box.appendChild(h("div", { text: n.id + " [" + n.kind + "] " + n.agent + (n.kind === "review-concern" ? (n.closed_by ? t(" (cerrada por ", " (closed by ") + n.closed_by + ")" : t(" (ABIERTA)", " (OPEN)")) : "") }));
           var by = personLine(n.agent, n.person);
           if (by) box.appendChild(h("div", { class: "muted", text: by }));
           var closing = n.closed_by ? personLine(n.closed_by, n.closed_by_person) : null;
-          if (closing) box.appendChild(h("div", { class: "muted", text: "cierre " + closing }));
+          if (closing) box.appendChild(h("div", { class: "muted", text: t("cierre ", "closed: ") + closing }));
           box.appendChild(h("div", { text: "| " + n.text }));
         });
       }
-      var close = h("button", { type: "button", text: "Cerrar la ficha" });
+      var close = h("button", { type: "button", text: t("Cerrar la ficha", "Close the card") });
       close.addEventListener("click", function () { $("s-card").hidden = true; });
       box.appendChild(close);
       $("card").replaceChildren(box);
       $("s-card").hidden = false;
       $("s-card").scrollIntoView();
     }).catch(function () {
-      $("card").replaceChildren(h("p", { class: "banner bad", text: "No se pudo leer la ficha." }));
+      $("card").replaceChildren(h("p", { class: "banner bad", text: t("No se pudo leer la ficha.", "Could not read the card.") }));
       $("s-card").hidden = false;
     });
   }
 
   function renderConflicts(s) {
-    if (!s.conflicts || !s.conflicts.length) { put("conflicts", empty("Sin choques recientes.")); return; }
+    if (!s.conflicts || !s.conflicts.length) { put("conflicts", empty(t("Sin choques recientes.", "No recent clashes."))); return; }
     var ul = h("ul", { class: "list" });
     s.conflicts.forEach(function (c) {
       var ok = /^entró/.test(c.outcome);
       ul.appendChild(h("li", null, [
-        h("div", { class: "row" }, [h("strong", { text: c.folder }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), h("span", { class: "tag " + (ok ? "ok" : "warn"), text: c.outcome })]),
-        h("div", { class: "muted", text: (c.agent || "agente") + " chocó con el tronco al entrar." })
+        h("div", { class: "row" }, [h("strong", { text: c.folder }), h("span", { class: "muted", text: ago(c.time, s.now_ms) }), h("span", { class: "tag " + (ok ? "ok" : "warn"), text: outcomeText(c.outcome) })]),
+        h("div", { class: "muted", text: (c.agent || t("agente", "agent")) + t(" chocó con el tronco al entrar.", " clashed with the trunk when landing.") })
       ]));
     });
     put("conflicts", ul);
   }
 
   function renderHot(s) {
-    if (!s.hot || !s.hot.length) { put("hot", empty("Nadie pisa la misma zona ahora mismo.")); return; }
+    if (!s.hot || !s.hot.length) { put("hot", empty(t("Nadie pisa la misma zona ahora mismo.", "No two folders are in the same zone right now."))); return; }
     var ul = h("ul", { class: "list" });
     s.hot.forEach(function (z) {
-      ul.appendChild(h("li", null, [h("strong", { text: z.zone }), h("div", { class: "muted", text: z.folders.join(", ") + " · " + plural(z.files, "archivo", "archivos") })]));
+      ul.appendChild(h("li", null, [h("strong", { text: z.zone === "(raíz)" ? t(z.zone, "(root)") : z.zone }), h("div", { class: "muted", text: z.folders.join(", ") + " · " + filesOf(z.files) })]));
     });
     put("hot", ul);
   }
 
   function renderBatches(s) {
     var box = h("div");
-    if (!s.batches) box.appendChild(h("p", { class: "muted", text: "Lotes: todavía sin datos." }));
+    if (!s.batches) box.appendChild(h("p", { class: "muted", text: t("Lotes: todavía sin datos.", "Batches: no data yet.") }));
     else {
       var b = s.batches;
-      box.appendChild(h("p", { text: "Lotes: " + plural(b.changes_in_groups, "cambio entró", "cambios entraron") + " en grupos y " + plural(b.single_changes, "entró", "entraron") + " solo" + (b.single_changes === 1 ? "" : "s") + "." }));
-      b.recent.forEach(function (g) { box.appendChild(h("div", { class: "muted", text: "@" + g.first_tx + " a @" + g.last_tx + ": " + g.size + " juntos, " + ago(g.time, s.now_ms) })); });
+      box.appendChild(h("p", { text: t(
+        "Lotes: " + plural(b.changes_in_groups, "cambio entró", "cambios entraron") + " en grupos y " + plural(b.single_changes, "entró", "entraron") + " solo" + (b.single_changes === 1 ? "" : "s") + ".",
+        "Batches: " + plural(b.changes_in_groups, "change", "changes") + " landed in groups and " + b.single_changes + " landed alone.") }));
+      b.recent.forEach(function (g) { box.appendChild(h("div", { class: "muted", text: "@" + g.first_tx + t(" a @", " to @") + g.last_tx + ": " + g.size + t(" juntos, ", " together, ") + ago(g.time, s.now_ms) })); });
     }
-    if (!s.resolver) box.appendChild(h("p", { class: "muted", text: "Agente resolutor: todavía sin datos." }));
+    if (!s.resolver) box.appendChild(h("p", { class: "muted", text: t("Agente resolutor: todavía sin datos.", "Resolver agent: no data yet.") }));
     else {
-      box.appendChild(h("p", { text: "Agente resolutor: " + plural(s.resolver.total, "evento", "eventos") + "." }));
-      s.resolver.recent.forEach(function (e) { box.appendChild(h("div", { class: "muted", text: ago(e.time, s.now_ms) + " · " + (e.outcome || e.result || e.kind || "evento") })); });
+      box.appendChild(h("p", { text: t("Agente resolutor: ", "Resolver agent: ") + plural(s.resolver.total, t("evento", "event"), t("eventos", "events")) + "." }));
+      s.resolver.recent.forEach(function (e) { box.appendChild(h("div", { class: "muted", text: ago(e.time, s.now_ms) + " · " + (e.outcome || e.result || e.kind || t("evento", "event")) })); });
     }
     if (s.resolver && s.resolver.budget) {
       var bd = s.resolver.budget;
-      box.appendChild(h("div", { class: "muted", text: "Resolutor hoy: " + bd.runs_today + " de " + bd.max_runs_per_day + " corridas; choques que ya no se reintentan: " + bd.clashes_spent + "; en enfriamiento: " + bd.clashes_cooling + (s.resolver.network ? "; con red" : "; sin red") }));
+      box.appendChild(h("div", { class: "muted", text: t("Resolutor hoy: ", "Resolver today: ") + bd.runs_today + t(" de ", " of ") + bd.max_runs_per_day + t(" corridas; choques que ya no se reintentan: ", " runs; clashes no longer retried: ") + bd.clashes_spent + t("; en enfriamiento: ", "; cooling down: ") + bd.clashes_cooling + (s.resolver.network ? t("; con red", "; with network") : t("; sin red", "; no network")) }));
     }
     var v = s.verify;
-    if (!v) box.appendChild(h("p", { class: "muted", text: "Verificador: apagado o sin datos." }));
+    if (!v) box.appendChild(h("p", { class: "muted", text: t("Verificador: apagado o sin datos.", "Verifier: off or no data.") }));
     else {
-      box.appendChild(h("p", { text: "Verificador: @verde " + (v.green ? "@" + v.green.tx + " (" + (v.green.kind || v.green.scope) + ")" : "todavía ninguno") + (v.unverified ? ", " + plural(v.unverified, "cambio sin verificar", "cambios sin verificar") : "") + (v.running ? ", corriendo" : "") + "." }));
-      ((v.green && v.green.not_run) || []).forEach(function (n) { box.appendChild(h("div", { class: "muted", text: "No corrió " + n.what + ": " + n.why })); });
-      if (v.blocked) box.appendChild(h("div", { class: "warn", text: "Sin verde en @" + v.blocked.tip + ": " + v.blocked.why }));
-      if (v.incident) box.appendChild(h("div", { class: "warn", text: "Incidente " + v.incident.id + ": " + v.incident.reason + " (responsable @" + v.incident.responsible.tx + ")" }));
-      (v.held || []).forEach(function (x) { box.appendChild(h("div", { class: "warn", text: "@" + x.tx + " retenido" + (x.still_red ? ": las pruebas siguen rojas por @" + x.tx + "; una rotura nueva quedaría tapada" : "") + ". Para salir: jig revert @" + x.tx + ", o entra un arreglo." })); });
-      (v.reverts || []).slice(0, 5).forEach(function (r) { box.appendChild(h("div", { class: "muted", text: "Revertido @" + r.tx + " en @" + r.revert_tx + (r.test ? " (" + r.test + ")" : "") })); });
+      box.appendChild(h("p", { text: t("Verificador: @verde ", "Verifier: @verde ") + (v.green ? "@" + v.green.tx + " (" + (v.green.kind || v.green.scope) + ")" : t("todavía ninguno", "none yet")) + (v.unverified ? ", " + plural(v.unverified, t("cambio sin verificar", "change not verified"), t("cambios sin verificar", "changes not verified")) : "") + (v.running ? t(", corriendo", ", running") : "") + "." }));
+      ((v.green && v.green.not_run) || []).forEach(function (n) { box.appendChild(h("div", { class: "muted", text: t("No corrió ", "Did not run ") + n.what + ": " + n.why })); });
+      if (v.blocked) box.appendChild(h("div", { class: "warn", text: t("Sin verde en @", "No green at @") + v.blocked.tip + ": " + v.blocked.why }));
+      if (v.incident) box.appendChild(h("div", { class: "warn", text: t("Incidente ", "Incident ") + v.incident.id + ": " + v.incident.reason + t(" (responsable @", " (responsible @") + v.incident.responsible.tx + ")" }));
+      (v.held || []).forEach(function (x) { box.appendChild(h("div", { class: "warn", text: "@" + x.tx + t(" retenido", " held") + (x.still_red ? t(": las pruebas siguen rojas por @" + x.tx + "; una rotura nueva quedaría tapada", ": tests are still red because of @" + x.tx + "; a new breakage would be hidden") : "") + t(". Para salir: jig revert @" + x.tx + ", o entra un arreglo.", ". To get out: jig revert @" + x.tx + ", or land a fix.") })); });
+      (v.reverts || []).slice(0, 5).forEach(function (r) { box.appendChild(h("div", { class: "muted", text: t("Revertido @", "Reverted @") + r.tx + t(" en @", " in @") + r.revert_tx + (r.test ? " (" + r.test + ")" : "") })); });
     }
     put("batches", box);
   }
@@ -404,12 +437,12 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
     var hl = s.health;
     if (!hl) { put("health", empty()); return; }
     var ul = h("ul", { class: "list" });
-    ul.appendChild(h("li", null, [h("strong", { text: "Servidor: " }), "en marcha desde hace " + span(s.server.uptime_s * 1000) + " (proceso " + s.server.pid + ")"]));
+    ul.appendChild(h("li", null, [h("strong", { text: t("Servidor: ", "Server: ") }), t("en marcha desde hace ", "up for ") + span(s.server.uptime_s * 1000) + t(" (proceso ", " (process ") + s.server.pid + ")"]));
     var d = hl.disk;
-    ul.appendChild(h("li", null, [h("strong", { text: "Disco: " }), d ? bytes(d.free_bytes) + " libres de " + bytes(d.total_bytes) + " (" + d.used_pct + " % en uso)" : "no medido"]));
-    ul.appendChild(h("li", null, [h("strong", { text: "Almacén de jig: " }), bytes(hl.store_bytes)]));
+    ul.appendChild(h("li", null, [h("strong", { text: t("Disco: ", "Disk: ") }), d ? bytes(d.free_bytes) + t(" libres de ", " free of ") + bytes(d.total_bytes) + " (" + d.used_pct + t(" % en uso)", " % used)") : t("no medido", "not measured")]));
+    ul.appendChild(h("li", null, [h("strong", { text: t("Almacén de jig: ", "jig store: ") }), bytes(hl.store_bytes)]));
     var b = hl.backup;
-    ul.appendChild(h("li", null, [h("strong", { text: "Último respaldo: " }), !b ? "no hay carpeta de respaldos" : (b.time_ms ? ago(b.time_ms, s.now_ms) + " (" + b.name + ")" : "la carpeta está vacía")]));
+    ul.appendChild(h("li", null, [h("strong", { text: t("Último respaldo: ", "Last backup: ") }), !b ? t("no hay carpeta de respaldos", "there is no backup folder") : (b.time_ms ? ago(b.time_ms, s.now_ms) + " (" + b.name + ")" : t("la carpeta está vacía", "the folder is empty"))]));
     put("health", ul);
   }
 
@@ -450,21 +483,21 @@ ul.list li:first-child { border-top: 0; padding-top: 0; }
   var failures = 0;
   function poll() {
     if (document.hidden) return Promise.resolve();
-    var url = "/api/state" + (project ? "?project=" + encodeURIComponent(project) : "");
+    var url = "/api/state?lang=" + LANG + (project ? "&project=" + encodeURIComponent(project) : "");
     return fetch(url, { headers: { "Accept": "application/json", "X-Jig-Token": token } }).then(function (r) {
-      if (r.status === 401) { $("updated").textContent = "Sin permiso: abre el tablero con «jig dash»."; throw new Error("sin token"); }
+      if (r.status === 401) { $("updated").textContent = t("Sin permiso: abre el tablero con «jig dash».", "No permission: open the dashboard with “jig dash”."); throw new Error("sin token"); }
       if (!r.ok) throw new Error("http " + r.status);
       return r.json();
     }).then(function (s) {
       failures = 0;
       last = s;
-      $("updated").textContent = "Actualizado " + new Date().toLocaleTimeString("es");
+      $("updated").textContent = t("Actualizado ", "Updated ") + new Date().toLocaleTimeString(LANG);
       if (!typing()) draw();
     }).catch(function () {
       failures++;
-      $("updated").textContent = "No se pudo hablar con jigd; reintentando…";
+      $("updated").textContent = t("No se pudo hablar con jigd; reintentando…", "Could not reach jigd; retrying…");
       var eb = $("errorbar"); eb.hidden = false;
-      eb.replaceChildren(h("p", { class: "banner bad", text: "No se pudo hablar con jigd; reintentando (" + failures + ")." }));
+      eb.replaceChildren(h("p", { class: "banner bad", text: t("No se pudo hablar con jigd; reintentando (", "Could not reach jigd; retrying (") + failures + ")." }));
     });
   }
 

@@ -9,10 +9,13 @@
 //! `@verde`, `@verde-completo` and `@punta` are reserved: the server resolves them and nobody can
 //! create or move them. A fixed marker never moves; a deleted name is never used again.
 
+// lang:file
+
+use jig_fs::os::OpenOptionsExt;
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -188,37 +191,43 @@ impl Markers {
         let _g = lock(&self.write);
         check_name(name)?;
         if !matches!(kind, "fixed" | "moving") {
-            return Err(invalid(format!(
-                "el tipo de marcador debe ser fixed o moving, no {kind}"
-            )));
+            return Err(invalid(
+                tr!(es: "el tipo de marcador debe ser fixed o moving, no {kind}", en: "the marker type must be fixed or moving, not {kind}"
+                ),
+            ));
         }
         let state = self.state();
         if state.live.contains_key(name) {
-            return Err(JigError::new(
+            let error = JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el marcador @{name} ya existe (apunta a @{}): {}",
+                tr!(es: "el marcador @{name} ya existe (apunta a @{}): {}", en: "marker @{name} already exists (it points to @{}): {}",
                     state.live[name].tx,
                     if state.live[name].fixed() {
-                        "un marcador fijo no se mueve ni se recrea; elige otro nombre"
+                        msg!(es: "un marcador fijo no se mueve ni se recrea; elige otro nombre", en: "a fixed marker is neither moved nor recreated; choose another name").get()
                     } else {
-                        "para cambiarlo usa jig mark move"
+                        msg!(es: "para cambiarlo usa jig mark move", en: "use jig mark move to change it").get()
                     }
                 ),
-            ));
+            )
+            .with_details(serde_json::json!({"reason": "exists"}));
+            return Err(if state.live[name].fixed() {
+                error
+            } else {
+                error.with_next(tr!(es: "jig mark move {name} @N \"motivo\"", en: "jig mark move {name} @N \"reason\""))
+            });
         }
         if state.deleted.contains(name) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "el nombre @{name} lo tuvo un marcador borrado y no se reutiliza: elige otro"
+                tr!(es: "el nombre @{name} lo tuvo un marcador borrado y no se reutiliza: elige otro", en: "the name @{name} belonged to a deleted marker and is not reused: choose another"
                 ),
             ));
         }
         if state.live.len() + state.deleted.len() >= MAX_MARKERS {
-            return Err(invalid(format!(
-                "el proyecto ya usó {MAX_MARKERS} nombres de marcador"
-            )));
+            return Err(invalid(
+                tr!(es: "el proyecto ya usó {MAX_MARKERS} nombres de marcador", en: "the project has already used {MAX_MARKERS} marker names"
+                ),
+            ));
         }
         let line = Line {
             seq: state.next_seq,
@@ -255,11 +264,11 @@ impl Markers {
         if m.fixed() {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "@{name} es un marcador fijo (apunta a @{}) y no se mueve: crea otro con un nombre nuevo",
+                tr!(es: "@{name} es un marcador fijo (apunta a @{}) y no se mueve: crea otro con un nombre nuevo", en: "@{name} is a fixed marker (it points to @{}) and does not move: create another with a new name",
                     m.tx
                 ),
-            ));
+            )
+            .with_details(serde_json::json!({"reason": "fixed"})));
         }
         if m.tx == tx {
             return Ok(m.clone());
@@ -357,17 +366,19 @@ fn check_name(name: &str) -> Result<()> {
         return Err(reserved(name));
     }
     if !valid_name(name) {
-        return Err(invalid(format!(
-            "'{name}' no es un nombre de marcador: empieza por una letra minúscula y sigue con minúsculas, dígitos, '.', '_' o '-' (hasta {MAX_NAME}); un número solo sería un @N"
-        )));
+        return Err(invalid(
+            tr!(es: "'{name}' no es un nombre de marcador: empieza por una letra minúscula y sigue con minúsculas, dígitos, '.', '_' o '-' (hasta {MAX_NAME}); un número solo sería un @N", en: "'{name}' is not a marker name: start with a lowercase letter and go on with lowercase letters, digits, '.', '_' or '-' (up to {MAX_NAME}); a number on its own would be an @N"
+            ),
+        ));
     }
     Ok(())
 }
 
 fn reserved(name: &str) -> JigError {
-    invalid(format!(
-        "@{name} es un marcador del servidor (verde, verde-completo y punta): no se crea, no se mueve y no se borra; elige otro nombre"
-    ))
+    invalid(
+        tr!(es: "@{name} es un marcador del servidor (verde, verde-completo y punta): no se crea, no se mueve y no se borra; elige otro nombre", en: "@{name} is a server marker (verde, verde-completo and punta): it is not created, moved or deleted; choose another name"
+        ),
+    )
 }
 
 /// `NotFound` listing the markers that exist and the closest name.
@@ -379,13 +390,12 @@ pub fn unknown(name: &str, state: &State) -> JigError {
         .map(|n| (distance(n, name), n))
         .min()
         .filter(|(d, _)| *d <= 3.max(name.len() / 3))
-        .map(|(_, n)| format!(" ¿Quisiste decir @{n}?"))
+        .map(|(_, n)| tr!(es: " ¿Quisiste decir @{n}?", en: " Did you mean @{n}?"))
         .unwrap_or_default();
     let list: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
     JigError::new(
         ErrorCode::NotFound,
-        format!(
-            "no existe el marcador @{name}.{near} Existen: {}. Para crear uno: jig mark create {name} @N \"motivo\"",
+        tr!(es: "no existe el marcador @{name}.{near} Existen: {}. Para crear uno: jig mark create {name} @N \"motivo\"", en: "there is no marker @{name}.{near} There are: {}. To create one: jig mark create {name} @N \"reason\"",
             list.join(", ")
         ),
     )

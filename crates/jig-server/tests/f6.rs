@@ -252,7 +252,10 @@ fn an_edited_cursor_rule_and_a_hooks_file_of_the_person_are_not_overwritten() {
         .filter(|l| !l.starts_with("<!-- jig:"))
         .collect();
     assert_eq!(kept, unmarked);
-    assert!(kept.ends_with("mi regla\n") && !kept.contains("<!-- jig:"), "{kept}");
+    assert!(
+        kept.ends_with("mi regla\n") && !kept.contains("<!-- jig:"),
+        "{kept}"
+    );
     assert_eq!(draft_total(&d, &folder, "ana"), 1);
     let (d, _p) = setup(&[]);
     let (folder, path) = d.start("p", "otra", "ana");
@@ -1231,7 +1234,11 @@ fn a_generated_file_somebody_changed_enters_without_the_kits_marks() {
 fn settings_and_hooks_of_a_folder_never_enter_by_themselves() {
     let (d, _p) = setup(&[("jig.toml", "[agent_kit]\npieces = [\"instructions\"]\n")]);
     let (folder, path) = d.start("p", "t", "ana");
-    write(&path, ".claude/settings.local.json", "{\"permissions\":{}}\n");
+    write(
+        &path,
+        ".claude/settings.local.json",
+        "{\"permissions\":{}}\n",
+    );
     write(&path, ".cursor/hooks.json", "{\"version\":1}\n");
     assert_eq!(draft_total(&d, &folder, "ana"), 0);
 }
@@ -1240,7 +1247,13 @@ fn settings_and_hooks_of_a_folder_never_enter_by_themselves() {
 fn a_sync_puts_the_trunks_file_where_an_untouched_generated_one_was() {
     let (d, _p) = setup(&[]);
     let (folder, path) = d.start("p", "t", "ana");
-    land_one(&d, "bea", &[("AGENTS.md", "del proyecto\n")], "guía", json!({}));
+    land_one(
+        &d,
+        "bea",
+        &[("AGENTS.md", "del proyecto\n")],
+        "guía",
+        json!({}),
+    );
     d.ok("sync", json!({"folder": folder, "agent": "ana"}));
     assert_eq!(read(&path, "AGENTS.md"), "del proyecto\n");
     assert_eq!(draft_total(&d, &folder, "ana"), 0);
@@ -1251,7 +1264,13 @@ fn a_changed_generated_file_the_trunk_also_gets_is_a_conflict() {
     let (d, _p) = setup(&[]);
     let (folder, path) = d.start("p", "t", "ana");
     write(&path, "AGENTS.md", "de ana\n");
-    land_one(&d, "bea", &[("AGENTS.md", "del proyecto\n")], "guía", json!({}));
+    land_one(
+        &d,
+        "bea",
+        &[("AGENTS.md", "del proyecto\n")],
+        "guía",
+        json!({}),
+    );
     let synced = d.ok("sync", json!({"folder": folder, "agent": "ana"}));
     assert_eq!(synced["conflicts"][0]["path"], "AGENTS.md", "{synced}");
 }
@@ -1261,7 +1280,11 @@ fn a_skill_from_before_the_fingerprint_does_not_enter_and_gets_one_when_renewed(
     let (d, _p) = setup(&[]);
     let (folder, path) = d.start("p", "t", "ana");
     let skill = ".claude/skills/jig-agent-kit/SKILL.md";
-    write(&path, skill, "---\nname: jig\n---\nel texto de otra versión\n");
+    write(
+        &path,
+        skill,
+        "---\nname: jig\n---\nel texto de otra versión\n",
+    );
     assert_eq!(draft_total(&d, &folder, "ana"), 0);
     d.ok("release", json!({"folder": folder, "agent": "ana"}));
     let (_, path) = d.start("p", "t2", "ana");

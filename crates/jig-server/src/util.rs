@@ -1,5 +1,8 @@
 //! Small helpers shared by the server modules.
 
+// lang:file
+
+use jig_types::tr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -33,7 +36,7 @@ impl Args<'_> {
     /// A required string argument.
     pub fn str(&self, key: &str) -> Result<&str> {
         self.opt_str(key)?
-            .ok_or_else(|| JigError::invalid(format!("falta el argumento '{key}'")))
+            .ok_or_else(|| JigError::missing_argument(key))
     }
 
     /// An optional string argument.
@@ -41,8 +44,9 @@ impl Args<'_> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s)),
-            Some(_) => Err(JigError::invalid(format!(
-                "el argumento '{key}' debe ser texto"
+            Some(_) => Err(JigError::invalid(tr!(
+                    es: "el argumento '{key}' debe ser texto",
+                    en: "argument '{key}' must be a string"
             ))),
         }
     }
@@ -50,7 +54,7 @@ impl Args<'_> {
     /// A required unsigned integer argument.
     pub fn u64(&self, key: &str) -> Result<u64> {
         self.opt_u64(key)?
-            .ok_or_else(|| JigError::invalid(format!("falta el argumento '{key}'")))
+            .ok_or_else(|| JigError::missing_argument(key))
     }
 
     /// An optional unsigned integer argument.
@@ -58,7 +62,9 @@ impl Args<'_> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-                JigError::invalid(format!("el argumento '{key}' debe ser un entero positivo"))
+                JigError::invalid(tr!(
+                    es: "el argumento '{key}' debe ser un entero positivo",
+                    en: "argument '{key}' must be a positive integer"))
             }),
         }
     }
@@ -77,8 +83,9 @@ pub fn list_limit(limit: u64) -> Result<usize> {
     if (1..=LIST_LIMIT_MAX).contains(&limit) {
         Ok(limit as usize)
     } else {
-        Err(JigError::invalid(format!(
-            "el argumento 'limit' va de 1 a {LIST_LIMIT_MAX}"
+        Err(JigError::invalid(tr!(
+                es: "el argumento 'limit' va de 1 a {LIST_LIMIT_MAX}",
+                en: "the 'limit' argument goes from 1 to {LIST_LIMIT_MAX}"
         )))
     }
 }

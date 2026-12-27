@@ -1,3 +1,4 @@
+// lang:file
 //! The one way text reaches the terminal. Much of what `jig` prints was written elsewhere (a server,
 //! another agent, a tree): none of it may move the cursor, recolor, reorder or hide characters, or
 //! fake a line of the screen.
@@ -15,6 +16,7 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use jig_types::msg;
 use serde_json::Value;
 use unicode_normalization::char::is_combining_mark;
 
@@ -143,10 +145,14 @@ pub fn strict(value: &str) -> String {
                     )
                 },
                 BLANKS_MAX,
-                "espacios",
+                msg!(es: "espacios", en: "spaces").get(),
             )
         } else if is_combining_mark(c) && !hidden(c) {
-            (|c| is_combining_mark(c) && !hidden(c), MARKS_MAX, "marcas")
+            (
+                |c| is_combining_mark(c) && !hidden(c),
+                MARKS_MAX,
+                msg!(es: "marcas", en: "marks").get(),
+            )
         } else {
             if hidden(c) && c != '\n' && c != '\t' {
                 shown_as_code(&mut out, c);

@@ -14,6 +14,9 @@
 //! Who may create, close and graft trunks is the scope class `trunk` (an agent as much as a person);
 //! `[trunks] max` bounds how many are open; a trunk nobody works on is closed by itself (§5.1).
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -40,18 +43,18 @@ static COPIES: Mutex<Copies> = Mutex::new(BTreeMap::new());
 fn refuse_new_trunk(root: &Project, project_name: &str, name: &str) -> Result<()> {
     let metas = root.store.trunk_metas()?;
     if metas.iter().any(|m| m.name == name) {
-        return Err(
-            JigError::new(ErrorCode::Conflict, format!("el tronco {name} ya existe"))
-                .with_details(json!({"next": format!("jig trunk show {name}")})),
-        );
+        return Err(JigError::new(
+            ErrorCode::Conflict,
+            tr!(es: "el tronco {name} ya existe", en: "trunk {name} already exists"),
+        )
+        .with_details(json!({"next": format!("jig trunk show {name}")})));
     }
     let open: Vec<&TrunkMeta> = metas.iter().filter(|m| m.is_open()).collect();
     let max = root.trunk_limit();
     if open.len() + 1 >= max {
         return Err(JigError::new(
             ErrorCode::TrunkLimit,
-            format!(
-                "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido: [trunks] max de jig.toml)",
+            tr!(es: "el proyecto {project_name} ya tiene {} troncos abiertos (el máximo es {max}, principal incluido: [trunks] max de jig.toml)", en: "project {project_name} already has {} open trunks (the maximum is {max}, principal included: [trunks] max in jig.toml)",
                 open.len() + 1
             ),
         )
@@ -60,7 +63,7 @@ fn refuse_new_trunk(root: &Project, project_name: &str, name: &str) -> Result<()
             "closable": open.iter().filter(|m| !m.keep).map(|m| m.name.clone()).collect::<Vec<_>>(),
             "max": max,
             "reason": "trunks_max",
-            "next": "jig trunk close <nombre> cierra un tronco que ya no uses; [trunks] max en jig.toml sube el límite",
+            "next": msg!(es: "jig trunk close <nombre> cierra un tronco que ya no uses; [trunks] max en jig.toml sube el límite", en: "jig trunk close <name> closes a trunk you no longer use; [trunks] max in jig.toml raises the limit").get(),
         })));
     }
     Ok(())
@@ -170,8 +173,7 @@ pub(crate) fn parse_duration(text: &str) -> Result<Option<std::time::Duration>> 
     }
     let (digits, unit) = t.split_at(t.len() - 1);
     let n: u64 = digits.parse().map_err(|_| {
-        JigError::invalid(format!(
-            "[trunks] idle_close = {text:?}: usa un número y d, h, m o s (por ejemplo 14d), u off"
+        JigError::invalid(tr!(es: "[trunks] idle_close = {text:?}: usa un número y d, h, m o s (por ejemplo 14d), u off", en: "[trunks] idle_close = {text:?}: use a number and d, h, m or s (for example 14d), or off"
         ))
     })?;
     let secs = match unit {
@@ -180,9 +182,10 @@ pub(crate) fn parse_duration(text: &str) -> Result<Option<std::time::Duration>> 
         "m" => n * 60,
         "s" => n,
         _ => {
-            return Err(JigError::invalid(format!(
-                "[trunks] idle_close = {text:?}: usa d, h, m o s, u off"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "[trunks] idle_close = {text:?}: usa d, h, m o s, u off", en: "[trunks] idle_close = {text:?}: use d, h, m or s, or off"
+                ),
+            ));
         }
     };
     Ok(Some(std::time::Duration::from_secs(secs)))
@@ -231,8 +234,7 @@ impl Project {
             .unwrap_or_else(|| "done".into());
         Err(JigError::new(
             ErrorCode::Closed,
-            format!(
-                "el tronco {} está cerrado ({reason}): solo se pueden leer; un tronco cerrado no se reabre",
+            tr!(es: "el tronco {} está cerrado ({reason}): solo se pueden leer; un tronco cerrado no se reabre", en: "trunk {} is closed ({reason}): it can only be read; a closed trunk is not reopened",
                 self.trunk()
             ),
         )
@@ -240,7 +242,7 @@ impl Project {
             "trunk": self.trunk(),
             "reason": reason,
             "grafted_to": meta.and_then(|m| m.grafted_to),
-            "next": format!("jig trunk create <nombre> --from {}@{} --purpose \"…\" abre otro desde su punta", self.trunk(), self.store.tip().0),
+            "next": tr!(es: "jig trunk create <nombre> --from {}@{} --purpose \"…\" abre otro desde su punta", en: "jig trunk create <name> --from {}@{} --purpose \"…\" opens another from its tip", self.trunk(), self.store.tip().0),
         })))
     }
 
@@ -372,7 +374,7 @@ impl Project {
     ) -> Result<Value> {
         if self.trunk() == PRINCIPAL {
             return Err(JigError::invalid(
-                "principal es el tronco del proyecto y no se cierra",
+                msg!(es: "principal es el tronco del proyecto y no se cierra", en: "principal is the project’s trunk and cannot be closed").get(),
             ));
         }
         let mut meta = root.store.trunk_meta(self.trunk())?;
@@ -419,7 +421,7 @@ impl Project {
             "grafted_to": grafted_to,
             "freed_folders": freed,
             "row": row,
-            "next": "las lecturas siguen; un tronco cerrado no se reabre: jig trunk create <nombre> --from <tronco>@<N> abre otro desde su punta",
+            "next": msg!(es: "las lecturas siguen; un tronco cerrado no se reabre: jig trunk create <nombre> --from <tronco>@<N> abre otro desde su punta", en: "reads still work; a closed trunk is not reopened: jig trunk create <name> --from <trunk>@<N> opens another from its tip").get(),
         }))
     }
 }
@@ -451,8 +453,7 @@ impl Server {
                     .project(project)
                     .map(|p| p.family.names().join(", "))
                     .unwrap_or_default();
-                JigError::not_found(format!(
-                    "el tronco {trunk} no existe en {project}; hay: {known}"
+                JigError::not_found(tr!(es: "el tronco {trunk} no existe en {project}; hay: {known}", en: "trunk {trunk} does not exist in {project}; there are: {known}"
                 ))
                 .with_details(json!({"next": "jig trunk list"}))
             } else {
@@ -530,7 +531,7 @@ impl Server {
             "trunks": rows,
             "open": open,
             "max": max,
-            "next": "jig trunk show <nombre> trae el detalle; jig trunk create <nombre> --from principal@N --purpose \"…\" abre otro",
+            "next": msg!(es: "jig trunk show <nombre> trae el detalle; jig trunk create <nombre> --from principal@N --purpose \"…\" abre otro", en: "jig trunk show <name> gives the detail; jig trunk create <name> --from principal@N --purpose \"…\" opens another").get(),
         });
         if args.flag("plan") {
             out["first_trunk_copy"] = self.first_trunk_copy(&root)?;
@@ -549,12 +550,10 @@ impl Server {
             out["pending_graft"] = this.pending_graft_json(&to, &dest);
             out["grafted_to"] = this.grafted_changes_json();
             out["next"] = json!(if ranges.is_empty() {
-                format!(
-                    "{wanted} no tiene nada pendiente de injertar en {to}; jig trunk close {wanted} --grafted-to {to} lo cierra"
+                tr!(es: "{wanted} no tiene nada pendiente de injertar en {to}; jig trunk close {wanted} --grafted-to {to} lo cierra", en: "{wanted} has nothing left to graft into {to}; jig trunk close {wanted} --grafted-to {to} closes it"
                 )
             } else {
-                format!(
-                    "jig graft {wanted}@{}..{wanted}@{} \"motivo\" --squash (o sin --squash, cambio por cambio) desde una carpeta de {to}",
+                tr!(es: "jig graft {wanted}@{}..{wanted}@{} \"motivo\" --squash (o sin --squash, cambio por cambio) desde una carpeta de {to}", en: "jig graft {wanted}@{}..{wanted}@{} \"reason\" --squash (or without --squash, change by change) from a folder of {to}",
                     ranges[0].0, ranges[0].1
                 )
             });
@@ -570,21 +569,20 @@ impl Server {
         trunk::valid_name(&name)?;
         if name == PRINCIPAL {
             return Err(JigError::invalid(
-                "principal es el tronco del proyecto: elige otro nombre para el tronco nuevo",
+                msg!(es: "principal es el tronco del proyecto: elige otro nombre para el tronco nuevo", en: "principal is the project’s trunk: choose another name for the new one").get(),
             ));
         }
         let purpose = args.opt_str("purpose")?.map(str::trim).unwrap_or("");
         if purpose.is_empty() {
             return Err(JigError::invalid(
-                "un tronco tiene un propósito: pasa --purpose \"para qué sirve\"",
+                msg!(es: "un tronco tiene un propósito: pasa --purpose \"para qué sirve\"", en: "a trunk has a purpose: pass --purpose \"what it is for\"").get(),
             ));
         }
         let origin_text = args.opt_str("origin")?.unwrap_or("principal@tip");
         refuse_new_trunk(&root, project_name, &name)?;
         // Where it is born from: `tronco@N` (or `@N`, `tronco@tip`, `tronco@verde`).
         let r = TxRef::parse(origin_text).ok_or_else(|| {
-            JigError::invalid(format!(
-                "origen inválido {origin_text:?}: escribe tronco@N (por ejemplo principal@50), @N o tronco@verde"
+            JigError::invalid(tr!(es: "origen inválido {origin_text:?}: escribe tronco@N (por ejemplo principal@50), @N o tronco@verde", en: "invalid origin {origin_text:?}: write trunk@N (for example principal@50), @N or trunk@verde"
             ))
         })?;
         let from_trunk = r.trunk.clone().unwrap_or_else(|| PRINCIPAL.to_string());
@@ -595,11 +593,12 @@ impl Server {
             w => source.resolve_marker(w)?,
         };
         if tx == 0 || tx > source.store.tip().0 {
-            return Err(JigError::not_found(format!(
-                "{} no existe: el tronco {from_trunk} llega a @{}",
-                trunk::label(&from_trunk, tx),
-                source.store.tip().0
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "{} no existe: el tronco {from_trunk} llega a @{}", en: "{} does not exist: trunk {from_trunk} goes up to @{}",
+                    trunk::label(&from_trunk, tx),
+                    source.store.tip().0
+                ),
+            ));
         }
         let born = source.store.record(TxId(tx))?;
         let by = caller::of(args)
@@ -651,9 +650,10 @@ impl Server {
         // One at a time: the limit and the name are checked again and the trunk created together.
         let _turn = lock(&CREATING_TRUNK);
         if root.is_retired() {
-            return Err(JigError::not_found(format!(
-                "el proyecto {project_name} no existe"
-            )));
+            return Err(JigError::not_found(
+                tr!(es: "el proyecto {project_name} no existe", en: "project {project_name} does not exist"
+                ),
+            ));
         }
         refuse_new_trunk(&root, project_name, &name)?;
         // The way back to an older jigd without losing what entered since the copy.
@@ -696,7 +696,7 @@ impl Server {
             "row": row,
             "backup": backup,
             "info_before": info_before,
-            "next": format!("jig start \"tarea\" --trunk {name} abre una carpeta atada a este tronco; jig graft {name}@N --to {} lo lleva de vuelta", from_trunk),
+            "next": tr!(es: "jig start \"tarea\" --trunk {name} abre una carpeta atada a este tronco; jig graft {name}@N --to {} lo lleva de vuelta", en: "jig start \"task\" --trunk {name} opens a folder tied to this trunk; jig graft {name}@N --to {} takes it back", from_trunk),
         }))
     }
 
@@ -721,6 +721,7 @@ impl Server {
                 projects: vec![root.base_name().to_string()],
                 quick: true,
                 keep: None,
+                full: false,
             },
             Some(progress),
         );
@@ -915,9 +916,10 @@ impl Server {
         if let Some(p) = map.get("project").and_then(Value::as_str)
             && p.contains('~')
         {
-            return Err(JigError::invalid(format!(
-                "el proyecto {p} no existe: un tronco se nombra con trunk (project + trunk), no dentro del nombre del proyecto"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "el proyecto {p} no existe: un tronco se nombra con trunk (project + trunk), no dentro del nombre del proyecto", en: "project {p} does not exist: a trunk is named with trunk (project + trunk), not inside the project name"
+                ),
+            ));
         }
         if NOT_ROUTED.contains(&op) {
             return Ok(none);
@@ -928,7 +930,7 @@ impl Server {
             .filter(|t| !t.is_empty());
         if op == "approvals" && args.flag("all_trunks") && explicit.is_some() {
             return Err(JigError::invalid(
-                "approvals: 'trunk' no va con 'all_trunks'",
+                msg!(es: "approvals: 'trunk' no va con 'all_trunks'", en: "approvals: 'trunk' does not go with 'all_trunks'").get(),
             ));
         }
         // Every reference may be written `trunk@N`; take the trunk out and remember it.
@@ -980,10 +982,11 @@ impl Server {
                     )),
                 });
             }
-            return Err(JigError::invalid(format!(
-                "la petición nombra varios troncos ({}): una consulta toca un solo tronco (diff admite rangos entre troncos, por ejemplo principal@70..v1@12)",
-                trunks.join(", ")
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "la petición nombra varios troncos ({}): una consulta toca un solo tronco (diff admite rangos entre troncos, por ejemplo principal@70..v1@12)", en: "the request names several trunks ({}): a query touches a single trunk (diff accepts ranges between trunks, for example principal@70..v1@12)",
+                    trunks.join(", ")
+                ),
+            ));
         }
         let trunk = trunks.remove(0);
         // A range like `v1@10..20` names the trunk once for the whole range.
@@ -1024,17 +1027,18 @@ impl Server {
                 if let Some(folder) = map.get("folder").and_then(Value::as_str) {
                     let f = self.folder_project(folder)?;
                     if f.trunk() != trunk {
-                        return Err(JigError::invalid(format!(
-                            "la carpeta {folder} es del tronco {}, no de {trunk}",
-                            f.trunk()
-                        )));
+                        return Err(JigError::invalid(
+                            tr!(es: "la carpeta {folder} es del tronco {}, no de {trunk}", en: "folder {folder} belongs to trunk {}, not {trunk}",
+                                f.trunk()
+                            ),
+                        ));
                     }
                     return Ok(Routed {
                         args: Some(Value::Object(out)),
                         across: None,
                     });
                 }
-                return Err(JigError::invalid("falta el argumento 'project'"));
+                return Err(JigError::missing_argument("project"));
             }
         };
         self.copy_server_trunk(&project, &trunk)?;
@@ -1208,11 +1212,12 @@ impl Server {
                 p.resolve_marker(what)?
             };
             if tx > p.store.tip().0 {
-                return Err(JigError::not_found(format!(
-                    "{} no existe: el tronco {trunk} llega a @{}",
-                    trunk::label(trunk, tx),
-                    p.store.tip().0
-                )));
+                return Err(JigError::not_found(
+                    tr!(es: "{} no existe: el tronco {trunk} llega a @{}", en: "{} does not exist: trunk {trunk} goes up to @{}",
+                        trunk::label(trunk, tx),
+                        p.store.tip().0
+                    ),
+                ));
             }
             Ok((p, TxId(tx)))
         };

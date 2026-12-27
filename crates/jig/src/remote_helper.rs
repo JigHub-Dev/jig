@@ -1,3 +1,4 @@
+// lang:file
 //! `git-remote-jig`: the Git remote helper for URLs `jig::<project>`.
 //!
 //! Git starts it as `git-remote-jig <remote> <jig::project>` and talks to it on stdin/stdout (see
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
 use crate::discover::{default_home, explicit_home};
+use jig_types::{msg, tr};
 
 const MAIN: &str = "refs/heads/main";
 
@@ -38,7 +40,9 @@ fn say(text: &str) {
 }
 
 fn complain(text: &str) {
-    crate::err(&format!("git-remote-jig: {}\n", crate::term::line(text)));
+    crate::err(
+        &tr!(es: "git-remote-jig: {}\n", en: "git-remote-jig: {}\n", crate::term::line(text)),
+    );
 }
 
 /// The line about the last pushed commit that entered untested; empty when all of them were checked.
@@ -62,7 +66,7 @@ impl Helper {
         let reply = patient(
             || {
                 let response = (self.client.call(&new_request_id(), op, args.clone()))
-                    .map_err(|u| Fail::Down(format!("no se pudo hablar con jigd: {}", u.0)))?;
+                    .map_err(|u| Fail::Down(tr!(es: "no se pudo hablar con jigd: {}", en: "could not talk to jigd: {}", u.0)))?;
                 if response["ok"] == true {
                     return Ok(response);
                 }
@@ -72,7 +76,7 @@ impl Helper {
                 })
             },
             |_, pause| {
-                crate::err("el servidor está ocupado: se vuelve a pedir\n");
+                crate::err(msg!(es: "el servidor está ocupado: se vuelve a pedir\n", en: "the server is busy: asking again\n").get());
                 std::thread::sleep(pause);
             },
         );
@@ -80,7 +84,9 @@ impl Helper {
             Ok(response) => Ok(response["result"].clone()),
             Err(Fail::Server { error, .. }) => Err(error["message"]
                 .as_str()
-                .unwrap_or("error desconocido de jigd")
+                .unwrap_or(
+                    msg!(es: "error desconocido de jigd", en: "unknown error from jigd").get(),
+                )
                 .to_string()),
             Err(Fail::Down(why)) => Err(why),
         }
@@ -91,7 +97,7 @@ impl Helper {
         let path = PathBuf::from(
             r["path"]
                 .as_str()
-                .ok_or("jigd no dijo dónde está el espejo")?,
+                .ok_or(msg!(es: "jigd no dijo dónde está el espejo", en: "jigd did not say where the mirror is").get())?,
         );
         let head = r["head_commit"].as_str().unwrap_or("").to_string();
         self.mirror = Some((path.clone(), head.clone()));
@@ -115,12 +121,13 @@ impl Helper {
             .arg(MAIN)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("no se pudo ejecutar git ({e})"))?;
+            .map_err(|e| tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"))?;
         if !out.status.success() {
-            return Err(format!(
-                "git fetch del espejo falló: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(
+                tr!(es: "git fetch del espejo falló: {}", en: "git fetch of the mirror failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            );
         }
         Ok(())
     }
@@ -130,7 +137,7 @@ impl Helper {
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("no se pudo ejecutar git ({e})"))?;
+            .map_err(|e| tr!(es: "no se pudo ejecutar git ({e})", en: "could not run git ({e})"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
@@ -141,15 +148,14 @@ impl Helper {
     fn push_one(&mut self, spec: &str) -> String {
         let spec = spec.trim_start_matches('+');
         let Some((src, dst)) = spec.split_once(':') else {
-            return format!("error {spec} refspec ilegible");
+            return tr!(es: "error {spec} refspec ilegible", en: "error {spec} unreadable refspec");
         };
         if dst != MAIN {
-            return format!(
-                "error {dst} un proyecto de jig solo tiene la rama main (git push <remoto> <rama>:main)"
+            return tr!(es: "error {dst} un proyecto de jig solo tiene la rama main (git push <remoto> <rama>:main)", en: "error {dst} a jig project only has the main branch (git push <remote> <branch>:main)"
             );
         }
         if src.is_empty() {
-            return format!("error {dst} main no se puede borrar");
+            return tr!(es: "error {dst} main no se puede borrar", en: "error {dst} main cannot be deleted");
         }
         let prepared = (|| -> Result<(String, String, String), String> {
             let sha = Self::git_line(&["rev-parse", "--verify", &format!("{src}^{{commit}}")])?;
@@ -162,7 +168,7 @@ impl Helper {
         })();
         let (sha, gitdir, base) = match prepared {
             Ok(p) => p,
-            Err(e) => return format!("error {dst} {}", one_line(&e)),
+            Err(e) => return tr!(es: "error {dst} {}", en: "error {dst} {}", one_line(&e)),
         };
         match self.call(
             "git_push",
@@ -171,12 +177,13 @@ impl Helper {
             Ok(r) => {
                 let n = r["commits"].as_u64().unwrap_or(0);
                 if n == 0 {
-                    complain("nada que empujar: el tronco ya tiene esa confirmación");
+                    complain(msg!(es: "nada que empujar: el tronco ya tiene esa confirmación", en: "nothing to push: the trunk already has that commit").get());
                 } else {
-                    complain(&format!(
-                        "{n} confirmaciones entraron al tronco (ahora @{})",
-                        r["tx"]
-                    ));
+                    complain(
+                        &tr!(es: "{n} confirmaciones entraron al tronco (ahora @{})", en: "{n} commits landed in the trunk (now @{})",
+                            r["tx"]
+                        ),
+                    );
                 }
                 let unchecked = push_unchecked(&r);
                 if !unchecked.is_empty() {
@@ -184,7 +191,7 @@ impl Helper {
                 }
                 if r["same_head"] == false {
                     complain(
-                        "aviso: el tronco guardó una versión distinta de la que empujaste (unión con otros cambios o confirmaciones sin cambios); haz git fetch",
+                        msg!(es: "aviso: el tronco guardó una versión distinta de la que empujaste (unión con otros cambios o confirmaciones sin cambios); haz git fetch", en: "warning: the trunk kept a version different from the one you pushed (merged with other changes, or commits without changes); run git fetch").get(),
                     );
                 }
                 if let Some(head) = r["head"].as_str() {
@@ -194,7 +201,7 @@ impl Helper {
             }
             Err(e) => {
                 complain(&e);
-                format!("error {dst} {}", one_line(&e))
+                tr!(es: "error {dst} {}", en: "error {dst} {}", one_line(&e))
             }
         }
     }
@@ -203,7 +210,7 @@ impl Helper {
 /// Runs the helper; `args` are Git's (`<remote> <url>`). The exit code of the process.
 pub fn run(args: &[String]) -> u8 {
     let Some(url) = args.get(1).or(args.first()) else {
-        complain("uso: git-remote-jig <remoto> jig::<proyecto>");
+        complain(msg!(es: "uso: git-remote-jig <remoto> jig::<proyecto>", en: "usage: git-remote-jig <remote> jig::<project>").get());
         return 2;
     };
     let project = url
@@ -212,11 +219,15 @@ pub fn run(args: &[String]) -> u8 {
         .trim_matches('/')
         .to_string();
     if project.is_empty() {
-        complain("la URL debe ser jig::<proyecto>");
+        complain(
+            msg!(es: "la URL debe ser jig::<proyecto>", en: "the URL must be jig::<project>").get(),
+        );
         return 2;
     }
     let Some(home) = explicit_home(None).or_else(|| default_home(None)) else {
-        complain("no se pudo determinar JIG_HOME");
+        complain(
+            msg!(es: "no se pudo determinar JIG_HOME", en: "could not determine JIG_HOME").get(),
+        );
         return 2;
     };
     let mut helper = Helper {
@@ -285,7 +296,9 @@ pub fn run(args: &[String]) -> u8 {
                 say(&reply);
             }
             other => {
-                complain(&format!("orden desconocida de git: {other}"));
+                complain(
+                    &tr!(es: "orden desconocida de git: {other}", en: "unknown git command: {other}"),
+                );
                 say("unsupported\n");
             }
         }

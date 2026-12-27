@@ -2,6 +2,7 @@
 //! `jig`: the agent-facing client of the jig server.
 
 mod approval_cmd;
+mod clash;
 mod cli;
 mod client;
 mod client_config;
@@ -11,6 +12,8 @@ mod derive_cmd;
 mod disco;
 mod discover;
 mod dossier_cmd;
+mod file_card;
+mod file_card_cache;
 mod git_cmd;
 mod git_history;
 mod git_remote_export;
@@ -18,6 +21,7 @@ mod help;
 mod hook_cmd;
 mod hook_install;
 mod hook_probe;
+mod language;
 mod link;
 mod login_cmd;
 mod mark_cmd;
@@ -43,6 +47,7 @@ mod runner_cmd;
 mod search_cmd;
 mod service;
 mod stale;
+mod stored;
 mod term;
 mod trunk_cmd;
 mod trust_cmd;
@@ -58,6 +63,8 @@ use std::process::{Command as Process, ExitCode};
 use std::time::{Duration, Instant};
 use term::{err, out};
 
+use jig_types::lang::{self, Lang, Text};
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use cli::{Cli, Command};
@@ -65,13 +72,17 @@ use client::{Client, new_request_id};
 use discover::{FolderInfo, default_home, explicit_home, find_folder, member, read_env};
 use run::run_with_timeout;
 
+// lang:begin
+
 /// Exit code for invalid arguments.
 const EXIT_USAGE: u8 = 2;
 /// Exit code of `jig test` where `[verify] agents_test = false` (the same as `Unsupported`).
 const EXIT_NO_AGENT_TESTS: u8 = 8;
 /// What `jig test` and `jig start` say there.
-pub(crate) const NO_AGENT_TESTS: &str =
-    "no corras pruebas; las corre el servidor antes del release";
+pub(crate) const NO_AGENT_TESTS: Text = msg!(
+    es: "no corras pruebas; las corre el servidor antes del release",
+    en: "do not run tests; the server runs them before the release",
+);
 /// Exit code for retryable failures (busy, server unavailable).
 const EXIT_RETRY: u8 = 5;
 /// Default limit of `jig test` in seconds when the server does not send one.
@@ -98,12 +109,16 @@ struct App {
 }
 
 fn main() -> ExitCode {
+    // Before any thread: the environment is only changed now.
+    jig_fs::ensure_home();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    language::apply(None);
     // Git runs its remote helpers by name: `git-remote-jig` is this binary under another name.
     let called_as = std::env::args_os()
         .next()
         .and_then(|a| PathBuf::from(a).file_name().map(|n| n.to_os_string()));
-    if called_as.is_some_and(|n| n == "git-remote-jig") {
+    let helper = format!("git-remote-jig{}", std::env::consts::EXE_SUFFIX);
+    if called_as.is_some_and(|n| n == "git-remote-jig" || n == helper.as_str()) {
         return ExitCode::from(remote_helper::run(&args));
     }
     // A runner is not a client of the local server: it has its own connection and arguments.
@@ -118,8 +133,14 @@ fn main() -> ExitCode {
         return ExitCode::from(clone_cmd::run(&args[1..]));
     }
     // What the hooks start apart so they never wait for the network.
+    if args.first().is_some_and(|a| a == "file-card-refresh") {
+        return ExitCode::from(file_card_cache::refresh_apart(&args[1..]));
+    }
     if args.first().is_some_and(|a| a == "tip-refresh") {
         return ExitCode::from(notice::refresh_apart(&args[1..]));
+    }
+    if args.first().is_some_and(|a| a == "clash-refresh") {
+        return ExitCode::from(clash::refresh_apart(&args[1..]));
     }
     // Nor is logging in to another machine's server.
     if args.first().is_some_and(|a| a == "login") {
@@ -131,7 +152,10 @@ fn main() -> ExitCode {
 /// The `jig start` of a person's `clone`, with the same questions as one typed by hand; the folder.
 /// `None` once the refusal has been said.
 pub(crate) fn start_linked(client: Client, project: &str) -> Option<std::path::PathBuf> {
+    // lang:end
+    // The task is stored with the folder.
     let task = format!("trabajo en {project}");
+    // lang:begin
     let args = ["--project", project, "start", &task].map(str::to_string);
     let cli = cli::parse(&args).ok()?;
     let app = App {
@@ -154,10 +178,18 @@ pub(crate) fn start_linked(client: Client, project: &str) -> Option<std::path::P
 
 /// `file` (relative to the current directory or absolute) as a path inside `root`, when it is one.
 fn path_inside(root: &std::path::Path, file: &str) -> Option<String> {
-    let abs = std::fs::canonicalize(file).ok()?;
-    let root = std::fs::canonicalize(root).ok()?;
+    let abs = jig_fs::canonicalize(file).ok()?;
+    let root = jig_fs::canonicalize(root).ok()?;
     let rel = abs.strip_prefix(&root).ok()?;
     rel.to_str().map(str::to_string).filter(|r| !r.is_empty())
+}
+
+/// With `--json`, an error said here (not by a server) as data too.
+pub(crate) fn json_error(code: &str, message: &str, details: serde_json::Value) {
+    out(&format!(
+        "{}\n",
+        json!({"ok": false, "error": {"code": code, "message": message, "details": details}})
+    ));
 }
 
 fn run(args: &[String]) -> u8 {
@@ -174,8 +206,20 @@ fn run(args: &[String]) -> u8 {
         Ok(c) => c,
         Err(message) => {
             err(&format!("{message}\n"));
+            if args.iter().any(|a| a == "--json") && cli::is_unknown_command(args, &message) {
+                json_error(
+                    "InvalidArgument",
+                    &message,
+                    json!({"reason": "unknown_command"}),
+                );
+            }
             if let Some(home) = default_home(None) {
-                cuts_local::record_usage(&home, args.first().map(String::as_str), &message);
+                // What is written down is in Spanish: the line is read again in it.
+                let kept = {
+                    let _spanish = lang::enter(Some(Lang::Es));
+                    cli::parse(args).err().unwrap_or(message)
+                };
+                cuts_local::record_usage(&home, args.first().map(String::as_str), &kept);
             }
             return EXIT_USAGE;
         }
@@ -183,9 +227,16 @@ fn run(args: &[String]) -> u8 {
     if cli.json {
         term::speak_json();
     }
+    // The saved choice of the home named on the line, not only of the usual one.
+    if cli.home.is_some() {
+        language::apply(cli.home.as_deref());
+    }
     if let Command::Help { topic } = &cli.command {
         out(&help::text(topic.as_deref()));
         return 0;
+    }
+    if let Command::Config { lang } = &cli.command {
+        return language::run(*lang, cli.home.as_deref(), cli.json);
     }
     let here = std::env::current_dir().ok().and_then(|d| find_folder(&d));
     if cli.command == Command::Version {
@@ -193,7 +244,7 @@ fn run(args: &[String]) -> u8 {
             .or_else(|| here.as_ref().map(|f| f.home.clone()))
             .or_else(|| default_home(None));
         let Some(home) = home else {
-            err("No se pudo determinar JIG_HOME (define JIG_HOME).\n");
+            err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not determine JIG_HOME (set JIG_HOME).\n").get());
             return EXIT_USAGE;
         };
         return newcomer::version(&home, cli.json);
@@ -257,17 +308,18 @@ fn run(args: &[String]) -> u8 {
         (Some(asked), Some(f)) => member(&f.marker_home, &asked).unwrap_or(asked),
         (Some(asked), None) => asked,
         (None, Some(f)) if f.refused => {
-            err(&format!(
-                "{} dice que su servidor está en {}, que no es ~/.jig ni uno de ~/.jig/remotes/: no se usa (¿viene de un archivo descargado?). Si es un hogar de jig tuyo, dilo con JIG_HOME=<ruta>.\n",
-                term::line(&f.root.join(".jig/folder.json").to_string_lossy()),
-                term::line(&f.marker_home.to_string_lossy())
-            ));
+            err(
+                &tr!(es: "{} dice que su servidor está en {}, que no es ~/.jig ni uno de ~/.jig/remotes/: no se usa (¿viene de un archivo descargado?). Si es un hogar de jig tuyo, dilo con JIG_HOME=<ruta>.\n", en: "{} says its server is at {}, which is not ~/.jig or one of ~/.jig/remotes/: it is not used (does it come from a downloaded file?). If it is a jig home of yours, say it with JIG_HOME=<path>.\n",
+                    term::line(&f.root.join(".jig/folder.json").to_string_lossy()),
+                    term::line(&f.marker_home.to_string_lossy())
+                ),
+            );
             return EXIT_USAGE;
         }
         (None, Some(f)) => f.home.clone(),
         (None, None) => {
             let Some(home) = default_home(None) else {
-                err("No se pudo determinar JIG_HOME (define JIG_HOME).\n");
+                err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not determine JIG_HOME (set JIG_HOME).\n").get());
                 return EXIT_USAGE;
             };
             home
@@ -332,9 +384,17 @@ fn run(args: &[String]) -> u8 {
             Ok((None, direct)) => remote = direct,
             Err(e) => {
                 err(&format!("{}\n", term::line(&e.message)));
+                if cli.json && e.details["reason"] == "not_signed_in" {
+                    json_error(e.code.as_str(), &e.message, e.details);
+                }
                 return EXIT_USAGE;
             }
         }
+    }
+    // A new home on a Windows drive (WSL) is refused before the client writes anything in it.
+    if let (None, Err(why)) = (&remote, jig_fs::check_home_mount(&home)) {
+        err(&format!("{why}\n"));
+        return EXIT_USAGE;
     }
     let app = App {
         client: Client {
@@ -393,21 +453,22 @@ fn not_yours(folder: &FolderInfo, cli: &Cli) -> Option<String> {
         return None;
     }
     let only = |what: String| {
-        Some(format!(
-            "{what} no es de tu carpeta {}: desde una carpeta solo se escribe en ella y en las de sus subagentes.",
-            folder.folder
-        ))
+        Some(
+            tr!(es: "{what} no es de tu carpeta {}: desde una carpeta solo se escribe en ella y en las de sus subagentes.", en: "{what} is not of your folder {}: from a folder you only write in it and in those of its subagents.",
+                folder.folder
+            ),
+        )
     };
     let another = |p: &&String| !p.eq_ignore_ascii_case(&folder.project);
     if let Some(project) = cli.project.as_ref().filter(another) {
-        return only(format!("el proyecto {}", term::line(project)));
+        return only(tr!(es: "el proyecto {}", en: "project {}", term::line(project)));
     }
     if let Some(other) = cli
         .folder
         .as_ref()
         .filter(|f| f.rsplit_once('-').is_none_or(|(p, _)| p != folder.project))
     {
-        return only(format!("la carpeta {}", term::line(other)));
+        return only(tr!(es: "la carpeta {}", en: "folder {}", term::line(other)));
     }
     let owner = folder.agent.as_deref()?;
     let other = cli
@@ -415,8 +476,7 @@ fn not_yours(folder: &FolderInfo, cli: &Cli) -> Option<String> {
         .as_deref()
         .filter(|a| *a != owner && !a.starts_with(&format!("{owner}/")))?;
     (!matches!(cli.command, Command::Start { .. })).then(|| {
-        format!(
-            "la carpeta {} es de {}: desde ella no se actúa como {}.",
+        tr!(es: "la carpeta {} es de {}: desde ella no se actúa como {}.", en: "folder {} belongs to {}: you cannot act as {} from it.",
             folder.folder,
             term::line(owner),
             term::line(other)
@@ -450,11 +510,12 @@ fn elsewhere(
         Some(asked) => match member(&folder.marker_home, asked) {
             Some(own) => own,
             None => {
-                return Some(format!(
-                    "{root} es una carpeta de jig y su hogar es {}: no se admite otro con --home o JIG_HOME ({}). Quítalo, o ejecuta la orden fuera de la carpeta.",
-                    term::line(&folder.marker_home.to_string_lossy()),
-                    term::line(&asked.to_string_lossy())
-                ));
+                return Some(
+                    tr!(es: "{root} es una carpeta de jig y su hogar es {}: no se admite otro con --home o JIG_HOME ({}). Quítalo, o ejecuta la orden fuera de la carpeta.", en: "{root} is a jig folder and its home is {}: no other is accepted with --home or JIG_HOME ({}). Remove it, or run the command outside the folder.",
+                        term::line(&folder.marker_home.to_string_lossy()),
+                        term::line(&asked.to_string_lossy())
+                    ),
+                );
             }
         },
         None => folder.home.clone(),
@@ -462,8 +523,7 @@ fn elsewhere(
     let asked = server?;
     let saved = saved_server(&own);
     (server_url(asked).ok().is_none() || server_url(asked).ok() != saved).then(|| {
-        format!(
-            "{root} es una carpeta de jig y su servidor es el suyo: no se admite --server {}. Quítalo, o ejecuta la orden fuera de la carpeta.",
+        tr!(es: "{root} es una carpeta de jig y su servidor es el suyo: no se admite --server {}. Quítalo, o ejecuta la orden fuera de la carpeta.", en: "{root} is a jig folder and it has its own server: --server {} is not accepted. Remove it, or run the command outside the folder.",
             term::line(asked)
         )
     })
@@ -478,7 +538,7 @@ fn saved_server(home: &std::path::Path) -> Option<String> {
 
 /// The folder `--folder-path` names: the one the command runs in, or one made from it for a sub-agent.
 fn named_folder(path: &str, here: Option<&FolderInfo>) -> Result<FolderInfo, String> {
-    let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let real = |p: &std::path::Path| jig_fs::canonicalize(p).ok();
     let named = find_folder(std::path::Path::new(path))
         .filter(|f| real(&f.root) == real(std::path::Path::new(path)));
     match (named, here) {
@@ -488,10 +548,11 @@ fn named_folder(path: &str, here: Option<&FolderInfo>) -> Result<FolderInfo, Str
         {
             Ok(f)
         }
-        _ => Err(format!(
-            "--folder-path solo admite la carpeta de jig en la que se ejecuta la orden o la de un subagente suyo: {} no lo es.",
-            term::line(path)
-        )),
+        _ => Err(
+            tr!(es: "--folder-path solo admite la carpeta de jig en la que se ejecuta la orden o la de un subagente suyo: {} no lo es.", en: "--folder-path only takes the jig folder the command runs in or one of a subagent of it: {} is neither.",
+                term::line(path)
+            ),
+        ),
     }
 }
 
@@ -501,8 +562,7 @@ fn notes_source(file: &str, folder: Option<&FolderInfo>) -> Result<String, Strin
         Some(f) if file != "-" => path_inside(&f.root, file)
             .map(|rel| f.root.join(rel).to_string_lossy().into_owned())
             .ok_or_else(|| {
-                format!(
-                    "--notes-file solo lee archivos de la carpeta de trabajo, y {} no está en ella (o no existe): pásalo por la entrada estándar con --notes -.",
+                tr!(es: "--notes-file solo lee archivos de la carpeta de trabajo, y {} no está en ella (o no existe): pásalo por la entrada estándar con --notes -.", en: "--notes-file only reads files of the work folder, and {} is not in it (or does not exist): pass it on standard input with --notes -.",
                     term::line(file)
                 )
             }),
@@ -629,15 +689,15 @@ impl App {
         );
         let folder = self.folder.as_ref();
         if needs_folder && folder.is_none() {
-            let message = "Esta carpeta no tiene .jig/folder.json: no es una carpeta de trabajo de jig (jig start \"tarea\" te da una; si borraste la tuya a mano, repite jig start con la misma tarea).";
-            err(&format!("{message}\n"));
+            let message = msg!(es: "Esta carpeta no tiene .jig/folder.json: no es una carpeta de trabajo de jig (jig start \"tarea\" te da una; si borraste la tuya a mano, repite jig start con la misma tarea).", en: "This folder has no .jig/folder.json: it is not a jig work folder (jig start \"task\" gives you one; if you deleted yours by hand, run jig start again with the same task).");
+            err(&format!("{}\n", message.get()));
             // The variant's name (`Land`, `Test`…) is all that is kept of the command line.
             let shown = format!("{:?}", self.cli.command);
             let word = shown
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .next()
                 .unwrap_or("");
-            cuts_local::record_usage(&self.client.home, Some(&word.to_lowercase()), message);
+            cuts_local::record_usage(&self.client.home, Some(&word.to_lowercase()), message.es);
             return EXIT_USAGE;
         }
         let id = self
@@ -652,6 +712,7 @@ impl App {
             Command::Help { .. }
             | Command::Hook { .. }
             | Command::Version
+            | Command::Config { .. }
             | Command::Disco(_) => 0,
             Command::Update { check } => self.update(*check),
             Command::Init { dir, template } => self.init(dir.as_deref(), *template),
@@ -665,7 +726,7 @@ impl App {
             Command::Trunk(cmd) => self.trunk(cmd),
             Command::Import { dir, template } => {
                 let Some(project) = self.cli.project.clone() else {
-                    err("uso: jig import <carpeta> --project <nombre> [--template]\n");
+                    err(msg!(es: "uso: jig import <carpeta> --project <nombre> [--template]\n", en: "usage: jig import <folder> --project <name> [--template]\n").get());
                     return EXIT_USAGE;
                 };
                 let abs = absolute(dir);
@@ -732,11 +793,11 @@ impl App {
                         link::quoted(std::path::Path::new(&name)),
                     );
                     if let Err(e) = link::make(&self.client.home, &path, &folder, &again) {
-                        err(&format!("La carpeta quedó lista, sin enlace: {e}\n"));
+                        err(&tr!(es: "La carpeta quedó lista, sin enlace: {e}\n", en: "The folder is ready, without a link: {e}\n"));
                         return EXIT_USAGE;
                     }
                     if !self.cli.json {
-                        out(&format!("Para trabajar:\n  cd {name}\n"));
+                        out(&tr!(es: "Para trabajar:\n  cd {name}\n", en: "To work:\n  cd {name}\n"));
                     }
                 }
                 code
@@ -872,8 +933,7 @@ impl App {
                 let code = self.finish(r, render::release);
                 if link::for_people() && !self.cli.json {
                     for one in gone {
-                        out(&format!(
-                            "Enlace {} quitado.\n",
+                        out(&tr!(es: "Enlace {} quitado.\n", en: "Link {} removed.\n",
                             term::line(&one.to_string_lossy())
                         ));
                     }
@@ -973,7 +1033,7 @@ impl App {
                     *stat,
                 ),
                 None => {
-                    err("jig diff sin @N compara el borrador de tu carpeta: ejecútalo dentro de una carpeta de jig, o usa jig diff @N [ruta].\n");
+                    err(msg!(es: "jig diff sin @N compara el borrador de tu carpeta: ejecútalo dentro de una carpeta de jig, o usa jig diff @N [ruta].\n", en: "jig diff without @N compares the draft of your folder: run it inside a jig folder, or use jig diff @N [path].\n").get());
                     EXIT_USAGE
                 }
             },
@@ -1129,14 +1189,13 @@ impl App {
                             Some(text) => {
                                 out(text);
                                 if result["eof"] != true {
-                                    err(&format!(
-                                        "\nSigue en el byte {}: repite con --offset {}.\n",
+                                    err(&tr!(es: "\nSigue en el byte {}: repite con --offset {}.\n", en: "\nContinues at byte {}: run again with --offset {}.\n",
                                         result["offset"].as_u64().unwrap_or(0) + result["length"].as_u64().unwrap_or(0),
                                         result["offset"].as_u64().unwrap_or(0) + result["length"].as_u64().unwrap_or(0),
                                     ));
                                 }
                             }
-                            None => err("El contenido no es texto UTF-8: usa --json para recibirlo en base64.\n"),
+                            None => err(msg!(es: "El contenido no es texto UTF-8: usa --json para recibirlo en base64.\n", en: "The content is not UTF-8 text: use --json to get it in base64.\n").get()),
                         }
                         0
                     }
@@ -1200,7 +1259,7 @@ impl App {
                 include_secrets,
             } => {
                 let Some(project) = self.cli.project.clone() else {
-                    err("uso: jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n");
+                    err(msg!(es: "uso: jig git import [--history] [--branch <rama>] <repositorio> --project <nombre>\n", en: "usage: jig git import [--history] [--branch <branch>] <repository> --project <name>\n").get());
                     return EXIT_USAGE;
                 };
                 if let Some(code) =
@@ -1230,7 +1289,7 @@ impl App {
                         || self.cli.skip_export_scan
                         || markers.as_deref().is_some_and(|m| m != "fixed");
                     if local_only {
-                        err("jig git export contra un servidor remoto no admite --green, --markers all, --include-private ni --skip-export-scan.\n");
+                        err(msg!(es: "jig git export contra un servidor remoto no admite --green, --markers all, --include-private ni --skip-export-scan.\n", en: "jig git export against a remote server does not take --green, --markers all, --include-private or --skip-export-scan.\n").get());
                         return EXIT_USAGE;
                     }
                     return self.remote_git_export(p, tx.as_deref(), &abs, push.as_deref());
@@ -1254,7 +1313,9 @@ impl App {
                     return self.finish(r, |_| render_verify::verify_queued(full));
                 }
                 let r = self.request("verify_status", json!({"project": p}));
-                self.finish(r, render_verify::verify)
+                self.finish(r, |panel| {
+                    render_verify::verify(panel) + &self.failure_log(p, panel)
+                })
             }),
             Command::VerifyCancel => self.with_project(|p| {
                 let r = self.request("verify_cancel", json!({"project": p}));
@@ -1345,15 +1406,15 @@ impl App {
             Command::RunnerRevoke { issuer, id } => {
                 let r = self.request("runner_revoke", json!({"issuer": issuer, "id": id}));
                 self.finish(r, |v| {
-                    format!("{id} revocado; {} trabajos vuelven a la cola\n", v["requeued"])
+                    tr!(es: "{id} revocado; {} trabajos vuelven a la cola\n", en: "{id} revoked; {} jobs go back to the queue\n", v["requeued"])
                 })
             }
             Command::RunnerAllow { issuer, id, remove } => self.with_project(|p| {
                 let args = json!({"project": p, "issuer": issuer, "id": id, "remove": remove});
                 let r = self.request("runner_allow", args);
                 self.finish(r, |v| {
-                    let what = if v["allowed"] == true { "admitido" } else { "ya no admitido" };
-                    format!("{id} {what} en {p}\n")
+                    let what = if v["allowed"] == true { msg!(es: "admitido", en: "admitted").get() } else { msg!(es: "ya no admitido", en: "no longer admitted").get() };
+                    tr!(es: "{id} {what} en {p}\n", en: "{id} {what} in {p}\n")
                 })
             }),
             Command::Board => self.with_project(|p| {
@@ -1438,7 +1499,9 @@ impl App {
                 if self.cli.json {
                     out(&format!("{e}\n"));
                 } else {
-                    out(&render_verify::event_line(e));
+                    let mut e = e.clone();
+                    stored::read_answer(&mut e);
+                    out(&render_verify::event_line(&e));
                 }
             }
             cursor = result["cursor"].as_u64().or(cursor);
@@ -1488,7 +1551,7 @@ impl App {
             [one] => Ok((*one).to_string()),
             [] => {
                 err(
-                    "No hay proyectos todavía: haz jig init en la carpeta de tu proyecto (o jig import <carpeta> --project <nombre>) y después repite la orden; para subirlo, jig push.\n",
+                    msg!(es: "No hay proyectos todavía: haz jig init en la carpeta de tu proyecto (o jig import <carpeta> --project <nombre>) y después repite la orden; para subirlo, jig push.\n", en: "There are no projects yet: run jig init in your project folder (or jig import <folder> --project <name>) and then run the command again; to upload it, jig push.\n").get(),
                 );
                 Err(EXIT_USAGE)
             }
@@ -1501,13 +1564,14 @@ impl App {
                 {
                     return Ok(p);
                 }
-                err(&format!(
-                    "Hay varios proyectos ({}); indica uno con --project.\n",
-                    many.iter()
-                        .map(|name| term::line(name))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                err(
+                    &tr!(es: "Hay varios proyectos ({}); indica uno con --project.\n", en: "There are several projects ({}); pick one with --project.\n",
+                        many.iter()
+                            .map(|name| term::line(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
                 Err(EXIT_USAGE)
             }
         }
@@ -1671,7 +1735,7 @@ impl App {
             && folder.root.join(".jig").join("pending.json").is_file()
         {
             err(
-                "Aviso: hay un jig land sin respuesta del servidor. Repite jig land \"por qué\" para cerrarlo (no entra dos veces).\n",
+                msg!(es: "Aviso: hay un jig land sin respuesta del servidor. Repite jig land \"por qué\" para cerrarlo (no entra dos veces).\n", en: "Warning: there is a jig land without an answer from the server. Run jig land \"why\" again to close it (it does not land twice).\n").get(),
             );
         }
     }
@@ -1688,14 +1752,22 @@ impl App {
                 } else if self.client.remote.is_some() {
                     err(&format!("{}.\n", term::line(&message)));
                 } else {
-                    err(&format!(
-                        "No se pudo hablar con jigd: {}. Se puede reintentar: tus cambios siguen en la carpeta. Cuando jigd responda, jig status dice cómo quedó; si no está hecho, repite la orden (un land repetido no entra dos veces).\n",
-                        term::line(&message)
-                    ));
+                    err(
+                        &tr!(es: "No se pudo hablar con jigd: {}. Se puede reintentar: tus cambios siguen en la carpeta. Cuando jigd responda, jig status dice cómo quedó; si no está hecho, repite la orden (un land repetido no entra dos veces).\n", en: "Could not talk to jigd: {}. You can retry: your changes are still in the folder. When jigd answers, jig status says how it ended; if it is not done, run the command again (a repeated land does not land twice).\n",
+                            term::line(&message)
+                        ),
+                    );
                 }
                 EXIT_RETRY
             }
-            Fail::Server { error, response } => {
+            Fail::Server {
+                mut error,
+                response,
+            } => {
+                if !self.cli.json {
+                    // What the error quotes of what is written down: a revert's report, an approval.
+                    stored::read_answer(&mut error["details"]);
+                }
                 let (text, code) = render::error(&error);
                 if self.cli.json {
                     out(&format!("{response}\n"));
@@ -1741,14 +1813,14 @@ impl App {
                 let stdin = std::io::stdin();
                 if self.cli.json || !stdin.is_terminal() {
                     err(
-                        "uso: jig revert @N --reason \"motivo\" (el motivo es obligatorio; no se revirtió nada)\n",
+                        msg!(es: "uso: jig revert @N --reason \"motivo\" (el motivo es obligatorio; no se revirtió nada)\n", en: "usage: jig revert @N --reason \"reason\" (the reason is required; nothing was reverted)\n").get(),
                     );
                     return EXIT_USAGE;
                 }
-                err("Motivo (vacío cancela): ");
+                err(msg!(es: "Motivo (vacío cancela): ", en: "Reason (empty cancels): ").get());
                 let mut line = String::new();
                 if stdin.read_line(&mut line).is_err() || line.trim().is_empty() {
-                    err("Sin motivo: no se revirtió nada.\n");
+                    err(msg!(es: "Sin motivo: no se revirtió nada.\n", en: "No reason: nothing was reverted.\n").get());
                     return EXIT_USAGE;
                 }
                 typed = line;
@@ -1770,7 +1842,8 @@ impl App {
                 if self.cli.json {
                     out(&format!("{response}\n"));
                 } else {
-                    let result = response["result"].clone();
+                    let mut result = response["result"].clone();
+                    stored::read_answer(&mut result);
                     out(&text(&result));
                     // What a marker named in the command stood for (P2).
                     if let Some(names) = result["resolved"].as_object() {
@@ -1779,7 +1852,9 @@ impl App {
                             .map(|(name, tx)| format!("{name} = @{}", tx.as_u64().unwrap_or(0)))
                             .collect();
                         if !list.is_empty() {
-                            out(&format!("Marcadores resueltos: {}.\n", list.join(", ")));
+                            out(
+                                &tr!(es: "Marcadores resueltos: {}.\n", en: "Markers resolved: {}.\n", list.join(", ")),
+                            );
                         }
                     }
                 }
@@ -1836,6 +1911,8 @@ impl App {
                     }
                 }
             } else {
+                let mut result = result.clone();
+                stored::read_answer(&mut result);
                 out(&render::diff_page(&result, first));
             }
             first = false;
@@ -1874,7 +1951,7 @@ impl App {
                         && (render_verify::verify_reached_tip(panel, full)
                             || panel["incident"].is_object());
                     if panel["running"].is_null() && panel["can_run"] == false && !answered {
-                        err("no hay runner: la verificación queda en cola; `jig runner list`\n");
+                        err(msg!(es: "no hay runner: la verificación queda en cola; `jig runner list`\n", en: "there is no runner: the verification stays queued; `jig runner list`\n").get());
                         return EXIT_RETRY;
                     }
                     if panel["queued"].as_u64().unwrap_or(0) == 0 || panel["claimed"] != 0 {
@@ -1886,7 +1963,7 @@ impl App {
                         >= queue_timeout
                     {
                         err(
-                            "ningún runner tomó la verificación a tiempo: queda en cola; `jig runner list` (--queue-timeout <segundos> cambia la espera)\n",
+                            msg!(es: "ningún runner tomó la verificación a tiempo: queda en cola; `jig runner list` (--queue-timeout <segundos> cambia la espera)\n", en: "no runner took the verification in time: it stays queued; `jig runner list` (--queue-timeout <seconds> changes the wait)\n").get(),
                         );
                         return EXIT_RETRY;
                     }
@@ -1895,7 +1972,8 @@ impl App {
                     quiet = idle.then(|| quiet.unwrap_or_else(std::time::Instant::now));
                     let green = render_verify::verify_reached_tip(panel, full);
                     if quiet.is_some_and(|since| green || since.elapsed().as_secs() >= 2) {
-                        out(&render_verify::verify_done(panel, full));
+                        let log = self.failure_log(project, panel);
+                        out(&(render_verify::verify_done(panel, full) + &log));
                         return u8::from(!render_verify::verify_reached_tip(panel, full));
                     }
                 }
@@ -1903,12 +1981,36 @@ impl App {
             }
             if std::time::Instant::now() >= limit {
                 out(
-                    "La verificación sigue en marcha tras 90 minutos de espera; jig verify dice cómo va.\n",
+                    msg!(es: "La verificación sigue en marcha tras 90 minutos de espera; jig verify dice cómo va.\n", en: "The verification is still running after 90 minutes of waiting; jig verify says how it goes.\n").get(),
                 );
                 return 5;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+    }
+
+    /// The log of the run behind a red trunk, for the text of `jig verify`. Empty when the trunk is not
+    /// red, when this connection does not offer `runs` or when no output was kept: the status stands as
+    /// it is.
+    fn failure_log(&self, project: &str, panel: &Value) -> String {
+        // `--json` is the server's answer as it came.
+        let Some(tip) = render_verify::red_tip(panel).filter(|_| !self.cli.json) else {
+            return String::new();
+        };
+        let runs = |args: Value| self.request("runs", args).ok();
+        // Which run it is, without any output: only that one's is asked for.
+        let Some(id) = runs(json!({"project": project, "limit": 200})).and_then(|r| {
+            r["result"]["runs"]
+                .as_array()?
+                .iter()
+                .find(|run| run["ok"] == false && run["tip"] == tip)?["run_id"]
+                .as_u64()
+        }) else {
+            return String::new();
+        };
+        runs(json!({"project": project, "before": id + 1, "limit": 1, "output": true}))
+            .map(|r| render_verify::failure_log(&r["result"]["runs"][0]))
+            .unwrap_or_default()
     }
 
     /// `jig repair @N --wait`: polls the panel until the repair of `of` ends (at most two hours).
@@ -1934,9 +2036,10 @@ impl App {
                 Err(fail) => return self.report(fail),
             }
             if std::time::Instant::now() >= limit {
-                out(&format!(
-                    "La reparación de @{of} sigue en marcha tras dos horas de espera; jig verify dice cómo va.\n"
-                ));
+                out(
+                    &tr!(es: "La reparación de @{of} sigue en marcha tras dos horas de espera; jig verify dice cómo va.\n", en: "The repair of @{of} is still running after two hours of waiting; jig verify says how it goes.\n"
+                    ),
+                );
                 return 5;
             }
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1966,7 +2069,9 @@ impl App {
             match std::fs::read(blob) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    err(&format!("No se pudo leer el contenido guardado: {e}\n"));
+                    err(
+                        &tr!(es: "No se pudo leer el contenido guardado: {e}\n", en: "Could not read the saved content: {e}\n"),
+                    );
                     return EXIT_OTHER;
                 }
             }
@@ -1999,7 +2104,7 @@ impl App {
             };
             let eof = result["eof"] == true;
             let Some(part) = part.filter(|p| eof || !p.is_empty()) else {
-                err("El servidor no envió el contenido del archivo.\n");
+                err(msg!(es: "El servidor no envió el contenido del archivo.\n", en: "The server did not send the content of the file.\n").get());
                 return EXIT_OTHER;
             };
             term::content(&part);
@@ -2033,7 +2138,7 @@ impl App {
         }
         let Some(f) = folder else {
             err(
-                "Esta carpeta no es de jig: el kit se instala por carpeta de trabajo (jig start \"tarea\" te da una) o con --global.\n",
+                msg!(es: "Esta carpeta no es de jig: el kit se instala por carpeta de trabajo (jig start \"tarea\" te da una) o con --global.\n", en: "This folder is not a jig folder: the kit is installed per work folder (jig start \"task\" gives you one) or with --global.\n").get(),
             );
             return EXIT_USAGE;
         };
@@ -2076,30 +2181,28 @@ impl App {
             };
             if uninstall {
                 let mut text = match list("removed") {
-                    removed if removed.is_empty() => "No había nada de jig que quitar.\n".to_string(),
-                    removed => format!("Quitado de esta carpeta: {}.\n", removed.join(", ")),
+                    removed if removed.is_empty() => msg!(es: "No había nada de jig que quitar.\n", en: "There was nothing of jig to remove.\n").get().to_string(),
+                    removed => tr!(es: "Quitado de esta carpeta: {}.\n", en: "Removed from this folder: {}.\n", removed.join(", ")),
                 };
                 let kept = list("kept");
                 if !kept.is_empty() {
-                    text.push_str(&format!(
-                        "Se quedan, porque no llevan la marca de jig o los cambiaste: {}.\n",
+                    text.push_str(&tr!(es: "Se quedan, porque no llevan la marca de jig o los cambiaste: {}.\n", en: "These stay, because they do not carry jig’s mark or you changed them: {}.\n",
                         kept.join(", ")
                     ));
                 }
-                text.push_str("jig start vuelve a instalar el kit: para apagarlo, [agent_kit] enabled = false en jig.toml.\n");
+                text.push_str(msg!(es: "jig start vuelve a instalar el kit: para apagarlo, [agent_kit] enabled = false en jig.toml.\n", en: "jig start installs the kit again: to turn it off, [agent_kit] enabled = false in jig.toml.\n").get());
                 return text;
             }
             let files = list("generated");
             let mut text = if files.is_empty() {
-                "El kit está apagado en este proyecto ([agent_kit] en jig.toml): no se instaló nada.\n".to_string()
+                msg!(es: "El kit está apagado en este proyecto ([agent_kit] en jig.toml): no se instaló nada.\n", en: "The kit is off in this project ([agent_kit] in jig.toml): nothing was installed.\n").get().to_string()
             } else {
-                format!(
-                    "Kit instalado en esta carpeta (fuera del tronco): {}. Siguiente paso posible: jig help kit.\n",
+                tr!(es: "Kit instalado en esta carpeta (fuera del tronco): {}. Siguiente paso posible: jig help kit.\n", en: "Kit installed in this folder (outside the trunk): {}. Possible next step: jig help kit.\n",
                     files.join(", ")
                 )
             };
             for message in list("refused") {
-                text.push_str(&format!("Aviso: {message}\n"));
+                text.push_str(&tr!(es: "Aviso: {message}\n", en: "Warning: {message}\n"));
             }
             text
         })
@@ -2116,10 +2219,10 @@ impl App {
             if self.cli.json {
                 out(&format!(
                     "{}\n",
-                    json!({"ok": false, "error": {"code": "Unsupported", "message": NO_AGENT_TESTS, "details": {"reason": "agents_test_off"}}})
+                    json!({"ok": false, "error": {"code": "Unsupported", "message": NO_AGENT_TESTS.get(), "details": {"reason": "agents_test_off"}}})
                 ));
             } else {
-                err(&format!("{NO_AGENT_TESTS}\n"));
+                err(&format!("{}\n", NO_AGENT_TESTS.get()));
             }
             return EXIT_NO_AGENT_TESTS;
         }
@@ -2131,8 +2234,8 @@ impl App {
         // Testing is only promised when the server says it will happen.
         let will_verify = sync_result["will_verify"].as_bool();
         let afterwards = match will_verify {
-            Some(true) => " El servidor prueba después de entrar, según el modo del proyecto.",
-            Some(false) => " Este proyecto no tiene pruebas automáticas.",
+            Some(true) => msg!(es: " El servidor prueba después de entrar, según el modo del proyecto.", en: " The server tests after landing, according to the project’s mode.").get(),
+            Some(false) => msg!(es: " Este proyecto no tiene pruebas automáticas.", en: " This project has no automatic tests.").get(),
             None => "",
         };
         if sync_result["conflicts"]
@@ -2142,7 +2245,7 @@ impl App {
             if self.cli.json {
                 out(&format!("{synced}\n"));
             } else {
-                err("No se corrieron las pruebas: hay conflictos con el tronco.\n");
+                err(msg!(es: "No se corrieron las pruebas: hay conflictos con el tronco.\n", en: "The tests did not run: there are conflicts with the trunk.\n").get());
                 out(&render::sync(sync_result));
             }
             return 3;
@@ -2153,10 +2256,11 @@ impl App {
         }
         let entered = sync_result["entered"]["total"].as_u64().unwrap_or(0);
         if entered > 0 && !self.cli.json {
-            out(&format!(
-                "Antes de probar se trajeron {entered} archivos del tronco (@{}).\n",
-                sync_result["tip"]
-            ));
+            out(
+                &tr!(es: "Antes de probar se trajeron {entered} archivos del tronco (@{}).\n", en: "Before testing, {entered} files were brought from the trunk (@{}).\n",
+                    sync_result["tip"]
+                ),
+            );
         }
         if !self.cli.json {
             out(&render_board::overlaps(sync_result));
@@ -2178,9 +2282,10 @@ impl App {
                     json!({"ok": true, "result": {"ran": false, "reason": "no_check"}})
                 ));
             } else {
-                out(&format!(
-                    "No hay nada ligero que correr: el proyecto no declara [commands] check ni agent_test.{afterwards}\nSiguiente paso: jig land \"por qué\".\n"
-                ));
+                out(
+                    &tr!(es: "No hay nada ligero que correr: el proyecto no declara [commands] check ni agent_test.{afterwards}\nSiguiente paso: jig land \"por qué\".\n", en: "There is nothing light to run: the project declares neither [commands] check nor agent_test.{afterwards}\nNext step: jig land \"why\".\n"
+                    ),
+                );
             }
             return 0;
         }
@@ -2198,16 +2303,17 @@ impl App {
             p.arg("-c").arg(&cmd);
             (cmd, source, p, folder.root.clone())
         } else {
-            err(&format!(
-                "No hay comando de pruebas: define [commands] test en jig.toml o usa jig test -- <comando>.{afterwards}\n"
-            ));
+            err(
+                &tr!(es: "No hay comando de pruebas: define [commands] test en jig.toml o usa jig test -- <comando>.{afterwards}\n", en: "There is no test command: set [commands] test in jig.toml or use jig test -- <command>.{afterwards}\n"
+                ),
+            );
             return EXIT_USAGE;
         };
         // Commands named by `jig.toml` run only through this machine's gate; `jig test -- cmd` is the caller's own.
         if command.is_empty() {
             if self.client.remote.is_some() {
                 err(
-                    "No se ejecutó nada: con --server contra un servidor que no está clonado aquí, jig test no corre sus órdenes. Clónalo (jig clone) o usa jig test -- <comando>.\n",
+                    msg!(es: "No se ejecutó nada: con --server contra un servidor que no está clonado aquí, jig test no corre sus órdenes. Clónalo (jig clone) o usa jig test -- <comando>.\n", en: "Nothing was run: with --server against a server that is not cloned here, jig test does not run its commands. Clone it (jig clone) or use jig test -- <command>.\n").get(),
                 );
                 return EXIT_OTHER;
             }
@@ -2243,7 +2349,9 @@ impl App {
             Ok(Some(s)) => (i64::from(s.code().unwrap_or(-1)), false),
             Ok(None) => (-1, true),
             Err(e) => {
-                err(&format!("No se pudo ejecutar '{label}': {e}\n"));
+                err(
+                    &tr!(es: "No se pudo ejecutar '{label}': {e}\n", en: "Could not run '{label}': {e}\n"),
+                );
                 return EXIT_OTHER;
             }
         };
@@ -2326,6 +2434,8 @@ fn absolute(path: &str) -> PathBuf {
         std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
     }
 }
+
+// lang:end
 
 #[cfg(test)]
 mod tests {

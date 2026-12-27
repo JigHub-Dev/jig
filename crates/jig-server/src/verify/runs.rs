@@ -9,8 +9,10 @@
 //! a failure is known by test name only, and a per-test list with passes is never available
 //! (`detail: "unavailable"`): no format here reports the tests that passed.
 
+// lang:file
+use jig_fs::os::OpenOptionsExt;
+use jig_types::tr;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -331,7 +333,7 @@ impl Project {
         if detail {
             out["detail"] = json!("unavailable");
             out["detail_reason"] = json!(
-                "ningún formato de [verify] failure_format informa las pruebas que pasaron, solo las que fallaron; el nivel 1 (corridas y fallos) sí está"
+                tr!(es: "ningún formato de [verify] failure_format informa las pruebas que pasaron, solo las que fallaron; el nivel 1 (corridas y fallos) sí está", en: "no [verify] failure_format reports the tests that passed, only those that failed; level 1 (runs and failures) is available")
             );
         }
         Ok(out)

@@ -1,3 +1,4 @@
+// lang:file
 //! The trees a push publishes: the origin's `@N` after `@N`, each filtered and written as its
 //! changes against the one published before (the manifest records of `jig-store`), so the receiver
 //! stores them as they come.
@@ -11,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use jig_store::{ManifestBase, manifest_record, manifest_record_base};
+use jig_types::tr;
 use jig_types::{Change, ChangeOp, Entry, ErrorCode, Hash, JigError, Manifest, RelPath};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -62,8 +64,7 @@ pub struct Filtered {
 fn collision(to: &RelPath, a: &RelPath, b: &RelPath) -> JigError {
     JigError::new(
         ErrorCode::InvalidArgument,
-        format!(
-            "{:?} y {:?} salen los dos como {:?}: cambia un renombre en las reglas de rutas",
+        tr!(es: "{:?} y {:?} salen los dos como {:?}: cambia un renombre en las reglas de rutas", en: "{:?} and {:?} both come out as {:?}: change a rename in the path rules",
             a.as_str(),
             b.as_str(),
             to.as_str()

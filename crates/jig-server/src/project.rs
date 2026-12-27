@@ -1,5 +1,8 @@
 //! One open project and the context of one locked working folder.
 
+// lang:begin
+
+use jig_types::{msg, tr};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -57,6 +60,10 @@ struct ProjectSettings {
     /// unlike `group` it gives nobody's runners anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_org: Option<String>,
+    /// `en` for a project created by a request in English: the language of its agent kit while
+    /// `jig.toml` names none. Absent in every other project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kit_language: Option<String>,
 }
 
 /// Who made a project. Two issuers may both know a `sub`: they are different identities.
@@ -113,6 +120,16 @@ pub(crate) fn init_settings(
             settings.group = group;
         }
         settings.quota_bytes = quota_bytes;
+    })
+}
+
+/// Records, for a project being created by a request in English, the language of its agent kit.
+pub(crate) fn init_kit_language(store_dir: &Path) -> Result<()> {
+    if jig_types::lang::current() != jig_types::lang::Lang::En {
+        return Ok(());
+    }
+    update_settings(store_dir, |settings| {
+        settings.kit_language = Some("en".to_string());
     })
 }
 
@@ -186,7 +203,7 @@ pub(crate) struct SettingsCell {
 fn settings_cell(store_dir: &Path) -> Arc<SettingsCell> {
     static CELLS: LazyLock<Mutex<HashMap<PathBuf, Weak<SettingsCell>>>> =
         LazyLock::new(Mutex::default);
-    let key = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    let key = jig_fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
     let mut cells = lock(&CELLS);
     if let Some(cell) = cells.get(&key).and_then(Weak::upgrade) {
         return cell;
@@ -231,6 +248,18 @@ pub struct FolderRuntime {
 thread_local! {
     /// How many times [`FolderCtx::scan`] ran in this thread: each one stats every file of a folder.
     static SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many writes into a folder ran in this thread ([`FolderCtx::rebase_apply`] and the like).
+    pub(crate) static REBASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Manifests of a write that the caller already stored, by hash: they are not serialised, hashed
+/// and checked again to learn a name that is known.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StoredAs {
+    /// The hash of the manifest the folder holds.
+    pub from: Option<Hash>,
+    /// The hash of the manifest it is brought to.
+    pub to: Option<Hash>,
 }
 
 /// The stat cache on disk only spares reading again what did not change since it was written, once
@@ -341,10 +370,9 @@ impl Project {
             return Ok(ExecPermit::grant());
         };
         let message = if reason == "host_only" {
-            "este jigd solo aloja (host_only): no ejecuta comandos de ningún proyecto; los corre un runner o tu máquina".to_string()
+            msg!(es: "este jigd solo aloja (host_only): no ejecuta comandos de ningún proyecto; los corre un runner o tu máquina", en: "this jigd only hosts (host_only): it runs no project’s commands; a runner or your machine runs them").get().to_string()
         } else {
-            format!(
-                "este jigd no ejecuta comandos del proyecto {name}: quien administra el servidor lo permite con `jig project server-exec {name} on`; mientras, los corre un runner o tu máquina",
+            tr!(es: "este jigd no ejecuta comandos del proyecto {name}: quien administra el servidor lo permite con `jig project server-exec {name} on`; mientras, los corre un runner o tu máquina", en: "this jigd does not run commands of project {name}: whoever runs the server allows it with `jig project server-exec {name} on`; meanwhile a runner or your machine runs them",
                 name = self.base_name()
             )
         };
@@ -481,6 +509,11 @@ impl Project {
         jig_store::write_server_exec(self.store.root_dir(), allow, false)
     }
 
+    /// Whether the project was created by a request in English.
+    pub(crate) fn born_english(&self) -> bool {
+        read_settings(self.store.root_dir()).is_ok_and(|s| s.kit_language.as_deref() == Some("en"))
+    }
+
     /// The limit of what the project may take on disk, when somebody set one.
     pub fn quota_bytes(&self) -> Result<Option<u64>> {
         Ok(read_settings(self.store.root_dir())?.quota_bytes)
@@ -501,7 +534,7 @@ impl Project {
     }
 
     /// Directory of the persisted stat caches.
-    fn cache_dir(&self) -> PathBuf {
+    pub(crate) fn cache_dir(&self) -> PathBuf {
         self.store.dir().join("cache")
     }
 
@@ -584,15 +617,13 @@ impl Project {
             .join(&self.name)
             .join(format!("{id}.corrupt-{at}"));
         let draft = if files.is_dir() {
-            format!(
-                "sus archivos quedaron en {} y su borrador sin entrar ya no está en jig",
+            tr!(es: "sus archivos quedaron en {} y su borrador sin entrar ya no está en jig", en: "its files are in {} and its unlanded draft is no longer in jig",
                 files.display()
             )
         } else {
-            "su borrador sin entrar puede haberse perdido".to_string()
+            msg!(es: "su borrador sin entrar puede haberse perdido", en: "its unlanded draft may have been lost").get().to_string()
         };
-        format!(
-            "la ficha de la carpeta {id} estaba dañada y se apartó en {}: {draft}; lo entrado en el tronco no se tocó (borra la ficha apartada para quitar este aviso)",
+        tr!(es: "la ficha de la carpeta {id} estaba dañada y se apartó en {}: {draft}; lo entrado en el tronco no se tocó (borra la ficha apartada para quitar este aviso)", en: "the card of folder {id} was damaged and was set aside at {}: {draft}; what landed on the trunk was not touched (delete the set-aside card to clear this warning)",
             card.display()
         )
     }
@@ -715,7 +746,10 @@ impl Project {
                     match self.release_scratch(&card.id, card.agent.as_deref()) {
                         Ok(_) => released += 1,
                         // It stays busy: not a reason for the server not to start.
+                        // The log of jigd is not translated.
+                        // lang:end
                         Err(e) => eprintln!("jig: no se pudo soltar {}: {}", card.id, e.message),
+                        // lang:begin
                     }
                 }
                 FolderState::Busy => {
@@ -723,8 +757,12 @@ impl Project {
                     // The folder keeps its files; its next command says what is wrong with it.
                     if let Err(e) = finished {
                         eprintln!(
+                            // The log of jigd is not translated.
+                            // lang:end
                             "jig: no se pudo poner al día {} tras el reinicio: {}",
-                            card.id, e.message
+                            // lang:begin
+                            card.id,
+                            e.message
                         );
                     }
                 }
@@ -755,8 +793,8 @@ impl Project {
     fn other_home(&self, path: &Path) -> Option<std::path::PathBuf> {
         let marker = std::fs::read(path.join(".jig").join("folder.json")).ok()?;
         let marker: serde_json::Value = serde_json::from_slice(&marker).ok()?;
-        let theirs = std::fs::canonicalize(marker["home"].as_str()?).ok()?;
-        (std::fs::canonicalize(&self.home).ok()? != theirs).then_some(theirs)
+        let theirs = jig_fs::canonicalize(marker["home"].as_str()?).ok()?;
+        (jig_fs::canonicalize(&self.home).ok()? != theirs).then_some(theirs)
     }
 
     /// Writes what the stat caches hold and their files do not: for a server that stops.
@@ -789,9 +827,11 @@ impl Project {
             };
             let path = self.cache_dir().join(format!("{id}.json"));
             // One that cannot be written stays: it says what the disk does not.
-            if rt.cache.as_mut().is_some_and(|c| {
-                !worth_writing(c, &path) || c.save_if_changed(&path).is_ok()
-            }) {
+            if rt
+                .cache
+                .as_mut()
+                .is_some_and(|c| !worth_writing(c, &path) || c.save_if_changed(&path).is_ok())
+            {
                 rt.cache = None;
             }
         }
@@ -872,8 +912,7 @@ impl Project {
         if let Some(home) = self.other_home(Path::new(&card.path)) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
-                format!(
-                    "{} es de otro hogar de jig ({}): no se toca",
+                tr!(es: "{} es de otro hogar de jig ({}): no se toca", en: "{} belongs to another jig home ({}): it is left alone",
                     card.path,
                     home.display()
                 ),
@@ -937,8 +976,7 @@ impl FolderCtx<'_> {
                         .is_some_and(|owner| crate::agent_settings::is_ancestor(agent, owner)) =>
             {
                 let owner = self.card.agent.as_deref().unwrap_or("");
-                Err(JigError::invalid(format!(
-                    "la carpeta {} ya no es tuya: es de {owner} (tarea: {}) y tú eres {agent}. Usa jig start para tener la tuya",
+                Err(JigError::invalid(tr!(es: "la carpeta {} ya no es tuya: es de {owner} (tarea: {}) y tú eres {agent}. Usa jig start para tener la tuya", en: "folder {} is no longer yours: it belongs to {owner} (task: {}) and you are {agent}. Use jig start to get your own",
                     self.card.id,
                     self.card.task.as_deref().unwrap_or("-")
                 ))
@@ -947,8 +985,8 @@ impl FolderCtx<'_> {
                     "owner": owner,
                     "task": self.card.task,
                     "you": agent,
-                    "next": "jig start \"tarea\"  (o trabaja en la carpeta que corresponde a tu identidad)",
-                })))
+                    "next": msg!(es: "jig start \"tarea\"  (o trabaja en la carpeta que corresponde a tu identidad)", en: "jig start \"task\"  (or work in the folder that matches your identity)").get(),
+                })).with_next(msg!(es: "jig start \"tarea\"", en: "jig start \"task\"").get()))
             }
             None if self.card.agent_explicit
                 && self
@@ -956,8 +994,7 @@ impl FolderCtx<'_> {
                     .tip_config()
                     .is_ok_and(|cfg| cfg.agent_kit.requires_identity()) =>
             {
-                Err(JigError::invalid(format!(
-                    "la carpeta {} es de {}: este proyecto exige decir quién eres (JIG_AGENT o --agent)",
+                Err(JigError::invalid(tr!(es: "la carpeta {} es de {}: este proyecto exige decir quién eres (JIG_AGENT o --agent)", en: "folder {} belongs to {}: this project requires you to say who you are (JIG_AGENT or --agent)",
                     self.card.id,
                     self.card.agent.as_deref().unwrap_or("-")
                 ))
@@ -1009,13 +1046,24 @@ impl FolderCtx<'_> {
         cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
         let held: Vec<&Manifest> = held_base.iter().map(|base| &**base).collect();
         self.p.set_secret_brakes(cache, &held)?;
-        let out = scan(&folder, &self.p.store, cache)?;
+        let mut out = scan(&folder, &self.p.store, cache)?;
+        // A Windows disk keeps no executable bit, and a Windows drive seen from WSL shows it on
+        // every file: the bit is the base's, not the disk's.
+        let bits_from_base = cfg!(windows) || jig_fs::windows_mount(&folder).is_some();
+        if bits_from_base {
+            let base = self.p.store.manifest_shared(&self.card.base)?;
+            out.manifest = crate::winmount::keep_base_modes(&base, out.manifest)?;
+            out.manifest_hash = None;
+        }
         // Nothing changed since a scan whose manifest is already stored: no need to store it again.
         let hash = match out.manifest_hash {
             Some(hash) => hash,
             None => {
                 let hash = self.p.store.put_manifest_valid(&out.manifest)?;
-                cache.note_manifest_hash(hash);
+                // The cache remembers what the disk says, not what was made of it.
+                if !bits_from_base {
+                    cache.note_manifest_hash(hash);
+                }
                 hash
             }
         };
@@ -1068,7 +1116,10 @@ impl FolderCtx<'_> {
     /// Takes into the folder's stat cache what was just written into it.
     fn seed_scan(&mut self, done: &ApplyOutcome) {
         let path = self.p.cache_dir().join(format!("{}.json", self.card.id));
-        let cache = self.rt.cache.get_or_insert_with(|| StatCache::load(&path).unwrap_or_default());
+        let cache = self
+            .rt
+            .cache
+            .get_or_insert_with(|| StatCache::load(&path).unwrap_or_default());
         cache.seed(done);
     }
 
@@ -1096,19 +1147,22 @@ impl FolderCtx<'_> {
             // Where the folder is nobody's work all it holds counts as held, and the rest (ignored
             // or untracked output) goes with the old spelling.
             let servers = self.holds_nobodys_work();
-            let base = if servers {
-                from.clone().into_owned()
+            let held;
+            let base: &Manifest = if servers {
+                &from
             } else {
-                self.base()?
+                held = self.p.store.manifest_shared(&self.card.base)?;
+                &held
             };
-            let mut names = jig_scan::Respelling::between(&base, to);
+            let mut names = jig_scan::Respelling::between(base, to);
             if servers {
                 names.discard = jig_scan::Discard::All;
             }
             names.record = Some(self.rename_record());
-            jig_scan::finish_renames(&path, &self.rename_record(), &base, servers)?;
+            jig_scan::finish_renames(&path, &self.rename_record(), base, servers)?;
             jig_scan::respell(&path, names, false)?;
-            from = std::borrow::Cow::Owned(jig_core::respell(&from, &base, to));
+            let respelled = jig_core::respell(&from, base, to);
+            from = std::borrow::Cow::Owned(respelled);
         }
         apply_with(&path, &from, to, &self.p.store, options)
     }
@@ -1172,44 +1226,108 @@ impl FolderCtx<'_> {
         marked: Option<Vec<MarkedFile>>,
         graft: Option<jig_types::Graft>,
     ) -> Result<ApplyOutcome> {
+        let known = StoredAs::default();
+        self.write_over(from, to, new_base, base_tx, known, (marked, graft))
+    }
+
+    /// Like [`FolderCtx::rebase_apply`], for manifests the caller has already stored.
+    pub(crate) fn rebase_apply_stored(
+        &mut self,
+        from: &Manifest,
+        to: &Manifest,
+        new_base: &Manifest,
+        base_tx: TxId,
+        known: StoredAs,
+    ) -> Result<ApplyOutcome> {
+        self.write_over(from, to, new_base, base_tx, known, (None, None))
+    }
+
+    /// The hash of `manifest`, storing it unless `known` names it and it is there.
+    fn stored(&self, manifest: &Manifest, known: Option<Hash>) -> Result<Hash> {
+        match known {
+            Some(hash) if self.p.store.contains(&hash) => {
+                debug_assert_eq!(hash, manifest.hash());
+                Ok(hash)
+            }
+            _ => self.p.store.put_manifest(manifest),
+        }
+    }
+
+    fn write_over(
+        &mut self,
+        from: &Manifest,
+        to: &Manifest,
+        new_base: &Manifest,
+        base_tx: TxId,
+        known: StoredAs,
+        noted: (Option<Vec<MarkedFile>>, Option<jig_types::Graft>),
+    ) -> Result<ApplyOutcome> {
+        #[cfg(test)]
+        REBASES.with(|n| n.set(n.get() + 1));
         // Refused before the intent is saved: a saved one is retried until it succeeds.
         jig_scan::check_writable(&self.path(), to)?;
-        self.check_respelling(&self.base()?, to)?;
+        let held = self.p.store.manifest_shared(&self.card.base)?;
+        self.check_respelling(&held, to)?;
+        // The three stay on disk: a server killed midway finishes the write from them.
+        let from_hash = self.stored(from, known.from)?;
+        let to_hash = self.stored(to, known.to)?;
         let pending = PendingApply {
-            from: self.p.store.put_manifest(from)?,
-            to: self.p.store.put_manifest(to)?,
-            base: self.p.store.put_manifest(new_base)?,
+            from: from_hash,
+            to: to_hash,
+            base: match new_base == to {
+                true => to_hash,
+                false => self.p.store.put_manifest(new_base)?,
+            },
             base_tx: base_tx.0,
-            marked,
-            graft,
+            marked: noted.0,
+            graft: noted.1,
         };
         self.card.pending = Some(pending.clone());
         self.save()?;
         crate::util::crash_point("apply_intent");
-        let out = self.finish_pending(&pending)?;
+        let out = self.finish_write(&pending, from, to, new_base)?;
         // The latest photo must describe the folder as it is now: `folders` computes the draft
         // from it against the new base, and a photo older than this write would count what the
         // trunk just brought in as the agent's own work. An unchanged folder reuses the last photo,
         // and one that had nothing to write is not looked at again.
         let nothing_to_write = pending.from == pending.to
-            && self.card.photos.last().is_some_and(|p| p.manifest == pending.from);
+            && self
+                .card
+                .photos
+                .last()
+                .is_some_and(|p| p.manifest == pending.from);
         if !nothing_to_write {
             self.photo("rebase")?;
         }
         Ok(out)
     }
 
-    /// Completes the write described by `pending` and records its base in the card.
+    /// Completes a write found half done, from the manifests its intent names.
     fn finish_pending(&mut self, pending: &PendingApply) -> Result<ApplyOutcome> {
         let from = self.p.store.read_manifest(&pending.from)?;
         let to = self.p.store.read_manifest(&pending.to)?;
-        let mut new_base = self.p.store.read_manifest(&pending.base)?;
-        let old_base = self.base()?;
-        self.make_way_for_trunk(&to)?;
-        let mut out = self.apply(&from, &to)?;
+        let new_base = self.p.store.read_manifest(&pending.base)?;
+        self.finish_write(pending, &from, &to, &new_base)
+    }
+
+    /// Completes the write described by `pending`, whose manifests are `from`, `to` and
+    /// `new_base`, and records its base in the card.
+    fn finish_write(
+        &mut self,
+        pending: &PendingApply,
+        from: &Manifest,
+        to: &Manifest,
+        new_base: &Manifest,
+    ) -> Result<ApplyOutcome> {
+        // Copied only if the folder keeps something of its own out of it.
+        let mut new_base = std::borrow::Cow::Borrowed(new_base);
+        let old_base = self.p.store.manifest_shared(&self.card.base)?;
+        self.make_way_for_trunk(to)?;
+        let mut out = self.apply(from, to)?;
         self.seed_scan(&out);
         crate::util::crash_point("apply_written");
         for path in &out.skipped_dirty {
+            let new_base = new_base.to_mut();
             match old_base.get(path) {
                 Some(entry) => new_base.entries.insert(path.clone(), *entry),
                 None => new_base.entries.remove(path),
@@ -1218,13 +1336,20 @@ impl FolderCtx<'_> {
         // A file of the trunk that only the draft's own rules ignore is still the trunk's: it is written
         // and stays in the base, so the draft shows it as deleted (it can be landed as such, or kept by
         // dropping the rule). One the trunk's own rules ignore leaves the base, as the photo cannot see it.
-        out.ignored_tracked = self.write_draft_ignored(&new_base, &from, &out.skipped_ignored)?;
+        out.ignored_tracked = self.write_draft_ignored(&new_base, from, &out.skipped_ignored)?;
         out.skipped_ignored
             .retain(|p| !out.ignored_tracked.contains(p));
         for path in &out.skipped_ignored {
-            new_base.entries.remove(path);
+            new_base.to_mut().entries.remove(path);
         }
-        self.set_base(&new_base, TxId(pending.base_tx))?;
+        match new_base {
+            std::borrow::Cow::Owned(changed) => self.set_base(&changed, TxId(pending.base_tx))?,
+            // As the intent named it, and stored under that name already.
+            std::borrow::Cow::Borrowed(_) => {
+                self.card.base = pending.base;
+                self.card.base_tx = pending.base_tx;
+            }
+        }
         if let Some(mut marked) = pending.marked.clone() {
             // A file the agent changed meanwhile got no marks: it is not to be read as resolved.
             marked.retain(|m| !out.skipped_dirty.iter().any(|p| p.as_str() == m.path));
@@ -1382,7 +1507,10 @@ impl FolderCtx<'_> {
         if std::fs::symlink_metadata(&path).is_ok() || tip.get(&ignore_name).is_some() {
             return Ok(());
         }
+        // A file jig writes.
+        // lang:end
         let mut text = String::from("# Generado por jig; no entra al tronco.\n/.ignore\n");
+        // lang:begin
         for excluded in cfg.template_exclude()? {
             let tracked = tip.entries.keys().any(|p| p.starts_with(&excluded));
             if !tracked {
@@ -1393,6 +1521,7 @@ impl FolderCtx<'_> {
         Ok(())
     }
 }
+// lang:end
 
 #[cfg(test)]
 mod tests {
@@ -1467,7 +1596,10 @@ mod tests {
             .unwrap();
         assert!(written() == third);
         project.save_folder_caches();
-        assert!(written() != third, "a server that stops writes what is left");
+        assert!(
+            written() != third,
+            "a server that stops writes what is left"
+        );
     }
 
     #[test]
@@ -1481,11 +1613,58 @@ mod tests {
                 ctx.save()
             })
             .unwrap();
-        project.sync(&id, None, false).unwrap();
+        let first = project.sync(&id, None, false).unwrap();
+        let card = || std::fs::read(project.cards_dir().join(format!("{id}.json"))).unwrap();
+        let before = card();
+        let reads = project.store.manifest_reads();
         SCANS.with(|n| n.set(0));
+        REBASES.with(|n| n.set(0));
         let answer = project.sync(&id, None, false).unwrap();
         assert_eq!(answer["draft"], 1);
+        assert_eq!(answer, first);
         assert_eq!(SCANS.with(std::cell::Cell::get), 1);
+        assert_eq!(REBASES.with(std::cell::Cell::get), 0, "nothing to bring");
+        assert_eq!(project.store.manifest_reads(), reads);
+        assert!(card() == before, "the card is as it was");
+    }
+
+    #[test]
+    fn a_write_does_not_read_back_the_manifests_it_was_given() {
+        let (_h, _w, project, id) = project_with_folder();
+        let mut to = Manifest::new();
+        to.entries.insert(
+            RelPath::new("a.txt").unwrap(),
+            jig_types::Entry {
+                mode: None,
+                kind: jig_types::EntryKind::File { executable: false },
+                hash: project.store.put_bytes(b"trunk\n").unwrap(),
+                size: 6,
+            },
+        );
+        let hash = project.store.put_manifest(&to).unwrap();
+        project
+            .with_folder(&id, |ctx| {
+                // Both parsed already, so that only what reads from disk on purpose counts.
+                project.store.manifest_shared(&hash)?;
+                project.store.manifest_shared(&ctx.card.base)?;
+                let reads = project.store.manifest_reads();
+                let known = StoredAs {
+                    from: Some(ctx.card.base),
+                    to: Some(hash),
+                };
+                let out = ctx.rebase_apply_stored(&Manifest::new(), &to, &to, TxId(0), known)?;
+                assert_eq!(project.store.manifest_reads(), reads);
+                assert_eq!(out.written.len(), 1);
+                assert_eq!((ctx.card.base, ctx.card.base_tx), (hash, 0));
+                assert!(ctx.card.pending.is_none());
+                assert_eq!(std::fs::read(ctx.path().join("a.txt"))?, b"trunk\n");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            FolderCard::load(&project.cards_dir(), &id).unwrap().base,
+            hash
+        );
     }
 
     #[test]

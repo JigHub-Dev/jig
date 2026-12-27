@@ -1,7 +1,7 @@
 //! Contract F5 from the command line: real `jig` and `jigd` processes with temporary homes.
 
+use jig_fs::os::UnixStream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -260,7 +260,7 @@ fn the_board_address_shows_its_token_only_when_asked() {
     assert_eq!(full.code, 0);
     let token = std::fs::read_to_string(env.home.path().join("dash.token")).unwrap();
     assert!(
-        full.stdout.trim().ends_with(&format!("#token={token}")),
+        full.stdout.trim().contains(&format!("#token={token}")),
         "{}",
         full.stdout
     );

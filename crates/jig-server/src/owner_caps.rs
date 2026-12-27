@@ -5,6 +5,9 @@
 //! issuers may know it. Counting and taking a place happen under one lock, and the place is held
 //! until the project is served, so creations and copies at once cannot all pass the same count.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -98,7 +101,10 @@ impl Server {
         if caps["bytes"].is_u64() && quota.is_none() {
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                "este servidor no pone cuota a los proyectos nuevos ([intake] new_project_quota_mb = 0) y tu identidad tiene un tope de bytes: pide quota_bytes o que quien administra el servidor ponga la cuota",
+                msg!(
+                    es: "este servidor no pone cuota a los proyectos nuevos ([intake] new_project_quota_mb = 0) y tu identidad tiene un tope de bytes: pide quota_bytes o que quien administra el servidor ponga la cuota",
+                    en: "this server sets no quota on new projects ([intake] new_project_quota_mb = 0) and your identity has a byte limit: pass quota_bytes or ask the server administrator to set the quota"
+                ).get(),
             )
             .with_details(json!({"reason": "unbounded_project"})));
         }
@@ -124,11 +130,23 @@ impl Server {
                 || caps[most_bytes].as_u64().is_some_and(|most| bytes > most)
         };
         let refused = if full(held.own, "projects", "bytes") {
-            Some(("projects_per_identity", "esta identidad", held.own))
+            Some((
+                "projects_per_identity",
+                msg!(es: "esta identidad", en: "this identity").get(),
+                held.own,
+            ))
         } else if owner.org.is_some() && full(held.org, "org_projects", "org_bytes") {
-            Some(("projects_per_org", "tu organización", held.org))
+            Some((
+                "projects_per_org",
+                msg!(es: "tu organización", en: "your organization").get(),
+                held.org,
+            ))
         } else if full(held.all, "total_projects", "total_bytes") {
-            Some(("projects_total", "este servidor", held.all))
+            Some((
+                "projects_total",
+                msg!(es: "este servidor", en: "this server").get(),
+                held.all,
+            ))
         } else {
             None
         };
@@ -137,15 +155,17 @@ impl Server {
             let figures = if reason == "projects_total" {
                 String::new()
             } else {
-                format!(
-                    " ({projects} proyectos, {} GiB contando las copias de borrados)",
+                tr!(
+                        es: " ({projects} proyectos, {} GiB contando las copias de borrados)",
+                        en: " ({projects} projects, {} GiB counting the copies of deleted ones)",
                     bytes >> 30
                 )
             };
             return Err(JigError::new(
                 ErrorCode::QuotaExceeded,
-                format!(
-                    "{whose} no admite otro proyecto{figures}: borra alguno o pídeselo a quien administra el servidor"
+                tr!(
+                        es: "{whose} no admite otro proyecto{figures}: borra alguno o pídeselo a quien administra el servidor",
+                        en: "{whose} takes no more projects{figures}: delete one or ask the server administrator"
                 ),
             )
             .with_details(json!({"reason": reason})));

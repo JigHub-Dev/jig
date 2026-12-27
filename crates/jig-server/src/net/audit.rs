@@ -3,10 +3,10 @@
 //! result; never a token, a proof or any secret. A refused request also says why, here and only here:
 //! the client is told only that it is not authenticated.
 
+use jig_fs::os::OpenOptionsExt;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 

@@ -6,6 +6,9 @@
 //! manifest, the lock file, the toolchain, the jig configuration, a script outside the crates) asks
 //! for everything; documentation asks for nothing.
 
+// lang:file
+
+use jig_types::tr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -72,27 +75,29 @@ fn strings(value: Option<&toml::Value>) -> Vec<String> {
 
 /// Reads the workspace rooted at `root` (its `Cargo.toml` and the member manifests).
 pub fn read_workspace(root: &Path) -> Result<Workspace, String> {
-    let text = std::fs::read_to_string(root.join("Cargo.toml"))
-        .map_err(|e| format!("no se pudo leer Cargo.toml: {e}"))?;
-    let manifest: toml::Value =
-        toml::from_str(&text).map_err(|e| format!("Cargo.toml inválido: {e}"))?;
-    let workspace = manifest
-        .get("workspace")
-        .ok_or("Cargo.toml no declara [workspace]")?;
+    let text = std::fs::read_to_string(root.join("Cargo.toml")).map_err(
+        |e| tr!(es: "no se pudo leer Cargo.toml: {e}", en: "could not read Cargo.toml: {e}"),
+    )?;
+    let manifest: toml::Value = toml::from_str(&text)
+        .map_err(|e| tr!(es: "Cargo.toml inválido: {e}", en: "invalid Cargo.toml: {e}"))?;
+    let workspace = manifest.get("workspace").ok_or(
+        tr!(es: "Cargo.toml no declara [workspace]", en: "Cargo.toml does not declare [workspace]"),
+    )?;
     let dirs = strings(workspace.get("members"));
     let excluded = strings(workspace.get("exclude"));
     let mut found: Vec<(String, String, BTreeSet<String>)> = Vec::new();
     for dir in dirs {
         let path = root.join(&dir).join("Cargo.toml");
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(&path).map_err(
+            |e| tr!(es: "no se pudo leer {}: {e}", en: "could not read {}: {e}", path.display()),
+        )?;
         let m: toml::Value =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = m
             .get("package")
             .and_then(|p| p.get("name"))
             .and_then(toml::Value::as_str)
-            .ok_or_else(|| format!("{} no tiene [package] name", path.display()))?
+            .ok_or_else(|| tr!(es: "{} no tiene [package] name", en: "{} has no [package] name", path.display()))?
             .to_string();
         let mut deps = BTreeSet::new();
         collect_deps(&m, &mut deps);

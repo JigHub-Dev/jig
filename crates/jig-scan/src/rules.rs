@@ -1,3 +1,6 @@
+// lang:file
+
+use jig_types::tr;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -71,8 +74,7 @@ struct Budget {
 }
 
 fn over_budget(file: &str, limit: &str, max: u64, what: String) -> JigError {
-    JigError::invalid(format!(
-        "{file}: {what}. Los archivos de ignorar (.gitignore, .ignore, .jigignore) no se pueden aplicar en parte: edita {file} y redúcelo (quita comentarios y líneas repetidas o generadas y agrupa con comodines, p. ej. *.log en vez de una línea por archivo)"
+    JigError::invalid(tr!(es: "{file}: {what}. Los archivos de ignorar (.gitignore, .ignore, .jigignore) no se pueden aplicar en parte: edita {file} y redúcelo (quita comentarios y líneas repetidas o generadas y agrupa con comodines, p. ej. *.log en vez de una línea por archivo)", en: "{file}: {what}. Ignore files (.gitignore, .ignore, .jigignore) cannot be applied in part: edit {file} and make it smaller (remove comments and repeated or generated lines, and group with wildcards, e.g. *.log instead of one line per file)"
     ))
     .with_details(serde_json::json!({
         "reason": "ignore_rules_over_budget",
@@ -90,7 +92,7 @@ impl Budget {
                 file,
                 "rule_file_bytes",
                 MAX_RULE_BYTES,
-                format!("pasa de {MAX_RULE_BYTES} bytes, el tope de un archivo de ignorar"),
+                tr!(es: "pasa de {MAX_RULE_BYTES} bytes, el tope de un archivo de ignorar", en: "is over {MAX_RULE_BYTES} bytes, the limit of an ignore file"),
             ));
         }
         self.bytes = self.bytes.saturating_add(size);
@@ -99,8 +101,7 @@ impl Budget {
                 file,
                 "tree_rule_bytes",
                 MAX_TREE_RULE_BYTES,
-                format!(
-                    "con él los archivos de ignorar del árbol pasan de {MAX_TREE_RULE_BYTES} bytes en total"
+                tr!(es: "con él los archivos de ignorar del árbol pasan de {MAX_TREE_RULE_BYTES} bytes en total", en: "with it the ignore files of the tree are over {MAX_TREE_RULE_BYTES} bytes in total"
                 ),
             ));
         }
@@ -118,8 +119,7 @@ impl Budget {
                 file,
                 "tree_rule_patterns",
                 MAX_TREE_RULE_PATTERNS as u64,
-                format!(
-                    "con él los archivos de ignorar del árbol pasan de {MAX_TREE_RULE_PATTERNS} patrones en total"
+                tr!(es: "con él los archivos de ignorar del árbol pasan de {MAX_TREE_RULE_PATTERNS} patrones en total", en: "with it the ignore files of the tree are over {MAX_TREE_RULE_PATTERNS} patterns in total"
                 ),
             ));
         }
@@ -216,10 +216,11 @@ pub fn is_blocked_name(name: &str) -> bool {
 /// What a refusal by name says while the project's `[scan]` cannot be read: the files and what to
 /// do, never their content.
 pub fn blocked_message(paths: &[&str]) -> String {
-    format!(
-        "Rutas bloqueadas por seguridad y no ignoradas: {}. El jig.toml del proyecto no se puede leer, \
+    tr!(es: "Rutas bloqueadas por seguridad y no ignoradas: {}. El jig.toml del proyecto no se puede leer, \
          así que no se sabe qué admite su [scan]. Corrige jig.toml (entra primero, con esos archivos \
-         apartados) o ignóralas en .gitignore, .ignore o .jigignore.",
+         apartados) o ignóralas en .gitignore, .ignore o .jigignore.", en: "Paths blocked for security and not ignored: {}. The project's jig.toml cannot be read, \
+         so what its [scan] allows is unknown. Fix jig.toml (land it first, with those files \
+         set aside) or ignore them in .gitignore, .ignore or .jigignore.",
         paths.join(", ")
     )
 }

@@ -1,6 +1,7 @@
 //! `history_base` and `history_apply`: the history of a repository whose Git the client ran
 //! (`docs/diseno/GIT-EN-CLIENTE.md`). Nothing here runs `git`.
 
+use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::TryLockError;
@@ -58,16 +59,15 @@ fn bad_object(message: impl Into<String>) -> JigError {
     refused(ErrorCode::InvalidArgument, "bad_object", message)
 }
 
+// lang:begin
 pub(crate) fn non_fast_forward(tip: TxId) -> JigError {
     refused(
         ErrorCode::Conflict,
         "non_fast_forward",
-        format!(
-            "lo subido no es un avance directo del tronco (llega a @{}): trae el tronco, combina y vuelve a subir",
-            tip.0
-        ),
+        tr!(es: "lo subido no es un avance directo del tronco (llega a @{}): trae el tronco, combina y vuelve a subir", en: "what you uploaded is not a direct advance of the trunk (it is at @{}): bring the trunk, combine and upload again", tip.0),
     )
 }
+// lang:end
 
 /// The object name Git gives `bytes`, with SHA-1 or, for names of 64 characters, SHA-256.
 fn object_name(kind: &str, bytes: &[u8], length: usize) -> String {
@@ -293,7 +293,7 @@ fn uploaded(store: &Store, room: &Path, hash: &Hash) -> Result<Vec<u8>> {
     if store.blobs().contains(hash) {
         return store.blobs().read_verified(hash);
     }
-    match pack::waiting_content(store, room, hash, u8::MAX)? {
+    match pack::waiting_content(Some(store), room, hash, u8::MAX)? {
         Some((bytes, _)) => Ok(bytes),
         None => Err(
             refused(ErrorCode::NotFound, "unknown_blob", missing_because(room))
@@ -302,20 +302,22 @@ fn uploaded(store: &Store, room: &Path, hash: &Hash) -> Result<Vec<u8>> {
     }
 }
 
+// lang:begin
 fn missing_because(room: &Path) -> &'static str {
     match lock(&GONE).get(room) {
         Some(&"expired") => {
-            "la subida caducó (se guarda 24 h sin uso): súbela de nuevo con history_put y repite"
+            msg!(es: "la subida caducó (se guarda 24 h sin uso): súbela de nuevo con history_put y repite", en: "the upload expired (it is kept 24 h without use): upload it again with history_put and retry").get()
         }
-        Some(&"revoked") => "la subida se canceló por revocación: súbela de nuevo con history_put",
+        Some(&"revoked") => msg!(es: "la subida se canceló por revocación: súbela de nuevo con history_put", en: "the upload was cancelled by a revocation: upload it again with history_put").get(),
         Some(&"frozen") => {
-            "la subida se canceló porque el proyecto quedó congelado: súbela de nuevo cuando se abra"
+            msg!(es: "la subida se canceló porque el proyecto quedó congelado: súbela de nuevo cuando se abra", en: "the upload was cancelled because the project was frozen: upload it again when it opens").get()
         }
         _ => {
-            "el servidor no tiene un contenido que la subida nombra: súbelo con history_put y repite"
+            msg!(es: "el servidor no tiene un contenido que la subida nombra: súbelo con history_put y repite", en: "the server does not have a content the upload names: upload it with history_put and retry").get()
         }
     }
 }
+// lang:end
 
 /// A commit object, read from its bytes.
 struct Commit {
@@ -324,19 +326,24 @@ struct Commit {
     header: Header,
 }
 
+// lang:begin
 fn identity(value: &str) -> Result<String> {
     let name_email = value.rsplit_once('>').map_or(value, |(head, _)| head);
     let (name, email) = name_email.split_once('<').unwrap_or((name_email, ""));
     if name.trim_end().chars().count() > IDENT_NAME_MAX || email.chars().count() > IDENT_EMAIL_MAX {
-        return Err(JigError::invalid(format!(
-            "un autor o confirmador pasa de {IDENT_NAME_MAX} caracteres de nombre o {IDENT_EMAIL_MAX} de correo"
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "un autor o confirmador pasa de {IDENT_NAME_MAX} caracteres de nombre o {IDENT_EMAIL_MAX} de correo", en: "an author or committer is over {IDENT_NAME_MAX} characters of name or {IDENT_EMAIL_MAX} of email"),
+        ));
     }
     Ok(value.to_string())
 }
 
 fn parse_commit(bytes: &[u8]) -> Result<Commit> {
-    let unreadable = || bad_object("un commit subido no se puede leer");
+    let unreadable = || {
+        bad_object(
+            tr!(es: "un commit subido no se puede leer", en: "an uploaded commit cannot be read"),
+        )
+    };
     let split = bytes.windows(2).position(|w| w == b"\n\n");
     let (head, message) = match split {
         Some(at) => (&bytes[..at], &bytes[at + 2..]),
@@ -360,9 +367,9 @@ fn parse_commit(bytes: &[u8]) -> Result<Commit> {
         .filter(|t| matches!(t.len(), 40 | 64))
         .ok_or_else(unreadable)?;
     if message.len() > MAX_TOKEN_BYTES {
-        return Err(JigError::invalid(format!(
-            "un commit tiene un mensaje de más de {MAX_TOKEN_BYTES} bytes: acórtalo"
-        )));
+        return Err(JigError::invalid(
+            tr!(es: "un commit tiene un mensaje de más de {MAX_TOKEN_BYTES} bytes: acórtalo", en: "a commit has a message of more than {MAX_TOKEN_BYTES} bytes: shorten it"),
+        ));
     }
     let header = Header {
         sha: object_name("commit", bytes, tree.len()),
@@ -380,7 +387,11 @@ fn parse_commit(bytes: &[u8]) -> Result<Commit> {
 
 /// The entries of a tree object: name to mode and object name.
 fn parse_tree(mut bytes: &[u8], length: usize) -> Result<BTreeMap<String, (String, String)>> {
-    let unreadable = || bad_object("un árbol subido no se puede leer");
+    let unreadable = || {
+        bad_object(
+            tr!(es: "un árbol subido no se puede leer", en: "an uploaded tree cannot be read"),
+        )
+    };
     let raw_length = length / 2;
     let mut entries = BTreeMap::new();
     while !bytes.is_empty() {
@@ -393,24 +404,30 @@ fn parse_tree(mut bytes: &[u8], length: usize) -> Result<BTreeMap<String, (Strin
             return Err(unreadable());
         }
         let mode = std::str::from_utf8(&bytes[..space]).map_err(|_| unreadable())?;
-        let name = std::str::from_utf8(&bytes[space + 1..nul])
-            .map_err(|_| JigError::invalid("una ruta del árbol no es UTF-8"))?;
+        let name = std::str::from_utf8(&bytes[space + 1..nul]).map_err(|_| {
+            JigError::invalid(
+                tr!(es: "una ruta del árbol no es UTF-8", en: "a tree path is not UTF-8"),
+            )
+        })?;
         if matches!(name, "" | "." | "..") || name.contains('/') {
-            return Err(bad_object(format!(
-                "{name:?}: nombre de árbol no permitido"
-            )));
+            return Err(bad_object(
+                tr!(es: "{name:?}: nombre de árbol no permitido", en: "{name:?}: tree name not allowed"),
+            ));
         }
         let id = hex(&bytes[nul + 1..nul + 1 + raw_length]);
         if entries
             .insert(name.to_string(), (mode.to_string(), id))
             .is_some()
         {
-            return Err(bad_object(format!("{name}: repetido en un árbol")));
+            return Err(bad_object(
+                tr!(es: "{name}: repetido en un árbol", en: "{name}: repeated in a tree"),
+            ));
         }
         bytes = &bytes[nul + 1 + raw_length..];
     }
     Ok(entries)
 }
+// lang:end
 
 /// The commits of a history file, whose objects were uploaded.
 struct Converted<'a> {
@@ -426,6 +443,7 @@ struct Converted<'a> {
 }
 
 impl Converted<'_> {
+    // lang:begin
     fn tree(&self, id: Option<&str>) -> Result<BTreeMap<String, (String, String)>> {
         let Some(id) = id else {
             return Ok(BTreeMap::new());
@@ -433,7 +451,9 @@ impl Converted<'_> {
         match self.trees.get(id) {
             Some(hash) => parse_tree(&uploaded(self.store, &self.room, hash)?, id.len()),
             None if object_name("tree", b"", id.len()) == id => Ok(BTreeMap::new()),
-            None => Err(bad_object(format!("falta el árbol {id} en la subida"))),
+            None => Err(bad_object(
+                tr!(es: "falta el árbol {id} en la subida", en: "tree {id} is missing from the upload"),
+            )),
         }
     }
 
@@ -458,12 +478,14 @@ impl Converted<'_> {
                 continue;
             }
             *budget = budget.checked_sub(1).ok_or_else(|| {
-                JigError::invalid("la subida cambia demasiados archivos de una vez")
+                JigError::invalid(tr!(es: "la subida cambia demasiados archivos de una vez", en: "the upload changes too many files at once"))
                     .with_details(json!({"reason": "too_large"}))
             })?;
             let path = format!("{prefix}{name}");
             if path.len() > 4096 {
-                return Err(bad_object("una ruta del árbol es demasiado larga"));
+                return Err(bad_object(
+                    tr!(es: "una ruta del árbol es demasiado larga", en: "a tree path is too long"),
+                ));
             }
             let folder =
                 |e: Option<&(String, String)>| e.filter(|e| e.0 == DIR).map(|e| e.1.clone());
@@ -500,6 +522,7 @@ impl Converted<'_> {
         }
         Ok(())
     }
+    // lang:end
 }
 
 impl Source for Converted<'_> {
@@ -514,16 +537,14 @@ impl Source for Converted<'_> {
         true
     }
 
+    // lang:begin
     fn changes(&mut self, commit: &Header, max: usize) -> Result<Vec<Raw>> {
         let (old, new) = &self.steps[&commit.sha];
         let mut budget = max.saturating_mul(4);
         let mut out = Vec::new();
         self.compare(old.as_deref(), Some(new), "", &mut budget, &mut out)?;
         if out.len() > max {
-            return Err(JigError::invalid(format!(
-                "un commit cambia {} archivos y entran como mucho {max}",
-                out.len()
-            ))
+            return Err(JigError::invalid(tr!(es: "un commit cambia {} archivos y entran como mucho {max}", en: "a commit changes {} files and at most {max} can land", out.len()))
             .with_details(json!({"reason": "too_large", "max": max})));
         }
         Ok(out)
@@ -533,13 +554,13 @@ impl Source for Converted<'_> {
         let hash = self
             .blobs
             .get(oid)
-            .ok_or_else(|| bad_object(format!("falta el contenido de {oid} en la subida")))?;
+            .ok_or_else(|| bad_object(tr!(es: "falta el contenido de {oid} en la subida", en: "the content of {oid} is missing from the upload")))?;
         let had = self.store.blobs().contains(hash);
         let bytes = uploaded(self.store, &self.room, hash)?;
         if object_name("blob", &bytes, oid.len()) != oid {
-            return Err(bad_object(format!(
-                "lo subido como {oid} no es ese objeto de Git"
-            )));
+            return Err(bad_object(
+                tr!(es: "lo subido como {oid} no es ese objeto de Git", en: "what was uploaded as {oid} is not that Git object"),
+            ));
         }
         let stored = self.store.put_bytes(&bytes)?;
         // Stored here: a file of its own goes at once. What shares the room's one file, a record to
@@ -550,6 +571,7 @@ impl Source for Converted<'_> {
         }
         Ok((stored, bytes.len() as u64))
     }
+    // lang:end
 }
 
 /// Left in the room while its history is applied, and gone however the apply ends. Found there,
@@ -557,6 +579,7 @@ impl Source for Converted<'_> {
 struct Applying(PathBuf);
 
 impl Applying {
+    // lang:begin
     fn begin(room: &Path) -> Result<Option<Applying>> {
         if !room.is_dir() {
             return Ok(None);
@@ -572,7 +595,7 @@ impl Applying {
             return Err(refused(
                 ErrorCode::Conflict,
                 "history_apply_crashed",
-                "esta subida tumbó el servidor a medio aplicar: no se reintenta y se ha descartado",
+                tr!(es: "esta subida tumbó el servidor a medio aplicar: no se reintenta y se ha descartado", en: "this upload took the server down halfway through applying: it is not retried and has been discarded"),
             ));
         }
         let file = std::fs::File::create(&marker)?;
@@ -580,6 +603,7 @@ impl Applying {
         jig_fs::sync_dir(room)?;
         Ok(Some(Applying(marker)))
     }
+    // lang:end
 }
 
 impl Drop for Applying {
@@ -628,6 +652,7 @@ fn texts(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
+// lang:begin
 /// The lines of a history file.
 fn parse_lines(text: &[u8]) -> Result<Vec<Value>> {
     let lines = text
@@ -635,9 +660,15 @@ fn parse_lines(text: &[u8]) -> Result<Vec<Value>> {
         .filter(|l| !l.is_empty())
         .map(serde_json::from_slice::<Value>)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| JigError::invalid(format!("archivo de historia ilegible ({e})")))?;
+        .map_err(|e| {
+            JigError::invalid(
+                tr!(es: "archivo de historia ilegible ({e})", en: "unreadable history file ({e})"),
+            )
+        })?;
     if lines.is_empty() {
-        return Err(JigError::invalid("el archivo de historia está vacío"));
+        return Err(JigError::invalid(
+            tr!(es: "el archivo de historia está vacío", en: "the history file is empty"),
+        ));
     }
     Ok(lines)
 }
@@ -645,9 +676,10 @@ fn parse_lines(text: &[u8]) -> Result<Vec<Value>> {
 fn hash_of(value: &Value) -> Result<Hash> {
     let text = value
         .as_str()
-        .ok_or_else(|| JigError::invalid("el archivo de historia nombra mal un objeto"))?;
+        .ok_or_else(|| JigError::invalid(tr!(es: "el archivo de historia nombra mal un objeto", en: "the history file names an object wrong")))?;
     Hash::from_hex(text)
 }
+// lang:end
 
 /// Every content a history names.
 fn named_by(lines: &[Value]) -> impl Iterator<Item = Hash> {
@@ -718,15 +750,16 @@ impl Converted<'_> {
 }
 
 impl Server {
+    // lang:begin
     /// `history_base(project, commits)`: which of them the trunk can be followed from, and what
     /// entered jig after it. It reads only the records.
     pub(crate) fn history_base(&self, args: &Args<'_>) -> Result<Value> {
         let project = self.project(args.str("project")?)?;
         let asked: HashSet<&str> = texts(&args.0["commits"]).collect();
         if asked.len() > ASKED_MAX {
-            return Err(JigError::invalid(format!(
-                "'commits' admite {ASKED_MAX} confirmaciones"
-            )));
+            return Err(JigError::invalid(
+                tr!(es: "'commits' admite {ASKED_MAX} confirmaciones", en: "'commits' takes up to {ASKED_MAX} commits"),
+            ));
         }
         let tip = project.store.tip();
         let empty = project.tip_state()?.1.is_empty();
@@ -749,6 +782,7 @@ impl Server {
                   "jig_only": {"count": tip.0 - after, "changes": changes}}),
         )
     }
+    // lang:end
 
     /// The project a waiting room is for: it exists, or with `new` it does not.
     fn room_project(&self, args: &Args<'_>) -> Result<Option<Arc<Project>>> {
@@ -798,6 +832,7 @@ impl Server {
         Ok(answer)
     }
 
+    // lang:begin
     /// Which of `files` (`{path, size, commit, head, link, deleted}`) an upload would leave out,
     /// and of which jig would keep its version, by the rules `history_apply` goes by.
     fn preview(&self, project: Option<&Project>, files: &[Value], takes: bool) -> Result<Screened> {
@@ -810,9 +845,9 @@ impl Server {
                 link: f["link"] == true,
                 commit: text("commit").to_string(),
                 deleted: f["deleted"] == true,
-                head: STANDARD
-                    .decode(text("head"))
-                    .map_err(|_| JigError::invalid("'head' no es base64"))?,
+                head: STANDARD.decode(text("head")).map_err(|_| {
+                    JigError::invalid(tr!(es: "'head' no es base64", en: "'head' is not base64"))
+                })?,
             });
         }
         // `None`: a `jig.toml` that cannot be read, which keeps every secret out.
@@ -838,8 +873,8 @@ impl Server {
         let mut screen = ImportScreen::new(&settings, widens);
         screen.secrets = true;
         screen.arriving = arriving;
-        screen.refusing = (config.as_ref().filter(|_| own_rules))
-            .map(|c| effective_scan(c.scan.as_ref()));
+        screen.refusing =
+            (config.as_ref().filter(|_| own_rules)).map(|c| effective_scan(c.scan.as_ref()));
         let looks = ([&screen.refusing, &screen.arriving].into_iter().flatten())
             .any(|scan| Finder::new(scan).looks());
         screen.scan = (config.filter(|_| takes)).map(|c| effective_scan(c.scan.as_ref()));
@@ -851,6 +886,7 @@ impl Server {
         screen.preview(&offered, &has)?;
         Ok((screen.report().1, screen.kept(), screen.refused(), looks))
     }
+    // lang:end
 
     /// `history_put(project, hash, offset, data, last, new?)`: one part of one content of a
     /// history. With `new` the project does not exist yet.
@@ -896,6 +932,7 @@ impl Server {
         }
     }
 
+    // lang:begin
     fn put_one(&self, args: &Args<'_>) -> Result<Value> {
         let project = self.room_project(args)?;
         let name = args.str("project")?;
@@ -903,42 +940,19 @@ impl Server {
         let part = Part::of(args)?;
         let owner = uploader(args);
         let room = room_of(&self.home, &owner, name);
-        // The most this upload may hold, over what is already there.
-        let (each, total) = match &project {
-            Some(p) => {
-                p.ensure_open()?;
-                if p.store.blobs().contains(&part.hash) {
-                    return Ok(json!({"stored": true}));
-                }
-                (p.land_max.load(Ordering::Relaxed), self.intake.import_max())
+        if let Some(p) = &project {
+            p.ensure_open()?;
+            if p.store.blobs().contains(&part.hash) {
+                return Ok(json!({"stored": true}));
             }
-            None => {
-                let asked = args.0["quota_bytes"].as_u64().filter(|n| *n > 0);
-                let quota = asked.or_else(|| self.default_quota(args));
-                let max = self.intake.import_max();
-                (self.intake.land_max(), quota.map_or(max, |q| q.min(max)))
-            }
-        };
+        }
+        let (each, total) = self.room_caps(args, project.as_deref());
         part.check_max(each)?;
         sweep_rooms(&self.home);
         let writer = crate::uploads::writer_of(&room);
         let _one = lock(&writer);
-        // A few projects that do not exist per identity; one already under way is never refused.
-        if project.is_none() && !room.exists() {
-            let prefix = format!("{owner}.");
-            let others: Vec<String> = std::fs::read_dir(rooms(&self.home))
-                .into_iter()
-                .flatten()
-                .flatten()
-                // A room with nothing in it is no upload.
-                .filter(|e| std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some()))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter_map(|f| f.strip_prefix(&prefix).map(str::to_string))
-                .filter(|other| self.project(other).is_err())
-                .collect();
-            if others.len() >= crate::gitupload::NEW_PENDING_MAX {
-                return Err(crate::gitupload::too_many_pending(&others, "24 h sin uso"));
-            }
+        if project.is_none() {
+            self.refuse_more_pending(&owner, &room)?;
         }
         std::fs::create_dir_all(&room)?;
         // Dropped before the writer lock is.
@@ -951,16 +965,14 @@ impl Server {
             return Ok(json!({"stored": true}));
         }
         if files >= ROOM_FILES && !room.join(format!("{file}.part")).exists() {
-            return Err(JigError::invalid(format!(
-                "una subida de historia no pasa de {ROOM_FILES} objetos"
-            ))
+            return Err(JigError::invalid(tr!(es: "una subida de historia no pasa de {ROOM_FILES} objetos", en: "a history upload holds at most {ROOM_FILES} objects"))
             .with_details(json!({"reason": "too_large", "max_files": ROOM_FILES})));
         }
         let admit = |more: u64| {
             if bytes.saturating_add(more) > total {
                 return Err(JigError::new(
                     ErrorCode::QuotaExceeded,
-                    format!("la subida pasa de {total} bytes"),
+                    tr!(es: "la subida pasa de {total} bytes", en: "the upload is over {total} bytes"),
                 )
                 .with_details(json!({"reason": "upload_too_large", "max": total})));
             }
@@ -999,6 +1011,48 @@ impl Server {
         );
         answer
     }
+    // lang:end
+
+    /// The most one content of an upload may weigh, and the most its room may hold.
+    fn room_caps(&self, args: &Args<'_>, project: Option<&Project>) -> (u64, u64) {
+        let max = self.intake.import_max();
+        match project {
+            Some(p) => (p.land_max.load(Ordering::Relaxed), max),
+            None => {
+                let asked = args.0["quota_bytes"].as_u64().filter(|n| *n > 0);
+                let quota = asked.or_else(|| self.default_quota(args));
+                (self.intake.land_max(), quota.map_or(max, |q| q.min(max)))
+            }
+        }
+    }
+
+    // lang:begin
+    /// A few projects that do not exist per identity; one already under way is never refused.
+    /// Call it with the writer lock of `room` held.
+    fn refuse_more_pending(&self, owner: &str, room: &Path) -> Result<()> {
+        if room.exists() {
+            return Ok(());
+        }
+        let prefix = format!("{owner}.");
+        let others: Vec<String> = std::fs::read_dir(rooms(&self.home))
+            .into_iter()
+            .flatten()
+            .flatten()
+            // A room with nothing in it is no upload.
+            .filter(|e| std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|f| f.strip_prefix(&prefix).map(str::to_string))
+            .filter(|other| self.project(other).is_err())
+            .collect();
+        if others.len() >= crate::gitupload::NEW_PENDING_MAX {
+            return Err(crate::gitupload::too_many_pending(
+                &others,
+                &tr!(es: "24 h sin uso", en: "24 h without use"),
+            ));
+        }
+        Ok(())
+    }
+    // lang:end
 
     /// `history_apply(project, hash, new?, allow_mass_delete?)`: the commits of the history file
     /// `hash`. On a project that exists, one `land` each, all of them checked before the first one
@@ -1182,6 +1236,7 @@ impl Server {
         outcome
     }
 
+    // lang:begin
     fn build_from_history(
         &self,
         request_id: &str,
@@ -1211,7 +1266,7 @@ impl Server {
             if alone {
                 if commits.len() != 1 {
                     return Err(JigError::invalid(
-                        "sin historia se sube una sola confirmación",
+                        tr!(es: "sin historia se sube una sola confirmación", en: "without history a single commit is uploaded"),
                     ));
                 }
                 commits[0].parents.clear();
@@ -1221,7 +1276,7 @@ impl Server {
                 return Err(refused(
                     ErrorCode::Conflict,
                     "non_fast_forward",
-                    "lo subido no es una historia de primer padre desde su principio",
+                    tr!(es: "lo subido no es una historia de primer padre desde su principio", en: "what you uploaded is not a first-parent history from its start"),
                 ));
             }
             let config = match commits.last() {
@@ -1290,10 +1345,7 @@ impl Server {
             .map(|(commit, _)| commit);
         let max = project.tree_caps.push_commits;
         if lines.len() as u64 > max && !pristine {
-            return Err(JigError::invalid(format!(
-                "se suben {} confirmaciones y a un proyecto que ya existe entran como mucho {max} por vez ([intake] push_commits de jigd.toml): sube por partes",
-                lines.len()
-            ))
+            return Err(JigError::invalid(tr!(es: "se suben {} confirmaciones y a un proyecto que ya existe entran como mucho {max} por vez ([intake] push_commits de jigd.toml): sube por partes", en: "{} commits are uploaded and a project that already exists takes at most {max} at a time ([intake] push_commits in jigd.toml): upload in parts", lines.len()))
             .with_details(json!({"reason": "too_many_commits", "max": max, "count": lines.len()})));
         }
         let mut source = Converted {
@@ -1308,7 +1360,9 @@ impl Server {
             .map(|line| parse_commit(&source.read(&line["commit"])?))
             .collect::<Result<Vec<_>>>()?;
         let Some(head) = commits.last().map(|c| c.header.sha.clone()) else {
-            return Err(JigError::invalid("el archivo de historia está vacío"));
+            return Err(JigError::invalid(
+                tr!(es: "el archivo de historia está vacío", en: "the history file is empty"),
+            ));
         };
         if last.as_deref() == Some(head.as_str()) {
             return Ok(json!({"project": project.name, "tx": tip.0, "commits": 0,
@@ -1397,6 +1451,7 @@ impl Server {
         }
         outcome
     }
+    // lang:end
 }
 
 /// The contents the commits of a history add, in history order. Blocked paths are left out: they
@@ -1497,7 +1552,8 @@ pub(crate) fn pack_contents<'a>(
         if blobs.contains(hash) {
             continue;
         }
-        let Some((content, _)) = pack::waiting_content(&project.store, room, hash, u8::MAX)? else {
+        let Some((content, _)) = pack::waiting_content(Some(&project.store), room, hash, u8::MAX)?
+        else {
             continue;
         };
         packed.written.insert(*hash);

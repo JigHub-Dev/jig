@@ -1,6 +1,9 @@
 //! Notes added after a change entered (contract F6 §2.4): an append-only log, `u32 len | u32 crc32 | JSON`
 //! per entry, like the trunk log. Nothing here rewrites a change; a concern is closed by a later entry.
 
+// lang:file
+
+use jig_types::{msg, tr};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -174,17 +177,21 @@ impl PostNotes {
         text: &str,
     ) -> Result<Note> {
         if !KINDS.contains(&kind) {
-            return Err(JigError::invalid(format!(
-                "tipo de nota desconocido: {kind} (usa info, review-ok o review-concern)"
+            return Err(JigError::invalid(tr!(
+                    es: "tipo de nota desconocido: {kind} (usa info, review-ok o review-concern)",
+                    en: "unknown note kind: {kind} (use info, review-ok or review-concern)"
             )));
         }
         let text = text.trim();
         if text.is_empty() {
-            return Err(JigError::invalid("la nota no puede estar vacía"));
+            return Err(JigError::invalid(
+                msg!(es: "la nota no puede estar vacía", en: "the note cannot be empty").get(),
+            ));
         }
         if text.len() > NOTE_MAX_BYTES {
-            return Err(JigError::invalid(format!(
-                "la nota pesa {} bytes; el tope es {NOTE_MAX_BYTES}",
+            return Err(JigError::invalid(tr!(
+                    es: "la nota pesa {} bytes; el tope es {NOTE_MAX_BYTES}",
+                    en: "the note is {} bytes; the limit is {NOTE_MAX_BYTES}",
                 text.len()
             )));
         }
@@ -213,10 +220,15 @@ impl PostNotes {
             .iter()
             .find(|n| n.id == id)
             .cloned()
-            .ok_or_else(|| JigError::not_found(format!("la nota {id} no existe")))?;
+            .ok_or_else(|| {
+                JigError::not_found(
+                    tr!(es: "la nota {id} no existe", en: "note {id} does not exist"),
+                )
+            })?;
         if note.kind != "review-concern" {
-            return Err(JigError::invalid(format!(
-                "{id} no es una review-concern; solo esas se cierran"
+            return Err(JigError::invalid(tr!(
+                    es: "{id} no es una review-concern; solo esas se cierran",
+                    en: "{id} is not a review-concern; only those can be closed"
             )));
         }
         if st.closed.contains_key(id) {

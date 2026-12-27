@@ -395,7 +395,12 @@ impl Worker {
                 cancel,
             },
             &job.task,
-        )?;
+        );
+        // What the commands read was read by now.
+        if let Ok(note) = std::fs::File::options().write(true).open(&written) {
+            let _ = note.set_modified(std::time::SystemTime::now());
+        }
+        let ran = ran?;
         let out = ran.run;
         Ok(JobResult {
             job_id: job.job_id.clone(),
@@ -557,6 +562,12 @@ impl Worker {
         }
         let need: Vec<Hash> = need.into_iter().collect();
         self.fetch(job, lease, area, &need)?;
+        // A tree replaces another: no file it brings may share a second with what a command already
+        // read there. The note of what was written says when the folder was last used.
+        if !old.entries.is_empty() && stale.iter().any(|(_, e)| e.kind != EntryKind::Dir) {
+            let used = std::fs::metadata(written).and_then(|m| m.modified());
+            jig_fs::wait_past_second(used.unwrap_or_else(|_| std::time::SystemTime::now()));
+        }
         // Listings are read once: what follows only adds entries under the tree's own names, and
         // `verify_names` reads them again at the end.
         let mut names = Names::default();

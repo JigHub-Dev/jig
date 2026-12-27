@@ -1255,7 +1255,7 @@ exit 1
     let waited = env.jig(&folder, &["verify", "--now", "--wait"]);
     let shown = env.jig(&folder, &["verify"]);
     for out in [&waited.stdout, &shown.stdout] {
-        assert!(out.contains("incidente #1"), "{out}");
+        assert!(out.contains("nunca hubo un @verde"), "{out}");
         assert!(out.contains("│ thread 'x::roto' panicked at"), "{out}");
         assert!(out.contains("│ FIN-DEL-REGISTRO"), "{out}");
         assert!(!out.contains("relleno-100."), "only what matters: {out}");

@@ -320,6 +320,21 @@ impl Client {
                         )
                     }));
                 }
+                // Nor over a restore cut short: before anything is written in the home.
+                if jig_store::check_unfinished_restore(&self.home).is_err() {
+                    let (why, kept) = both(|| {
+                        jig_store::check_unfinished_restore(&self.home)
+                            .err()
+                            .map(|e| e.message)
+                            .unwrap_or_default()
+                    });
+                    return Err(Failed {
+                        why,
+                        kept,
+                        dropped: false,
+                        last: true,
+                    });
+                }
                 // Not while `jig service` works, nor over the service of this home.
                 let reach = || jig_fs::connect_socket(&self.socket).ok();
                 let _starting = match crate::service::turn_to_start(&self.home, &self.socket, reach)
@@ -369,6 +384,13 @@ impl Client {
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let said = said.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         // The new one found the home taken: a `jigd` lives that does not answer.
+        // What `jigd` wrote of a full disk, or the system's own words.
+        let full = both(|| jig_types::JigError::disk_full().message).1;
+        if said.contains(&full) || said.contains("(os error 28)") {
+            // lang:begin
+            return tr!(es: "no queda sitio en el disco de {}: jigd no pudo arrancar. No se ha perdido nada: libera espacio y repite", en: "the disk of {} is full: jigd could not start. Nothing was lost: free some space and try again", self.home.display());
+            // lang:end
+        }
         // lang:end
         if said.contains("ya hay un jigd usando") {
             // lang:begin
@@ -385,13 +407,14 @@ impl Client {
 
     fn start_server(&self) -> Result<std::process::Child, Failed> {
         let said = |why: String| Failed::unreached(move || why.clone());
+        let failed = |e: std::io::Error| said(jig_types::JigError::from(e).message);
         jig_fs::check_home_mount(&self.home).map_err(said)?;
-        std::fs::create_dir_all(&self.home).map_err(|e| said(e.to_string()))?;
+        std::fs::create_dir_all(&self.home).map_err(failed)?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.home.join("jigd.err"))
-            .map_err(|e| said(e.to_string()))?;
+            .map_err(failed)?;
         // The server outlives this client and serves every agent: it gets a clean environment, not
         // this agent's (whose secrets the project commands it runs would then see).
         let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()

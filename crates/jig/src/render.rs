@@ -436,7 +436,19 @@ fn duration(ms: u64) -> String {
 
 /// What to do next about the conflicts listed: the recommended path first, `--theirs` last.
 fn resolve_hint(conflicts: &Value) -> String {
-    let list: &[Value] = conflicts.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let all: &[Value] = conflicts.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    // A conflict about names says in its note what each side keeps; no text of a file is at stake.
+    let (names, list): (Vec<&Value>, Vec<&Value>) = all
+        .iter()
+        .partition(|c| s(c, "note").contains("\njig resolve "));
+    let names_advice = msg!(
+        es: "Choques de nombres: la nota de cada uno dice qué nombre queda con --theirs (el del tronco) y con --mine (el tuyo). Elige con jig resolve <ruta> --theirs o --mine: una orden cierra todas las rutas de ese choque.\n",
+        en: "Name clashes: the note of each one says which name stays with --theirs (the trunk's) and with --mine (yours). Pick with jig resolve <path> --theirs or --mine: one command closes every path of that clash.\n"
+    )
+    .get();
+    if list.is_empty() && !names.is_empty() {
+        return names_advice.to_string();
+    }
     let first = list
         .first()
         .map(|c| s(c, "path"))
@@ -475,6 +487,9 @@ fn resolve_hint(conflicts: &Value) -> String {
         es: "Último recurso: jig resolve {first} --theirs se queda con el archivo entero del tronco y descarta TODOS tus cambios en él (la salida dice cuántas líneas); --mine conserva el tuyo y descarta lo del tronco.\n",
         en: "Last resort: jig resolve {first} --theirs takes the trunk's whole file and discards ALL your changes in it (the output says how many lines); --mine keeps yours and discards the trunk's.\n"
     ));
+    if !names.is_empty() {
+        out.push_str(names_advice);
+    }
     out
 }
 
@@ -725,7 +740,8 @@ pub fn status(r: &Value) -> String {
     out.push_str(&crate::render_board::overlaps(r));
     out.push_str(&crate::approval_cmd::notices(r));
     out.push_str(&crate::dossier_cmd::concerns(r));
-    if n(draft, "total") > 0 && conflicts.as_array().is_none_or(Vec::is_empty) {
+    let landable = r["disk_full"] != true && conflicts.as_array().is_none_or(Vec::is_empty);
+    if n(draft, "total") > 0 && landable {
         out.push_str(msg!(es: "Siguiente paso posible: jig land \"por qué\" entra tu cambio.\n", en: "Possible next step: jig land \"why\" lands your change.\n").get());
     }
     out
@@ -829,8 +845,8 @@ pub fn sync(r: &Value) -> String {
         .collect();
     if !ignored.is_empty() {
         out.push_str(&tr!(
-            es: "Llegaron del tronco archivos que las reglas de tu borrador ignoran: {}. Salen como borrados (D) y así entrarían con jig land; para conservarlos quita el patrón de tu .gitignore o .jigignore.\n",
-            en: "Files came from the trunk that the rules of your draft ignore: {}. They show as deleted (D) and would land that way with jig land; to keep them remove the pattern from your .gitignore or .jigignore.\n",
+            es: "Llegaron del tronco archivos que las reglas de tu borrador ignoran: {}. Quedan versionados, como en Git: sus cambios entran con jig land; si no los quieres, bórralos.\n",
+            en: "Files came from the trunk that the rules of your draft ignore: {}. They stay versioned, as in Git: their changes go in with jig land; if you do not want them, delete them.\n",
             ignored.join(", ")
         ));
     }
@@ -1152,6 +1168,11 @@ pub fn error(e: &Value) -> (String, u8) {
                 n(details, "tip")
             );
             out.push_str(&conflict_lines(conflicts));
+            // What the server added to the message under its first line, such as a rule to declare.
+            if let Some((_, more)) = message.split_once('\n') {
+                out.push_str(more);
+                out.push('\n');
+            }
             out.push_str(&crate::render_board::resolver_failure(details));
             out.push_str(msg!(es: "El tronco no cambió; tu carpeta conserva tus versiones.\n", en: "The trunk did not change; your folder keeps your versions.\n").get());
             out.push_str(&resolve_hint(conflicts));
@@ -1362,6 +1383,10 @@ pub fn error(e: &Value) -> (String, u8) {
             tr!(es: "Sin conexión: {message}\n", en: "No connection: {message}\n"),
             1,
         ),
+        ("Io", "disk_full") => (
+            tr!(es: "Sin espacio: {message}\n", en: "No space: {message}\n"),
+            13,
+        ),
         ("Io", _) => (
             tr!(
                 es: "Error: {message}\nSiguiente paso: repite el comando; si sigue, jig health y mira el log del servidor ({log}).\n",
@@ -1568,8 +1593,78 @@ pub fn diff_page(r: &Value, first: bool) -> String {
     out
 }
 
-/// `jig resolve`.
-pub fn resolve(r: &Value) -> String {
+/// The open conflict about the names of `path`, among those `status` lists.
+pub fn name_clash(conflicts: &Value, path: &str) -> Option<Value> {
+    conflicts
+        .as_array()?
+        .iter()
+        .find(|c| s(c, "path") == path && s(c, "note").contains("\njig resolve "))
+        .cloned()
+}
+
+/// What `resolve` did about names: what had happened, the choice made and what follows from it.
+fn names_done(clash: &Value, path: &str, take: &str) -> String {
+    let (happened, choices) = s(clash, "note").split_once('\n').unwrap_or_default();
+    let theirs = take == "theirs";
+    // The note's second line: `jig resolve <path> --theirs <what>; --mine <what>`.
+    let chosen = choices
+        .split_once(" --theirs ")
+        .and_then(|(_, rest)| rest.split_once("; --mine "))
+        .map(|(a, b)| if theirs { a } else { b })
+        .unwrap_or_default();
+    // A new file under a moved folder, or two files with one name: the note starts with this path.
+    let own = happened.starts_with(&format!("{path}: "));
+    let then = match (s(clash, "kind"), own, theirs) {
+        ("modify_modify", _, true) => tr!(
+            es: "{path} se quitó de tu carpeta y quedó el nombre del tronco. Si habías cambiado su contenido, esos cambios no entran.",
+            en: "{path} was removed from your folder and the trunk's name stayed. If you had changed its content, those changes do not land."
+        ),
+        ("modify_modify", _, false) => tr!(
+            es: "Queda tu nombre, {path}; jig land borrará del tronco el otro.",
+            en: "Your name, {path}, stays; jig land will remove the other one from the trunk."
+        ),
+        ("delete_modify", _, true) => tr!(
+            es: "Tu borrado de {path} no se aplica: el archivo queda con el nombre del tronco.",
+            en: "Your removal of {path} is not applied: the file stays under the trunk's name."
+        ),
+        ("delete_modify", _, false) => tr!(
+            es: "El archivo queda borrado: jig land lo quitará del tronco.",
+            en: "The file stays removed: jig land will remove it from the trunk."
+        ),
+        ("modify_delete", true, true) => tr!(
+            es: "{path} se movió a la carpeta nueva, junto con lo que el tronco movió.",
+            en: "{path} was moved to the new folder, along with what the trunk moved."
+        ),
+        ("modify_delete", true, false) => tr!(
+            es: "{path} se queda donde está; lo que el tronco movió ya está en la carpeta nueva de tu copia.",
+            en: "{path} stays where it is; what the trunk moved is now in the new folder of your copy."
+        ),
+        ("modify_delete", false, true) => tr!(
+            es: "{path} se borró de tu carpeta. Si habías cambiado su contenido, esos cambios se descartaron.",
+            en: "{path} was removed from your folder. If you had changed its content, those changes were discarded."
+        ),
+        ("modify_delete", false, false) => tr!(
+            es: "{path} queda; jig land lo añadirá al tronco.",
+            en: "{path} stays; jig land will add it to the trunk."
+        ),
+        ("add_add", _, true) => tr!(
+            es: "En {path} quedó el archivo del tronco.",
+            en: "{path} now holds the trunk's file."
+        ),
+        ("add_add", _, false) => tr!(
+            es: "En {path} queda tu archivo.",
+            en: "{path} keeps your file."
+        ),
+        _ => String::new(),
+    };
+    tr!(
+        es: "{happened}\nElegido --{take}: {chosen}. {then}\n",
+        en: "{happened}\nPicked --{take}: {chosen}. {then}\n"
+    )
+}
+
+/// `jig resolve`; `named` is the conflict about names it closed, if it was one.
+pub fn resolve(r: &Value, named: Option<&Value>) -> String {
     let side = match s(r, "take") {
         "mine" => msg!(es: "tu versión", en: "your version").get(),
         "edited" => msg!(es: "tu edición", en: "your edit").get(),
@@ -1580,7 +1675,10 @@ pub fn resolve(r: &Value) -> String {
         en: "Resolved {} with {side}.\n",
         s(r, "path"));
     let lost = &r["discarded"];
-    if lost.is_object() {
+    // About names there are no lines to count: what was done is said instead.
+    if let Some(clash) = named {
+        out.push_str(&names_done(clash, s(r, "path"), s(r, "take")));
+    } else if lost.is_object() {
         let (whose, what) = if s(lost, "side") == "mine" {
             (
                 msg!(es: "tus", en: "your").get(),
@@ -2133,6 +2231,40 @@ mod tests {
             line.contains("agent_test") && line.chars().count() < 200 && line.ends_with('…'),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_refused_land_prints_what_the_message_adds_under_its_first_line() {
+        let refused = serde_json::json!({
+            "code": "Conflict",
+            "message": "1 file(s) clash with the trunk\nTry the union rule.",
+            "details": {"reason": "file_conflict", "tip": 2, "conflicts": [{"path": "log.md"}]},
+        });
+        let (text, code) = super::error(&refused);
+        assert_eq!(code, 3);
+        assert!(text.contains("\nTry the union rule.\n"), "{text}");
+    }
+
+    #[test]
+    fn clashes_about_names_are_explained_by_names_and_resolve_says_what_it_did() {
+        let named = json!({"path": "b", "marks": "none",
+            "note": "a: you renamed it to b and @2 to c.\njig resolve b --theirs keeps c; --mine keeps b"});
+        let hint = resolve_hint(&json!([named]));
+        assert_eq!(hint.lines().count(), 1, "{hint}");
+        let mixed = resolve_hint(&json!([named, {"path": "x.txt", "marks": "none"}]));
+        assert!(mixed.contains("jig resolve x.txt --theirs"), "{mixed}");
+        assert!(mixed.ends_with(&hint), "{mixed}");
+        let conflicts = json!([{"path": "b", "kind": "modify_modify", "note": named["note"]}]);
+        let clash = name_clash(&conflicts, "b").unwrap();
+        let old_shape = json!({"path": "b", "take": "theirs", "conflicts": [],
+            "discarded": {"side": "mine", "hunks": null}});
+        let done = resolve(&old_shape, Some(&clash));
+        assert!(
+            done.contains("a: you renamed it to b and @2 to c."),
+            "{done}"
+        );
+        assert!(done.contains("--theirs: keeps c."), "{done}");
+        assert_eq!(done.lines().count(), 4, "{done}");
     }
 
     #[test]

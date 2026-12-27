@@ -16,6 +16,9 @@ use jig_server::{Server, load_net_config};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
+mod volume;
+
 const ISS: &str = "https://issuer.test";
 /// A request bigger than this is a `land` of the big file: the one the proxy cuts.
 const BIG: u64 = 100_000;
@@ -180,6 +183,10 @@ const ZIP_ZSTD: u64 = 1;
 const ZIP_BOMB: u64 = 2;
 /// A compression nobody asked for.
 const ZIP_OTHER: u64 = 3;
+/// From the third `trunk_blobs` on, the connection closes without an answer.
+const ZIP_CUT: u64 = 4;
+/// The third `trunk_blobs` answers with a content that is not the one asked for.
+const ZIP_LIE: u64 = 5;
 
 /// What the front of a cloud made with [`ZIP`] does to the answers of `trunk_blobs`.
 #[derive(Default)]
@@ -188,6 +195,12 @@ struct Zip {
     /// Each request: its path and its `accept-encoding`.
     asked: Mutex<Vec<(String, Option<String>)>>,
     packed: AtomicU64,
+    /// The round trip to simulate: one for each answer, two more for each new connection (TCP and
+    /// TLS). 0, none.
+    rtt_ms: AtomicU64,
+    connections: AtomicU64,
+    /// The `trunk_blobs` seen since the mode was last set.
+    pages: AtomicU64,
 }
 
 thread_local! {
@@ -268,6 +281,9 @@ fn zipped(
     client: &Arc<rustls::ClientConfig>,
     zip: &Zip,
 ) {
+    zip.connections.fetch_add(1, Ordering::SeqCst);
+    let rtt = || Duration::from_millis(zip.rtt_ms.load(Ordering::SeqCst));
+    std::thread::sleep(2 * rtt());
     while let Some((lines, mut body)) = head_of(&mut near) {
         let length = |lines: &[String]| {
             header_of(lines, "content-length").and_then(|v| v.parse::<usize>().ok())
@@ -310,7 +326,25 @@ fn zipped(
         }
         body.extend(rest);
         let mode = zip.mode.load(Ordering::SeqCst);
-        if path == "/v1/trunk_blobs" && accept.as_deref() == Some("zstd") && mode != ZIP_NEVER {
+        let page = match path == "/v1/trunk_blobs" {
+            true => zip.pages.fetch_add(1, Ordering::SeqCst) + 1,
+            false => 0,
+        };
+        if mode == ZIP_CUT && page >= 3 {
+            return;
+        }
+        if mode == ZIP_LIE && page == 3 {
+            let mut reply: Value = serde_json::from_slice(&body).unwrap();
+            reply["result"]["blobs"][0]["data"] = json!("b3RyYSBjb3Nh");
+            body = serde_json::to_vec(&reply).unwrap();
+            lines.retain(|l| !l.to_ascii_lowercase().starts_with("content-length:"));
+            lines.push(format!("content-length: {}", body.len()));
+        }
+        std::thread::sleep(rtt());
+        if path == "/v1/trunk_blobs"
+            && accept.as_deref() == Some("zstd")
+            && [ZIP_ZSTD, ZIP_BOMB, ZIP_OTHER].contains(&mode)
+        {
             let coding = if mode == ZIP_OTHER { "br" } else { "zstd" };
             if mode == ZIP_BOMB {
                 body = vec![0; 64 * 1024 * 1024];
@@ -397,6 +431,183 @@ fn a_clone_is_the_same_compressed_or_not_and_refuses_what_it_cannot_take() {
         let out = machine.jig(&cloud, machine.scratch.path(), &["clone", &target]);
         assert!(!out.ok, "{}", out.text);
         assert!(out.text.contains(said), "{}", out.text);
+    }
+}
+
+/// Text of `size` bytes that compresses about as source code does.
+fn prose(seed: u64, size: usize) -> String {
+    const WORDS: [&str; 16] = [
+        "let", "value", "return", "match", "server", "page", "blob", "path", "error", "=", "{",
+        "}", "();", "    ", "\n", "self.",
+    ];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut text = String::with_capacity(size + 16);
+    while text.len() < size {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        text.push_str(WORDS[(state % 16) as usize]);
+        if state.is_multiple_of(5) {
+            text.push_str(&format!(" {:x} ", (state >> 32) as u16));
+        }
+    }
+    text.truncate(size);
+    text
+}
+
+/// Lands `count` files named by `file`, in changes a `land` takes (3 MiB of content).
+fn land_many(cloud: &Cloud, count: usize, file: impl Fn(usize) -> (String, String)) {
+    let (mut files, mut size) = (Vec::new(), 0);
+    for n in 0..count {
+        let (path, content) = file(n);
+        if files.len() == 500 || size + content.len() > 3 << 20 {
+            land_in_store(cloud, Value::Array(std::mem::take(&mut files)));
+            size = 0;
+        }
+        size += content.len();
+        files.push(json!({"path": path, "content": content}));
+    }
+    land_in_store(cloud, Value::Array(files));
+}
+
+#[test]
+fn a_clone_that_fails_between_pages_leaves_nothing_that_looks_cloned() {
+    let zip = Arc::new(Zip::default());
+    ZIP.with(|z| *z.borrow_mut() = Some(Arc::clone(&zip)));
+    let cloud = cloud();
+    ZIP.with(|z| *z.borrow_mut() = None);
+    // Some twenty pages, and two contents bigger than one.
+    let file = |n: usize| {
+        let size = if n < 2 { 5 << 19 } else { 100 << 10 };
+        (format!("d{}/{n}.txt", n % 7), prose(n as u64, size))
+    };
+    land_many(&cloud, 300, file);
+    let ana = Machine::new(&cloud, "ana");
+    let target = format!("{}/demo", cloud.url);
+    for (mode, said) in [
+        (ZIP_CUT, "sin respuesta de"),
+        (ZIP_LIE, "distinto del pedido"),
+    ] {
+        zip.pages.store(0, Ordering::SeqCst);
+        zip.mode.store(mode, Ordering::SeqCst);
+        let out = ana.jig(&cloud, ana.scratch.path(), &["clone", &target]);
+        assert!(!out.ok, "{}", out.text);
+        assert!(out.text.contains(said), "{}", out.text);
+        assert!(!ana.replica_dir(&cloud).join("projects/demo").exists());
+    }
+    zip.mode.store(ZIP_ZSTD, Ordering::SeqCst);
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "a");
+    for n in 0..300 {
+        let (path, content) = file(n);
+        assert!(read(&folder, &path) == content, "{path}");
+    }
+}
+
+/// The most memory, in KiB, of the `jigd` that serves `home`.
+fn peak_rss(home: &Path, done: &std::sync::atomic::AtomicBool) -> u64 {
+    let home = home.to_string_lossy().into_owned();
+    let mut peak = 0;
+    while !done.load(Ordering::SeqCst) {
+        let ps = Command::new("ps")
+            .args(["-axo", "rss=,command="])
+            .output()
+            .unwrap();
+        for line in String::from_utf8_lossy(&ps.stdout).lines() {
+            if line.contains("jigd") && line.contains(&home) {
+                let rss = line.split_whitespace().next().and_then(|v| v.parse().ok());
+                peak = peak.max(rss.unwrap_or(0));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    peak
+}
+
+/// `cargo test --release -p jig --test remote -- --ignored --nocapture measure_a_clone`, with
+/// `JIG_OLD_DIR` = where the `jig` and `jigd` to compare with are; `JIG_BENCH_RTT_MS` changes the
+/// 80 ms of round trip and `JIG_BENCH_TOML` adds sections to the server's `jigd.toml`.
+#[test]
+#[ignore = "measurement"]
+fn measure_a_clone_with_latency() {
+    let zip = Arc::new(Zip::default());
+    ZIP.with(|z| *z.borrow_mut() = Some(Arc::clone(&zip)));
+    let extra = std::env::var("JIG_BENCH_TOML").unwrap_or_default();
+    let cloud = cloud_configured(true, &extra);
+    ZIP.with(|z| *z.borrow_mut() = None);
+    // 5,000 files, 83 MB: most of them small, some of 200 KB and two of 2.5 MB.
+    let file = |n: usize| {
+        let size = match n {
+            0 | 1 => 5 << 19,
+            _ if n.is_multiple_of(50) => 200 << 10,
+            _ => 2_000 + (n * 7919) % 20_000,
+        };
+        (
+            format!("d{}/e{}/{n}.rs", n % 20, n % 7),
+            prose(n as u64, size),
+        )
+    };
+    land_many(&cloud, 5_000, file);
+    zip.mode.store(ZIP_ZSTD, Ordering::SeqCst);
+    let rtt = std::env::var("JIG_BENCH_RTT_MS").map_or(80, |ms| ms.parse().unwrap());
+    // Built now: the first `jig` of this process would otherwise build it on the clock.
+    jigd_path();
+    let old = std::env::var_os("JIG_OLD_DIR").map(PathBuf::from);
+    let arms: Vec<_> = old
+        .map(|dir| ("before", Some(dir)))
+        .into_iter()
+        .chain([("after", None)])
+        .collect();
+    let mut times = vec![Vec::new(); arms.len()];
+    let mut kept = Vec::new();
+    for pass in 0..3 {
+        for (at, (arm, dir)) in arms.iter().enumerate() {
+            OLD.with(|o| o.borrow_mut().clone_from(dir));
+            let machine = Machine::new(&cloud, &format!("{arm}{pass}"));
+            zip.rtt_ms.store(rtt, Ordering::SeqCst);
+            zip.asked.lock().unwrap().clear();
+            zip.connections.store(0, Ordering::SeqCst);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let (took, rss) = std::thread::scope(|scope| {
+                let watch = scope.spawn(|| peak_rss(machine.home.path(), &done));
+                let started = Instant::now();
+                machine.clone_demo(&cloud);
+                let took = started.elapsed();
+                done.store(true, Ordering::SeqCst);
+                (took, watch.join().unwrap())
+            });
+            let asked = zip.asked.lock().unwrap().clone();
+            let of = |end: &str| asked.iter().filter(|(p, _)| p.ends_with(end)).count();
+            eprintln!(
+                "MEASURE {arm} pass {pass}: {:.2} s; {} requests ({} trunk_blobs, {} trunk_tree), {} connections; jigd peak {} MiB",
+                took.as_secs_f64(),
+                asked.len(),
+                of("trunk_blobs"),
+                of("trunk_tree"),
+                zip.connections.load(Ordering::SeqCst),
+                rss / 1024,
+            );
+            times[at].push(took);
+            zip.rtt_ms.store(0, Ordering::SeqCst);
+            if pass == 0 {
+                kept.push((*arm, dir.clone(), machine));
+            }
+            OLD.with(|o| *o.borrow_mut() = None);
+        }
+    }
+    // After the clocks: writing the folders out slows down whatever runs next.
+    for (arm, dir, machine) in kept {
+        OLD.with(|o| *o.borrow_mut() = dir);
+        let folder = machine.start(&cloud, "a");
+        for n in 0..5_000 {
+            let (path, content) = file(n);
+            assert!(read(&folder, &path) == content, "{arm} {path}");
+        }
+        OLD.with(|o| *o.borrow_mut() = None);
+    }
+    for ((arm, _), mut times) in arms.iter().zip(times) {
+        times.sort();
+        eprintln!("MEASURE {arm} median {:.2} s", times[1].as_secs_f64());
     }
 }
 
@@ -1660,8 +1871,9 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     let target = format!("{}/demo", cloud.url);
     let authority = cloud.url.trim_start_matches("https://");
 
-    // The tree arrives, the contents do not.
-    cloud.cut_after(1);
+    // Nothing arrives. A cut between the pages, which go over connections already open, is
+    // `a_clone_that_fails_between_pages_leaves_nothing_that_looks_cloned`.
+    cloud.cut_after(0);
     let cut = eva.jig(&cloud, eva.scratch.path(), &["clone", &target]);
     assert!(
         !cut.ok && cut.text.contains("repite jig clone"),
@@ -1677,7 +1889,8 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
     write(&a, "texto.txt", "UNO\ndos\ntres\n");
     ana.must(&cloud, &a, &["land", "de ana"]);
-    cloud.cut_after(1);
+    cloud.cut_after(0);
+    cloud.proxy.cut();
     let cut = eva.jig(&cloud, &e, &["sync"]);
     assert!(!cut.ok && cut.text.contains(&cloud.url), "{}", cut.text);
     assert_eq!(read(&e, "texto.txt"), "uno\ndos\ntres\n");
@@ -1688,7 +1901,8 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     // Too big for the request: it goes by `blob_put`, and the network drops there.
     let big = "x\n".repeat(100_000);
     write(&e, "grande.txt", &big);
-    cloud.cut_after(1);
+    // The requests before it may all go over one connection: the cut is by size, not by connection.
+    cloud.proxy.mode.store(CUT_EARLY, Ordering::SeqCst);
     let cut = eva.jig(&cloud, &e, &["land", "grande"]);
     assert!(
         !cut.ok && cut.text.contains("repite jig land"),
@@ -1705,6 +1919,91 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     assert_eq!(read(&e, "grande.txt"), big);
 }
 
+/// The copies under `home` that were never published.
+fn stagings(home: &Path) -> Vec<String> {
+    let Ok(all) = std::fs::read_dir(home.join("projects")) else {
+        return Vec::new();
+    };
+    all.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".stage"))
+        .collect()
+}
+
+#[test]
+fn a_local_jigd_killed_in_the_middle_of_a_clone_leaves_nothing_half_done() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let replica = ana.replica_dir(&cloud);
+    std::fs::write(replica.join("server.url"), &cloud.url).unwrap();
+    // The `jigd` of the clone, told to die once it has copied everything and published nothing.
+    let mut dying = Command::new(jigd_path())
+        .arg("--home")
+        .arg(&replica)
+        .arg("--work")
+        .arg(replica.join("work"))
+        .env("JIG_FAULT", "clone_copied")
+        .env("JIG_TOKEN_FILE", &ana.token)
+        .env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"))
+        .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while jig_fs::connect_socket(&jig_fs::socket_path(&replica)).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "jigd did not listen"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The request is sent again to a new `jigd`, which clears the half copy and makes it.
+    ana.clone_demo(&cloud);
+    assert!(
+        !dying.wait().unwrap().success(),
+        "the fault was not reached"
+    );
+    assert_eq!(stagings(&replica), Vec::<String>::new());
+    let folder = ana.start(&cloud, "a");
+    assert_eq!(read(&folder, "texto.txt"), "uno\ndos\ntres\n");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a disk image and fills it"]
+fn a_full_disk_in_a_clone_leaves_nothing_that_looks_cloned() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "grande.txt", &"0123456789abcdef\n".repeat(400_000));
+    ana.must(&cloud, &a, &["land", "grande"]);
+
+    let disk = volume::Volume::new();
+    let mut eva = Machine::new(&cloud, "eva");
+    let home = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in(disk.path())
+        .unwrap();
+    let authority = cloud.url.trim_start_matches("https://");
+    let replica = home.path().join("remotes").join(authority);
+    let key = Key::load_or_create(&replica.join("dpop.key")).unwrap();
+    eva.token = home.path().join("token");
+    eva.home = home;
+    eva.allow(&cloud, &key, "project:demo:read project:demo:land");
+
+    disk.fill();
+    let target = format!("{}/demo", cloud.url);
+    let full = eva.jig(&cloud, eva.scratch.path(), &["clone", &target]);
+    assert!(
+        !full.ok && full.text.contains("no queda sitio en el disco"),
+        "{}",
+        full.text
+    );
+    assert!(!replica.join("projects/demo").exists());
+    assert_eq!(stagings(&replica), Vec::<String>::new());
+    disk.empty();
+    eva.clone_demo(&cloud);
+}
 /// A power cut can leave a content of the copy full of zeros with its length: the first `sync` of
 /// the server's next process brings it again.
 #[test]
@@ -3414,6 +3713,7 @@ fn a_refused_land_leaves_no_warning_of_an_unanswered_one() {
     assert_eq!(read(&a, "texto.txt"), "UNO\ndos\ntres\n");
     // With no answer at all the warning stays.
     cloud.cut_after(0);
+    cloud.proxy.cut();
     let cut = ana.jig(&cloud, &a, &["land", "sin red"]);
     assert!(!cut.ok, "{}", cut.text);
     cloud.mend();
@@ -6147,7 +6447,7 @@ fn a_clone_shows_the_log_of_a_red_trunk_of_the_server() {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let status = ok("verify_status", json!({"project": "demo"}));
-        if status["incident"].is_object() && status["running"].is_null() {
+        if status["blocked"].is_object() && status["running"].is_null() {
             break;
         }
         assert!(std::time::Instant::now() < end, "{status}");

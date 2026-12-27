@@ -11,11 +11,11 @@
 set -eu
 
 # Written by whoever publishes this script, in the published copy.
-JIG_DEFAULT_VERSION='314'
+JIG_DEFAULT_VERSION='315'
 JIG_DEFAULT_BASE='https://github.com/JigHub-Dev/jig/releases/download'
 
 # The oldest glibc the Linux package runs on.
-JIG_GLIBC_MIN=2.39
+JIG_GLIBC_MIN=2.31
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -67,15 +67,83 @@ check_glibc() {
     [ -n "$found" ] || found=$(ldd --version 2>/dev/null | awk 'NR == 1 && /GLIBC|GNU libc/ { print $NF }') || found=
     case $found in
         *[0-9].[0-9]*) ;;
-        *) no_package "este sistema no sirve: jig necesita glibc ≥ $JIG_GLIBC_MIN (hace falta Ubuntu 24.04 o algo igual de nuevo) y aquí no se encuentra glibc (¿musl?)" ;;
+        *) no_package "este sistema no sirve: jig necesita glibc ≥ $JIG_GLIBC_MIN (hace falta Ubuntu 20.04 o algo igual de nuevo) y aquí no se encuentra glibc (¿musl?)" ;;
     esac
     major=${found%%.*}
     minor=${found#*.}
     minor=${minor%%[!0-9]*}
     if [ "$major" -lt "${JIG_GLIBC_MIN%.*}" ] ||
         { [ "$major" -eq "${JIG_GLIBC_MIN%.*}" ] && [ "$minor" -lt "${JIG_GLIBC_MIN#*.}" ]; }; then
-        no_package "este sistema es demasiado viejo: jig necesita glibc ≥ $JIG_GLIBC_MIN; tienes $found. Para el paquete ya compilado hace falta Ubuntu 24.04 o algo igual de nuevo."
+        no_package "este sistema es demasiado viejo: jig necesita glibc ≥ $JIG_GLIBC_MIN; tienes $found. Para el paquete ya compilado hace falta Ubuntu 20.04 o algo igual de nuevo."
     fi
+}
+
+# Restarts the service (`jig service install`, whatever its label) that runs the jigd installed here.
+# Sets `service` to its name, `restart` to the command that restarts it, `restart_failed` to 1 when it
+# could not be done from here, and `service_home` to 1 when it serves ~/.jig.
+restart_service() {
+    service=
+    restart=
+    restart_failed=
+    service_home=
+    real=$(cd "$bin" && pwd -P)
+    if [ "$os" = macos ]; then
+        uid=$(id -u)
+        for unit in "$HOME"/Library/LaunchAgents/*.plist; do
+            [ -f "$unit" ] || continue
+            grep -qF -e "<string>$bin/jigd</string>" -e "<string>$real/jigd</string>" "$unit" || continue
+            label=${unit##*/}
+            label=${label%.plist}
+            for domain in "gui/$uid" "user/$uid"; do
+                launchctl print "$domain/$label" >/dev/null 2>&1 || continue
+                service=$label
+                restart="launchctl kickstart -k $domain/$label"
+                launchctl kickstart -k "$domain/$label" >/dev/null || restart_failed=1
+                if grep -qF -e "<string>$HOME/.jig</string>" -e "<string>${real%/bin}</string>" "$unit"; then
+                    service_home=1
+                fi
+                break
+            done
+        done
+        return 0
+    fi
+    for unit in "$HOME"/.config/systemd/user/*.service /etc/systemd/system/*.service; do
+        [ -f "$unit" ] || continue
+        grep -qF -e "ExecStart=$bin/jigd " -e "ExecStart=\"$bin/jigd\" " \
+            -e "ExecStart=$real/jigd " -e "ExecStart=\"$real/jigd\" " "$unit" || continue
+        name=${unit##*/}
+        case $unit in
+            /etc/*)
+                systemctl is-active --quiet "$name" 2>/dev/null || continue
+                restart="sudo systemctl restart $name"
+                # Without root it would only ask for a password nobody is there to type.
+                { [ "$(id -u)" = 0 ] && systemctl restart "$name"; } || restart_failed=1
+                ;;
+            *)
+                systemctl --user is-active --quiet "$name" 2>/dev/null || continue
+                restart="systemctl --user restart $name"
+                systemctl --user restart "$name" || restart_failed=1
+                ;;
+        esac
+        service=$name
+        if grep -qF -e "--home $HOME/.jig " -e "--home ${real%/bin} " "$unit"; then
+            service_home=1
+        fi
+    done
+}
+
+# Whether the jigd that answers is of the same release as the jig just installed (it has a moment).
+jigd_is_new() {
+    tries=0
+    while :; do
+        said=$(JIG_HOME="$HOME/.jig" "$bin/jig" --version 2>/dev/null) || said=
+        mine=$(printf '%s\n' "$said" | sed -n '1s/^jig //p')
+        theirs=$(printf '%s\n' "$said" | sed -n '2s/^jigd //p')
+        [ -n "$mine" ] && [ "$mine" = "$theirs" ] && return 0
+        tries=$((tries + 1))
+        [ "$tries" -lt 30 ] || return 1
+        sleep 1
+    done
 }
 
 # Prints what is already installed here, if anything.
@@ -87,6 +155,51 @@ existing_install() {
         if [ -e "$f" ] || [ -L "$f" ]; then say "  $f"; fi
     done
     command -v jigd 2>/dev/null | awk -v own="$bin/jigd" '$0 != own { print "  " $0 }'
+}
+
+# The name of the person's shell: $SHELL, or else the one that ran this installer.
+user_shell() {
+    name=${SHELL:-}
+    case ${name##*/} in
+        zsh | bash | fish) ;;
+        *)
+            parent=$(ps -o comm= -p "$PPID" 2>/dev/null) || parent=
+            case ${parent##*[/-]} in
+                zsh | bash | fish) name=$parent ;;
+            esac
+            ;;
+    esac
+    name=${name##*[/-]}
+    say "$name"
+}
+
+# Says how to get $bin on the PATH, for good and in this terminal. It edits no file of theirs.
+path_hint() {
+    case ":${PATH:-}:" in
+        *":$bin:"* | *":$bin/:"*) return 0 ;;
+    esac
+    line='export PATH="$HOME/.jig/bin:$PATH"'
+    shell=$(user_shell)
+    say "$bin no está en el PATH."
+    case $shell in
+        fish)
+            say "Para dejarlo fijo en fish (vale también para esta terminal):"
+            say '  fish_add_path ~/.jig/bin'
+            say "Si tu fish no tiene fish_add_path (anterior a 3.2), añade esta línea a ~/.config/fish/config.fish:"
+            say '  set -gx PATH $HOME/.jig/bin $PATH'
+            return 0
+            ;;
+        zsh) rc='~/.zshrc' ;;
+        bash)
+            # A terminal on macOS starts a login shell, which does not read ~/.bashrc.
+            if [ "$os" = macos ]; then rc='~/.bash_profile'; else rc='~/.bashrc'; fi
+            ;;
+        *) rc='~/.profile' ;;
+    esac
+    say "Para dejarlo fijo, ejecuta:"
+    say "  echo '$line' >> $rc"
+    say "Y para usarlo ya en esta terminal:"
+    say "  $line"
 }
 
 main() {
@@ -177,19 +290,27 @@ main() {
     mv -f "$staged_jigd" "$bin/jigd"
     mv -f "$staged_jig" "$bin/jig"
 
-    say "Instalados jig y jigd (versión $version) en $bin. No se instaló ningún servicio."
+    say "Instalados jig y jigd (versión $version) en $bin."
+    failed=0
+    restart_service
     if [ "$update" = 1 ]; then
         # Stops a jigd of an older release, waiting for its work; the next command starts the new one.
         JIG_HOME="$HOME/.jig" JIG_STOP_STALE=1 "$bin/jig" --version >/dev/null ||
             say "Si había un jigd en marcha, reinícialo para que use el binario nuevo."
     fi
-    case ":${PATH:-}:" in
-        *":$bin:"*) ;;
-        *)
-            say "$bin no está en el PATH. Añade esta línea al archivo de tu shell (~/.zshrc, ~/.bashrc o ~/.profile):"
-            say '  export PATH="$HOME/.jig/bin:$PATH"'
-            ;;
-    esac
+    if [ -z "$service" ]; then
+        say "No se instaló ningún servicio."
+    elif [ -n "$restart_failed" ]; then
+        say "El servicio $service sigue con el jigd anterior. Reinícialo así: $restart" >&2
+        failed=1
+    elif [ -n "$service_home" ] && ! jigd_is_new; then
+        say "Se reinició el servicio $service, pero no responde el jigd nuevo. Mira $bin/jig service status; para reiniciarlo otra vez: $restart" >&2
+        failed=1
+    else
+        say "Se reinició el servicio $service, que ya estaba instalado, con el jigd nuevo."
+    fi
+    path_hint
+    return "$failed"
 }
 
 main "$@"

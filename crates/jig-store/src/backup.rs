@@ -51,8 +51,11 @@ use std::time::{Duration, Instant};
 use jig_types::{ChangeOp, Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, TxRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::copy::{Seen, Trees, long_way};
+use crate::copy::{Seen, Trees, in_threads, long_way};
 use crate::manifests::{self, Parsed, Source, loose_header};
+#[path = "backup_unfinished.rs"]
+mod unfinished;
+pub use unfinished::check_unfinished_restore;
 #[path = "backup_checked.rs"]
 mod checked;
 
@@ -343,6 +346,8 @@ pub struct RestoreReport {
     pub cloned: u64,
     /// Files copied.
     pub copied: u64,
+    /// What an earlier restore cut short had left beside the home, now taken in and removed.
+    pub resumed: Vec<PathBuf>,
     /// The revoked runners of the new home.
     pub revocations: RestoredRevocations,
 }
@@ -465,12 +470,22 @@ struct Counts {
     vanished: u64,
     /// Files whose data was written (not cloned): flushed before the backup is published.
     to_sync: Vec<PathBuf>,
-    dirs: Vec<PathBuf>,
     progress: Option<Arc<BackupProgress>>,
     /// Whether the files copied through this are the ones `progress` counts (the blobs).
     counted: bool,
     /// Directories cloned by one call each.
     whole_dirs: u64,
+}
+
+impl Counts {
+    /// Adds the files another [`Counts`] copied; its `whole_dirs` are not carried.
+    fn add(&mut self, other: Counts) {
+        self.cloned += other.cloned;
+        self.copied += other.copied;
+        self.bytes += other.bytes;
+        self.vanished += other.vanished;
+        self.to_sync.extend(other.to_sync);
+    }
 }
 
 fn is_not_found(e: &std::io::Error) -> bool {
@@ -481,6 +496,31 @@ fn is_not_found(e: &std::io::Error) -> bool {
 /// anything that vanishes while it is being read. With `only_missing`, files already in `dst` are
 /// left alone (blobs are immutable, so a second pass only has to add what the first one missed).
 fn copy_tree(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Result<()> {
+    let mut files = Vec::new();
+    walk_tree(src, dst, &mut files, c)?;
+    // One file does not depend on another: a few threads copy them.
+    let (progress, counted) = (c.progress.clone(), c.counted);
+    let done = in_threads(&files, |files, part: &mut Counts| {
+        part.progress.clone_from(&progress);
+        part.counted = counted;
+        for (from, to) in files {
+            copy_one(from, to, only_missing, part)?;
+        }
+        Ok(())
+    })?;
+    for part in done {
+        c.add(part);
+    }
+    Ok(())
+}
+
+/// Makes under `dst` the folders of `src` and lists in `files` what [`copy_tree`] has to copy.
+fn walk_tree(
+    src: &Path,
+    dst: &Path,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+    c: &mut Counts,
+) -> Result<()> {
     let rd = match fs::read_dir(src) {
         Ok(rd) => rd,
         Err(e) if is_not_found(&e) => {
@@ -491,7 +531,6 @@ fn copy_tree(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Resu
     };
     if !dst.exists() {
         fs::create_dir_all(dst)?;
-        c.dirs.push(dst.to_path_buf());
     }
     for entry in rd {
         let entry = match entry {
@@ -513,9 +552,9 @@ fn copy_tree(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Resu
             Err(e) => return Err(e.into()),
         };
         if file_type.is_dir() {
-            copy_tree(&from, &to, only_missing, c)?;
+            walk_tree(&from, &to, files, c)?;
         } else if file_type.is_file() {
-            copy_one(&from, &to, only_missing, c)?;
+            files.push((from, to));
         }
     }
     Ok(())
@@ -536,7 +575,6 @@ fn clone_whole(src: &Path, dst: &Path, c: &mut Counts) -> Result<bool> {
 
 /// Counts what a cloned directory holds, leaving out of it what [`copy_tree`] leaves out.
 fn account(dir: &Path, c: &mut Counts) -> Result<()> {
-    c.dirs.push(dir.to_path_buf());
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let (path, kind) = (entry.path(), entry.file_type()?);
@@ -602,7 +640,6 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
         if !only_missing {
             if !dst.exists() {
                 fs::create_dir_all(dst)?;
-                c.dirs.push(dst.to_path_buf());
             }
             // The records are a folder of folders: one call for each of those, so that none
             // holds the folder of the live store for long.
@@ -614,7 +651,6 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
                     }
                     if !to.exists() {
                         fs::create_dir_all(&to)?;
-                        c.dirs.push(to.clone());
                     }
                     let (from, to) = (shard.path(), to.join(&inner));
                     if !clone_whole(&from, &to, c)? {
@@ -642,7 +678,6 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
     }
     if !dst_packs.exists() {
         fs::create_dir_all(&dst_packs)?;
-        c.dirs.push(dst_packs.clone());
     }
     for ext in [".pack", ".idx"] {
         for name in names.iter().filter(|n| n.ends_with(ext)) {
@@ -699,7 +734,6 @@ fn complete_bases(src: &Path, dst: &Path, c: &mut Counts) -> Result<()> {
                 }
                 if let Some(dir) = to.parent().filter(|d| !d.exists()) {
                     fs::create_dir_all(dir)?;
-                    c.dirs.push(dir.to_path_buf());
                 }
                 copy_one(&from, &to, true, c)?;
             }
@@ -737,7 +771,6 @@ fn copy_runner_records(home: &Path, into: &Path, c: &mut Counts) -> Result<()> {
     for (src, dst) in record_files(home).into_iter().zip(record_files(into)) {
         if let Some(dir) = dst.parent().filter(|_| src.is_file()) {
             fs::create_dir_all(dir)?;
-            c.dirs.push(dir.to_path_buf());
             copy_file_if_exists(&src, &dst, c)?;
         }
     }
@@ -812,19 +845,6 @@ fn source_revocations(
     Ok((extra, report))
 }
 
-/// The homes a restore of `leaf` set aside and was cut before removing.
-fn set_aside(parent: &Path, leaf: &str) -> Result<Vec<PathBuf>> {
-    let prefix = format!(".{leaf}.replaced-");
-    let mut found = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            found.push(entry.path());
-        }
-    }
-    Ok(found)
-}
-
 /// Removes the list of `home` and the directories that leaves empty; anything else keeps them.
 fn drop_revocations(home: &Path) {
     let list = revoked_file(home);
@@ -860,6 +880,7 @@ fn publish(staging: &Path, new_home: &Path, aside: &Path) -> Result<()> {
     let existed = new_home.exists();
     if existed {
         fs::rename(new_home, aside)?;
+        log::crash_point("restore_set_aside");
     }
     if let Err(e) = fs::rename(staging, new_home) {
         if existed {
@@ -874,15 +895,23 @@ fn publish(staging: &Path, new_home: &Path, aside: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Makes what `copy_tree` wrote durable: submit every written file and directory, then one drive flush.
+/// Makes the tree under `root` durable: every written file and every folder, then one drive flush.
 fn flush_copies(c: &Counts, root: &Path) -> Result<()> {
-    for path in &c.to_sync {
-        jig_fs::fsync_submit(&File::open(path)?)?;
+    // All the folders, not only those the copy made: the log's and each project's hold names too.
+    let mut dirs = Vec::new();
+    folders_below(root, &mut dirs)?;
+    jig_fs::flush_batch(root, &c.to_sync, &dirs)?;
+    Ok(())
+}
+
+fn folders_below(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            folders_below(&entry.path(), out)?;
+            out.push(entry.path());
+        }
     }
-    for dir in &c.dirs {
-        jig_fs::fsync_submit(&File::open(dir)?)?;
-    }
-    jig_fs::full_fsync_path(root)?;
     Ok(())
 }
 
@@ -1468,7 +1497,26 @@ fn verify_project(
 /// `only` limits the check to those projects (empty: all). Problems are collected in the report, not
 /// returned as an error; use [`VerifyReport::into_result`] when any problem should fail.
 pub fn verify_backup(dir: &Path, quick: bool, only: &[String]) -> Result<VerifyReport> {
+    if is_partial(dir) {
+        return Err(JigError::invalid(
+            tr!(es: "{} es un respaldo que no terminó: usa uno completo", en: "{} is a backup that did not finish: use a complete one", dir.display()),
+        )
+        .server_path(dir));
+    }
     verify_dir(dir, quick, only, None)
+}
+
+/// Whether `name` is that of a backup still being built, or cut while it was.
+fn is_partial_name(name: &str) -> bool {
+    name.starts_with(&format!(".{BACKUP_PREFIX}")) && name.ends_with(".partial")
+}
+
+fn is_partial(dir: &Path) -> bool {
+    // Through links, `.` and `..`: what counts is the folder itself.
+    jig_fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .file_name()
+        .is_some_and(|n| is_partial_name(&n.to_string_lossy()))
 }
 
 /// [`verify_backup`]; with `built`, one for each project of the manifest, for the backup just
@@ -1595,6 +1643,7 @@ fn backup_project(
             all_records.extend(tscan.records);
         }
     }
+    log::crash_point("backup_copying");
     // 3. Blobs: whatever exists now is a superset of what the pinned records need. Complete the copy
     // until the closure holds (a blob can move to a pack while it is being listed).
     let blobs_dst = dst.join("blobs");
@@ -1628,12 +1677,7 @@ fn backup_project(
             attempt > 0,
             &mut blob_counts,
         )?;
-        c.cloned += blob_counts.cloned;
-        c.copied += blob_counts.copied;
-        c.bytes += blob_counts.bytes;
-        c.vanished += blob_counts.vanished;
-        c.to_sync.extend(blob_counts.to_sync);
-        c.dirs.extend(blob_counts.dirs);
+        c.add(blob_counts);
         let view = BlobView::open(&blobs_dst);
         if since.note.is_some() || since.take_note {
             listing = Some(checked::Listing::take(
@@ -1648,6 +1692,9 @@ fn backup_project(
                 match unchecked(note, &logs, &all_records)? {
                     Some(records) => listing
                         .trust(note, &blobs_dst, &written, &view.packs)
+                        // Nothing left unread (all was copied, not cloned): the whole closure is
+                        // walked, which also rebuilds the manifests the final check would.
+                        .filter(|t| !t.files.is_empty() || !t.packs.is_empty())
                         .map(|t| (t, records)),
                     None => None,
                 }
@@ -1816,8 +1863,7 @@ fn remove_stale_partials(dest: &Path) {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&format!(".{BACKUP_PREFIX}"))
-            && name.ends_with(".partial")
+        if is_partial_name(&name)
             && entry
                 .metadata()
                 .and_then(|m| m.modified())
@@ -1928,7 +1974,9 @@ pub fn backup_with_progress(
         }
     };
     let final_dir = dest.join(&final_name);
+    log::crash_point("backup_publish");
     fs::rename(&staging, &final_dir)?;
+    log::crash_point("backup_renamed");
     jig_fs::sync_dir(&dest)?;
     let removed = match options.keep {
         Some(keep) => apply_retention(&dest, keep, &final_name)?,
@@ -1998,6 +2046,7 @@ fn build_backup(
     }
     copy_runner_records(home, staging, &mut counts)?;
     flush_copies(&counts, staging)?;
+    log::crash_point("backup_flushed");
     let manifest = BackupManifest {
         format: BACKUP_FORMAT,
         created_unix_ms: created,
@@ -2015,6 +2064,7 @@ fn build_backup(
             durable: true,
         },
     )?;
+    log::crash_point("backup_manifest");
     let copy_ms = copy_started.elapsed().as_millis() as u64;
     let verify_started = Instant::now();
     let report = verify_dir(staging, options.quick, &[], Some(&verified))?.into_result()?;
@@ -2049,10 +2099,15 @@ pub fn restore(
     match fs::read_dir(new_home) {
         Ok(_) => {
             if !only_revocations(new_home, new_home)? {
+                let cut = match check_unfinished_restore(new_home) {
+                    Ok(warning) => warning,
+                    Err(e) => Some(e.message),
+                };
                 return Err(JigError::new(
                     ErrorCode::Conflict,
-                    tr!(es: "{} ya existe y no está vacío: restaurar nunca escribe sobre un hogar", en: "{} already exists and is not empty: restore never writes over a home",
-                        new_home.display()
+                    tr!(es: "{} ya existe y no está vacío: restaurar nunca escribe sobre un hogar{}", en: "{} already exists and is not empty: restore never writes over a home{}",
+                        new_home.display(),
+                        cut.map_or_else(String::new, |c| format!(". {c}"))
                     ),
                 )
                 .server_path(new_home));
@@ -2096,12 +2151,21 @@ pub fn restore(
         .ok_or_else(|| JigError::invalid(tr!(es: "el nuevo hogar necesita un nombre de carpeta", en: "the new home needs a folder name")))?
         .to_string_lossy()
         .into_owned();
-    // A restore cut between its two renames left the target's list here.
-    let leftovers = set_aside(&parent, &leaf)?;
-    let mut left = BTreeSet::new();
-    for dir in &leftovers {
-        left.extend(read_revoked(dir)?);
-    }
+    // What a restore cut short left: its revocations are taken in whatever else happens.
+    let earlier = unfinished::Leftovers::find(&parent, &leaf)?;
+    let left = earlier.revoked()?;
+    let resumed = earlier.paths();
+    // Kept until the home is in place, to say how to finish if this one is cut.
+    let note = parent.join(format!(".{leaf}.restoring-{}.from", std::process::id()));
+    let asked = unfinished::command(backup_dir, new_home, options);
+    jig_fs::write_atomic(
+        &note,
+        format!("{asked}\n").as_bytes(),
+        jig_fs::WriteOptions {
+            mode: 0o600,
+            durable: true,
+        },
+    )?;
     let staging = parent.join(format!(".{leaf}.restoring-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
     let copy_started = Instant::now();
@@ -2124,20 +2188,26 @@ pub fn restore(
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_file(&note);
             return Err(e);
         }
     };
     let aside = parent.join(format!(".{leaf}.replaced-{}", std::process::id()));
+    log::crash_point("restore_publish");
     let published = publish(&staging, new_home, &aside)
         .and_then(|()| jig_fs::sync_dir(&parent).map_err(JigError::from));
     if let Err(e) = published {
         let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&note);
         return Err(e);
     }
+    log::crash_point("restore_published");
     // Their entries are in the new home, on disk.
-    for dir in &leftovers {
+    for dir in &earlier.aside {
         drop_revocations(dir);
     }
+    earlier.remove_staging();
+    let _ = fs::remove_file(&note);
     Ok(RestoreReport {
         home: new_home.to_path_buf(),
         projects: selected.into_iter().cloned().collect(),
@@ -2146,6 +2216,7 @@ pub fn restore(
         hashed: verified.hashed,
         cloned: counts.cloned,
         copied: counts.copied,
+        resumed,
         revocations,
     })
 }
@@ -2197,7 +2268,6 @@ fn restore_into(
                 let _ = fs::remove_dir_all(&cards);
                 // What was copied and removed again is not there to be flushed.
                 counts.to_sync.retain(|p| !p.starts_with(&cards));
-                counts.dirs.retain(|p| !p.starts_with(&cards));
             }
             fs::create_dir_all(tdir.join("folders"))?;
         }
@@ -2205,6 +2275,7 @@ fn restore_into(
         for dir in ["blobs", "log", "folders"] {
             fs::create_dir_all(dst.join(dir))?;
         }
+        log::crash_point("restore_copying");
     }
     for dir in &manifest.home_dirs {
         copy_tree(
@@ -2216,6 +2287,7 @@ fn restore_into(
     }
     copy_runner_records(backup_dir, staging, &mut counts)?;
     flush_copies(&counts, staging)?;
+    log::crash_point("restore_flushed");
     // The restored copy must be what the backup recorded: open every project with the ordinary
     // recovery (it may not truncate or fix anything) and compare.
     for project in selected {

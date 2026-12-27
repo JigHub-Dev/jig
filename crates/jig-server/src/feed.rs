@@ -33,8 +33,8 @@ const WAIT: Duration = Duration::from_secs(2);
 
 /// The contents each tree lists, by project directory and manifest hash, so that the hundreds of
 /// pages of a clone do not build the set again. Ceiling: [`CONTENTS_BYTES`] for all projects, the
-/// least used leaving first (a bigger set is not kept). It is never emptied otherwise: a manifest
-/// does not change under its name. It shows nobody anything new: only the whole tree's set is kept,
+/// least used leaving first (a bigger set is not kept). A set nobody asks for leaves with the rest of
+/// the idle memory; it never goes stale, as a manifest does not change under its name. It shows nobody anything new: only the whole tree's set is kept,
 /// used only by a request that was just allowed to see all of it (a reader with hidden paths has
 /// its set built from its own tree every time).
 static CONTENTS: LazyLock<ByteLru<(PathBuf, Hash), HashSet<Hash>>> =
@@ -45,6 +45,16 @@ const CONTENTS_BYTES: u64 = 32 << 20;
 thread_local! {
     /// How many sets of contents this thread has built.
     static BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets go of the sets no copy asked for in the last `after`. Whether any left.
+pub(crate) fn release_unused(after: Duration) -> bool {
+    CONTENTS.release_unused(after)
+}
+
+/// Bytes of the sets kept.
+pub(crate) fn cache_held() -> u64 {
+    CONTENTS.held()
 }
 
 fn contents_of(tree: &Manifest) -> Arc<HashSet<Hash>> {

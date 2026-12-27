@@ -198,3 +198,119 @@ pub fn owner_case(n: usize, tuning: Tuning) -> OwnerReport {
         violations: violations.into_inner().unwrap_or_else(|e| e.into_inner()),
     }
 }
+
+/// What [`land_loop`] measured.
+#[derive(Debug)]
+pub struct LoopReport {
+    /// Agents landing over and over.
+    pub agents: usize,
+    /// Lands answered `@N`.
+    pub landed: usize,
+    /// From the first edit to the last answer.
+    pub wall: Duration,
+    /// Runs of `check`: one per batch in a clean run, and each batch is one durable write of the log.
+    pub batches: usize,
+    /// How long each `jig land` took, seen by its client.
+    pub land: Summary,
+}
+
+impl LoopReport {
+    /// One line that a script can compare.
+    pub fn line(&self, name: &str) -> String {
+        format!(
+            "RESULT {name}: {:.2} lands/s, {:.2} changes/batch, {:.3} batches/change, land p50 {:.1} ms p90 {:.1} ms (n={})",
+            self.landed as f64 / self.wall.as_secs_f64(),
+            self.landed as f64 / self.batches.max(1) as f64,
+            self.batches as f64 / self.landed.max(1) as f64,
+            self.land.p50,
+            self.land.p90,
+            self.landed
+        )
+    }
+}
+
+/// `agents` agents, each on a folder of its own, edit a file and `jig land` `lands` times, pausing
+/// up to `think_ms` (a fixed pseudorandom schedule) before each. All start together.
+pub fn land_loop(
+    agents: usize,
+    lands: usize,
+    think_ms: u64,
+    settle_ms: u64,
+    tuning: Tuning,
+) -> LoopReport {
+    let sandbox = Sandbox::new();
+    generate(&sandbox.src());
+    let counter = sandbox.scratch().join("check-runs");
+    std::fs::write(sandbox.src().join("jig.toml"), tuning.jig_toml(&counter))
+        .expect("write the tuned jig.toml");
+    let user = sandbox.user_home();
+    let mut daemon = Daemon::start(
+        &sandbox.home(),
+        &sandbox.work(),
+        Some(&user),
+        &sandbox.scratch().join("jigd.err"),
+    );
+    let jig = Jig::new(&sandbox.home(), Some(&user));
+    let src = sandbox.src().to_string_lossy().into_owned();
+    let scratch = sandbox.scratch();
+    let imported = jig.run(
+        &scratch,
+        &["import", "--json", "--project", PROJECT, "--template", &src],
+    );
+    assert_eq!(imported.code, 0, "import failed: {}", imported.stdout);
+    let folders: Vec<PathBuf> = (0..agents)
+        .map(|id| {
+            let out = jig.as_agent(&format!("agent-{id:02}")).run(
+                &scratch,
+                &["start", "--json", "--project", PROJECT, "tarea"],
+            );
+            assert_eq!(out.code, 0, "start failed: {}", out.stdout);
+            PathBuf::from(out.result()["path"].as_str().expect("path"))
+        })
+        .collect();
+    let barrier = Barrier::new(agents + 1);
+    let mut latencies = Latencies::default();
+    let wall = thread::scope(|s| {
+        let handles: Vec<_> = folders
+            .iter()
+            .enumerate()
+            .map(|(id, path)| {
+                let jig = jig.as_agent(&format!("agent-{id:02}"));
+                let barrier = &barrier;
+                s.spawn(move || {
+                    let mut seed = id as u64 + 1;
+                    barrier.wait();
+                    (0..lands)
+                        .map(|i| {
+                            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                            let pause = (seed >> 33) % (think_ms + 1) + settle_ms;
+                            thread::sleep(Duration::from_millis(pause));
+                            let file = path.join(zone_dir(id)).join("d0/f0.txt");
+                            std::fs::write(&file, format!("agente {id}, cambio {i}\n"))
+                                .expect("edit");
+                            let out = jig.run(path, &["land", "--json", &format!("cambio {i}")]);
+                            assert_eq!(out.code, 0, "land failed: {}", out.stdout);
+                            out.elapsed
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let started = Instant::now();
+        for h in handles {
+            for elapsed in h.join().expect("an agent thread panicked") {
+                latencies.record("land", elapsed);
+            }
+        }
+        started.elapsed()
+    });
+    daemon.kill9();
+    LoopReport {
+        agents,
+        landed: agents * lands,
+        wall,
+        batches: std::fs::read_to_string(&counter).map_or(0, |t| t.lines().count()),
+        land: latencies.summary("land").expect("lands were measured"),
+    }
+}

@@ -176,6 +176,81 @@ fn upload_tip(repo: &Path, branch: Option<&str>) -> Result<(String, String), Str
     Ok((name, sha))
 }
 
+/// The first line of a Git LFS pointer, as a pattern for `git grep`.
+const LFS_POINTER: &str = "^version https://git-lfs\\.github\\.com/spec/v1$";
+
+/// A pointer is smaller than this (the LFS specification).
+const LFS_POINTER_MAX: u64 = 1024;
+
+/// What of the tree of `sha` an upload does not carry: its submodules, and the contents Git LFS
+/// keeps apart. Empty when it has neither.
+fn not_carried(repo: &Path, sha: &str) -> Result<String, String> {
+    let tree = git(repo, &["ls-tree", "-r", "-l", "-z", sha])?;
+    let mut submodules = Vec::new();
+    let mut declared = None;
+    let mut small = BTreeSet::new();
+    for entry in tree.split('\0') {
+        let Some((what, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if what.starts_with("160000 ") {
+            submodules.push(path);
+        } else if path == ".gitmodules" {
+            declared = Some(path);
+        }
+        let size = what.split_whitespace().nth(3).and_then(|n| n.parse().ok());
+        if size.is_some_and(|n: u64| n < LFS_POINTER_MAX) {
+            small.insert(path);
+        }
+    }
+    if submodules.is_empty() {
+        submodules.extend(declared);
+    }
+    // `git grep` fails when nothing matches.
+    let grep = |pattern: &str, within: &[&str]| -> Vec<String> {
+        let mut args = vec!["grep", "-G", "-z", "-l", "-I", "-e", pattern, sha, "--"];
+        args.extend(within);
+        let found = git(repo, &args).unwrap_or_default();
+        (found.split('\0'))
+            .filter_map(|f| f.strip_prefix(sha)?.strip_prefix(':'))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut pointers = grep(LFS_POINTER, &[]);
+    pointers.retain(|p| small.contains(p.as_str()));
+    let mut text = String::new();
+    if !submodules.is_empty() {
+        text.push_str(&tr!(es: "AVISO: los submódulos no se suben (ni su contenido ni a qué confirmación apuntan): {}\n", en: "WARNING: submodules are not uploaded (neither their content nor the commit they point at): {}\n",
+            some_of(&submodules)
+        ));
+    }
+    if !pointers.is_empty() {
+        text.push_str(&tr!(es: "AVISO: de los archivos de Git LFS llega solo el puntero, no el contenido: {}\n", en: "WARNING: of Git LFS files only the pointer arrives, not the content: {}\n",
+            some_of(&pointers)
+        ));
+    } else {
+        let attributes = grep("filter=lfs", &[":(glob)**/.gitattributes"]);
+        if !attributes.is_empty() {
+            text.push_str(&tr!(es: "AVISO: se usa Git LFS; de lo que guarde en LFS llega solo el puntero, no el contenido: {}\n", en: "WARNING: Git LFS is in use; of what it keeps only the pointer arrives, not the content: {}\n",
+                some_of(&attributes)
+            ));
+        }
+    }
+    Ok(text)
+}
+
+/// The first paths of a list, and how many more there are.
+fn some_of<S: AsRef<str>>(paths: &[S]) -> String {
+    let shown: Vec<String> = (paths.iter().take(20))
+        .map(|p| term::line(p.as_ref()))
+        .collect();
+    let more = match paths.len() - shown.len() {
+        0 => String::new(),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
 /// The bundle of `name`, without what `have` already holds when `name` follows it.
 fn bundle_of(repo: &Path, name: &str, have: Option<&str>) -> Result<Vec<u8>, String> {
     use jig_fs::os::DirBuilderExt as _;
@@ -663,21 +738,49 @@ impl App {
             Ok(l) => l,
             Err(e) => return self.git_refuse(&e),
         };
-        if self.cli.dry_run {
-            return self.compare_upload(&project, &dir, &sha, include_secrets);
+        let code = self.upload_from(
+            &project,
+            &dir,
+            &name,
+            &sha,
+            allow_mass_delete,
+            include_secrets,
+        );
+        // Said after the answer, and apart from it: what is on the standard output stays as it is.
+        if code == 0 {
+            match not_carried(&dir, &sha) {
+                Ok(said) => err(&said),
+                Err(e) => err(&format!("{}\n", term::line(&e))),
+            }
         }
-        if let Some(code) = self.history_upload(&project, &dir, &sha, allow_mass_delete) {
+        code
+    }
+
+    /// `jig git upload` of the commit `sha` (the reference `name`) of the repository `dir`.
+    fn upload_from(
+        &self,
+        project: &str,
+        dir: &Path,
+        name: &str,
+        sha: &str,
+        allow_mass_delete: bool,
+        include_secrets: bool,
+    ) -> u8 {
+        if self.cli.dry_run {
+            return self.compare_upload(project, dir, sha, include_secrets);
+        }
+        if let Some(code) = self.history_upload(project, dir, sha, allow_mass_delete) {
             return code;
         }
         // A bundle carries the history as it is: nothing leaves a secret out of it.
-        let secrets = match crate::git_history::secrets(&dir, &sha) {
+        let secrets = match crate::git_history::secrets(dir, sha) {
             Ok(secrets) => secrets,
             Err(e) => return self.git_refuse(&e),
         };
         // A bundle that goes, goes with every one of them.
         let entering: Vec<String> = secrets.iter().map(|(path, _)| path.clone()).collect();
         // Those the destination's `[scan]` takes go as they are.
-        let secrets = self.not_taken(&project, secrets);
+        let secrets = self.not_taken(project, secrets);
         if !secrets.is_empty() {
             if !include_secrets {
                 return self.git_refuse(&unfiltered(&secrets));
@@ -697,11 +800,11 @@ impl App {
                 Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => (true, None),
                 Err(fail) => return self.report(fail),
             };
-        if head.as_deref() == Some(sha.as_str()) {
+        if head.as_deref() == Some(sha) {
             let same = json!({"project": project, "commits": 0, "up_to_date": true, "head": sha});
             return self.git_say(same, &tr!(es: "{project} ya está en esa confirmación.", en: "{project} is already at that commit."));
         }
-        let bytes = match bundle_of(&dir, &name, head.as_deref()) {
+        let bytes = match bundle_of(dir, name, head.as_deref()) {
             Ok(b) => b,
             Err(e) => return self.git_refuse(
                 &tr!(es: "no se pudo hacer el bundle: {e}", en: "could not make the bundle: {e}"),

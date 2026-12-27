@@ -485,7 +485,10 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
     let mut added = 0u64;
     if done < upto {
         let mut cmd = git(Some(dest));
-        cmd.args(["fast-import", "--quiet", "--done"])
+        // Where `core.ignorecase` is set (macOS), `fast-import` takes `D Readme` + `M README` for the
+        // same entry and keeps the old name: a rename that only changes case would be lost.
+        cmd.args(["-c", "core.ignorecase=false"])
+            .args(["fast-import", "--quiet", "--done"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

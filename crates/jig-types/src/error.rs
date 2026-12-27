@@ -1,6 +1,6 @@
 // lang:file
 
-use crate::tr;
+use crate::{msg, tr};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -196,6 +196,16 @@ impl JigError {
         Self::new(ErrorCode::Corrupt, message)
     }
 
+    /// Something could not be written for lack of room on the disk: `details.reason` is `disk_full`.
+    pub fn disk_full() -> Self {
+        let message = msg!(
+            es: "no queda sitio en el disco: libera espacio y repite lo mismo. No se ha borrado nada tuyo; lo que haya quedado a medias se termina entonces",
+            en: "the disk is full: free some space and run the same again. Nothing of yours was deleted; whatever was left half-done is finished then"
+        );
+        Self::new(ErrorCode::Io, message.get())
+            .with_details(serde_json::json!({"reason": "disk_full"}))
+    }
+
     /// Shortcut for [`ErrorCode::Internal`].
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
@@ -210,10 +220,30 @@ impl fmt::Display for JigError {
 
 impl std::error::Error for JigError {}
 
+/// Whether `kind` says that a write found no room.
+fn out_of_space(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
 impl From<std::io::Error> for JigError {
     fn from(e: std::io::Error) -> Self {
         let code = match e.kind() {
             std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            kind if out_of_space(kind) => {
+                return JigError::disk_full();
+            }
+            // The system's refusal (not one jig words itself): what to do goes with it.
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                if e.raw_os_error().is_some() =>
+            {
+                return JigError::new(
+                    ErrorCode::Io,
+                    tr!(es: "sin permiso para leer o escribir en este equipo ({e}): revisa de quién es la carpeta donde trabajas (y ~/.jig) y sus permisos, y repite", en: "no permission to read or write on this computer ({e}): check who owns the folder you work in (and ~/.jig) and its permissions, then try again"),
+                );
+            }
             _ => ErrorCode::Io,
         };
         JigError::new(code, e.to_string())
@@ -222,6 +252,10 @@ impl From<std::io::Error> for JigError {
 
 impl From<serde_json::Error> for JigError {
     fn from(e: serde_json::Error) -> Self {
+        // A writer behind the serializer: the disk, not the JSON.
+        if e.io_error_kind().is_some_and(out_of_space) {
+            return Self::disk_full();
+        }
         JigError::new(ErrorCode::Internal, format!("json: {e}"))
     }
 }
@@ -277,10 +311,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_of_the_system_says_what_to_check() {
+        // 13 is EACCES on Unix and ERROR_INVALID_DATA on Windows.
+        if cfg!(unix) {
+            let e: JigError = std::io::Error::from_raw_os_error(13).into();
+            assert_eq!(e.code, ErrorCode::Io);
+            assert!(e.message.contains("permisos"), "{e}");
+            assert!(e.message.contains("os error 13"), "{e}");
+        }
+        let own = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "por qué");
+        assert_eq!(JigError::from(own).message, "por qué");
+    }
+
+    #[test]
     fn io_errors_map_to_codes() {
         let nf: JigError = std::io::Error::from(std::io::ErrorKind::NotFound).into();
         assert_eq!(nf.code, ErrorCode::NotFound);
         let other: JigError = std::io::Error::from(std::io::ErrorKind::PermissionDenied).into();
         assert_eq!(other.code, ErrorCode::Io);
+        let full: JigError = std::io::Error::from(std::io::ErrorKind::StorageFull).into();
+        assert_eq!(full.code, ErrorCode::Io);
+        assert_eq!(full.details["reason"], "disk_full");
+        assert!(!full.message.contains("os error"), "{full}");
     }
 }

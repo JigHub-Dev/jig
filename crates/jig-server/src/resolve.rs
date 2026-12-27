@@ -16,7 +16,7 @@ use jig_resolver::{
     SideInput, Verdict, default_test_globs, expand_files, has_conflict_marks, read_verdict,
     test_paths, write_package,
 };
-use jig_scan::{ApplyOptions, StatCache, apply_with, clone_tree, scan};
+use jig_scan::{ApplyOptions, StatCache, add_versioned, apply_with, clone_tree, scan};
 use jig_types::{Entry, EntryKind, ErrorCode, JigError, Manifest, RelPath, TxId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -238,16 +238,19 @@ fn rejected(
 
 /// Kinds of conflict a resolver can be given.
 fn resolvable(c: &FileConflict) -> bool {
-    matches!(
-        c.kind,
-        ConflictKind::ModifyModify
-            | ConflictKind::AddAdd
-            | ConflictKind::ModifyDelete
-            | ConflictKind::DeleteModify
-    ) && [c.base, c.mine, c.theirs]
-        .iter()
-        .flatten()
-        .all(|e| matches!(e.kind, EntryKind::File { .. }))
+    // Which name a file keeps is for a person or the agent to say.
+    c.rename.is_none()
+        && matches!(
+            c.kind,
+            ConflictKind::ModifyModify
+                | ConflictKind::AddAdd
+                | ConflictKind::ModifyDelete
+                | ConflictKind::DeleteModify
+        )
+        && [c.base, c.mine, c.theirs]
+            .iter()
+            .flatten()
+            .all(|e| matches!(e.kind, EntryKind::File { .. }))
 }
 
 fn entry_text(project: &Project, entry: Option<Entry>) -> Option<Vec<u8>> {
@@ -318,8 +321,13 @@ impl Project {
         let mut cache = StatCache::new();
         // A working copy of the trunk: what enters it is judged by `[scan]`, not here.
         cache.set_lets_secrets(true);
-        let now = scan(dir, &self.store, &mut cache)?.manifest;
-        apply_with(dir, &now, target, &self.store, ApplyOptions::default())?;
+        let mut now = scan(dir, &self.store, &mut cache)?.manifest;
+        add_versioned(dir, &self.store, &cache, target, &mut now)?;
+        let options = ApplyOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        apply_with(dir, &now, target, &self.store, options)?;
         self.store.sync_blobs()?;
         write_package_ignore(dir, cfg, &tip_manifest)?;
         if let Some(cmd) = setup {
@@ -628,8 +636,17 @@ impl FolderCtx<'_> {
         self.drop_marks()?;
         let photo = self.photo("resolve")?;
         let base = self.base()?;
-        let kit = MergeKit::new(&self.p.store, &cfg)?;
+        let kit = MergeKit::new(&self.p.store, &cfg)?.following(self.p);
         let merged = merge_files(&base, &photo.manifest, &tip_manifest, &kit.merger());
+        // A clash in a file the trunk renamed needs the folder's file moved first (`resolve` does).
+        if merged.conflicts.iter().any(|c| {
+            merged
+                .moved
+                .iter()
+                .any(|m| m.folder_moves && m.to == c.path)
+        }) {
+            return Ok(Round::Skip("disabled_for_kind"));
+        }
         if merged.conflicts.is_empty() {
             return Ok(Round::Skip("no_conflict"));
         }

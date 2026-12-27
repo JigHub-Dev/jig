@@ -129,7 +129,8 @@ pub struct MergeSettings {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BatchSettings {
-    /// Milliseconds the first `land` waits for others to join its batch (default 50, 0 to 5000).
+    /// Most milliseconds the first `land` waits for others to join its batch (default 50, 0 to
+    /// 5000). It only waits when another `land` is on its way or was just here.
     pub window_ms: Option<u64>,
     /// The most changes in one batch (default 32, 1 to 256).
     pub max_size: Option<usize>,

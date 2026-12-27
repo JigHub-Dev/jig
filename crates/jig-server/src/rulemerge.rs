@@ -7,15 +7,18 @@ use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jig_core::{
-    Blobs, ConflictHunk, ContentMerge, ContentMerger, FileConflict, MergeNote, RegenRequest,
-    Renumbered, Rule, RuleMerger, RuleSet, SequenceOutcome, diff, merge_files,
+    Blobs, ConflictHunk, ContentMerge, ContentMerger, FileConflict, History, MergeNote,
+    RegenRequest, RenameClash, Renumbered, Rule, RuleMerger, RuleSet, STRUCTURED_MAX_BYTES,
+    SequenceOutcome, Step, diff, merge_files, split_lines,
 };
 use jig_store::Store;
-use jig_types::{Entry, ErrorCode, Hash, JigError, Manifest, RelPath};
+use jig_types::{Entry, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRecord};
+
 use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::project::{FolderCtx, Project};
+use crate::trunkhist::TrunkHistory;
 use crate::util::{Result, conflict_kind};
 
 /// The refusal of a change that needs files regenerated where the server runs no command; `off` is
@@ -61,6 +64,8 @@ const RECENT_RECORDS: u64 = 2000;
 const MAX_HUNKS: usize = 8;
 const MAX_LINES: usize = 12;
 const MAX_LINE_BYTES: usize = 240;
+/// Files the `union` suggestion of a refused `land` names.
+const UNION_HINT_PATHS: usize = 3;
 
 /// The configuration to merge `draft` (made over `base`) under: the trunk's, without the `regenerate`
 /// rules the draft removes or changes. Their command (or the script it calls) may be gone with the draft,
@@ -124,13 +129,16 @@ pub(crate) struct MergeKit<'a> {
     rules: RuleSet,
     blobs: StoreBlobs<'a>,
     by_hand: bool,
+    history: Option<TrunkHistory<'a>>,
 }
 
 /// The rules, for a folder where no command may run: a generated file changed on both sides is then
 /// an ordinary conflict, never one side dropped for a regeneration that will not happen.
 pub(crate) struct KitMerger<'a> {
     rules: RuleMerger<'a>,
+    set: &'a RuleSet,
     by_hand: bool,
+    history: Option<&'a TrunkHistory<'a>>,
 }
 
 impl ContentMerger for KitMerger<'_> {
@@ -156,6 +164,34 @@ impl ContentMerger for KitMerger<'_> {
     ) -> SequenceOutcome {
         self.rules.after_merge(base, mine, theirs, merged)
     }
+
+    fn history(&self) -> Option<&dyn History> {
+        self.history.map(|_| self as &dyn History)
+    }
+}
+
+/// The trunk's history, without the files the project generates: their names follow their content.
+impl History for KitMerger<'_> {
+    fn follows(&self) -> bool {
+        self.history.is_some_and(History::follows)
+    }
+
+    fn since_removal(&self, path: &RelPath) -> Vec<Step> {
+        self.history
+            .map_or_else(Vec::new, |h| h.since_removal(path))
+    }
+
+    fn ignores(&self, path: &RelPath) -> bool {
+        matches!(self.set.by_path(path.as_str()), Some(Rule::Regenerate(_)))
+    }
+
+    fn alike(&self, a: &Entry, b: &Entry) -> bool {
+        self.history.is_some_and(|h| h.alike(a, b))
+    }
+
+    fn spellings_are_apart(&self) -> bool {
+        self.history.is_some_and(History::spellings_are_apart)
+    }
 }
 
 impl<'a> MergeKit<'a> {
@@ -165,6 +201,7 @@ impl<'a> MergeKit<'a> {
             rules: cfg.rule_set()?,
             blobs: StoreBlobs(store),
             by_hand: false,
+            history: None,
         })
     }
 
@@ -174,11 +211,23 @@ impl<'a> MergeKit<'a> {
         self
     }
 
+    /// Makes the merge follow the files renamed in the trunk of `project` or in the folder.
+    pub fn following(mut self, project: &'a Project) -> Self {
+        self.history = Some(TrunkHistory::new(
+            &project.store,
+            project.work_default.join(&project.name),
+            project.copy_follows_renames(),
+        ));
+        self
+    }
+
     /// The merger to pass to `merge_files`, `land_plan` and `sync_plan`.
     pub fn merger(&self) -> KitMerger<'_> {
         KitMerger {
             rules: RuleMerger::new(&self.rules, &self.blobs),
             by_hand: self.by_hand,
+            set: &self.rules,
+            history: self.history.as_ref(),
         }
     }
 }
@@ -212,6 +261,36 @@ fn hunk_json(h: &ConflictHunk) -> Value {
 }
 
 impl Project {
+    fn change_brief(&self, record: &TxRecord) -> Value {
+        json!({
+            "tx": record.id.0,
+            "motive": record.motive,
+            "agent": record.author.agent,
+            "task": record.task,
+            "note": self.note_brief(record.id.0),
+        })
+    }
+
+    /// The trunk change behind a conflict about names, and how the text of the conflict names it.
+    fn rename_change(&self, clash: &RenameClash, found: Option<&Value>) -> (Value, String) {
+        let change = clash
+            .tx
+            .and_then(|tx| self.store.record(TxId(tx)).ok())
+            .map(|record| self.change_brief(&record))
+            .or_else(|| found.cloned())
+            .unwrap_or(Value::Null);
+        let who = match (change["tx"].as_u64(), change["agent"].as_str()) {
+            (Some(tx), Some(agent)) => {
+                tr!(es: "@{tx} (agente {agent})", en: "@{tx} (agent {agent})")
+            }
+            (Some(tx), None) => format!("@{tx}"),
+            (None, _) => msg!(es: "otro cambio del mismo lote", en: "another change of this batch")
+                .get()
+                .to_string(),
+        };
+        (change, who)
+    }
+
     /// For each path, the latest trunk change after `base_tx` that touched it: `{tx, motive, agent, task}`.
     fn trunk_changes_of(&self, base_tx: u64, paths: &HashSet<&RelPath>) -> HashMap<RelPath, Value> {
         let mut found = HashMap::new();
@@ -224,16 +303,7 @@ impl Project {
         for record in records.iter().rev() {
             for change in &record.changes {
                 if paths.contains(&change.path) && !found.contains_key(&change.path) {
-                    found.insert(
-                        change.path.clone(),
-                        json!({
-                            "tx": record.id.0,
-                            "motive": record.motive,
-                            "agent": record.author.agent,
-                            "task": record.task,
-                            "note": self.note_brief(record.id.0),
-                        }),
-                    );
+                    found.insert(change.path.clone(), self.change_brief(record));
                 }
             }
             if found.len() == paths.len() {
@@ -241,6 +311,30 @@ impl Project {
             }
         }
         found
+    }
+
+    /// One line for a refused `land`, naming the files whose only clash is that both sides added
+    /// lines at their end, with the `jig.toml` rule that joins such additions. Empty when there is
+    /// none, or for a file some rule of the project already covers.
+    pub(crate) fn union_hint(&self, conflicts: &[FileConflict]) -> String {
+        let Ok(rules) = self.tip_config().and_then(|cfg| cfg.rule_set()) else {
+            return String::new();
+        };
+        let paths: Vec<String> = conflicts
+            .iter()
+            .filter(|c| rules.by_path(c.path.as_str()).is_none())
+            .filter(|c| appended_by_both(&self.store, c))
+            .take(UNION_HINT_PATHS)
+            .map(|c| format!("\"{}\"", c.path.as_str()))
+            .collect();
+        if paths.is_empty() {
+            return String::new();
+        }
+        let paths = paths.join(", ");
+        tr!(
+            es: "Los dos añadieron al final de {paths}: si es un registro, una lista o un CHANGELOG, la regla union junta esas adiciones sola. Entra primero en jig.toml (jig land --paths jig.toml) estas tres líneas: [[merge.rules]] · paths = [{paths}] · rule = \"union\"",
+            en: "Both sides added to the end of {paths}: for a registry, a list or a CHANGELOG, the union rule joins such additions by itself. First land in jig.toml (jig land --paths jig.toml) these three lines: [[merge.rules]] · paths = [{paths}] · rule = \"union\""
+        )
     }
 
     /// The conflict reports of contract F2 §A.7; `base_tx` is the trunk version the folder started from.
@@ -253,6 +347,13 @@ impl Project {
                 .map(|c| {
                     let detail = c.detail.as_ref();
                     let hunks = detail.map(|d| d.hunks.as_slice()).unwrap_or(&[]);
+                    let mut theirs_change = changes.get(&c.path).cloned().unwrap_or(Value::Null);
+                    let mut note = detail.and_then(|d| d.note.clone());
+                    if let Some(rename) = &c.rename {
+                        let (change, who) = self.rename_change(rename, changes.get(&c.path));
+                        note = Some(crate::trunkhist::note(&c.path, rename, &who));
+                        theirs_change = change;
+                    }
                     json!({
                         "path": c.path.as_str(),
                         "kind": conflict_kind(c.kind),
@@ -261,13 +362,43 @@ impl Project {
                         "hunks": hunks.iter().take(MAX_HUNKS).map(hunk_json).collect::<Vec<_>>(),
                         "hunks_more": hunks.len().saturating_sub(MAX_HUNKS),
                         "keys": detail.map(|d| d.keys.clone()).unwrap_or_default(),
-                        "note": detail.and_then(|d| d.note.clone()),
-                        "theirs_change": changes.get(&c.path).cloned().unwrap_or(Value::Null),
+                        "note": note,
+                        "theirs_change": theirs_change,
                     })
                 })
                 .collect(),
         )
     }
+}
+
+/// Whether the only clash of `c` is that each side added lines after the last line of the base, in a
+/// file a `union` rule could be written for.
+fn appended_by_both(store: &Store, c: &FileConflict) -> bool {
+    let path = c.path.as_str();
+    // A pattern of `jig.toml` cannot name these literally; `jig.toml` itself is never a list.
+    let unnameable = |ch: char| ch.is_control() || "*?[]{}\\\"".contains(ch);
+    if path == CONFIG_FILE || path.contains(unnameable) {
+        return false;
+    }
+    let (Some(base), Some(mine), Some(theirs), Some(detail)) =
+        (c.base, c.mine, c.theirs, &c.detail)
+    else {
+        return false;
+    };
+    let [hunk] = detail.hunks.as_slice() else {
+        return false;
+    };
+    detail.rule == "lines"
+        && detail.fallback.is_none()
+        && hunk.base.count == 0
+        && hunk.mine.count > 0
+        && hunk.theirs.count > 0
+        && [base, mine, theirs]
+            .iter()
+            .all(|e| e.size <= STRUCTURED_MAX_BYTES)
+        && store
+            .read(&base.hash)
+            .is_ok_and(|data| hunk.base.start == split_lines(&data).len() + 1)
 }
 
 /// `[{path, rule}]` of the paths a rule combined.

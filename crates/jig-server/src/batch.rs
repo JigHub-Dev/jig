@@ -2,15 +2,23 @@
 //! folder of their own, one `check` covers them all, and they enter with consecutive numbers.
 //!
 //! There is no worker thread. The first `land` that finds no batch running becomes the leader: it
-//! waits at most `window_ms` for company, runs the batch and then hands the lead to the oldest
-//! `land` still waiting (a message on its channel), so every thread answers its own request as
-//! soon as its batch is done and nothing but this queue is shared between agents.
+//! runs the batch and then hands the lead to the oldest `land` still waiting (a message on its
+//! channel), so every thread answers its own request as soon as its batch is done and nothing but
+//! this queue is shared between agents.
+//!
+//! Before its batch the first leader waits at most `window_ms` for company, but only when there is
+//! a sign of any: another `land` in the server (queued, or still taking its folder's photo), or one
+//! of someone else that arrived or ended lately (see [`company_horizon`]). A lone `land` does not
+//! wait, and neither does one in a project whose batches run nothing (no `check`, no zone command):
+//! there the window would only add latency, since lands that arrive while a batch runs join the next.
 
 // lang:file
 
 use jig_types::lang::Text;
 use jig_types::{msg, tr};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -52,7 +60,7 @@ const OVERLAP_PATHS: usize = 12;
 
 /// A group id no other group of this process has.
 pub(crate) fn next_group() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static GROUPS: AtomicU64 = AtomicU64::new(1);
     GROUPS.fetch_add(1, Ordering::Relaxed)
 }
@@ -147,6 +155,8 @@ pub(crate) struct Landed {
 pub(crate) struct Batcher {
     state: Mutex<QueueState>,
     wake: Condvar,
+    /// The `land`s the server is working on, from before their photo until they are answered.
+    coming: AtomicUsize,
     /// What `queue` shows: the batch being entered and the last ones (petition P4.3).
     pub(crate) view: Mutex<crate::queue::QueueView>,
 }
@@ -155,9 +165,88 @@ pub(crate) struct Batcher {
 struct QueueState {
     queue: VecDeque<Job>,
     running: bool,
+    /// Who last arrived or ended, and when: the two latest different ones, newest first. Two are
+    /// enough to know whether anyone but a given one was here lately.
+    recent: [Option<(String, Instant)>; 2],
+}
+
+impl QueueState {
+    fn note(&mut self, who: &str) {
+        if self.recent[0].as_ref().is_none_or(|(last, _)| last != who) {
+            self.recent[1] = self.recent[0].take();
+        }
+        self.recent[0] = Some((who.to_string(), Instant::now()));
+    }
+
+    fn other_within(&self, who: &str, window: Duration) -> bool {
+        self.recent
+            .iter()
+            .flatten()
+            .any(|(other, at)| other != who && at.elapsed() < window)
+    }
+}
+
+thread_local! {
+    /// Whether the request of this thread is one of [`Batcher::coming`].
+    static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A `land` the server is working on; see [`Batcher::announce`].
+pub(crate) struct Coming<'a>(&'a Batcher);
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        self.0.coming.fetch_sub(1, Ordering::SeqCst);
+        ANNOUNCED.set(false);
+    }
+}
+
+/// How far back somebody else's `land` still announces company: far longer than the window itself,
+/// since agents working side by side leave gaps between their lands that are longer than it.
+fn company_horizon(window: Duration) -> Duration {
+    (window * 20).max(Duration::from_secs(1))
+}
+
+/// Who a job is, to tell one lander's own last `land` from somebody else's.
+fn lander(job: &Job) -> &str {
+    if job.folder.is_empty() {
+        &job.author.agent
+    } else {
+        &job.folder
+    }
 }
 
 impl Batcher {
+    /// Says a `land` is on its way, so a leader that gets to the queue first waits for it.
+    pub(crate) fn announce(&self) -> Coming<'_> {
+        self.coming.fetch_add(1, Ordering::SeqCst);
+        ANNOUNCED.set(true);
+        Coming(self)
+    }
+
+    /// Whether the leader, whose job heads the queue, has a reason to wait for others.
+    fn expects_company(&self, st: &QueueState, window: Duration) -> bool {
+        let own = usize::from(ANNOUNCED.get());
+        st.queue.len() > 1
+            || self.coming.load(Ordering::SeqCst) > own
+            || (st.queue.front())
+                .is_some_and(|j| st.other_within(lander(j), company_horizon(window)))
+    }
+
+    /// Keeps every `land` that arrives in the queue until [`Batcher::release`].
+    #[cfg(test)]
+    pub(crate) fn hold(&self) {
+        lock(&self.state).running = true;
+    }
+
+    /// Hands the lead to the oldest `land` that [`Batcher::hold`] kept waiting.
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        let st = lock(&self.state);
+        let first = st.queue.front().expect("a land waits");
+        assert!(first.reply.send(Msg::Lead).is_ok());
+    }
+
     /// Whether a `land` is being entered or waits to be (the quiet-machine test of `mode = "idle"`).
     pub(crate) fn busy(&self) -> bool {
         let st = lock(&self.state);
@@ -536,8 +625,10 @@ impl Project {
             e["motive"] = json!(crate::dossier::brief(&job.motive));
             e
         };
+        let me = lander(&job).to_string();
         let first = {
             let mut st = lock(&self.batcher.state);
+            st.note(&me);
             st.queue.push_back(job);
             !std::mem::replace(&mut st.running, true)
         };
@@ -547,6 +638,7 @@ impl Project {
             self.lead(true);
         }
         let verdict = self.await_verdict(rx, who);
+        lock(&self.batcher.state).note(&me);
         if matches!(verdict, Ok(Outcome::Landed(_))) {
             charge.keep();
         }
@@ -563,6 +655,7 @@ impl Project {
         };
         let _pinned = self.pin(jobs.iter().flat_map(|(job, _)| job.contents()));
         let mut waiting = Vec::with_capacity(jobs.len());
+        let me = jobs.first().map(|(job, _)| lander(job).to_string());
         let first = {
             let mut st = lock(&self.batcher.state);
             for (job, rx) in jobs {
@@ -573,6 +666,7 @@ impl Project {
                     "task": job.task,
                 });
                 waiting.push((rx, who));
+                st.note(lander(&job));
                 st.queue.push_back(job);
             }
             !std::mem::replace(&mut st.running, true)
@@ -585,6 +679,9 @@ impl Project {
             .into_iter()
             .map(|(rx, who)| self.await_verdict(&rx, who))
             .collect();
+        if let Some(me) = me {
+            lock(&self.batcher.state).note(&me);
+        }
         // A group enters whole or not at all.
         if verdicts.iter().any(|v| matches!(v, Ok(Outcome::Landed(_)))) {
             charge.keep();
@@ -632,19 +729,30 @@ impl Project {
         }
     }
 
-    /// Runs the next batch: waits for company first when `window` (nobody was running before),
-    /// then hands the lead to the oldest `land` still waiting.
+    /// Runs the next batch: waits for company first when `window` (nobody was running before) and
+    /// there is a sign of it, then hands the lead to the oldest `land` still waiting.
     fn lead(&self, window: bool) {
         let _guard = LeadGuard(&self.batcher);
         let cfg = self.tip_config().unwrap_or_default();
         let max = cfg.batch_max_size();
         let batch_id = self.batcher.next_batch_id();
+        // Waiting only pays when the batch runs something (a check, or a zone's command) on this
+        // server: sharing that run is the saving. Without one, whoever arrives while a batch runs
+        // joins the next.
+        let waits = window
+            && (cfg.commands.check.is_some()
+                || cfg
+                    .zone_list()
+                    .is_ok_and(|zones| zones.iter().any(|z| z.command.is_some())))
+            && self.runs_commands();
         let jobs: Vec<Job> = {
             let mut st = lock(&self.batcher.state);
-            if window {
+            if waits {
                 let opened = st.queue.front().map_or_else(Instant::now, |j| j.enqueued);
-                let deadline = opened + cfg.batch_window();
-                while st.queue.len() < max {
+                let span = cfg.batch_window();
+                let deadline = opened + span;
+                let company = self.batcher.expects_company(&st, span);
+                while company && st.queue.len() < max {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
@@ -759,7 +867,7 @@ impl Project {
         for job in batch.jobs {
             cfg = draft_config(&self.store, &job.base, &job.photo, &tip_manifest, &cfg)?;
         }
-        let kit = MergeKit::new(&self.store, &cfg)?;
+        let kit = MergeKit::new(&self.store, &cfg)?.following(self);
         let zones = cfg.zone_list()?;
         let jobs = batch.jobs;
         // A conditional change is judged against the tip this pass joins onto (the commit only
@@ -864,14 +972,17 @@ impl Project {
             let verdict = self.refusal(tip, jobs, &undecided, undecided[pos], rejection);
             batch.answer(undecided[pos], verdict);
         }
-        let members: Vec<Member> = plan
-            .members
-            .into_iter()
-            .map(|planned| Member {
-                job: undecided[planned.index],
-                planned,
-            })
-            .collect();
+        let mut members: Vec<Member> = Vec::with_capacity(plan.members.len());
+        for planned in plan.members {
+            let job = undecided[planned.index];
+            // A followed edit writes a path the folder never named: the writer must be let there too.
+            let followed = planned.moved.iter().map(|m| &m.to);
+            if let Err(e) = jobs[job].writer.admit_paths(followed) {
+                batch.answer(job, Err(e));
+                continue;
+            }
+            members.push(Member { job, planned });
+        }
         if members.is_empty() {
             for i in contained {
                 batch.answer(i, Ok(Outcome::Empty));
@@ -1076,11 +1187,13 @@ impl Project {
         } else {
             msg!(es: "chocan con el tronco", en: "clash with the trunk").get()
         };
-        JigError::new(
-            ErrorCode::Conflict,
-            tr!(es: "{} archivo(s) {what}", en: "{} file(s) {what}", conflicts.len()),
-        )
-        .with_details(json!({
+        let mut message = tr!(es: "{} archivo(s) {what}", en: "{} file(s) {what}", conflicts.len());
+        let hint = self.union_hint(conflicts);
+        if !hint.is_empty() {
+            message.push('\n');
+            message.push_str(&hint);
+        }
+        JigError::new(ErrorCode::Conflict, message).with_details(json!({
             "reason": "file_conflict",
             "tip": tip.0,
             "conflicts": list,

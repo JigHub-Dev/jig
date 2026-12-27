@@ -234,6 +234,7 @@ impl Project {
             return Err(JigError::invalid(msg!(es: "el motivo del land no puede estar vacío", en: "the land reason cannot be empty").get()));
         }
         let trial = jig_store::Trial::new(false);
+        let _coming = self.batcher.announce();
         let landed = trial.run(|| {
             self.with_folder(folder, |ctx| {
                 ctx.check_owner(caller)?;

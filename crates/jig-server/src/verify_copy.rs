@@ -11,7 +11,7 @@ use jig_types::tr;
 use std::path::Path;
 
 use jig_core::diff;
-use jig_scan::{StatCache, scan};
+use jig_scan::{StatCache, add_versioned, scan};
 use jig_types::{JigError, Manifest, Result};
 
 use crate::config::ProjectConfig;
@@ -65,7 +65,8 @@ impl Project {
         };
         let mut cache = self.build_tree(&dir.path, tree, cfg, env)?;
         self.set_secret_brakes(&mut cache, &[tree])?;
-        let built = scan(&dir.path, &self.store, &mut cache)?.manifest;
+        let mut built = scan(&dir.path, &self.store, &mut cache)?.manifest;
+        add_versioned(&dir.path, &self.store, &cache, tree, &mut built)?;
         if let Some(change) = diff(tree, &built).first() {
             return Err(JigError::internal(
                 tr!(es: "la copia para verificar no quedó como el árbol en {}", en: "the copy to verify did not match the tree at {}", change.path),

@@ -50,6 +50,9 @@ The server checks, not the client. In order of where to look:
 
 1. **Ignore rules** (`.gitignore`, `.ignore`, `.jigignore`): ignored files are not photographed. A rule file
    over its size or pattern limit is an error, never partly applied (`crates/jig-scan/src/rules.rs`).
+   The exception is a new project made from Git (`git import`, a first upload): what a commit holds arrives
+   even if `.gitignore` covers it (`.ignore` and `.jigignore` still count). And, as in Git, what a folder's
+   base holds stays versioned there: its changes and its deletion are seen whatever a rule file says.
 2. **Paths**: `.jig` and `.git` never enter. A symlink must stay inside the project (`link_stays_inside`).
 3. **Source only** (`crates/jig-server/src/landfilter.rs`): build directories, compiled binaries and oversized files
    are refused. `[land] allow` lists exceptions.

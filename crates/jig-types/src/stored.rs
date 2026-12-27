@@ -11,6 +11,7 @@
 //! list of changes of a resolver's line.
 
 use std::borrow::Cow;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
@@ -38,6 +39,9 @@ pub const MOTIVES: &[Pair] = &[
         "imported from git ({b} @ {s}): {m}",
     ),
     ("importación inicial", "initial import"),
+    ("revertido: {w} (@{n}: {*m})", "reverted: {w} (@{n}: {*m})"),
+    // Cut to its size limit, without the closing parenthesis.
+    ("revertido: {w} (@{n}: {m}", "reverted: {w} (@{n}: {m}"),
     ("proyecto creado", "project created"),
     ("copia del tronco {t} de {u}", "copy of trunk {t} from {u}"),
     (
@@ -242,6 +246,10 @@ pub const FIXED: &[Pair] = &[
     ("confirmación", "confirmation"),
     ("búsqueda", "search"),
     ("sobre el último verde", "on the last green"),
+    (
+        "sobre el primer cambio con pruebas",
+        "on the first change with tests",
+    ),
     (
         "repetir el primero que falla",
         "repeating the first that fails",
@@ -529,28 +537,140 @@ fn captures<'a, 't>(parts: &'a [Part], text: &'t str) -> Option<Vec<(&'a str, &'
     Some(found)
 }
 
-/// `text` in the language `to`, read with the first pair of `tables` it matches; `None` when none does.
-pub fn translate(tables: &[&[Pair]], to: Lang, text: &str) -> Option<String> {
-    for (es, en) in tables.iter().flat_map(|t| t.iter()) {
-        let (from, into) = match to {
-            Lang::En => (es, en),
-            Lang::Es => (en, es),
-        };
-        // Cheap refusal before the pattern is taken apart.
-        let head = from.split(['{', '}']).next().unwrap_or("");
-        if !text.starts_with(head) {
-            continue;
+/// A pair in one of its directions; each side is taken apart the first time it is needed.
+struct Pattern {
+    /// What a text must start with: the pattern up to its first brace.
+    head: &'static str,
+    from: &'static str,
+    into: &'static str,
+    /// The parts of `from`, and the length of its fixed text: no shorter text is one.
+    read: OnceLock<(Vec<Part>, usize)>,
+    written: OnceLock<Vec<Part>>,
+}
+
+impl Pattern {
+    /// The variable parts of `text` if it is this pattern.
+    fn captures<'t>(&self, text: &'t str) -> Option<Vec<(&str, &'t str)>> {
+        // Cheap refusals: a text starts with the head, holds all the fixed text and ends with what
+        // closes the pattern.
+        if !text.starts_with(self.head) {
+            return None;
         }
-        let parts = parse(from);
-        let Some(found) = captures(&parts, text) else {
+        let (parts, shortest) = self.read.get_or_init(|| {
+            let parts = parse(self.from);
+            let fixed = |p: &Part| match p {
+                Part::Text(t) => t.len(),
+                Part::Var { .. } => 0,
+            };
+            let shortest = parts.iter().map(fixed).sum();
+            (parts, shortest)
+        });
+        if text.len() < *shortest
+            || matches!(parts.last(), Some(Part::Text(end)) if !text.ends_with(end.as_str()))
+        {
+            return None;
+        }
+        captures(parts, text)
+    }
+}
+
+/// A table indexed for one language. The positions keep the order of the table.
+struct Prepared {
+    patterns: Vec<Pattern>,
+    /// The patterns whose head starts with each byte.
+    by_first: [Vec<u32>; 256],
+    /// The patterns with no head: any text may be one.
+    headless: Vec<u32>,
+}
+
+impl Prepared {
+    fn new(table: &'static [Pair], to: Lang) -> Self {
+        let mut prepared = Prepared {
+            patterns: Vec::with_capacity(table.len()),
+            by_first: std::array::from_fn(|_| Vec::new()),
+            headless: Vec::new(),
+        };
+        for (at, (es, en)) in (0..).zip(table) {
+            let (from, into) = match to {
+                Lang::En => (*es, *en),
+                Lang::Es => (*en, *es),
+            };
+            let head = from.split(['{', '}']).next().unwrap_or("");
+            match head.as_bytes().first() {
+                Some(&byte) => prepared.by_first[usize::from(byte)].push(at),
+                None => prepared.headless.push(at),
+            }
+            prepared.patterns.push(Pattern {
+                head,
+                from,
+                into,
+                read: OnceLock::new(),
+                written: OnceLock::new(),
+            });
+        }
+        prepared
+    }
+
+    /// The first pattern of the table that `text` is, and its variable parts.
+    fn find<'t>(&self, text: &'t str) -> Option<(&Pattern, Vec<(&str, &'t str)>)> {
+        let mut headed: &[u32] = text
+            .as_bytes()
+            .first()
+            .map_or(&[], |&byte| &self.by_first[usize::from(byte)]);
+        let mut headless: &[u32] = &self.headless;
+        // Both lists are in the order of the table: read together, so is what they hold.
+        loop {
+            let from_headed = match (headed.first(), headless.first()) {
+                (Some(a), Some(b)) => a < b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return None,
+            };
+            let list = if from_headed {
+                &mut headed
+            } else {
+                &mut headless
+            };
+            let pattern = &self.patterns[list[0] as usize];
+            *list = &list[1..];
+            if let Some(found) = pattern.captures(text) {
+                return Some((pattern, found));
+            }
+        }
+    }
+}
+
+/// `table` indexed for `to`, once in the life of the process. A table is in the binary, so there
+/// are few of them and what is kept does not grow.
+fn prepared(table: &'static [Pair], to: Lang) -> &'static Prepared {
+    type Kept = Vec<((usize, usize, bool), &'static Prepared)>;
+    static KEPT: RwLock<Kept> = RwLock::new(Vec::new());
+    let key = (table.as_ptr() as usize, table.len(), to == Lang::En);
+    let held = |kept: &Kept| kept.iter().find(|(k, _)| *k == key).map(|k| k.1);
+    if let Some(found) = held(&KEPT.read().unwrap_or_else(PoisonError::into_inner)) {
+        return found;
+    }
+    let mut kept = KEPT.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = held(&kept) {
+        return found;
+    }
+    let built: &'static Prepared = Box::leak(Box::new(Prepared::new(table, to)));
+    kept.push((key, built));
+    built
+}
+
+/// `text` in the language `to`, read with the first pair of `tables` it matches; `None` when none does.
+pub fn translate(tables: &[&'static [Pair]], to: Lang, text: &str) -> Option<String> {
+    for table in tables {
+        let Some((pattern, found)) = prepared(table, to).find(text) else {
             continue;
         };
         let mut out = String::new();
-        for part in parse(into) {
+        for part in pattern.written.get_or_init(|| parse(pattern.into)) {
             match part {
-                Part::Text(literal) => out.push_str(&literal),
+                Part::Text(literal) => out.push_str(literal),
                 Part::Var { mark, name } => {
-                    let value = found.iter().find(|(n, _)| *n == name).map_or("", |f| f.1);
+                    let value = found.iter().find(|(n, _)| n == name).map_or("", |f| f.1);
                     match mark {
                         Some('*') => match translate(tables, to, value) {
                             Some(inner) => out.push_str(&inner),
@@ -573,7 +693,7 @@ pub fn translate(tables: &[&[Pair]], to: Lang, text: &str) -> Option<String> {
     None
 }
 
-fn read<'a>(tables: &[&[Pair]], to: Lang, stored: &'a str) -> Cow<'a, str> {
+fn read<'a>(tables: &[&'static [Pair]], to: Lang, stored: &'a str) -> Cow<'a, str> {
     match to {
         Lang::Es => Cow::Borrowed(stored),
         Lang::En => translate(tables, to, stored).map_or(Cow::Borrowed(stored), Cow::Owned),
@@ -602,7 +722,7 @@ pub fn shown_name(stored: &str) -> Cow<'_, str> {
 
 /// Reads in `to` what an answer carries as jig wrote it down, by the key that holds it. `messages`
 /// are the tables for what may be anything jig says. An answer for `--json` never passes here.
-pub fn read_answer(answer: &mut Value, to: Lang, messages: &[&[Pair]]) {
+pub fn read_answer(answer: &mut Value, to: Lang, messages: &[&'static [Pair]]) {
     if to == Lang::Es {
         return;
     }
@@ -611,8 +731,8 @@ pub fn read_answer(answer: &mut Value, to: Lang, messages: &[&[Pair]]) {
             for (key, value) in map.iter_mut() {
                 match value {
                     Value::String(text) => {
-                        let tables: &[&[Pair]] = match key.as_str() {
-                            "motive" | "purpose" => &[MOTIVES],
+                        let tables: &[&'static [Pair]] = match key.as_str() {
+                            "motive" | "last_motive" | "purpose" => &[MOTIVES],
                             "task" => &[NAMES],
                             // A code, a person's words, or what a rule writes of a marker.
                             "reason" | "by" => &[NAMES],

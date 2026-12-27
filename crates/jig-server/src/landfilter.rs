@@ -35,6 +35,8 @@ use crate::util::Result;
 
 /// Default of `[land] max_file_bytes`.
 pub(crate) const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The rule file that says nothing of what Git already versions.
+const GITIGNORE: &str = ".gitignore";
 /// Bytes of a file the content rules look at.
 const HEAD: usize = 4096;
 /// Where a "generated" marker counts: the header of the file.
@@ -249,7 +251,7 @@ impl Filter {
     }
 }
 
-const LEFT_LINK: Text = msg!(
+pub(crate) const LEFT_LINK: Text = msg!(
     es: "es un enlace simbólico que sale del proyecto (o que hace de archivo de ignorar)",
     en: "it is a symlink that leaves the project (or stands in for an ignore file)"
 );
@@ -738,6 +740,21 @@ impl Warned {
     }
 }
 
+/// The rules of `tree` for files Git versions: its `.ignore` and `.jigignore`.
+pub(crate) fn rules_without_gitignore(
+    tree: &Manifest,
+    read: impl FnMut(&Entry) -> Result<Vec<u8>>,
+) -> Result<TreeRules> {
+    let mut own = Manifest::new();
+    for (path, entry) in &tree.entries {
+        let name = path.file_name();
+        if name != GITIGNORE && RULE_FILES.contains(&name) {
+            own.insert(path.clone(), *entry);
+        }
+    }
+    TreeRules::of_tree(&own, read)
+}
+
 pub(crate) struct ImportScreen {
     filter: Filter,
     rules: Option<TreeRules>,
@@ -758,6 +775,9 @@ pub(crate) struct ImportScreen {
     refused: BTreeMap<String, String>,
     /// How many of the files left out the report names.
     pub(crate) listed: usize,
+    /// The files are the ones Git versions, making a new project: what `.gitignore` covers was
+    /// added on purpose and arrives too. `.ignore` and `.jigignore` still count.
+    pub(crate) versioned: bool,
     /// When the import that sweeps must have ended.
     pub(crate) deadline: Option<Instant>,
 }
@@ -776,6 +796,7 @@ impl ImportScreen {
             refusing: None,
             refused: BTreeMap::new(),
             listed: LIST_CAP,
+            versioned: false,
             deadline: None,
         }
     }
@@ -789,9 +810,12 @@ impl ImportScreen {
         paths: &[RelPath],
     ) -> Result<()> {
         if self.rules.is_none() || paths.iter().any(|p| RULE_FILES.contains(&p.file_name())) {
-            self.rules = Some(TreeRules::of_tree(manifest, |entry| {
-                store.read(&entry.hash)
-            })?);
+            // All of them first: folders read every one, so they must fit their budget.
+            let mut rules = TreeRules::of_tree(manifest, |entry| store.read(&entry.hash))?;
+            if self.versioned {
+                rules = rules_without_gitignore(manifest, |entry| store.read(&entry.hash))?;
+            }
+            self.rules = Some(rules);
         }
         for path in paths {
             check_deadline(self.deadline)?;
@@ -913,7 +937,8 @@ impl ImportScreen {
         let mut rule_files = Manifest::new();
         let mut contents = HashMap::new();
         for f in files {
-            if RULE_FILES.contains(&f.path.file_name()) && !f.link {
+            let name = f.path.file_name();
+            if RULE_FILES.contains(&name) && !(self.versioned && name == GITIGNORE) && !f.link {
                 let hash = Hash::of(&f.head);
                 contents.insert(hash, f.head.as_slice());
                 rule_files.insert(f.path.clone(), offered_entry(f, hash, f.head.len() as u64));

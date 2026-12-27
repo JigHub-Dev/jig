@@ -303,6 +303,11 @@ fn run_ctl(program: &str, args: &[&str]) -> Result<String, String> {
 
 /// The pid of the `jigd` that answers on `socket`, when one does (a short, single attempt).
 pub fn ping(socket: &Path) -> Option<u32> {
+    running(socket)?["pid"].as_u64().map(|p| p as u32)
+}
+
+/// What the `jigd` that answers on `socket` says of itself: its `pid`, `version` and `built_from`.
+pub(crate) fn running(socket: &Path) -> Option<Value> {
     let stream = jig_fs::connect_socket(socket).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     stream
@@ -314,8 +319,9 @@ pub fn ping(socket: &Path) -> Option<u32> {
         .ok()?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).ok()?;
-    let v: Value = serde_json::from_str(&reply).ok()?;
-    v["result"]["pid"].as_u64().map(|p| p as u32)
+    let mut v: Value = serde_json::from_str(&reply).ok()?;
+    let result = v["result"].take();
+    result.is_object().then_some(result)
 }
 
 fn wait_for_ping(socket: &Path, limit: Duration) -> Option<u32> {
@@ -383,6 +389,12 @@ fn service_lock(home: &Path) -> Result<File, String> {
 
 /// The name of the service file among `dirs` that runs a `jigd` for `home`.
 fn unit_serving(home: &Path, dirs: &[PathBuf], mac: bool) -> Option<String> {
+    let file = unit_file(home, dirs, mac)?;
+    file.file_stem().map(|s| s.to_string_lossy().into_owned())
+}
+
+/// The service file among `dirs` that runs a `jigd` for `home`.
+fn unit_file(home: &Path, dirs: &[PathBuf], mac: bool) -> Option<PathBuf> {
     let mut homes = vec![std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf())];
     if let Ok(real) = jig_fs::canonicalize(home) {
         homes.push(real);
@@ -412,7 +424,7 @@ fn unit_serving(home: &Path, dirs: &[PathBuf], mac: bool) -> Option<String> {
                 continue;
             };
             if text.contains("jigd") && needles.iter().any(|n| text.contains(n.as_str())) {
-                return path.file_stem().map(|s| s.to_string_lossy().into_owned());
+                return Some(path);
             }
         }
     }
@@ -434,6 +446,115 @@ fn unit_dirs() -> Vec<PathBuf> {
         dirs.push("/etc/systemd/system".into());
         dirs
     }
+}
+
+/// A service file of this machine that runs the `jigd` of a home.
+struct Unit {
+    /// LaunchAgent label or systemd unit name.
+    label: String,
+    path: PathBuf,
+    /// A systemd unit of the system, not of the user.
+    system: bool,
+}
+
+impl Unit {
+    fn of(home: &Path) -> Option<Unit> {
+        let path = unit_file(home, &unit_dirs(), cfg!(target_os = "macos"))?;
+        let label = path.file_stem()?.to_string_lossy().into_owned();
+        let system = path.starts_with("/etc/systemd/system");
+        Some(Unit {
+            label,
+            path,
+            system,
+        })
+    }
+
+    fn file(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    fn systemctl(&self, args: &[&str]) -> Result<String, String> {
+        let mut all: Vec<&str> = Vec::new();
+        if !self.system {
+            all.push("--user");
+        }
+        all.extend_from_slice(args);
+        run_ctl("systemctl", &all)
+    }
+
+    /// The process the service manager runs for it; `None` when it has none.
+    fn pid(&self) -> Option<u32> {
+        if cfg!(target_os = "macos") {
+            launchctl_state(&uid()?, &self.label)?.pid
+        } else {
+            let file = self.file();
+            let said = self.systemctl(&["show", "-p", "MainPID", "--value", &file]);
+            said.ok()?.parse().ok().filter(|p| *p != 0)
+        }
+    }
+
+    /// The command that restarts it.
+    fn restart_command(&self) -> String {
+        if cfg!(target_os = "macos") {
+            let uid = uid().unwrap_or_else(|| "$(id -u)".into());
+            let domain = launchd_domain(&uid, &self.label);
+            format!("launchctl kickstart -k {domain}/{}", self.label)
+        } else if self.system {
+            format!("sudo systemctl restart {}", self.file())
+        } else {
+            format!("systemctl --user restart {}", self.file())
+        }
+    }
+}
+
+/// How to restart the `jigd` with process id `pid` that serves `home`: the command of its service,
+/// else ending the process, after which the next command starts the new one.
+pub(crate) fn restart_hint(home: &Path, pid: u32) -> String {
+    match Unit::of(home).filter(|u| !cfg!(windows) && u.pid() == Some(pid)) {
+        Some(unit) => unit.restart_command(),
+        None if cfg!(windows) => format!("taskkill /PID {pid} /F"),
+        None => format!("kill {pid}"),
+    }
+}
+
+/// Restarts the service that runs `jigd` for `home`, whatever its label: its file names this binary
+/// and this home, and the service manager has it. `None` when there is no such service.
+pub(crate) fn restart_managed(home: &Path, jigd: &Path) -> Result<Option<String>, String> {
+    if cfg!(windows) {
+        return Ok(None);
+    }
+    let Some(unit) = Unit::of(home) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&unit.path).unwrap_or_default();
+    let real = jig_fs::canonicalize(jigd).unwrap_or_else(|_| jigd.to_path_buf());
+    let named = [jigd, real.as_path()].iter().any(|p| {
+        let p = p.to_string_lossy();
+        text.contains(p.as_ref()) || text.contains(&xml(&p))
+    });
+    if !named {
+        return Ok(None);
+    }
+    let _lock = service_lock(home)?;
+    if cfg!(target_os = "macos") {
+        let uid = uid().ok_or(
+            msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)")
+                .get(),
+        )?;
+        if launchctl_state(&uid, &unit.label).is_none() {
+            return Ok(None);
+        }
+        let target = format!("{}/{}", launchd_domain(&uid, &unit.label), unit.label);
+        run_ctl("launchctl", &["kickstart", "-k", &target])?;
+    } else {
+        let file = unit.file();
+        if unit.systemctl(&["is-active", &file]).is_err() {
+            return Ok(None);
+        }
+        unit.systemctl(&["restart", &file])?;
+    }
+    Ok(Some(unit.label))
 }
 
 /// What a command that found nobody listening may do.
@@ -778,46 +899,6 @@ impl App {
         }
     }
 
-    /// Restarts `jigd` when `jig service` (with its default name) is what runs the one of this home:
-    /// its file names this binary and this home, and the service manager has it. `None` otherwise.
-    pub(crate) fn restart_managed(&self, jigd: &Path) -> Result<Option<String>, String> {
-        let opts = ServiceOpts {
-            bin: Some(jigd.to_string_lossy().into_owned()),
-            ..ServiceOpts::default()
-        };
-        let spec = self.service_spec(&opts)?;
-        let path = self.unit_path(&spec, &opts)?;
-        let Ok(unit) = std::fs::read_to_string(&path) else {
-            return Ok(None);
-        };
-        let names = |p: &Path| {
-            let p = p.to_string_lossy();
-            unit.contains(p.as_ref()) || unit.contains(&xml(&p))
-        };
-        if !names(&spec.bin) || !names(&spec.home) {
-            return Ok(None);
-        }
-        let _lock = service_lock(&spec.home)?;
-        if cfg!(target_os = "macos") {
-            let uid = uid().ok_or(msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)").get())?;
-            if launchctl_state(&uid, &spec.label).is_none() {
-                return Ok(None);
-            }
-            let target = format!("{}/{}", launchd_domain(&uid, &spec.label), spec.label);
-            run_ctl("launchctl", &["kickstart", "-k", &target])?;
-        } else {
-            let file = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if self.systemctl(&spec, &["is-active", &file]).is_err() {
-                return Ok(None);
-            }
-            self.systemctl(&spec, &["restart", &file])?;
-        }
-        Ok(Some(spec.label))
-    }
-
     fn service_done(&self, result: Result<String, String>) -> u8 {
         match result {
             Ok(text) => {
@@ -881,6 +962,7 @@ impl App {
             msg!(es: "no pude averiguar el uid (id -u)", en: "could not find out the uid (id -u)")
                 .get(),
         )?;
+        jig_store::check_unfinished_restore(&spec.home).map_err(|e| e.message)?;
         let _lock = service_lock(&spec.home)?;
         let managed = launchctl_state(&uid, &spec.label).and_then(|s| s.pid);
         let mut notes = Vec::new();
@@ -1016,6 +1098,7 @@ impl App {
             );
         }
         let home_existed = spec.home.exists();
+        jig_store::check_unfinished_restore(&spec.home).map_err(|e| e.message)?;
         let _lock = service_lock(&spec.home)?;
         let managed = self
             .systemctl(spec, &["show", &unit, "-p", "MainPID", "--value"])

@@ -9,6 +9,7 @@ use jig_types::tr;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use jig_fs::{WriteOptions, write_atomic};
 use jig_store::ByteLru;
@@ -59,6 +60,16 @@ const LINE_OVERHEAD: u64 = 256;
 /// It shows nobody anything new: it holds only the SHAs `log` gives, and it is asked only after the
 /// request was let into the project, whose own mirror and reference are what pick the entry.
 static LINES: LazyLock<ByteLru<PathBuf, Line>> = LazyLock::new(|| ByteLru::new(LINES_BYTES));
+
+/// Lets go of the lines nobody asked for in the last `after`: git is asked again. Whether any left.
+pub(crate) fn release_unused(after: Duration) -> bool {
+    LINES.release_unused(after)
+}
+
+/// Bytes of the lines kept.
+pub(crate) fn cache_held() -> u64 {
+    LINES.held()
+}
 
 #[cfg(test)]
 thread_local! {

@@ -665,6 +665,38 @@ fn a_blob_that_vanishes_before_its_sync_is_an_error() {
 }
 
 #[test]
+fn a_queued_blob_removed_on_purpose_does_not_fail_the_next_sync() {
+    let (_h, store) = setup();
+    let h = store.put_bytes(b"refused").unwrap();
+    store.blobs().remove_loose(&h).unwrap();
+    assert!(!store.contains(&h));
+    store.sync_blobs().unwrap();
+    let h = store.put_bytes(b"refused").unwrap();
+    store.sync_blobs().unwrap();
+    assert!(store.contains(&h));
+}
+
+#[test]
+fn a_queued_blob_that_went_into_a_pack_does_not_fail_the_next_sync() {
+    let (_h, store) = setup();
+    let contents: Vec<Vec<u8>> = (0..100)
+        .map(|n| format!("queued {n}").into_bytes())
+        .collect();
+    for bytes in &contents {
+        store.put_bytes(bytes).unwrap();
+    }
+    store.mark_packs_allowed().unwrap();
+    let mut series = store.blobs().series().unwrap();
+    for bytes in &contents {
+        series.add(bytes.clone()).unwrap();
+    }
+    series.publish().unwrap();
+    assert!(!store.get_path(&Hash::of(&contents[0])).exists());
+    store.sync_blobs().unwrap();
+    assert!(store.contains(&Hash::of(&contents[0])));
+}
+
+#[test]
 fn publishing_and_syncing_concurrently_never_leaves_a_blob_unflushed() {
     let (_h, store) = setup();
     let done = AtomicUsize::new(0);

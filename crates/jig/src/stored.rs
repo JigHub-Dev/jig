@@ -81,6 +81,8 @@ pub(crate) fn shown_notes(stored: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
+    mod before;
+
     #[test]
     fn what_tr_said_and_was_written_down_is_read_in_english() {
         let _english = lang::enter(Some(Lang::En));

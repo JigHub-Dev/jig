@@ -889,11 +889,20 @@ impl App {
                 self.finish(r, render_verify::adopt)
             }
             Command::Resolve { path, take } => {
+                // A clash about names is only told while it is open: asked before closing it, to say
+                // afterwards what became of each name.
+                let named = (*take != "edited")
+                    .then(|| {
+                        let args = json!({"folder": fid(), "agent": agent, "no_photo": true});
+                        self.request("status", args).ok()
+                    })
+                    .flatten()
+                    .and_then(|status| render::name_clash(&status["result"]["conflicts"], path));
                 let r = self.request(
                     "resolve",
                     json!({"folder": fid(), "agent": agent, "path": path, "take": take}),
                 );
-                self.finish(r, render::resolve)
+                self.finish(r, |r| render::resolve(r, named.as_ref()))
             }
             Command::Undo { photo } => {
                 let r = self.request(
@@ -978,7 +987,10 @@ impl App {
                     }
                 }
                 let r = self.request("log", args);
-                self.finish(r, render_verify::log)
+                let filtered = path.is_some() || by.is_some() || since.is_some();
+                self.finish(r, |v| {
+                    render_verify::log(v) + &render_verify::log_cut(v, *limit, filtered)
+                })
             }),
             Command::Events {
                 after,
@@ -1943,7 +1955,9 @@ impl App {
         loop {
             match self.request("verify_status", json!({"project": project})) {
                 Ok(resp) => {
-                    let panel = &resp["result"];
+                    let mut read = resp["result"].clone();
+                    stored::read_answer(&mut read);
+                    let panel = &read;
                     let idle = panel["running"].is_null()
                         && panel["full_queued"] != true
                         && panel["rounds"].as_u64().unwrap_or(0) > start_rounds;
@@ -2009,7 +2023,10 @@ impl App {
             return String::new();
         };
         runs(json!({"project": project, "before": id + 1, "limit": 1, "output": true}))
-            .map(|r| render_verify::failure_log(&r["result"]["runs"][0]))
+            .map(|mut r| {
+                stored::read_answer(&mut r);
+                render_verify::failure_log(&r["result"]["runs"][0])
+            })
             .unwrap_or_default()
     }
 

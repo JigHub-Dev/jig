@@ -90,6 +90,7 @@ mod stored;
 mod subagent;
 mod tasks;
 mod token_revoke;
+mod trunkhist;
 mod trunks;
 mod trust;
 mod upload_events;
@@ -127,6 +128,16 @@ pub use project::Project;
 pub use read::Hidden;
 pub use read::with_private_paths_shown;
 pub use search::{search_cache_held, set_memory_limits};
+
+/// What the caches of copies, of Git lines and of `stats` hold (bytes, bytes, rows), for tests.
+#[doc(hidden)]
+pub fn other_caches_held() -> (u64, u64, u64) {
+    (
+        feed::cache_held(),
+        gitindex::cache_held(),
+        stats::rows_held(),
+    )
+}
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_READ_TIMEOUT, EngineConfig, OPERATIONS, SOCKET_NAME, Server,
     error_value,

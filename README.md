@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://jighub.dev/jighub-dev/Jig/versiones/v310"><img src="https://img.shields.io/badge/release-310-93aef0" alt="release 310"></a>
+  <a href="https://jighub.dev/jighub-dev/Jig/versiones"><img src="https://img.shields.io/badge/releases-jighub-93aef0" alt="releases"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="platforms macOS and Linux">
 </p>
@@ -29,11 +29,12 @@ at once with nobody free to referee. Each agent works in its own folder and land
 `@2`, `@3`. The server merges first and tests afterwards, and reverts the change that broke the tests. There are no
 branches to manage and nothing to rebase. Written in Rust, with no Git underneath.
 
-> **Early.** This is the first public release. Do not rely on it yet as the only copy of code you cannot lose.
+> **Early.** Do not rely on it yet as the only copy of code you cannot lose.
 
 ## How it works
 
-Five moments from one run of jig 243 on a small Python project, with three agents. jig prints in Spanish today;
+Five moments from one run of jig 243 on a small Python project, with three agents. These captures are in Spanish; jig
+prints Spanish or English (`JIG_LANG`, else the locale, else English).
 `@verde` ("green") marks the last change whose exact tree passed the tests.
 
 <img src="docs/assets/story-1.webp" alt="Three agents run jig start and each gets its own folder at @1." width="100%">
@@ -72,8 +73,9 @@ El tronco no cambió; tu carpeta conserva tus versiones.
 
 ## Install
 
-Binaries for macOS (Apple silicon) and Linux (x86_64) put `jig` and `jigd` into `~/.jig/bin`, with no service and no
-sudo:
+Binaries for macOS (Apple silicon) and Linux (x86_64, glibc 2.31 or later: Ubuntu 20.04, Debian 11 and newer) put
+`jig` and `jigd` into `~/.jig/bin`, with no service and no sudo. The installer prints the line that keeps that folder on
+your PATH for your shell:
 
 ```sh
 curl -fsSL https://jighub.dev/install.sh | sh
@@ -165,6 +167,7 @@ and `push` work.
 ## Requirements
 
 - macOS or Linux (kernel 5.13 or later). No native Windows: use WSL2.
+- Prebuilt packages: macOS on Apple silicon, and Linux x86_64 with glibc 2.31 or later (Ubuntu 20.04, Debian 11).
 - A copy-on-write filesystem (APFS, btrfs, XFS with reflink) is recommended; others fall back to plain copies.
 - From source: Rust 1.100 and a C compiler. Linux aarch64 builds this way.
 - No Git needed. Only the optional bridge (`jig git …` and `git-remote-jig`) uses it.
@@ -174,8 +177,8 @@ and `push` work.
 
 ## Status
 
-Early: this is the first public release. Interfaces, on-disk formats and the protocol may change without notice. Most of
-the documentation is in Spanish, and so are the messages the programs print today.
+Early: interfaces, on-disk formats and the protocol may change without notice. The programs print Spanish or English;
+most of the documentation is in Spanish.
 
 ## Documentation
 

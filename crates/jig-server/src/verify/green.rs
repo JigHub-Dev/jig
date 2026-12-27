@@ -98,7 +98,7 @@ pub(crate) fn accept_command(tx: u64) -> String {
 // lang:end
 
 /// What [`InForce`] comes from: the tip and what the verifier remembers.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Asked {
     tip: u64,
     rules: Option<Rules>,
@@ -106,6 +106,18 @@ pub(crate) struct Asked {
     rules_tx: Option<u64>,
     rules_change: Option<u64>,
     green: Option<u64>,
+}
+
+impl Asked {
+    /// Whether `next` asks the same at this tip or a later one.
+    fn continues_to(&self, next: &Self) -> bool {
+        self.tip <= next.tip
+            && self.rules == next.rules
+            && self.raised == next.raised
+            && self.rules_tx == next.rules_tx
+            && self.rules_change == next.rules_change
+            && self.green == next.green
+    }
 }
 
 /// The rules that apply before the tip, as they are remembered.
@@ -199,7 +211,7 @@ pub(crate) fn waived(old: &Rules, new: &Rules) -> Vec<String> {
 }
 
 impl Project {
-    fn config_at(&self, tx: u64) -> Option<ProjectConfig> {
+    pub(crate) fn config_at(&self, tx: u64) -> Option<ProjectConfig> {
         // `@0` has no record: it is the empty tree.
         if tx == 0 {
             return Some(ProjectConfig::default());
@@ -230,19 +242,33 @@ impl Project {
             rules_change: changed,
             green,
         };
-        if let Some((from, answer)) = lock(&self.ext.verify.in_force).as_ref()
-            && *from == asked
-        {
-            return Some(answer.clone());
-        }
-        let mut base = match remembered {
-            Some(rules) => rules,
-            None => self.config_at(green?)?.rules(),
+        // Held to the end: whoever asks meanwhile for the same tip waits for this answer.
+        let mut last = lock(&self.ext.verify.in_force);
+        // The answer for an earlier tip, when nothing else changed: only what entered since is read.
+        let known = match last.as_ref() {
+            Some((from, answer)) if from.continues_to(&asked) => {
+                if from.tip == tip {
+                    return Some(answer.clone());
+                }
+                Some((from.tip, answer.clone()))
+            }
+            _ => None,
+        };
+        let mut read_to = 0;
+        let mut base = match (known, remembered) {
+            (Some((upto, answer)), _) => {
+                read_to = upto;
+                raised = answer.raised;
+                changed = answer.changed;
+                answer.base
+            }
+            (None, Some(rules)) => rules,
+            (None, None) => self.config_at(green?)?.rules(),
         };
         // What could not be read is asked again next time.
         let mut whole = true;
         if let Some(from) = seen.or(green).filter(|from| *from < tip) {
-            let records = self.store.records(from + 1..=tip);
+            let records = self.store.records(from.max(read_to) + 1..=tip);
             whole = records.is_ok();
             for record in records.unwrap_or_default() {
                 // What a change the verifier reverted raised goes with it. A take-back by anybody's
@@ -277,7 +303,7 @@ impl Project {
             changed,
         };
         if whole {
-            *lock(&self.ext.verify.in_force) = Some((asked, answer.clone()));
+            *last = Some((asked, answer.clone()));
         }
         Some(answer)
     }
@@ -607,6 +633,59 @@ mod tests {
             lock(&project.ext.verify.unmatched).clone().unwrap().0,
             kept.0
         );
+    }
+
+    /// Every land asks for the rules: with no green, reading the trunk from its start each time made
+    /// a land cost what the whole history does.
+    #[test]
+    fn the_rules_in_force_read_only_what_entered_since_the_last_time() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let config = |verify: &str| {
+            format!(
+                "[commands]\ncheck = \"true\"\n[verify]\nenabled = true\ncommand = \"true\"\naffected = \"echo a\"\nrun_affected = \"echo {{}}\"\n{verify}\n"
+            )
+        };
+        std::fs::write(src.path().join("jig.toml"), config("green = \"affected\"")).unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let ask = |op: &str, args: Value| {
+            let line = json!({"id": op, "op": op, "args": args}).to_string();
+            let answer = server.handle_line(line.as_bytes());
+            assert_eq!(answer["ok"], true, "{answer}");
+        };
+        ask("import", json!({"project": "demo", "dir": src.path()}));
+        let project = server.project("demo").unwrap();
+        let before = project.config_at(1).unwrap().rules();
+        project
+            .update_state(|s| {
+                s.rules = Some(before);
+                s.rules_tx = Some(1);
+            })
+            .unwrap();
+        project.in_force().unwrap();
+
+        let lands = [
+            ("a.txt", "a\n".to_string()),
+            ("jig.toml", config("green = \"full\"")),
+            ("b.txt", "b\n".to_string()),
+            ("jig.toml", config("green = \"check\"\ntimeout_s = 7")),
+            ("c.txt", "c\n".to_string()),
+        ];
+        for (path, content) in lands {
+            let files = json!([{"path": path, "content": content}]);
+            ask(
+                "land",
+                json!({"project": "demo", "motive": "otro", "agent": "a", "files": files}),
+            );
+            let read = project.store.record_reads();
+            let kept = project.in_force().unwrap();
+            assert!(project.store.record_reads() - read <= 1, "{path}");
+            *lock(&project.ext.verify.in_force) = None;
+            let anew = project.in_force().unwrap();
+            assert_eq!(format!("{kept:?}"), format!("{anew:?}"), "{path}");
+        }
+        assert_eq!(project.rules_in_force().unwrap().green, GreenLevel::Full);
     }
 
     #[test]

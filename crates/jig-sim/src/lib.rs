@@ -13,6 +13,7 @@ pub mod cmd;
 pub mod crash;
 pub mod culprit_bench;
 pub mod daemon;
+pub mod overlap;
 pub mod real;
 pub mod rng;
 pub mod rpc;

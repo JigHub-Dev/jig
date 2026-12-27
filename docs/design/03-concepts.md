@@ -86,9 +86,42 @@ merge by lines. Other rules depend on the path: `keys` (JSON by key), `set-lines
 files and generated code) and renumbering of migration files (`crates/jig-core/src/rules.rs`,
 `crates/jig-core/src/merge.rs`).
 
+### `union`: files that grow at the end
+
+When two changes add lines at the same point, such as the end of a file, the default rule refuses the second:
+it cannot know which goes first. The `union` rule keeps both, the trunk's first. It is not the default. Declare
+it for files where the order between two additions does not matter much: registries, lists of entries,
+a CHANGELOG.
+
+```toml
+[[merge.rules]]
+paths = ["CHANGELOG.md", "src/registry.ts"]
+rule = "union"
+```
+
+Do not use it for code where order changes behaviour, or for structured text where two appended blocks can
+break the syntax. Changes to the same existing line still clash. A new rule counts once it is in the trunk, so
+land `jig.toml` first (`jig land --paths jig.toml "..."`). The first rule that matches a path wins. A refused
+`land` whose clash is two additions at the end of a file says which block to add.
+
 `jig sync` brings the trunk into the folder and marks only the clashing hunks, with `mine`, `base` and `theirs`
 sections. `jig resolve <path>` closes each file. A project may enable a **resolver**, an external command that
 tries first ([resolvers/README.md](../../resolvers/README.md)).
+
+### Renamed files
+
+An edit to a file that somebody else renamed lands on the new name, and a rename takes with it the edits others
+made to the old one. A rename is followed only when it is exact: one file removed and one added with the same
+content, and the file not empty. The trunk is read change by change, so a chain of renames is followed; a file
+renamed and edited in the same change is not.
+
+Disagreements about a name are conflicts: two different new names, delete against rename, a new file inside a
+folder somebody else moved, and two files that end with one name. When both sides removed a file and the pairing
+is not clear (at least half of the lines in common counts), it is a conflict too, never two copies. The note of
+the conflict has the two names, the change of the trunk and the `jig resolve --theirs` or `--mine` command; one
+`resolve` closes every path the conflict holds. Undoing and grafting do not follow renames.
+
+A server that does this lists `follow_renames` in `ping`; a copy follows them only when its server does.
 
 ## Verify and green
 

@@ -92,7 +92,7 @@ const REMEMBERED_OPS: [&str; 10] = [
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `push_links`: `push_apply` takes symlinks that stay inside the project.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 21] = [
+pub const CAPABILITIES: [&str; 22] = [
     "history_push",
     "push_links",
     "land_files_base",
@@ -115,6 +115,8 @@ pub const CAPABILITIES: [&str; 21] = [
     "history_pack",
     // `history_pack` with `new`: lots while the project does not exist yet.
     "history_pack_new",
+    // A merge follows renamed files; a copy only does when its server does.
+    "follow_renames",
 ];
 
 const SELF_RECORDING_OPS: [&str; 10] = [
@@ -386,6 +388,19 @@ pub(crate) fn shutting_down() -> JigError {
     .with_details(json!({"reason": "shutting_down", "retry_after_s": RETRY_AFTER_S}))
 }
 
+/// What is answered about a project that is here and did not open. One of its files missing is not the project missing: a
+/// client takes `NotFound` for a project somebody deleted.
+fn not_opened(name: &str, mut e: JigError) -> JigError {
+    if e.code == ErrorCode::NotFound {
+        e.code = ErrorCode::Io;
+        e.message = tr!(es: "el proyecto {name} está en el servidor, pero le falta algo y no abrió: {}", en: "project {name} is on the server, but something of it is missing and it did not open: {}", e.message);
+    }
+    if e.details.is_null() {
+        e.details = json!({"reason": "project_failed"});
+    }
+    e
+}
+
 /// One operation being served.
 struct Working<'a>(&'a AtomicUsize);
 
@@ -575,6 +590,11 @@ impl Server {
         // Before anything is written: without its volume, this home is an empty folder.
         jig_fs::check_volume(home).map_err(JigError::invalid)?;
         jig_fs::check_home_mount(home).map_err(JigError::invalid)?;
+        // Before anything is written: a restore cut short is finished first, or an empty home
+        // would serve without the revocations it set aside.
+        if let Some(warning) = jig_store::check_unfinished_restore(home)? {
+            eprintln!("jigd: {warning}");
+        }
         if !home.exists() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -1398,6 +1418,7 @@ impl Server {
         let started = Instant::now();
         let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(&request)))
             .unwrap_or_else(|_| Err(JigError::internal(msg!(es: "error interno al atender la petición", en: "internal error while serving the request").get())));
+        let outcome = outcome.map_err(|e| self.whose_disk(&request, e));
         self.log_request(&request, &outcome, started.elapsed().as_millis() as u64);
         // Those who only ask whether the server is there do not keep it busy.
         if !matches!(op, "ping" | "health" | "events") {
@@ -1411,6 +1432,20 @@ impl Server {
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
             Err(e) => error_response(id, &e),
         }
+    }
+
+    /// To who asks from another machine, a full disk is the server's: freeing their own is no use.
+    fn whose_disk(&self, request: &Value, mut e: JigError) -> JigError {
+        let remote = self.hosting || request["args"]["over_network"] == true;
+        if remote && e.code == ErrorCode::Io && e.details["reason"] == "disk_full" {
+            e.message = msg!(
+                es: "el disco del servidor está lleno: no puede guardar nada nuevo. Lo tuyo sigue donde lo tienes; avisa a quien administra el servidor y repite lo mismo cuando haya sitio",
+                en: "the server's disk is full: it cannot store anything new. Your work is still where you have it; tell whoever runs the server and run the same again when there is room"
+            )
+            .get()
+            .into();
+        }
+        e
     }
 
     fn execute(&self, request: &Value) -> Result<Value> {
@@ -2302,7 +2337,7 @@ impl Server {
             return Ok(Arc::clone(p));
         }
         if let Some(e) = lock(&self.broken).get(name) {
-            return Err(e.clone());
+            return Err(not_opened(name, e.clone()));
         }
         if let Some(stored) = self.stored_name(name)?
             && stored != name
@@ -2907,6 +2942,9 @@ impl Server {
         let mut freed = jig_store::release_unused(after);
         freed |= crate::search::release_unused(after);
         freed |= crate::dossier::release_unused_paths(after);
+        freed |= crate::feed::release_unused(after);
+        freed |= crate::gitindex::release_unused(after);
+        freed |= crate::stats::release_unused(after);
         for project in self.all_instances() {
             freed |= project.dossier.release_unused(after);
             freed |= project.release_events(after);

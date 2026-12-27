@@ -28,3 +28,6 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 zstd.workspace = true
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["ring", "pem"] }

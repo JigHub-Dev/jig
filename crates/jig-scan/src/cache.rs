@@ -55,7 +55,9 @@ pub struct StatCache {
     pub(crate) entries: Limit,
     /// The project stops no `.env` or key file in a photo.
     #[serde(skip)]
-    pub(crate) lets_secrets: LetsSecrets,
+    pub(crate) lets_secrets: Setting,
+    #[serde(skip)]
+    pub(crate) hash_only: Setting,
     /// The `.env` and key files the trunk already holds: taken as they are.
     #[serde(skip)]
     pub(crate) held: Held,
@@ -88,15 +90,15 @@ impl Eq for Limit {}
 
 /// A setting of the caller, never part of the cache's identity; off unless the caller says.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct LetsSecrets(pub(crate) bool);
+pub(crate) struct Setting(pub(crate) bool);
 
-impl PartialEq for LetsSecrets {
-    fn eq(&self, _: &LetsSecrets) -> bool {
+impl PartialEq for Setting {
+    fn eq(&self, _: &Setting) -> bool {
         true
     }
 }
 
-impl Eq for LetsSecrets {}
+impl Eq for Setting {}
 
 /// Counters that never make two caches differ: `(full walks, partial listings)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -164,7 +166,8 @@ impl StatCache {
             walks: Walks::default(),
             intake: Limit::default(),
             entries: Limit::default(),
-            lets_secrets: LetsSecrets::default(),
+            lets_secrets: Setting::default(),
+            hash_only: Setting::default(),
             held: Held::default(),
         }
     }
@@ -178,7 +181,14 @@ impl StatCache {
     /// From now on a scan with this cache takes `.env` and key files like any other (`true`), or
     /// fails with `BlockedPath` on one that is not ignored (`false`, the default).
     pub fn set_lets_secrets(&mut self, lets: bool) {
-        self.lets_secrets = LetsSecrets(lets);
+        self.lets_secrets = Setting(lets);
+    }
+
+    /// From now on a scan with this cache only reads: it hashes what it finds and stores none of
+    /// it, for looking at a folder on a disk with no room. What it answers names contents the store
+    /// may not have, so neither it nor this cache is to be kept.
+    pub fn set_hash_only(&mut self) {
+        self.hash_only = Setting(true);
     }
 
     /// From now on a scan with this cache takes a `.env` or key file whose content one of `trees`

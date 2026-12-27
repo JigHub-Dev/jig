@@ -654,7 +654,7 @@ impl Project {
         self.keep_bases_of_records(&mut marks);
         let blobs = self.store.blobs();
         for hash in candidates.difference(&marks.roots) {
-            blobs.remove_loose(hash);
+            blobs.remove_loose(hash)?;
         }
         if let Some(name) = pack
             && candidates.is_disjoint(&marks.roots)

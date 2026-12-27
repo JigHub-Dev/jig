@@ -7,6 +7,7 @@
 mod batch;
 mod diff;
 mod find;
+mod follow;
 mod glob;
 mod gonames;
 mod jsonkeys;
@@ -27,6 +28,7 @@ pub use batch::{
     BatchInput, BatchOps, BatchPlan, PlannedMember, Rejection, Settled, plan_batch, settle,
 };
 pub use diff::{diff, draft, touches};
+pub use follow::{Clash, History, Moved, RenameClash, Step, resolve_rename};
 pub use glob::Glob;
 pub use gonames::{NameCache, Repeated, repeated_go_names};
 pub use jsonkeys::{KeysMerge, merge_keys};

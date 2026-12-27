@@ -790,8 +790,8 @@ fn marks_go_stale_when_the_trunk_changes_the_file_again_and_sync_marks_again() {
     );
 }
 
-/// G1: a file that arrives from the trunk and that only the draft's rules ignore is written and shows as
-/// deleted, instead of being announced on every `sync` with no way to delete it.
+/// G1: a file that arrives from the trunk and that only the draft's rules ignore is written and stays
+/// versioned, as in Git: no `land` deletes it unasked, and deleting it does.
 #[test]
 fn sync_registers_a_new_trunk_file_the_draft_ignores() {
     let (d, _p) = setup(&[("gen/uno.txt", "1\n")]);
@@ -806,11 +806,14 @@ fn sync_registers_a_new_trunk_file_the_draft_ignores() {
     assert_eq!(read(&p1, "gen/dos.txt"), "2\n");
     let status = d.ok("status", json!({"folder": f1}));
     assert!(
-        status["draft"].to_string().contains("gen/dos.txt"),
+        !status["draft"].to_string().contains("gen/dos.txt"),
         "{status}"
     );
     let again = d.ok("sync", json!({"folder": f1}));
     assert_eq!(again["entered"]["total"], 0, "{again}");
+    d.ok("land", json!({"folder": f1, "motive": "ignora gen"}));
+    d.ok("cat", json!({"project": "demo", "path": "gen/dos.txt"}));
+    std::fs::remove_file(p1.join("gen/dos.txt")).unwrap();
     d.ok("land", json!({"folder": f1, "motive": "saca lo generado"}));
     let gone = d.err("cat", json!({"project": "demo", "path": "gen/dos.txt"}));
     assert_eq!(gone["code"], "NotFound");
@@ -959,6 +962,32 @@ fn two_folders_on_log(mine: &str) -> (Daemon, tempfile::TempDir, String, std::pa
 }
 
 #[test]
+fn a_clash_of_two_appends_suggests_the_union_rule_and_no_other_clash_does() {
+    let (d, _p) = setup(&[("log.md", NINE), ("doc.txt", NINE)]);
+    let (f1, p1) = d.start("demo", "uno", "a1");
+    let (f2, p2) = d.start("demo", "dos", "a2");
+    let (f3, p3) = d.start("demo", "tres", "a3");
+    write(&p1, "log.md", &format!("{NINE}from one\n"));
+    write(&p1, "doc.txt", &NINE.replace("l5", "ONE"));
+    write(&p2, "log.md", &format!("{NINE}from two\n"));
+    write(&p3, "doc.txt", &NINE.replace("l5", "THREE"));
+    d.ok("land", json!({"folder": f1, "motive": "primero"}));
+    let appended = d.err("land", json!({"folder": f2, "motive": "segundo"}));
+    let message = appended["message"].as_str().unwrap();
+    let hint = message.split_once('\n').unwrap().1;
+    assert!(!hint.contains('\n'), "{message}");
+    assert!(
+        hint.contains(r#"[[merge.rules]] · paths = ["log.md"] · rule = "union""#),
+        "{message}"
+    );
+    let edited = d.err("land", json!({"folder": f3, "motive": "tercero"}));
+    assert!(
+        !edited["message"].as_str().unwrap().contains('\n'),
+        "{edited}"
+    );
+}
+
+#[test]
 fn union_appends_at_the_end_enter_in_order_only_on_declared_files() {
     let (d, _p, f2, _p2) = two_folders_on_log(&format!("{LOG}- two\n"));
     let e = d.err("land", json!({"folder": f2, "motive": "two"}));
@@ -982,4 +1011,216 @@ fn union_append_against_an_edited_line_clashes_and_is_marked() {
     let synced = d.ok("sync", json!({"folder": f2}));
     assert_eq!(synced["conflicts"][0]["marks"], "marked", "{synced}");
     assert!(read(&p2, "LOG.md").contains("<<<<<<< mine"));
+}
+
+fn rename(root: &std::path::Path, from: &str, to: &str) {
+    std::fs::create_dir_all(root.join(to).parent().unwrap()).unwrap();
+    std::fs::rename(root.join(from), root.join(to)).unwrap();
+}
+
+fn in_trunk(d: &Daemon, path: &str) -> bool {
+    d.call("cat", json!({"project": "demo", "path": path}))["ok"] == true
+}
+
+fn land(d: &Daemon, folder: &str) -> Value {
+    d.ok("land", json!({"folder": folder, "motive": "m"}))
+}
+
+/// Two folders over `files`; `first` is landed.
+fn after_the_first(
+    files: &[(&str, &str)],
+    first: impl FnOnce(&std::path::Path),
+) -> (Daemon, tempfile::TempDir, String, std::path::PathBuf) {
+    let (d, project) = setup(files);
+    let (f1, p1) = d.start("demo", "uno", "a1");
+    let (f2, p2) = d.start("demo", "dos", "a2");
+    first(&p1);
+    land(&d, &f1);
+    (d, project, f2, p2)
+}
+
+fn resolve(d: &Daemon, folder: &str, path: &str, take: &str) -> Value {
+    let done = d.ok(
+        "resolve",
+        json!({"folder": folder, "path": path, "take": take}),
+    );
+    assert_eq!(done["conflicts"], json!([]), "{done}");
+    done["discarded"].clone()
+}
+
+/// The only conflict of a refused land, with its note.
+fn refused(d: &Daemon, folder: &str, path: &str, kind: &str) -> String {
+    let e = d.err("land", json!({"folder": folder, "motive": "m"}));
+    let all = conflicts(&e);
+    assert_eq!(all.len(), 1, "{e}");
+    assert_eq!(
+        (&all[0]["path"], &all[0]["kind"]),
+        (&json!(path), &json!(kind)),
+        "{e}"
+    );
+    assert!(all[0]["theirs_change"]["tx"].is_u64(), "{e}");
+    let note = all[0]["note"].as_str().unwrap().to_string();
+    let lines: Vec<&str> = note.lines().collect();
+    assert_eq!(lines.len(), 2, "{note}");
+    assert!(
+        lines[1].starts_with(&format!("jig resolve {path} --theirs")),
+        "{note}"
+    );
+    note
+}
+
+#[test]
+fn an_edit_of_a_file_another_renamed_lands_on_the_new_name() {
+    let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| rename(p, "a.txt", "b.txt"));
+    write(&p2, "a.txt", &NINE.replace("l5", "TWO"));
+    land(&d, &f2);
+    assert!(!in_trunk(&d, "a.txt"));
+    assert_eq!(trunk_text(&d, "b.txt"), NINE.replace("l5", "TWO"));
+    assert_eq!(read(&p2, "b.txt"), NINE.replace("l5", "TWO"));
+    assert!(!p2.join("a.txt").exists());
+}
+
+#[test]
+fn a_rename_of_a_file_another_edited_takes_the_edit() {
+    let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| {
+        write(p, "a.txt", &NINE.replace("l5", "ONE"))
+    });
+    rename(&p2, "a.txt", "b.txt");
+    land(&d, &f2);
+    assert!(!in_trunk(&d, "a.txt"));
+    assert_eq!(trunk_text(&d, "b.txt"), NINE.replace("l5", "ONE"));
+}
+
+#[test]
+fn sync_moves_the_edit_and_clashing_lines_are_resolved_at_the_new_name() {
+    let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| rename(p, "a.txt", "b.txt"));
+    write(&p2, "a.txt", &NINE.replace("l5", "TWO"));
+    let s = d.ok("sync", json!({"folder": f2}));
+    assert_eq!(s["conflicts"], json!([]), "{s}");
+    assert_eq!(read(&p2, "b.txt"), NINE.replace("l5", "TWO"));
+    assert!(!p2.join("a.txt").exists());
+
+    // Renamed again and edited meanwhile by somebody else: the lines clash at the new name.
+    let (f3, p3) = d.start("demo", "tres", "a3");
+    rename(&p3, "b.txt", "c.txt");
+    land(&d, &f3);
+    let (f4, p4) = d.start("demo", "cuatro", "a4");
+    write(&p4, "c.txt", &NINE.replace("l5", "FOUR"));
+    land(&d, &f4);
+    let e = d.err("land", json!({"folder": f2, "motive": "m"}));
+    assert_eq!(conflicts(&e)[0]["path"], "c.txt", "{e}");
+    resolve(&d, &f2, "c.txt", "mine");
+    land(&d, &f2);
+    assert_eq!(trunk_text(&d, "c.txt"), NINE.replace("l5", "TWO"));
+    assert!(!in_trunk(&d, "a.txt") && !in_trunk(&d, "b.txt"));
+}
+
+#[test]
+fn two_renames_of_one_file_clash_and_resolve_to_one_name() {
+    for take in ["theirs", "mine"] {
+        let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| rename(p, "a.txt", "c.txt"));
+        rename(&p2, "a.txt", "b.txt");
+        let note = refused(&d, &f2, "b.txt", "modify_modify");
+        assert!(note.contains("a.txt") && note.contains("c.txt"), "{note}");
+        // A sync leaves it open and brings no second copy.
+        let s = d.ok("sync", json!({"folder": f2}));
+        assert_eq!(conflicts(&json!({"details": s}))[0]["path"], "b.txt", "{s}");
+        assert!(!p2.join("c.txt").exists() && !p2.join("a.txt").exists());
+        refused(&d, &f2, "b.txt", "modify_modify");
+        // The same shape as before names were followed: clients decode it into a structure.
+        let side = if take == "mine" { "theirs" } else { "mine" };
+        assert_eq!(
+            resolve(&d, &f2, "b.txt", take),
+            json!({"side": side, "hunks": null})
+        );
+        land(&d, &f2);
+        let (kept, gone) = if take == "mine" {
+            ("b.txt", "c.txt")
+        } else {
+            ("c.txt", "b.txt")
+        };
+        assert_eq!(trunk_text(&d, kept), NINE);
+        assert!(!in_trunk(&d, gone) && !in_trunk(&d, "a.txt"), "{take}");
+    }
+}
+
+#[test]
+fn delete_against_rename_and_rename_against_delete_clash() {
+    for take in ["theirs", "mine"] {
+        let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| rename(p, "a.txt", "c.txt"));
+        std::fs::remove_file(p2.join("a.txt")).unwrap();
+        refused(&d, &f2, "a.txt", "delete_modify");
+        resolve(&d, &f2, "a.txt", take);
+        land(&d, &f2);
+        assert_eq!(in_trunk(&d, "c.txt"), take == "theirs", "{take}");
+        assert!(!in_trunk(&d, "a.txt"));
+
+        let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| {
+            std::fs::remove_file(p.join("a.txt")).unwrap()
+        });
+        rename(&p2, "a.txt", "b.txt");
+        refused(&d, &f2, "b.txt", "modify_delete");
+        resolve(&d, &f2, "b.txt", take);
+        land(&d, &f2);
+        assert_eq!(in_trunk(&d, "b.txt"), take == "mine", "{take}");
+    }
+}
+
+#[test]
+fn a_moved_folder_takes_edits_along_and_asks_about_new_files() {
+    let files = [("d/x.txt", NINE), ("d/y.txt", "why\n")];
+    for take in ["theirs", "mine"] {
+        let (d, _p, f2, p2) = after_the_first(&files, |p| rename(p, "d", "e"));
+        write(&p2, "d/x.txt", &NINE.replace("l5", "TWO"));
+        write(&p2, "d/n.txt", "new\n");
+        let note = refused(&d, &f2, "d/n.txt", "modify_delete");
+        assert!(note.contains("d/") && note.contains("e/"), "{note}");
+        resolve(&d, &f2, "d/n.txt", take);
+        land(&d, &f2);
+        let (kept, gone) = if take == "mine" {
+            ("d/n.txt", "e/n.txt")
+        } else {
+            ("e/n.txt", "d/n.txt")
+        };
+        assert_eq!(trunk_text(&d, kept), "new\n");
+        assert_eq!(trunk_text(&d, "e/x.txt"), NINE.replace("l5", "TWO"));
+        assert!(!in_trunk(&d, gone) && !in_trunk(&d, "d/x.txt"), "{take}");
+    }
+}
+
+#[test]
+fn a_case_only_rename_takes_the_edit_and_two_of_them_clash() {
+    let (d, _p, f2, p2) =
+        after_the_first(&[("Name.txt", NINE)], |p| rename(p, "Name.txt", "name.txt"));
+    write(&p2, "Name.txt", &NINE.replace("l5", "TWO"));
+    land(&d, &f2);
+    assert_eq!(trunk_text(&d, "name.txt"), NINE.replace("l5", "TWO"));
+    assert!(!in_trunk(&d, "Name.txt"));
+    assert_eq!(read(&p2, "name.txt"), NINE.replace("l5", "TWO"));
+
+    let (d, _p, f2, p2) =
+        after_the_first(&[("Name.txt", NINE)], |p| rename(p, "Name.txt", "name.txt"));
+    rename(&p2, "Name.txt", "NAME.txt");
+    refused(&d, &f2, "NAME.txt", "modify_modify");
+    resolve(&d, &f2, "NAME.txt", "theirs");
+    assert_eq!(read(&p2, "name.txt"), NINE);
+}
+
+#[test]
+fn a_renamed_and_changed_file_is_not_guessed() {
+    let (d, _p, f2, p2) = after_the_first(&[("a.txt", NINE)], |p| {
+        rename(p, "a.txt", "c.txt");
+        write(p, "c.txt", &NINE.replace("l1", "ONE"));
+    });
+    write(&p2, "a.txt", &NINE.replace("l9", "TWO"));
+    let e = d.err("land", json!({"folder": f2, "motive": "m"}));
+    assert_eq!(conflicts(&e)[0]["kind"], "modify_delete", "{e}");
+}
+
+#[test]
+fn ping_says_the_server_follows_renames() {
+    let (d, _p) = setup(&[]);
+    let ping = d.ok("ping", json!({}));
+    let capabilities = ping["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("follow_renames")), "{ping}");
 }

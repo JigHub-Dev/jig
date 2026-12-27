@@ -562,6 +562,7 @@ impl App {
                 json!({"ok": true, "home": report.home, "from": dir, "projects": report.projects,
                     "verify_ms": report.verify_ms, "copy_ms": report.copy_ms, "hashed": report.hashed,
                     "cloned": report.cloned, "copied": report.copied,
+                    "resumed": report.resumed,
                     "revocations": {"source": report.revocations.source,
                         "found": report.revocations.found,
                         "from_source": report.revocations.from_source,
@@ -594,6 +595,18 @@ impl App {
             report.cloned,
             report.copied
         ));
+        if !report.resumed.is_empty() {
+            let left: Vec<String> = report
+                .resumed
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            text.push_str(&tr!(
+                es: "Había una restauración sin terminar: se aplicaron sus revocaciones y se quitó lo apartado ({}).\n",
+                en: "There was an unfinished restore: its revocations were applied and what it had set aside was removed ({}).\n",
+                left.join(", ")
+            ));
+        }
         let revoked = &report.revocations;
         text.push_str(&tr!(
             es: "Runners revocados: {} en total. Lista de {}: {}.\n",

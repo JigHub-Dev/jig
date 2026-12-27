@@ -20,7 +20,7 @@ use jig_types::{ErrorCode, JigError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::client::{Key, exchange, now_s};
+use crate::client::{Key, Route, exchange, now_s};
 
 /// The `client_id` of `jig runner login`: a machine that verifies.
 pub const RUNNER_CLIENT_ID: &str = "jig-runner";
@@ -80,13 +80,12 @@ impl Http for Https {
         )))
         .map_err(|e| fail(tr!(es: "petición inválida: {e}", en: "invalid request: {e}")))?;
         let tls = jig_net::tls_connector(self.ca_file.as_deref()).map_err(JigError::invalid)?;
-        exchange(
-            &tls,
-            host.trim_matches(['[', ']']),
-            &address,
-            request,
-            TIMEOUT,
-        )
+        let route = Route {
+            host: host.trim_matches(['[', ']']).to_string(),
+            address,
+            ca_file: self.ca_file.clone(),
+        };
+        exchange(&tls, &route, request, TIMEOUT)
     }
 }
 

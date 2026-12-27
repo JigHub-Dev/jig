@@ -588,7 +588,10 @@ impl BlobStore {
             match fs::File::open(p) {
                 Ok(f) => jig_fs::fsync_submit(&f)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing.push(p);
+                    // A pack published meanwhile takes the loose copy away, and is durable.
+                    if !hash_at(p).is_some_and(|h| self.packed_contains(&h)) {
+                        missing.push(p);
+                    }
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -788,6 +791,13 @@ impl BlobStore {
 
 fn damaged(hash: &Hash) -> JigError {
     JigError::corrupt(format!("blob {hash} does not match its hash"))
+}
+
+/// The hash a loose file is named after.
+fn hash_at(path: &Path) -> Option<Hash> {
+    let first = path.parent()?.file_name()?.to_str()?;
+    let rest = path.file_name()?.to_str()?;
+    Hash::from_hex(&format!("{first}{rest}")).ok()
 }
 
 /// The queue a blob belongs to: its parent directory is named after the first byte of its hash.

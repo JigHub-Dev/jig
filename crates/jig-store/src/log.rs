@@ -38,6 +38,18 @@ fn faulted(name: &str) -> bool {
     std::env::var("JIG_FAULT").is_ok_and(|v| v == name)
 }
 
+/// Dies at the point `name` when `JIG_FAULT` names it: `name`, or `name#n` for its n-th visit.
+pub(crate) fn crash_point(name: &str) {
+    static REACHED: AtomicU64 = AtomicU64::new(0);
+    let Ok(wanted) = std::env::var("JIG_FAULT") else {
+        return;
+    };
+    let (point, nth) = wanted.split_once('#').unwrap_or((&wanted, "1"));
+    if point == name && REACHED.fetch_add(1, Ordering::SeqCst) + 1 == nth.parse().unwrap_or(1) {
+        std::process::abort();
+    }
+}
+
 /// Beside the log while [`TrunkLog::append_all`] writes several records: where their bytes start
 /// and end, and their CRC. Opening the log cuts them all off unless every byte is there.
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +140,37 @@ pub struct TxHead {
     pub time_unix_ms: u64,
     /// Kind of transaction.
     pub kind: jig_types::TxKind,
+}
+
+/// What the indexes of the history take from a record: which paths it touched, not how they were
+/// before and after, which is most of what a record weighs.
+#[derive(Debug, serde::Deserialize)]
+pub struct TxTouched {
+    pub id: TxId,
+    pub kind: TxKind,
+    pub author: TouchedBy,
+    pub changes: Vec<TouchedPath>,
+    #[serde(default)]
+    pub dossier: TouchedLinks,
+}
+
+/// The author of a [`TxTouched`].
+#[derive(Debug, serde::Deserialize)]
+pub struct TouchedBy {
+    pub agent: String,
+}
+
+/// One change of a [`TxTouched`].
+#[derive(Debug, serde::Deserialize)]
+pub struct TouchedPath {
+    pub path: String,
+}
+
+/// The card of a [`TxTouched`].
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct TouchedLinks {
+    #[serde(default)]
+    pub links: Vec<jig_types::Link>,
 }
 
 /// What the filters of a history search look at in a record: not its changes nor its card.
@@ -770,6 +813,15 @@ impl TrunkLog {
     }
 
     pub(crate) fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
+        self.within(range).map(|i| self.record(TxId(i))).collect()
+    }
+
+    pub(crate) fn touched(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxTouched>> {
+        self.within(range).map(|i| self.parsed(TxId(i))).collect()
+    }
+
+    /// The ids of `range` that exist.
+    fn within(&self, range: impl RangeBounds<u64>) -> std::ops::RangeInclusive<u64> {
         let tip = self.tip().0;
         let start = match range.start_bound() {
             Bound::Included(&s) => s,
@@ -783,7 +835,7 @@ impl TrunkLog {
             Bound::Unbounded => tip,
         }
         .min(tip);
-        (start..=end).map(|i| self.record(TxId(i))).collect()
+        start..=end
     }
 }
 

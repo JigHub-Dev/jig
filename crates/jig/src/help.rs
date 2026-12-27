@@ -652,6 +652,7 @@ To look: jig show @N (jig show @N --diff or jig diff @N [path]: the diff per fil
   jig test            comando manual de personas: pone al día y corre el check o [commands] agent_test si el proyecto los declara
   jig test --full     corre la batería completa (solo si una persona lo pide)
   jig verify          estado de la verificación (@verde y @verde-completo); con el tronco en rojo, el tramo del registro que falló; jig verify --now pide una corrida
+  Si sale «Sin verde en @N» porque nunca hubo un verde, no se culpa a nadie: arregla las pruebas de la punta con un cambio nuevo (jig land) y pide jig verify --now.
   Con [verify] full_when_idle = true, el servidor corre la batería completa sobre una punta en verde rápido cuando no hay nada más que hacer (una vez por punta; un cambio nuevo la corta).
   jig verify --now --full [--wait]   pide la batería completa aunque la punta ya esté en verde rápido
   jig verify --accept-rules @N --reason \"…\"   solo una persona, en su terminal: dejan de valer las reglas de verde anteriores a @N
@@ -667,6 +668,7 @@ Las zonas delicadas y los cambios revertidos exigen pruebas, pero las corre el s
   jig test            manual command for people: brings you up to date and runs the check or [commands] agent_test if the project declares them
   jig test --full     runs the full suite (only if a person asks)
   jig verify          state of the verification (@verde and @verde-completo); with the trunk red, the part of the log that failed; jig verify --now asks for a run
+  If it says “No green at @N” because there has never been a green, nobody is blamed: fix the tip's tests with a new change (jig land) and ask for jig verify --now.
   With [verify] full_when_idle = true, the server runs the full suite on a fast-green tip when there is nothing else to do (once per tip; a new change cuts it off).
   jig verify --now --full [--wait]   asks for the full suite even if the tip is already fast green
   jig verify --accept-rules @N --reason \"…\"   only a person, in their terminal: the green rules older than @N stop applying
@@ -679,9 +681,9 @@ Sensitive zones and reverted changes require tests, but the server runs them wit
             .to_string(),
         Some("codigos") => msg!(es: "Códigos de salida: 0 bien · 1 otro error · 2 argumento inválido o no es una carpeta de jig · 3 Conflict (jig help choques)
 · 4 rechazado por check o zona (arregla y jig land otra vez) · 5 reintentable (repite el comando) · 6 pendiente de aprobación (jig help aprobaciones)
-· 7 nada que entrar · 8 no se puede (Unsupported; jig test con [verify] agents_test = false: no corras pruebas; las corre el servidor antes del release) · 9 Gone (el cursor ya no está) · 10 Forbidden (falta un permiso: la salida dice cuál) · 11 Closed (tronco cerrado) · 12 TrunkLimit (demasiados troncos abiertos) · 13 QuotaExceeded (el proyecto pasó su tope de disco) · 14 esperando aprobación humana (jig trust: no reintentes, pídelo a tu persona).\n", en: "Exit codes: 0 fine · 1 other error · 2 invalid argument or not a jig folder · 3 Conflict (jig help choques)
+· 7 nada que entrar · 8 no se puede (Unsupported; jig test con [verify] agents_test = false: no corras pruebas; las corre el servidor antes del release) · 9 Gone (el cursor ya no está) · 10 Forbidden (falta un permiso: la salida dice cuál) · 11 Closed (tronco cerrado) · 12 TrunkLimit (demasiados troncos abiertos) · 13 sin espacio (QuotaExceeded: el proyecto pasó su tope de disco; o el disco está lleno: libera espacio y repite) · 14 esperando aprobación humana (jig trust: no reintentes, pídelo a tu persona).\n", en: "Exit codes: 0 fine · 1 other error · 2 invalid argument or not a jig folder · 3 Conflict (jig help choques)
 · 4 rejected by check or zone (fix it and jig land again) · 5 retryable (repeat the command) · 6 pending approval (jig help aprobaciones)
-· 7 nothing to land · 8 not possible (Unsupported; jig test with [verify] agents_test = false: do not run tests; the server runs them before the release) · 9 Gone (the cursor is no longer there) · 10 Forbidden (a permission is missing: the output says which) · 11 Closed (trunk closed) · 12 TrunkLimit (too many open trunks) · 13 QuotaExceeded (the project passed its disk cap) · 14 waiting for human approval (jig trust: do not retry, ask your person).\n").get()
+· 7 nothing to land · 8 not possible (Unsupported; jig test with [verify] agents_test = false: do not run tests; the server runs them before the release) · 9 Gone (the cursor is no longer there) · 10 Forbidden (a permission is missing: the output says which) · 11 Closed (trunk closed) · 12 TrunkLimit (too many open trunks) · 13 no space (QuotaExceeded: the project passed its disk cap; or the disk is full: free some space and run it again) · 14 waiting for human approval (jig trust: do not retry, ask your person).\n").get()
             .to_string(),
         Some("buscar") => msg!(es: "Búsqueda por significado, en lenguaje natural y local (nada sale de la máquina):
   jig search \"¿dónde se calcula la IP del cliente?\"     archivos con líneas (ruta:inicio-fin) y cambios @N parecidos

@@ -10,7 +10,9 @@ use jig_types::{msg, tr};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -188,6 +190,10 @@ fn unreachable(host: &str, address: &str, e: &std::io::Error) -> String {
     }
 }
 
+fn late_answer() -> &'static str {
+    msg!(es: "tiempo agotado hablando con el servidor: comprueba la red y repite", en: "timed out talking to the server: check the network and try again").get()
+}
+
 fn cut(host: &str) -> String {
     tr!(es: "se cortó la conexión con {host}", en: "the connection to {host} was cut")
 }
@@ -200,7 +206,7 @@ async fn open(
     address: &str,
     request: Request<Full<Bytes>>,
 ) -> Result<(SendRequest<Full<Bytes>>, Response<Incoming>)> {
-    let mut sender = connect(tls, host, address).await?;
+    let (mut sender, _) = connect(tls, host, address).await?;
     let response = sender
         .send_request(request)
         .await
@@ -259,13 +265,17 @@ mod not_offered_tests {
 /// What a refused handshake is told as.
 fn tls_refused(host: &str, why: &str) -> String {
     if why.contains("UnknownIssuer") {
-        format!(
-            "el certificado de {host} lo firma una autoridad que este equipo no conoce: si el servidor usa su propia CA, indícala con --ca <archivo.pem> (en jig login) o con la variable JIG_CA_FILE (en jig login, jig clone y las demás órdenes)"
-        )
+        tr!(
+            es: "el certificado de {host} lo firma una autoridad que este equipo no conoce: si el servidor usa su propia CA, indícala con --ca <archivo.pem> (en jig login) o con la variable JIG_CA_FILE (en jig login, jig clone y las demás órdenes)",
+            en: "the certificate of {host} is signed by an authority this computer does not know: if the server uses its own CA, give it with --ca <file.pem> (in jig login) or with the JIG_CA_FILE variable (in jig login, jig clone and the other commands)")
     } else if why.contains("certificate") {
-        format!("el certificado de {host} no es de confianza: comprueba la dirección")
+        tr!(
+            es: "el certificado de {host} no es de confianza: comprueba la dirección y la fecha de este equipo",
+            en: "the certificate of {host} is not trusted: check the address and the date of this computer")
     } else {
-        format!("no se pudo abrir una conexión segura con {host}")
+        tr!(
+            es: "no se pudo abrir una conexión segura con {host}: comprueba que sea la dirección de un servidor de jig",
+            en: "could not open a secure connection to {host}: check that it is the address of a jig server")
     }
 }
 
@@ -283,17 +293,23 @@ mod tls_tests {
     }
 }
 
-/// Opens a connection to the server.
+/// Opens a connection to the server: the sender, and a second handle of its socket to ask whether it
+/// is still open.
 async fn connect(
     tls: &TlsConnector,
     host: &str,
     address: &str,
-) -> Result<SendRequest<Full<Bytes>>> {
+) -> Result<(SendRequest<Full<Bytes>>, std::net::TcpStream)> {
     let name =
         ServerName::try_from(host.to_string()).map_err(|_| fail("nombre de servidor inválido"))?;
     let tcp = TcpStream::connect(address)
         .await
         .map_err(|e| fail(unreachable(host, address, &e)))?;
+    // A request is written whole: on a connection used again it must not wait to be sent.
+    let _ = tcp.set_nodelay(true);
+    let tcp = tcp.into_std()?;
+    let probe = tcp.try_clone()?;
+    let tcp = TcpStream::from_std(tcp)?;
     let stream = tls
         .connect(name, tcp)
         .await
@@ -302,7 +318,7 @@ async fn connect(
         .await
         .map_err(|_| fail(cut(host)))?;
     tokio::spawn(conn);
-    Ok(sender)
+    Ok((sender, probe))
 }
 
 /// The largest answer of an outbox that is read.
@@ -338,61 +354,12 @@ async fn resolve(target: &crate::job::Target, local: bool) -> Result<Vec<SocketA
     Ok(found)
 }
 
-/// Status, the `Jig-Tip` header when the answer has one, and the whole body.
-async fn send(
-    tls: &TlsConnector,
-    host: &str,
-    address: &str,
-    request: Request<Full<Bytes>>,
-) -> Result<(u16, Option<String>, Vec<u8>)> {
-    let (_sender, response) = open(tls, host, address, request).await?;
-    let status = response.status().as_u16();
-    let tip = tip_of(&response);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|_| fail(cut(host)))?
-        .to_bytes();
-    Ok((status, tip, body.to_vec()))
-}
-
 fn tip_of(response: &Response<Incoming>) -> Option<String> {
     response
         .headers()
         .get(tips::TIP_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
-}
-
-/// One HTTPS request and its whole answer, within `limit`.
-pub(crate) fn exchange(
-    tls: &TlsConnector,
-    host: &str,
-    address: &str,
-    request: Request<Full<Bytes>>,
-    limit: Duration,
-) -> Result<(u16, Vec<u8>)> {
-    exchange_with_tip(tls, host, address, request, limit).map(|(status, _, body)| (status, body))
-}
-
-/// Like [`exchange`], keeping the `Jig-Tip` header of the answer.
-fn exchange_with_tip(
-    tls: &TlsConnector,
-    host: &str,
-    address: &str,
-    request: Request<Full<Bytes>>,
-    limit: Duration,
-) -> Result<(u16, Option<String>, Vec<u8>)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
-    runtime.block_on(async {
-        tokio::time::timeout(limit, send(tls, host, address, request))
-            .await
-            .map_err(|_| fail("tiempo agotado hablando con el servidor"))?
-    })
 }
 
 /// The most bytes a compressed answer may become: the only one asked compressed carries at most 2 MiB
@@ -465,14 +432,171 @@ fn encoding_of(response: &Response<Incoming>) -> Option<String> {
     (!all.is_empty()).then(|| all.join(", "))
 }
 
+/// Which connections serve which requests: the same name, address and trusted authorities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub(crate) host: String,
+    pub(crate) address: String,
+    pub(crate) ca_file: Option<PathBuf>,
+}
+
 /// An open connection and the engine that drives it.
 struct Kept {
     runtime: tokio::runtime::Runtime,
     sender: SendRequest<Full<Bytes>>,
+    probe: std::net::TcpStream,
 }
 
-/// The most connections kept between requests.
-const KEPT: usize = 4;
+/// Why a request got no answer over a connection.
+struct Lost {
+    error: JigError,
+    /// Not a byte of the request left: it can be sent over another connection.
+    unsent: bool,
+    /// The wait ran out.
+    late: bool,
+}
+
+/// The most idle connections of the whole process, whatever their servers: as many as the pages a
+/// copy asks at once. Each one holds about five descriptors.
+const KEPT: usize = 6;
+/// How many of them stay once whoever asked is done: a server counts the open ones of each address.
+const LEFT: usize = 2;
+/// A connection idle for longer is not used again: the server closes it at 60 s (`idle_timeout_s`).
+const REUSE_FOR: Duration = Duration::from_secs(30);
+/// How often the idle connections are looked at, while there is one.
+const REAP_EVERY: Duration = Duration::from_secs(1);
+/// Whether a thread is doing that. Only changed with [`IDLE`] held.
+static REAPING: AtomicBool = AtomicBool::new(false);
+
+/// A connection with no request in it.
+struct Parked {
+    route: Route,
+    since: (Instant, SystemTime),
+    connection: Kept,
+}
+
+impl Parked {
+    /// Both clocks: one of them stands still while the computer sleeps.
+    fn usable(&self) -> bool {
+        self.since.0.elapsed() < REUSE_FOR
+            && self.since.1.elapsed().is_ok_and(|idle| idle < REUSE_FOR)
+            && self.connection.open_still()
+    }
+}
+
+/// The idle connections of this process: every client and operation takes from here, so a command
+/// and the `jigd` that serves it pay for one handshake, not one for each request.
+static IDLE: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
+
+fn idle() -> std::sync::MutexGuard<'static, Vec<Parked>> {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The last connection of `route` that is still good; those that are not are closed.
+fn take(route: &Route) -> Option<Kept> {
+    let mut idle = idle();
+    idle.retain(Parked::usable);
+    let at = idle.iter().rposition(|p| &p.route == route)?;
+    Some(idle.remove(at).connection)
+}
+
+fn park(route: &Route, connection: Kept) {
+    let mut idle = idle();
+    idle.retain(Parked::usable);
+    // The one parked longest ago makes room: its server is the least likely to be asked again.
+    if idle.len() >= KEPT {
+        idle.remove(0);
+    }
+    idle.push(Parked {
+        route: route.clone(),
+        since: (Instant::now(), SystemTime::now()),
+        connection,
+    });
+    if !REAPING.swap(true, Ordering::Relaxed) {
+        let started = std::thread::Builder::new()
+            .name("jig-idle".into())
+            .spawn(reap);
+        if started.is_err() {
+            REAPING.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Closes the idle connections past their time or closed by their server, also in a process that
+/// asks nothing more (a `jigd` that has gone quiet). Ends when none is left.
+fn reap() {
+    loop {
+        std::thread::sleep(REAP_EVERY);
+        let mut idle = idle();
+        idle.retain(Parked::usable);
+        if idle.is_empty() {
+            REAPING.store(false, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// Closes the idle connections of `route` but the `leave` used last.
+fn trim(route: &Route, leave: usize) {
+    let mut idle = idle();
+    let mut spare = idle
+        .iter()
+        .filter(|p| &p.route == route)
+        .count()
+        .saturating_sub(leave);
+    idle.retain(|p| {
+        let goes = spare > 0 && &p.route == route;
+        spare -= usize::from(goes);
+        !goes
+    });
+}
+
+/// One request and its answer over an idle connection of `route`, or a new one.
+///
+/// A connection the server closed meanwhile is replaced before anything is written. One that fails
+/// with the request on its way may have delivered it: only a `GET` is sent again here, and the
+/// caller decides about the rest.
+fn over_kept(
+    tls: &TlsConnector,
+    route: &Route,
+    build: &dyn Fn() -> Result<Request<Full<Bytes>>>,
+    limit: Duration,
+) -> Result<Answer> {
+    loop {
+        let (mut connection, reused) = match take(route) {
+            Some(connection) => (connection, true),
+            None => (Kept::open(tls, &route.host, &route.address, limit)?, false),
+        };
+        let request = build()?;
+        let reads = request.method() == hyper::Method::GET;
+        match connection.send(&route.host, request, limit) {
+            Ok(answer) => {
+                park(route, connection);
+                return Ok(answer);
+            }
+            Err(lost) if reused => {
+                // Whatever broke this one has likely broken its neighbours.
+                trim(route, 0);
+                if lost.unsent || (reads && !lost.late) {
+                    continue;
+                }
+                return Err(lost.error);
+            }
+            Err(lost) => return Err(lost.error),
+        }
+    }
+}
+
+/// One HTTPS request of a kind and its whole answer, within `limit`.
+pub(crate) fn exchange(
+    tls: &TlsConnector,
+    route: &Route,
+    request: Request<Full<Bytes>>,
+    limit: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let answer = over_kept(tls, route, &|| Ok(request.clone()), limit)?;
+    Ok((answer.status, answer.body))
+}
 
 impl Kept {
     fn open(tls: &TlsConnector, host: &str, address: &str, limit: Duration) -> Result<Kept> {
@@ -480,12 +604,23 @@ impl Kept {
             .enable_all()
             .build()
             .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
-        let sender = runtime.block_on(async {
+        let (sender, probe) = runtime.block_on(async {
             tokio::time::timeout(limit, connect(tls, host, address))
                 .await
-                .map_err(|_| fail("tiempo agotado hablando con el servidor"))?
+                .map_err(|_| fail(late_answer()))?
         })?;
-        Ok(Kept { runtime, sender })
+        Ok(Kept {
+            runtime,
+            sender,
+            probe,
+        })
+    }
+
+    /// Whether the server has not closed it: an idle connection has nothing to read.
+    fn open_still(&self) -> bool {
+        !self.sender.is_closed()
+            && matches!(self.probe.peek(&mut [0]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
     /// One request and its answer over this connection.
@@ -494,15 +629,20 @@ impl Kept {
         host: &str,
         request: Request<Full<Bytes>>,
         limit: Duration,
-    ) -> Result<Answer> {
+    ) -> std::result::Result<Answer, Lost> {
         let sender = &mut self.sender;
+        let lost = |unsent| Lost {
+            error: fail(cut(host)),
+            unsent,
+            late: false,
+        };
         self.runtime.block_on(async {
             let answered = async {
-                sender.ready().await.map_err(|_| fail(cut(host)))?;
+                sender.ready().await.map_err(|_| lost(true))?;
                 let response = sender
-                    .send_request(request)
+                    .try_send_request(request)
                     .await
-                    .map_err(|_| fail(cut(host)))?;
+                    .map_err(|mut e| lost(e.take_message().is_some()))?;
                 let status = response.status().as_u16();
                 let tip = tip_of(&response);
                 let encoding = encoding_of(&response);
@@ -510,7 +650,7 @@ impl Kept {
                     .into_body()
                     .collect()
                     .await
-                    .map_err(|_| fail(cut(host)))?
+                    .map_err(|_| lost(false))?
                     .to_bytes();
                 Ok(Answer {
                     status,
@@ -521,7 +661,11 @@ impl Kept {
             };
             tokio::time::timeout(limit, answered)
                 .await
-                .map_err(|_| fail("tiempo agotado hablando con el servidor"))?
+                .map_err(|_| Lost {
+                    error: fail(late_answer()),
+                    unsent: false,
+                    late: true,
+                })?
         })
     }
 }
@@ -542,8 +686,7 @@ pub struct Endpoint {
 pub struct Client {
     endpoint: Endpoint,
     authority: String,
-    host: String,
-    address: String,
+    route: Route,
     tls: TlsConnector,
     pub key: Key,
     /// Renews the token file when this machine logged in by itself (`jig runner login`).
@@ -552,8 +695,12 @@ pub struct Client {
     anonymous: bool,
     /// Where the trunk tips the server announces are kept (the session's directory).
     tips: Option<PathBuf>,
-    /// Connections left open by earlier requests, for the next ones.
-    kept: std::sync::Mutex<Vec<Kept>>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        trim(&self.route, LEFT);
+    }
 }
 
 impl Client {
@@ -582,6 +729,11 @@ impl Client {
             None => format!("{authority}:443"),
         };
         let tls = jig_net::tls_connector(endpoint.ca_file.as_deref()).map_err(JigError::invalid)?;
+        let route = Route {
+            host,
+            address,
+            ca_file: endpoint.ca_file.clone(),
+        };
         let endpoint = Endpoint {
             url: url.to_string(),
             ..endpoint
@@ -589,14 +741,12 @@ impl Client {
         Ok(Client {
             endpoint,
             authority,
-            host,
-            address,
+            route,
             tls,
             key,
             session: None,
             anonymous: false,
             tips: None,
-            kept: Default::default(),
         })
     }
 
@@ -744,10 +894,9 @@ impl Client {
             extra.push(("if-none-match", etag));
         }
         let request = self.get_request(path, &extra)?;
-        let (status, tip, body) =
-            exchange_with_tip(&self.tls, &self.host, &self.address, request, limit)?;
-        self.note_tip(tip.as_deref());
-        Ok((status, body))
+        let answer = over_kept(&self.tls, &self.route, &|| Ok(request.clone()), limit)?;
+        self.note_tip(answer.tip.as_deref());
+        Ok((answer.status, answer.body))
     }
 
     /// Reads the server-sent events of `path` until the server ends the stream or `on_event` says
@@ -770,11 +919,18 @@ impl Client {
             .build()
             .map_err(|e| fail(format!("no se pudo crear el motor: {e}")))?;
         runtime.block_on(async {
-            let late = || fail("el servidor dejó de responder");
-            let (_sender, response) =
-                tokio::time::timeout(idle, open(&self.tls, &self.host, &self.address, request))
-                    .await
-                    .map_err(|_| late())??;
+            let late = || {
+                fail(
+                    msg!(es: "el servidor dejó de responder", en: "the server stopped answering")
+                        .get(),
+                )
+            };
+            let (_sender, response) = tokio::time::timeout(
+                idle,
+                open(&self.tls, &self.route.host, &self.route.address, request),
+            )
+            .await
+            .map_err(|_| late())??;
             let status = response.status().as_u16();
             if status != 200 {
                 return Ok(status);
@@ -789,7 +945,7 @@ impl Client {
                 let Some(frame) = frame else {
                     return Ok(status);
                 };
-                let frame = frame.map_err(|_| fail(cut(&self.host)))?;
+                let frame = frame.map_err(|_| fail(cut(&self.route.host)))?;
                 if let Ok(data) = frame.into_data() {
                     for event in parser.push(&data) {
                         if !on_event(event) {
@@ -858,7 +1014,7 @@ impl Client {
             .signed(request, "GET", &format!("{}{path}", self.endpoint.url))?
             .body(Full::new(Bytes::new()))
             .map_err(|e| fail(format!("petición inválida: {e}")))?;
-        exchange(&self.tls, &self.host, &self.address, request, SLACK)
+        exchange(&self.tls, &self.route, request, SLACK)
     }
 
     /// Sends one request with the id `id` and returns the HTTP status and the whole answer, the same
@@ -891,7 +1047,7 @@ impl Client {
             tip,
             encoding,
             mut body,
-        } = self.send_kept(&build, limit)?;
+        } = over_kept(&self.tls, &self.route, &build, limit)?;
         self.note_tip(tip.as_deref());
         if op == "trunk_blobs" {
             body = unpacked(&self.authority, encoding.as_deref(), body, UNPACKED_MAX)?;
@@ -944,36 +1100,6 @@ impl Client {
             reply["error"]["message"] = json!(said);
         }
         Ok((status, reply))
-    }
-
-    /// Sends over a kept connection, or a new one. One the server closed meanwhile is replaced:
-    /// the request carries the same id, so it is not done twice.
-    fn send_kept(
-        &self,
-        build: &dyn Fn() -> Result<Request<Full<Bytes>>>,
-        limit: Duration,
-    ) -> Result<Answer> {
-        let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        loop {
-            let (mut connection, reused) = match kept() {
-                Some(connection) => (connection, true),
-                None => (
-                    Kept::open(&self.tls, &self.host, &self.address, limit)?,
-                    false,
-                ),
-            };
-            match connection.send(&self.host, build()?, limit) {
-                Ok(answer) => {
-                    let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-                    if kept.len() < KEPT {
-                        kept.push(connection);
-                    }
-                    return Ok(answer);
-                }
-                Err(_) if reused => continue,
-                Err(e) => return Err(e),
-            }
-        }
     }
 }
 
@@ -1084,6 +1210,203 @@ mod unpacked_tests {
             unpack[3],
             parse[3]
         );
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream as Socket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the server does with its connections.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Serves {
+        /// Keeps them, as `jigd` does.
+        Many,
+        /// Says `Connection: close` and closes after one answer.
+        OneAndSays,
+        /// Closes after one answer without saying so.
+        OneInSilence,
+        /// Reads the second request of a connection and closes without answering it.
+        LosesTheSecond,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        connections: AtomicUsize,
+        requests: AtomicUsize,
+    }
+
+    fn answer(tcp: Socket, config: Arc<rustls::ServerConfig>, serves: Serves, seen: &Seen) {
+        let session = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(session, tcp);
+        for turn in 1.. {
+            let mut head = Vec::new();
+            let mut byte = [0u8];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |n| n.trim().parse().unwrap());
+            stream.read_exact(&mut vec![0u8; length]).unwrap();
+            seen.requests.fetch_add(1, Ordering::SeqCst);
+            if serves == Serves::LosesTheSecond && turn == 2 {
+                return;
+            }
+            let body = r#"{"ok":true,"result":{}}"#;
+            let close = if serves == Serves::OneAndSays {
+                "connection: close\r\n"
+            } else {
+                ""
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n{close}\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            if matches!(serves, Serves::OneAndSays | Serves::OneInSilence) {
+                return;
+            }
+        }
+    }
+
+    /// The idle connections are of the whole process: the tests that count them go one at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A server over TLS, and what makes a client of it.
+    fn server(serves: Serves) -> (impl Fn() -> Client, Arc<Seen>, tempfile::TempDir) {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, certified.cert.pem()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Seen::default());
+        let counted = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let (config, seen) = (Arc::clone(&config), Arc::clone(&counted));
+                seen.connections.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || answer(tcp.unwrap(), config, serves, &seen));
+            }
+        });
+        let token = dir.path().join("token");
+        let client = move || {
+            let endpoint = Endpoint {
+                url: url.clone(),
+                connect: None,
+                ca_file: Some(ca.clone()),
+                token_file: token.clone(),
+            };
+            Client::new(endpoint, Key::ephemeral().unwrap())
+                .unwrap()
+                .anonymous()
+        };
+        (client, seen, dir)
+    }
+
+    fn counts(seen: &Seen) -> (usize, usize) {
+        (
+            seen.connections.load(Ordering::SeqCst),
+            seen.requests.load(Ordering::SeqCst),
+        )
+    }
+
+    fn land(client: &Client) -> Result<(u16, Value)> {
+        client.request(&random_id()?, "land", json!({}))
+    }
+
+    #[test]
+    fn requests_and_the_clients_that_make_them_share_one_connection() {
+        let _alone = alone();
+        let (client, seen, _dir) = server(Serves::Many);
+        let first = client();
+        for _ in 0..3 {
+            assert_eq!(land(&first).unwrap().0, 200);
+        }
+        drop(first);
+        let next = client();
+        assert_eq!(next.get_if("/v1/tip", None, SLACK).unwrap().0, 200);
+        assert_eq!(next.get("/v1/health").unwrap().0, 200);
+        assert_eq!(land(&next).unwrap().0, 200);
+        assert_eq!(counts(&seen), (1, 6));
+    }
+
+    #[test]
+    fn a_server_that_closes_after_each_answer_is_served_all_the_same() {
+        let _alone = alone();
+        for serves in [Serves::OneAndSays, Serves::OneInSilence] {
+            let (client, seen, _dir) = server(serves);
+            let client = client();
+            for _ in 0..3 {
+                assert_eq!(land(&client).unwrap().0, 200);
+                // Its closing has arrived when the next request is made.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(counts(&seen), (3, 3));
+        }
+    }
+
+    #[test]
+    fn a_write_lost_on_its_way_is_not_sent_again_by_the_connections() {
+        let _alone = alone();
+        let (client, seen, _dir) = server(Serves::LosesTheSecond);
+        let client = client();
+        assert_eq!(land(&client).unwrap().0, 200);
+        assert!(land(&client).is_err());
+        assert_eq!(counts(&seen), (1, 2));
+    }
+
+    #[test]
+    fn a_read_lost_on_a_used_connection_goes_over_a_new_one() {
+        let _alone = alone();
+        let (client, seen, _dir) = server(Serves::LosesTheSecond);
+        let client = client();
+        assert_eq!(client.get("/v1/health").unwrap().0, 200);
+        assert_eq!(client.get("/v1/health").unwrap().0, 200);
+        assert_eq!(counts(&seen), (2, 3));
+    }
+
+    #[test]
+    fn the_process_keeps_few_idle_connections_and_closes_them_without_being_asked() {
+        let _alone = alone();
+        let servers: Vec<_> = (0..KEPT + 3).map(|_| server(Serves::Many)).collect();
+        for (client, _, _) in &servers {
+            assert_eq!(land(&client()).unwrap().0, 200);
+        }
+        assert!(idle().len() <= KEPT);
+        // As if their time had passed; nothing else is asked from here on.
+        for parked in idle().iter_mut() {
+            parked.since.0 -= REUSE_FOR;
+        }
+        let started = Instant::now();
+        while !idle().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "still open");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

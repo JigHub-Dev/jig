@@ -270,3 +270,19 @@ fn a_server_that_loses_its_socket_ends() {
     d.stop();
     d.restart();
 }
+
+#[test]
+fn a_start_killed_midway_is_redone_whole() {
+    for point in ["apply_intent", "apply_written"] {
+        let (mut d, _, _) = two_folders("");
+        let args = json!({"project": "p", "task": "cortada", "agent": "a3"});
+        killed_at(&mut d, point, "st1", "start", args.clone());
+        let again = d.call_with_id("st1", "start", args);
+        assert_eq!(again["ok"], true, "{point}: {again}");
+        let path = PathBuf::from(again["result"]["path"].as_str().unwrap());
+        assert_eq!(read(&path, "a.txt"), BASE, "{point}");
+        let folder = again["result"]["folder"].as_str().unwrap();
+        assert_eq!(status(&d, folder)["draft"]["total"], 0, "{point}");
+        d.ok("release", json!({"folder": folder, "agent": "a3"}));
+    }
+}

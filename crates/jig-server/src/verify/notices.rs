@@ -19,7 +19,7 @@ impl Project {
         let mut index = lock(&self.ext.verify.reverts);
         let tip = self.store.tip().0;
         if index.scanned_to < tip {
-            for record in self.store.records(index.scanned_to + 1..=tip)? {
+            for record in self.store.records_touched(index.scanned_to + 1..=tip)? {
                 if let TxKind::Revert { of } = record.kind {
                     index.list.push((record.id.0, of.0));
                 }

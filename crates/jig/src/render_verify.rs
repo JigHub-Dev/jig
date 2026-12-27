@@ -617,6 +617,28 @@ pub fn log(r: &Value) -> String {
     out
 }
 
+/// What the server gives at most of a `jig log` it answers without a cursor: by itself, and
+/// filtered by path, agent or time.
+const LOG_MOST: usize = 1000;
+const LOG_MOST_FILTERED: usize = 200;
+
+/// The line that says such an answer stopped short of what was `asked`, and how to go on. Empty
+/// when it did not, and when the answer brings its own cursor.
+pub fn log_cut(r: &Value, asked: u64, filtered: bool) -> String {
+    let most = if filtered {
+        LOG_MOST_FILTERED
+    } else {
+        LOG_MOST
+    };
+    let records = r["records"].as_array().map_or(&[][..], Vec::as_slice);
+    let oldest = records.last().map_or(0, |t| n(t, "tx"));
+    if r.get("next_before").is_some() || asked <= most as u64 || records.len() < most || oldest <= 1
+    {
+        return String::new();
+    }
+    tr!(es: "Cortado en {most} cambios, lo máximo por petición: sigue con el mismo comando y --before @{oldest}.\n", en: "Cut at {most} changes, the most one request gives: go on with the same command and --before @{oldest}.\n")
+}
+
 /// `jig events`: one page of the diary.
 pub fn events(r: &Value) -> String {
     let list: Vec<&Value> = r["events"].as_array().into_iter().flatten().collect();
@@ -1521,6 +1543,28 @@ pub fn gc(r: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_log_that_was_cut_says_how_to_go_on() {
+        let page = |from: u64, count: u64| {
+            let records: Vec<Value> = (0..count).map(|i| json!({"tx": from - i})).collect();
+            json!({"records": records})
+        };
+        assert!(log_cut(&page(1500, 1000), 5000, false).contains("--before @501."));
+        assert!(log_cut(&page(1500, 200), 500, true).contains("--before @1301."));
+        // What was asked, everything there is, or an answer with its own cursor: nothing to say.
+        for (r, asked, filtered) in [
+            (page(1500, 20), 20, false),
+            (page(1500, 1000), 1000, false),
+            (page(1000, 1000), 5000, false),
+            (page(1500, 30), 500, true),
+        ] {
+            assert_eq!(log_cut(&r, asked, filtered), "", "{asked} {filtered}");
+        }
+        let mut with_cursor = page(1500, 1000);
+        with_cursor["next_before"] = json!(501);
+        assert_eq!(log_cut(&with_cursor, 5000, false), "");
+    }
 
     #[test]
     fn the_two_markers_and_the_full_export_are_told_apart() {

@@ -14,6 +14,7 @@
 
 // lang:file
 
+use jig_fs::os::FileExt;
 use jig_fs::os::OpenOptionsExt;
 use jig_fs::os::UnixStream;
 use jig_fs::os::{AsRawFd, RawFd};
@@ -340,12 +341,7 @@ impl EventLog {
         } else {
             handed
         };
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)
-            .ok();
+        let file = appendable(&path);
         let bytes_in_file = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
         let mut inner = Inner {
             file,
@@ -405,15 +401,10 @@ impl EventLog {
         if inner.lines_in_file >= self.retain || inner.bytes_in_file + line.len() > MAX_FILE_BYTES {
             self.rotate(&mut inner);
         }
-        // One write per line: a crash leaves at most one partial last line, trimmed at open.
-        let written = inner
-            .file
-            .as_mut()
-            .is_some_and(|file| file.write_all(&line).is_ok());
-        if written {
-            inner.lines_in_file += 1;
-            inner.bytes_in_file += line.len();
-        } else {
+        // One write per line: a crash leaves at most one partial last line, trimmed at open. One
+        // that failed midway (a full disk) is closed before the next, which would be lost with it.
+        let written = inner.append(&line);
+        if !written {
             inner.unsaved = true;
             // Its only copy is in memory, after the ones before it.
             if !inner.warm(&self.path, self.retain, seq - 1) {
@@ -458,12 +449,7 @@ impl EventLog {
         if std::fs::rename(&self.path, &old).is_err() {
             return;
         }
-        inner.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&self.path)
-            .ok();
+        inner.file = appendable(&self.path);
         inner.lines_in_file = 0;
         inner.bytes_in_file = 0;
     }
@@ -673,6 +659,36 @@ impl Inner {
         true
     }
 
+    /// Writes `line` at the end of the file, on a line of its own: what is there and was not
+    /// written whole by this diary stays, closed, as a line nobody reads.
+    fn append(&mut self, line: &[u8]) -> bool {
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let len = file
+            .metadata()
+            .map_or(self.bytes_in_file, |m| m.len() as usize);
+        if len != self.bytes_in_file {
+            let mut last = *b"\n";
+            let torn = len > 0 && file.read_exact_at(&mut last, len as u64 - 1).is_ok();
+            if torn && last[0] != b'\n' {
+                if file.write_all(b"\n").is_err() {
+                    return false;
+                }
+                self.lines_in_file += 1;
+                self.bytes_in_file = len + 1;
+            } else {
+                self.bytes_in_file = len;
+            }
+        }
+        if file.write_all(line).is_err() {
+            return false;
+        }
+        self.lines_in_file += 1;
+        self.bytes_in_file += line.len();
+        true
+    }
+
     /// Keeps at most two generations in memory, by number and by bytes.
     fn trim(&mut self, retain: usize) {
         while self.ring.len() > retain * 2 || self.ring_bytes > 2 * MAX_FILE_BYTES {
@@ -681,6 +697,17 @@ impl Inner {
             }
         }
     }
+}
+
+/// The live file of a diary, open to add to it and to look at its end.
+fn appendable(path: &Path) -> Option<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .ok()
 }
 
 /// `text` cut to at most `max` bytes, on a character boundary.
@@ -998,6 +1025,36 @@ fn load_into(path: &Path, ring: &mut VecDeque<Kept>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a write that found no room leaves at the end of the diary, while it is open and after
+    /// a restart, takes no other event with it.
+    #[test]
+    fn a_half_line_hides_no_event_written_after_it() {
+        for restarted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = EventLog::open(dir.path(), "p");
+            log.emit("one", json!({}));
+            let path = dir.path().join("events/events.log");
+            let good = std::fs::read(&path).unwrap();
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"seq\":2,\"ty").unwrap();
+            if restarted {
+                log = EventLog::open(dir.path(), "p");
+            }
+            log.emit("two", json!({}));
+            log.emit("three", json!({}));
+            assert!(std::fs::read(&path).unwrap().starts_with(&good));
+            let again = EventLog::open(dir.path(), "p");
+            let mut ring = VecDeque::new();
+            load_into(&path, &mut ring);
+            let kinds: Vec<String> = ring
+                .iter()
+                .map(|e| serde_json::from_str::<Value>(&e.line).unwrap()["type"].to_string())
+                .collect();
+            assert_eq!(kinds, ["\"one\"", "\"two\"", "\"three\""], "{restarted}");
+            drop(again);
+        }
+    }
 
     fn seqs(page: &Page) -> Vec<u64> {
         page.events

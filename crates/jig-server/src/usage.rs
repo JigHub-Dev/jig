@@ -388,13 +388,13 @@ impl Project {
 
     /// What counts against the quota: the contents on disk that are not known to be garbage, the
     /// uploads that wait for their `land`, the Git mirrors, the records and the minimum of every
-    /// entry. Without `exact` the mirrors may be a remembered size: only [`over`] asks for that.
+    /// entry. Without `exact` the mirrors may be a remembered size, and the uploads something more
+    /// than they are: only [`over`] asks for that.
     fn used_bytes(&self, exact: bool) -> u64 {
-        self.used_with(exact, crate::uploads::waiting_contents(&self.home, self))
-    }
-
-    /// [`Project::used_bytes`] with the uploads that wait already counted.
-    fn used_with(&self, exact: bool, waiting: u64) -> u64 {
+        let waiting = match exact {
+            true => crate::uploads::waiting_contents(&self.home, self),
+            false => crate::uploads::waiting_at_most(&self.home, self),
+        };
         let (usage, unreferenced) = self.disk();
         let mirrors = match exact {
             true => crate::lifecycle::bytes_below(&self.mirrors()),
@@ -505,10 +505,8 @@ impl Project {
         let Some(quota) = self.quota_bytes()? else {
             return Ok(());
         };
-        // Once, also near the limit, and before the contents: one that enters meanwhile counts twice,
-        // never not at all.
-        let waiting = crate::uploads::waiting_contents(&self.home, self);
-        let Some(used) = over(quota, extra, |exact| Ok(self.used_with(exact, waiting)))? else {
+        // The uploads before the contents: one that enters meanwhile counts twice, never not at all.
+        let Some(used) = over(quota, extra, |exact| Ok(self.used_bytes(exact)))? else {
             return Ok(());
         };
         Err(JigError::new(

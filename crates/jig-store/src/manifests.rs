@@ -343,6 +343,21 @@ impl BlobStore {
         Ok(Some((tree, bytes)))
     }
 
+    /// The tree of a manifest as the files keep it now, checked, with nothing taken from the trees
+    /// held in memory.
+    pub(crate) fn tree_on_disk(&self, hash: &Hash) -> Result<Manifest> {
+        let set = self.packs_snapshot();
+        let source = Source {
+            root: &self.root,
+            sets: &[&set],
+            cache: self.cache,
+        };
+        match source.rebuild(hash, &[])? {
+            Some((tree, _)) => Ok(tree),
+            None => Manifest::from_bytes(&self.read(hash)?),
+        }
+    }
+
     /// The record of a manifest, loose or packed.
     pub(crate) fn manifest_record(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
         let set = self.packs_snapshot();
@@ -518,10 +533,14 @@ impl BlobStore {
         )))
     }
 
-    /// Deletes the loose copy of `hash`, content or manifest record.
-    pub fn remove_loose(&self, hash: &Hash) {
+    /// Deletes the loose copy of `hash`, content or manifest record. What waits for a flush is
+    /// flushed first: a queued file that is gone would fail a later [`BlobStore::sync`], which is
+    /// somebody else's.
+    pub fn remove_loose(&self, hash: &Hash) -> Result<()> {
+        self.sync()?;
         let _ = fs::remove_file(self.get_path(hash));
         let _ = fs::remove_file(record_path(&self.root, hash));
+        Ok(())
     }
 
     /// The loose records written at least `grace` ago: hash, path, length on disk and time.

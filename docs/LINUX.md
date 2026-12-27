@@ -1,7 +1,7 @@
 # jig en Linux
 
 jig compila y funciona en Linux (x86_64 y aarch64, glibc) además de macOS. Solo hay paquetes ya compilados para Linux
-x86_64 con glibc 2.39 o posterior (Ubuntu 24.04) y para macOS arm64: en cualquier otro sistema el instalador se niega antes
+x86_64 con glibc 2.31 o posterior (Ubuntu 20.04, Debian 11) y para macOS arm64: en cualquier otro sistema el instalador se niega antes
 de descargar nada y dice cómo compilar desde el código.
 Esta guía dice qué hace falta, qué sistema de archivos conviene y en qué se diferencia de macOS. Para Windows, con WSL2:
 [WSL.md](WSL.md).

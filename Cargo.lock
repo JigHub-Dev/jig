@@ -608,6 +608,7 @@ dependencies = [
  "jig-heal",
  "jig-net",
  "jig-types",
+ "rcgen",
  "ring",
  "rustls",
  "serde",

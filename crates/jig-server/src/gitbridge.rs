@@ -570,6 +570,7 @@ pub(crate) fn import_history(
     screen.secrets = secrets_out || blocks;
     screen.arriving = Some(scan.clone());
     screen.scan = (!secrets_out).then_some(scan);
+    screen.versioned = true;
     let mut build = Build::new(store, screen, caps);
     let mut each = |header: Header, raws: Vec<Raw>| -> Result<()> {
         check_deadline(Some(deadline))?;
@@ -1196,6 +1197,10 @@ impl Project {
                 .filter(|r| r.status != b'D' && r.new_mode != "160000")
                 .map(|r| RelPath::new(&r.path))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            // What the trunk already holds is versioned: the folder sees it.
+            let written: Vec<_> = (written.into_iter())
+                .filter(|path| !tip_manifest.entries.contains_key(path))
+                .collect();
             let ignored = jig_scan::ignored_by_rule_files(root, &written)
                 .map_err(|e| not_entered(&c.sha, entered.len(), e))?;
             if !ignored.is_empty() {

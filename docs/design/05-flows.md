@@ -90,8 +90,10 @@ are the batch in `batch.rs`.
 So the card changes before the append only to record the photo (or an approval). Its base moves after the append.
 If the server dies between 13 and 14, `finish_interrupted_land` completes the folder.
 
-There is no worker thread. The first waiting `land` leads the batch: it waits `window_ms` (default 50) for
-company, takes up to `max_size` (default 32) jobs, runs the batch, and hands the lead to the next waiter.
+There is no worker thread. The first waiting `land` leads the batch: if another `land` is in the server, or one
+from somebody else arrived or ended lately (the last second, or 20 × `window_ms` if longer), it waits up to
+`window_ms` (default 50) for company; a lone `land` does not wait,
+and neither does one whose batch runs no `check` or zone command here (a server that only hosts runs none). It takes up to `max_size` (default 32) jobs, runs the batch, and hands the lead to the next waiter.
 
 | Gate | Message (gloss) |
 |---|---|

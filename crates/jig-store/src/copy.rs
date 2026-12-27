@@ -26,6 +26,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blake3::hazmat::{
+    ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root,
+};
 use jig_types::{Entry, EntryKind, Hash, JigError, Manifest, NotesRedacted, RelPath, TxId};
 use serde::{Deserialize, Serialize};
 
@@ -90,13 +93,7 @@ impl Durable {
     }
 
     fn flush(&self, root: &Path) -> Result<()> {
-        for file in &self.files {
-            jig_fs::fsync_submit(&File::open(file)?)?;
-        }
-        for dir in &self.dirs {
-            jig_fs::fsync_submit(&File::open(dir)?)?;
-        }
-        jig_fs::full_fsync_path(root)?;
+        jig_fs::flush_batch(root, &self.files, &self.dirs)?;
         Ok(())
     }
 }
@@ -127,6 +124,89 @@ fn put(from: &Path, to: &Path, share: ShareMode, sync: &mut Durable) -> Result<(
         sync.files.push(to.to_path_buf());
         Ok((false, fs::metadata(to).map_or(0, |m| m.len())))
     }
+}
+
+/// The most threads a copy reads and writes with.
+const THREADS: usize = 3;
+
+/// Runs `work` on up to [`THREADS`] stretches of `items`, each with its own result, in order.
+pub(crate) fn in_threads<T: Sync, A: Default + Send>(
+    items: &[T],
+    work: impl Fn(&[T], &mut A) -> Result<()> + Sync,
+) -> Result<Vec<A>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(THREADS);
+    let one = |part: &[T]| {
+        let mut out = A::default();
+        work(part, &mut out).map(|()| out)
+    };
+    if threads < 2 || items.len() < 2 {
+        return Ok(vec![one(items)?]);
+    }
+    std::thread::scope(|scope| {
+        let running: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| {
+                let one = &one;
+                scope.spawn(move || one(part))
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err(JigError::internal("a thread of the copy stopped")))
+            })
+            .collect()
+    })
+}
+
+/// The contents a stretch of the history names, each once.
+#[derive(Default)]
+struct Wanted {
+    order: Vec<Hash>,
+    seen: HashSet<Hash>,
+}
+
+impl Wanted {
+    fn want(&mut self, hash: Hash) {
+        if self.seen.insert(hash) {
+            self.order.push(hash);
+        }
+    }
+}
+
+/// One file of the destination to write.
+enum Job {
+    /// A blob, whose bytes are checked against its name.
+    Content(Hash),
+    /// A loose manifest record, already checked by the walk.
+    Record(Hash),
+    /// A record taken out of a pack.
+    Packed(Hash, Vec<u8>),
+}
+
+/// What a thread of jobs did.
+#[derive(Default)]
+struct Done {
+    report: CopyReport,
+    sync: Durable,
+}
+
+/// Writes `bytes` into a new read-only file.
+fn write_new(to: &Path, bytes: &[u8], sync: &mut Durable) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        sync.dir(parent)?;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(to)?;
+    io::Write::write_all(&mut out, bytes)?;
+    sync.files.push(to.to_path_buf());
+    Ok(())
 }
 
 /// Copies the bytes of `from` into a new file `to`, never by cloning.
@@ -171,10 +251,12 @@ pub(crate) struct Trees<R, W> {
     /// The verified bytes of a manifest kept whole.
     whole: W,
     verify: bool,
+    /// With `verify`, hash also the links passed on the way, for `proven`.
+    pub(crate) every_link: bool,
+    /// With `verify`, the JSON of `entries`.
+    text: Text,
     at: Option<Hash>,
     entries: BTreeMap<RelPath, Entry>,
-    pieces: BTreeMap<RelPath, Box<[u8]>>,
-    json: Vec<u8>,
     undo: Vec<Step>,
     all_dirty: bool,
     dirty: BTreeSet<RelPath>,
@@ -199,10 +281,10 @@ where
             record,
             whole,
             verify,
+            every_link: true,
+            text: Text::default(),
             at: None,
             entries: BTreeMap::new(),
-            pieces: BTreeMap::new(),
-            json: Vec::new(),
             undo: Vec::new(),
             all_dirty: true,
             dirty: BTreeSet::new(),
@@ -255,7 +337,7 @@ where
     fn forget(&mut self) {
         self.at = None;
         self.entries.clear();
-        self.pieces.clear();
+        self.text = Text::default();
         self.undo.clear();
         self.dirty.clear();
         self.all_dirty = true;
@@ -296,7 +378,7 @@ where
                 self.entries = Manifest::from_bytes(&(self.whole)(&base)?)?.entries;
                 if self.verify {
                     for (path, e) in &self.entries {
-                        self.pieces.insert(path.clone(), piece(path, e)?);
+                        self.text.set(path, &piece(path, e)?);
                     }
                 }
                 self.at = Some(base);
@@ -308,12 +390,12 @@ where
                 let old = match e {
                     Some(e) => {
                         if self.verify {
-                            self.pieces.insert(path.clone(), piece(&path, &e)?);
+                            self.text.set(&path, &piece(&path, &e)?);
                         }
                         self.entries.insert(path.clone(), e)
                     }
                     None => {
-                        self.pieces.remove(&path);
+                        self.text.remove(&path);
                         self.entries.remove(&path)
                     }
                 };
@@ -331,7 +413,7 @@ where
             // The links under the one asked for that the walk passes anyway are proven on the way;
             // one that does not check is left to whoever reads it. Not those of a chain read from
             // its bottom: most were proven by whoever proved what is under them.
-            if self.verify && held && name != hash {
+            if self.verify && self.every_link && held && name != hash {
                 let size = crate::mlist::header(&record)?.size;
                 if self.named(&name, size) {
                     proven(name, size);
@@ -360,12 +442,12 @@ where
                 match old {
                     Some(e) => {
                         if self.verify {
-                            self.pieces.insert(path.clone(), piece(&path, &e)?);
+                            self.text.set(&path, &piece(&path, &e)?);
                         }
                         self.entries.insert(path.clone(), e);
                     }
                     None => {
-                        self.pieces.remove(&path);
+                        self.text.remove(&path);
                         self.entries.remove(&path);
                     }
                 }
@@ -380,16 +462,149 @@ where
 
     /// Whether the tree held is the manifest `hash`, `size` bytes of canonical JSON.
     fn named(&mut self, hash: &Hash, size: u64) -> bool {
-        self.json.clear();
-        self.json.extend_from_slice(b"{\"entries\":{");
-        for (i, piece) in self.pieces.values().enumerate() {
-            if i > 0 {
-                self.json.push(b',');
-            }
-            self.json.extend_from_slice(piece);
+        self.text.json.len() as u64 == size && self.text.hash() == *hash
+    }
+}
+
+/// The bytes of each subtree of BLAKE3 that a [`Text`] keeps: a power of two of chunks.
+const BLOCK: usize = 4096;
+
+/// Where the entries start in the canonical JSON.
+const OPEN: &[u8] = b"{\"entries\":{";
+
+/// The canonical JSON of the tree held, edited in place, and its BLAKE3 kept by subtrees: what a
+/// change does not touch is neither written nor hashed again.
+struct Text {
+    paths: Vec<RelPath>,
+    /// The length of the piece of each path.
+    lens: Vec<u32>,
+    json: Vec<u8>,
+    blocks: Vec<ChainingValue>,
+    /// Every byte from here on moved since the blocks were hashed.
+    moved: usize,
+    /// Blocks written over without moving anything.
+    written: Vec<usize>,
+}
+
+impl Default for Text {
+    fn default() -> Text {
+        Text {
+            paths: Vec::new(),
+            lens: Vec::new(),
+            json: [OPEN, b"}}"].concat(),
+            blocks: Vec::new(),
+            moved: 0,
+            written: Vec::new(),
         }
-        self.json.extend_from_slice(b"}}");
-        self.json.len() as u64 == size && Hash::of(&self.json) == *hash
+    }
+}
+
+impl Text {
+    /// Where the piece at `i` starts, or would.
+    fn offset(&self, i: usize) -> usize {
+        if i == self.lens.len() {
+            // Past the last one: before the two braces that close, and after a comma if any.
+            return self.json.len() - 2 + usize::from(i > 0);
+        }
+        OPEN.len() + i + self.lens[..i].iter().map(|n| *n as usize).sum::<usize>()
+    }
+
+    fn set(&mut self, path: &RelPath, piece: &[u8]) {
+        match self.paths.binary_search(path) {
+            Ok(i) => {
+                let at = self.offset(i);
+                let old = at..at + self.lens[i] as usize;
+                if old.len() == piece.len() {
+                    if !piece.is_empty() {
+                        self.written
+                            .extend(old.start / BLOCK..=(old.end - 1) / BLOCK);
+                    }
+                    self.json[old].copy_from_slice(piece);
+                } else {
+                    self.json.splice(old, piece.iter().copied());
+                    self.lens[i] = piece.len() as u32;
+                    self.moved = self.moved.min(at);
+                }
+            }
+            Err(i) => {
+                let at = self.offset(i);
+                let from = if i < self.paths.len() {
+                    self.json.splice(at..at, piece.iter().copied().chain(*b","));
+                    at
+                } else {
+                    let end = self.json.len() - 2;
+                    let comma = (i > 0).then_some(b',');
+                    self.json
+                        .splice(end..end, comma.into_iter().chain(piece.iter().copied()));
+                    end
+                };
+                self.paths.insert(i, path.clone());
+                self.lens.insert(i, piece.len() as u32);
+                self.moved = self.moved.min(from);
+            }
+        }
+    }
+
+    fn remove(&mut self, path: &RelPath) {
+        let Ok(i) = self.paths.binary_search(path) else {
+            return;
+        };
+        let at = self.offset(i);
+        let end = at + self.lens[i] as usize;
+        // With its comma: the one after, or for the last the one before.
+        let gone = if i + 1 < self.paths.len() {
+            at..end + 1
+        } else {
+            at - usize::from(i > 0)..end
+        };
+        self.moved = self.moved.min(gone.start);
+        self.json.drain(gone);
+        self.paths.remove(i);
+        self.lens.remove(i);
+    }
+
+    fn hash(&mut self) -> Hash {
+        let len = self.json.len();
+        if len <= BLOCK {
+            self.blocks.clear();
+            return Hash::of(&self.json);
+        }
+        let known = self.blocks.len();
+        let count = len.div_ceil(BLOCK);
+        self.blocks.resize(count, Default::default());
+        let moved = (self.moved / BLOCK).min(known);
+        let written = std::mem::take(&mut self.written);
+        for i in written
+            .into_iter()
+            .filter(|i| *i < moved)
+            .chain(moved..count)
+        {
+            let at = i * BLOCK;
+            self.blocks[i] = blake3::Hasher::new()
+                .set_input_offset(at as u64)
+                .update(&self.json[at..(at + BLOCK).min(len)])
+                .finalize_non_root();
+        }
+        self.moved = usize::MAX;
+        let left = left_subtree_len(len as u64) as usize;
+        let root = merge_subtrees_root(
+            &self.subtree(0, left),
+            &self.subtree(left, len - left),
+            Mode::Hash,
+        );
+        Hash(*root.as_bytes())
+    }
+
+    fn subtree(&self, at: usize, len: usize) -> ChainingValue {
+        if len <= BLOCK {
+            return self.blocks[at / BLOCK];
+        }
+        let left = left_subtree_len(len as u64) as usize;
+        merge_subtrees_non_root(
+            &self.subtree(at, left),
+            &self.subtree(at + left, len - left),
+            Mode::Hash,
+        )
     }
 }
 
@@ -465,18 +680,101 @@ impl crate::BlobStore {
         let set = PackSet::load(&self.packs_dir(), None);
         *self.packs.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
     }
-
-    /// `(pack, index)` of every pack that is loaded.
-    fn pack_files(&self) -> Vec<(PathBuf, PathBuf)> {
-        self.packs_snapshot()
-            .packs
-            .iter()
-            .map(|p| (p.path.clone(), p.path.with_extension("idx")))
-            .collect()
-    }
 }
 
 impl Store {
+    /// Does `jobs` into `dest`, several at a time.
+    fn run(
+        &self,
+        dest: &Store,
+        o: &CopyOptions,
+        whole_packs: bool,
+        jobs: &[Job],
+        report: &mut CopyReport,
+        sync: &mut Durable,
+    ) -> Result<()> {
+        let done = in_threads(jobs, |jobs, done: &mut Done| {
+            for job in jobs {
+                self.one(dest, o.share, whole_packs, job, done)?;
+            }
+            Ok(())
+        })?;
+        for Done {
+            report: part,
+            sync: written,
+        } in done
+        {
+            report.blobs += part.blobs;
+            report.blobs_shared += part.blobs_shared;
+            report.blobs_copied += part.blobs_copied;
+            report.packed_rebuilt += part.packed_rebuilt;
+            report.bytes_copied += part.bytes_copied;
+            sync.files.extend(written.files);
+            sync.dirs.extend(written.dirs);
+        }
+        Ok(())
+    }
+
+    fn one(
+        &self,
+        dest: &Store,
+        share: ShareMode,
+        whole_packs: bool,
+        job: &Job,
+        Done { report, sync }: &mut Done,
+    ) -> Result<()> {
+        let (from, to) = match job {
+            Job::Content(hash) => {
+                let loose = self.blobs().get_path(hash);
+                // A damaged loose file that a pack also holds is only a cache: the pack counts.
+                let sound = match fs::symlink_metadata(&loose) {
+                    Ok(_) => self.blobs().check_loose(hash).map(|()| true),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e.into()),
+                };
+                if matches!(sound, Ok(true)) {
+                    (loose, dest.blobs().get_path(hash))
+                } else if whole_packs && dest.blobs().contains(hash) {
+                    // Held by a shared pack.
+                    return Ok(());
+                } else {
+                    // Rebuilt from its pack and checked; what is nowhere sound is an error here.
+                    let bytes = self.read(hash)?;
+                    write_new(&dest.blobs().get_path(hash), &bytes, sync)?;
+                    report.blobs += 1;
+                    report.blobs_copied += 1;
+                    report.packed_rebuilt += 1;
+                    report.bytes_copied += bytes.len() as u64;
+                    return Ok(());
+                }
+            }
+            Job::Record(hash) => (
+                crate::manifests::record_path(&self.blobs().root, hash),
+                crate::manifests::record_path(&dest.blobs().root, hash),
+            ),
+            Job::Packed(hash, record) => {
+                let to = crate::manifests::record_path(&dest.blobs().root, hash);
+                write_new(&to, record, sync)?;
+                report.blobs += 1;
+                report.blobs_copied += 1;
+                report.bytes_copied += record.len() as u64;
+                return Ok(());
+            }
+        };
+        if let Some(parent) = to.parent() {
+            sync.dir(parent)?;
+        }
+        let (shared, bytes) = put(&from, &to, share, sync)?;
+        report.blobs += 1;
+        report.bytes_copied += bytes;
+        if shared {
+            report.blobs_shared += 1;
+        } else {
+            report.blobs_copied += 1;
+        }
+        Ok(())
+    }
+
     /// Copies `@1..=cut` of this project into `dest`, a staged project with no records.
     ///
     /// The records are written as they are, so ids, parents, manifests, hashes and the rest of every
@@ -535,45 +833,81 @@ impl Store {
             }
             manifests.extend(chain.into_iter().rev());
         }
-        let mut trees = Trees::new(
-            |h: &Hash| self.blobs().manifest_record(h),
-            |h: &Hash| self.blobs().read(h),
-            // Each manifest a copied record names must hash to its name, as a rebuild would check: a
-            // record with a sound CRC can still hold another tree.
-            true,
-        );
-        let mut opened = HashSet::new();
-        for manifest_hash in records.iter().map(|r| &r.manifest) {
-            if !opened.insert(*manifest_hash) {
-                continue;
-            }
-            let walked = !long_way()
-                && trees
-                    .visit(manifest_hash, &mut |_, _| {}, &mut |_, entry| {
-                        want(&mut needed, &mut seen, entry.hash)
-                    })
-                    .is_ok();
-            if walked {
-                continue;
-            }
-            let manifest = self.manifest_shared(manifest_hash)?;
-            for entry in manifest.entries.values() {
-                if !matches!(entry.kind, EntryKind::Dir) {
-                    want(&mut needed, &mut seen, entry.hash);
+        let whole_packs = o.notes && cut == tip;
+        // A pack that goes whole is read once against the hash its index keeps of it (and the index
+        // checks itself), so a damaged byte anywhere in it is told before the copy exists.
+        let set = self.blobs().packs_snapshot();
+        // One that does not even load is damage too: what it holds would be missing.
+        if let Some(problem) = set.problems.first() {
+            return Err(JigError::corrupt(format!("damaged pack: {problem}")));
+        }
+        if whole_packs {
+            in_threads(&set.packs, |packs, _: &mut ()| {
+                for pack in packs {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update_reader(File::open(&pack.path)?)?;
+                    if Hash(*hasher.finalize().as_bytes()) != pack.pack_hash {
+                        return Err(JigError::corrupt(format!(
+                            "pack {} does not match its index",
+                            pack.name
+                        )));
+                    }
                 }
+                Ok(())
+            })?;
+        }
+
+        // Each manifest a copied record names must hash to its name: a record with a sound CRC can
+        // still hold another tree. Each thread walks a stretch of the history.
+        let mut opened = HashSet::new();
+        let named_by_records: Vec<Hash> = records
+            .iter()
+            .map(|r| r.manifest)
+            .filter(|h| opened.insert(*h))
+            .collect();
+        let walk = !long_way();
+        let walked = in_threads(&named_by_records, |hashes, found: &mut Wanted| {
+            let mut trees = Trees::new(
+                |h: &Hash| self.blobs().manifest_record(h),
+                |h: &Hash| self.blobs().read(h),
+                true,
+            );
+            trees.every_link = false;
+            for manifest_hash in hashes {
+                let walked = walk
+                    && trees
+                        .visit(manifest_hash, &mut |_, _| {}, &mut |_, entry| {
+                            found.want(entry.hash)
+                        })
+                        .is_ok();
+                if walked {
+                    continue;
+                }
+                // Read from disk and not from the trees kept, which would hide a damaged record.
+                let manifest = self.blobs().tree_on_disk(manifest_hash)?;
+                for entry in manifest.entries.values() {
+                    if !matches!(entry.kind, EntryKind::Dir) {
+                        found.want(entry.hash);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for found in walked {
+            for hash in found.order {
+                want(&mut needed, &mut seen, hash);
             }
         }
 
         let mut sync = Durable::default();
         let blobs_dst = dest.dir().join("blobs");
-        let whole_packs = o.notes && cut == tip;
-        let packs = self.blobs().pack_files();
-        if whole_packs && !packs.is_empty() {
+        if whole_packs && !set.packs.is_empty() {
             let dst_packs = blobs_dst.join("packs");
             sync.dir(&dst_packs)?;
             // The pack goes first and its index after: the index is what makes a pack exist.
-            for (pack, idx) in &packs {
-                for file in [pack, idx] {
+            for pack in &set.packs {
+                let (pack, idx) = (&pack.path, pack.path.with_extension("idx"));
+                for file in [pack, &idx] {
                     let name = file
                         .file_name()
                         .ok_or_else(|| JigError::internal("a pack without a file name"))?;
@@ -591,95 +925,39 @@ impl Store {
         // Manifests. A record goes as it is when what it rests on goes too; the rest, and what a
         // shared pack does not hold, is written again after the manifest before it.
         let mut previous = None;
+        let mut jobs: Vec<Job> = Vec::new();
         for hash in &manifests {
             if !dest.blobs().contains(hash) {
-                let loose = crate::manifests::record_path(&self.blobs().root, hash);
                 let carried = crate::manifests::loose_header(&self.blobs().root, hash).is_some();
                 let kept_whole = fs::symlink_metadata(self.blobs().get_path(hash)).is_ok();
-                if carried || kept_whole {
-                    let (from, to) = match kept_whole {
-                        true => (self.blobs().get_path(hash), dest.blobs().get_path(hash)),
-                        false => (
-                            loose,
-                            crate::manifests::record_path(&dest.blobs().root, hash),
-                        ),
-                    };
-                    if let Some(parent) = to.parent() {
-                        sync.dir(parent)?;
-                    }
-                    if !kept_whole {
-                        dest.mark_packs_allowed()?;
-                    }
-                    let (shared, bytes) = put(&from, &to, o.share, &mut sync)?;
-                    report.bytes_copied += bytes;
-                    if shared {
-                        report.blobs_shared += 1;
-                    } else {
-                        report.blobs_copied += 1;
-                    }
+                if kept_whole {
+                    jobs.push(Job::Content(*hash));
+                } else if carried {
+                    dest.mark_packs_allowed()?;
+                    jobs.push(Job::Record(*hash));
                 } else if let Some(record) =
                     self.blobs().manifest_record(hash)?.filter(|_| !long_way())
                 {
-                    // A packed record goes as it is kept: what it rests on went before it.
-                    let to = crate::manifests::record_path(&dest.blobs().root, hash);
-                    if let Some(parent) = to.parent() {
-                        sync.dir(parent)?;
-                    }
+                    // A packed record goes as it is kept: what it rests on goes too.
                     dest.mark_packs_allowed()?;
-                    let mut out = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o444)
-                        .open(&to)?;
-                    io::Write::write_all(&mut out, &record)?;
-                    sync.files.push(to);
-                    report.bytes_copied += record.len() as u64;
-                    report.blobs_copied += 1;
+                    jobs.push(Job::Packed(*hash, record));
                 } else {
-                    let tree = self.manifest_shared(hash)?;
+                    // Written from the one before, which has to be there.
+                    self.run(dest, o, whole_packs, &jobs, &mut report, &mut sync)?;
+                    jobs.clear();
+                    let tree = self.blobs().tree_on_disk(hash)?;
                     match previous {
                         Some(previous) => dest.put_manifest_after(&previous, &tree)?,
                         None => dest.put_manifest(&tree)?,
                     };
                     report.blobs_copied += 1;
+                    report.blobs += 1;
                 }
-                report.blobs += 1;
             }
             previous = Some(*hash);
         }
-
-        for hash in &needed {
-            let target = dest.blobs().get_path(hash);
-            let loose = self.blobs().get_path(hash);
-            if fs::symlink_metadata(&loose).is_ok() {
-                let (shared, bytes) = put(&loose, &target, o.share, &mut sync)?;
-                report.blobs += 1;
-                report.bytes_copied += bytes;
-                if shared {
-                    report.blobs_shared += 1;
-                } else {
-                    report.blobs_copied += 1;
-                }
-            } else if whole_packs && dest.blobs().contains(hash) {
-                // Held by a shared pack.
-            } else {
-                let bytes = self.read(hash)?;
-                if let Some(parent) = target.parent() {
-                    sync.dir(parent)?;
-                }
-                let mut out = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o444)
-                    .open(&target)?;
-                io::Write::write_all(&mut out, &bytes)?;
-                sync.files.push(target);
-                report.blobs += 1;
-                report.blobs_copied += 1;
-                report.packed_rebuilt += 1;
-                report.bytes_copied += bytes.len() as u64;
-            }
-        }
+        jobs.extend(needed.iter().map(|h| Job::Content(*h)));
+        self.run(dest, o, whole_packs, &jobs, &mut report, &mut sync)?;
 
         // The records. The manifest of each is in place; a record without notes keeps what it had.
         for mut record in records {

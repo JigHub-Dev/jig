@@ -65,3 +65,23 @@ pub use sys::{
 };
 pub use volume::{VOLUME_MARKER, Volume, beside, check_volume, record_path};
 pub use winmount::{WSL_GUIDE, check_home_mount, windows_mount, windows_mount_refusal};
+
+/// Waits until the clock shows a later second than `last` (about one second at most).
+///
+/// For a folder where commands run over one tree after another. Build caches tell two versions of a
+/// file apart by its size and its time, some in whole seconds (Python's `.pyc`): what is written
+/// after this wait never shares a second with what was there up to `last`.
+pub fn wait_past_second(last: std::time::SystemTime) {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let second = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Linux stamps files with a coarse clock that runs a few milliseconds behind.
+    let margin = Duration::from_millis(20);
+    loop {
+        let now = SystemTime::now();
+        // A time in the future is not ours: waiting for it could take forever.
+        if second(last) > second(now) + 1 || second(now - margin) > second(last) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

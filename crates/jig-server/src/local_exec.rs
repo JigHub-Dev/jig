@@ -54,7 +54,11 @@ impl Executor for LocalExecutor {
             let (regenerated, gate) = {
                 let gate = p.ext.gate.enter();
                 let from = ctx.scan()?.manifest;
+                if from != *plan.tree {
+                    ctx.wait_new_second();
+                }
                 ctx.apply(&from, plan.tree)?;
+                ctx.mark_used();
                 ctx.drop_stale_outputs(cfg, plan.regen, plan.tree)?;
                 let regenerated = if plan.regen.is_empty() {
                     Vec::new()
@@ -65,7 +69,9 @@ impl Executor for LocalExecutor {
             };
             drop(gate);
             let (task, given) = plan.what.task(cfg);
-            let ran = exec::execute(&mut InFolder { ctx, cfg }, &task)?;
+            let ran = exec::execute(&mut InFolder { ctx, cfg }, &task);
+            ctx.mark_used();
+            let ran = ran?;
             Ok(Executed {
                 regenerated,
                 run: ran.run,
@@ -114,6 +120,10 @@ impl BatchGate for FolderGate {
             let mut from = ctx.scan()?.manifest;
             from.entries
                 .retain(|p, _| target.get(p).is_some() || !keep.covers(p.as_str()));
+            let runs = check.is_some() || !touched.is_empty() || !requests.is_empty();
+            if runs && from != *target {
+                ctx.wait_new_second();
+            }
             ctx.apply(&from, target)?;
             ctx.make_exact(target, &keep)?;
             ctx.drop_stale_outputs(cfg, requests, target)?;
@@ -165,6 +175,7 @@ impl BatchGate for FolderGate {
                     });
                 }
             }
+            ctx.mark_used();
             Ok(Ok(regenerated))
         })
     }

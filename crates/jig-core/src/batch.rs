@@ -2,10 +2,14 @@
 //! when the shared gate fails. Pure logic over manifests; the server runs the commands.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use jig_types::{Change, Manifest, RelPath};
+use jig_types::{Change, Entry, Manifest, RelPath};
 
-use crate::merge::{ContentMerger, FileConflict, MergeNote, RegenRequest};
+use crate::sequence::SequenceOutcome;
+
+use crate::follow::{History, Moved, RenameClash, Step};
+use crate::merge::{ContentMerge, ContentMerger, FileConflict, MergeNote, RegenRequest};
 use crate::plan::{LandPlan, land_plan};
 use crate::sequence::Renumbered;
 
@@ -33,6 +37,8 @@ pub struct PlannedMember {
     pub regenerate: Vec<RegenRequest>,
     /// Migrations renamed to a free number.
     pub renumbered: Vec<Renumbered>,
+    /// Files that entered under the name one side gave them.
+    pub moved: Vec<Moved>,
 }
 
 /// Why a change did not join the batch.
@@ -61,6 +67,73 @@ pub struct BatchPlan<E> {
     pub rejected: Vec<(usize, Rejection<E>)>,
 }
 
+/// The merger of the batch with the members already joined as the newest part of the history.
+struct Ahead<'a> {
+    merger: &'a dyn ContentMerger,
+    history: &'a dyn History,
+    joined: &'a [Step],
+}
+
+impl History for Ahead<'_> {
+    fn since_removal(&self, path: &RelPath) -> Vec<Step> {
+        let removes = |step: &Step| {
+            step.changes
+                .iter()
+                .any(|c| c.path == *path && matches!(c.op, jig_types::ChangeOp::Delete(_)))
+        };
+        if let Some(at) = self.joined.iter().rposition(removes) {
+            return self.joined[at..].to_vec();
+        }
+        let mut steps = self.history.since_removal(path);
+        if !steps.is_empty() {
+            steps.extend_from_slice(self.joined);
+        }
+        steps
+    }
+
+    fn follows(&self) -> bool {
+        self.history.follows()
+    }
+
+    fn ignores(&self, path: &RelPath) -> bool {
+        self.history.ignores(path)
+    }
+
+    fn spellings_are_apart(&self) -> bool {
+        self.history.spellings_are_apart()
+    }
+
+    fn alike(&self, a: &Entry, b: &Entry) -> bool {
+        self.history.alike(a, b)
+    }
+}
+
+impl ContentMerger for Ahead<'_> {
+    fn merge(
+        &self,
+        path: &RelPath,
+        base: Option<&Entry>,
+        mine: Option<&Entry>,
+        theirs: Option<&Entry>,
+    ) -> ContentMerge {
+        self.merger.merge(path, base, mine, theirs)
+    }
+
+    fn after_merge(
+        &self,
+        base: &Manifest,
+        mine: &Manifest,
+        theirs: &Manifest,
+        merged: &mut BTreeMap<RelPath, Entry>,
+    ) -> SequenceOutcome {
+        self.merger.after_merge(base, mine, theirs, merged)
+    }
+
+    fn history(&self) -> Option<&dyn History> {
+        Some(self)
+    }
+}
+
 /// Merges `inputs` in order over `tip`: each one against the tree the earlier members left. A change
 /// that clashes, is already contained, or is vetoed leaves the batch without touching the tree.
 /// `veto(position, tree before, merged tree)` lets the caller refuse a merged tree.
@@ -76,13 +149,29 @@ pub fn plan_batch<E>(
     let mut touched: BTreeMap<RelPath, usize> = BTreeMap::new();
     let mut members = Vec::new();
     let mut rejected = Vec::new();
+    let mut joined_steps: Vec<Step> = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
-        match land_plan(input.base, input.photo, &acc, merger) {
+        let ahead = merger.history().map(|history| Ahead {
+            merger,
+            history,
+            joined: &joined_steps,
+        });
+        let merger_now: &dyn ContentMerger = match &ahead {
+            Some(ahead) => ahead,
+            None => merger,
+        };
+        match land_plan(input.base, input.photo, &acc, merger_now) {
             Err(conflicts) => {
                 let blocking = conflicts
                     .0
                     .iter()
-                    .filter_map(|c| touched.get(&c.path).map(|i| (c.path.clone(), *i)))
+                    .filter_map(|c| {
+                        let held = c.rename.iter().flat_map(RenameClash::held);
+                        std::iter::once(&c.path)
+                            .chain(held)
+                            .find_map(|p| touched.get(p))
+                            .map(|i| (c.path.clone(), *i))
+                    })
                     .collect();
                 rejected.push((
                     index,
@@ -99,6 +188,7 @@ pub fn plan_batch<E>(
                 joined,
                 regenerate,
                 renumbered,
+                moved,
                 ..
             }) => {
                 if let Err(e) = veto(index, &acc, &new_trunk) {
@@ -115,6 +205,15 @@ pub fn plan_batch<E>(
                     joined,
                     regenerate,
                     renumbered,
+                    moved,
+                });
+                joined_steps.push(Step {
+                    tx: None,
+                    changes: Arc::new(
+                        members
+                            .last()
+                            .map_or_else(Vec::new, |m: &PlannedMember| m.changes.clone()),
+                    ),
                 });
                 acc = new_trunk;
             }

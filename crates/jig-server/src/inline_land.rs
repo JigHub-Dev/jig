@@ -53,6 +53,8 @@ pub(crate) struct InlineFile {
     /// or `None` for a path it did not have.
     pub(crate) base: Option<Option<Entry>>,
     pub(crate) unchanged_since: Option<u64>,
+    /// Git versions it in a first upload: `.gitignore` does not refuse it.
+    pub(crate) versioned: bool,
 }
 
 /// What a file is to hold.
@@ -250,6 +252,7 @@ fn parse_files(value: &Value, dry_run: bool) -> Result<Vec<InlineFile>> {
                 .map(|value| base_entry(raw, value))
                 .transpose()?,
             unchanged_since: since_of(item.get("if_unchanged_since"))?,
+            versioned: false,
         });
     }
     Ok(out)
@@ -269,6 +272,7 @@ impl InlineFile {
             symlink: mode == "120000",
             base: None,
             unchanged_since: None,
+            versioned: false,
         }
     }
 
@@ -280,6 +284,7 @@ impl InlineFile {
             symlink: false,
             base: None,
             unchanged_since: None,
+            versioned: false,
         }
     }
 }
@@ -486,8 +491,19 @@ pub(crate) fn check_sent_keeping(
     };
     let stops = project.stops_secret_names();
     let (mut blocked, mut ignored) = (Vec::new(), Vec::new());
+    let mut own = None;
     for f in files.iter().filter(|f| f.content.is_some()) {
-        if rules.is_ignored(&f.path) {
+        let mut out = rules.is_ignored(&f.path);
+        if out && f.versioned {
+            let own = match &mut own {
+                Some(own) => own,
+                None => own.insert(crate::landfilter::rules_without_gitignore(tree, |entry| {
+                    project.store.blobs().read_verified(&entry.hash)
+                })?),
+            };
+            out = own.is_ignored(&f.path);
+        }
+        if out {
             ignored.push(f.path.as_str());
         } else if stops && is_blocked_path(&f.path) {
             blocked.push(f.path.as_str());
@@ -585,17 +601,22 @@ fn preview(
     if extras.clobber_guard && extras.git.is_none() {
         crate::clobber::guard(project, &cfg, base.unwrap_or(tip.0), &mine, &extras.replace)?;
     }
-    let kit = MergeKit::new(store, &cfg)?;
+    let kit = MergeKit::new(store, &cfg)?.following(project);
     let merged = merge_files(&old, &next, &tip_manifest, &kit.merger());
     let since = base.unwrap_or(tip.0);
     let records = store.records(since + 1..=tip.0).unwrap_or_default();
     let sides = Sides { old, mine: next };
+    let listed = project.conflict_list(since, &merged.conflicts);
     let conflicts: Vec<Value> = merged
         .conflicts
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             let mut item = json!({"path": c.path.as_str()});
             sides.describe(&mut item, &c.path, &tip_manifest, &records);
+            if c.rename.is_some() {
+                item["note"] = listed[i]["note"].clone();
+            }
             item
         })
         .collect();
@@ -908,6 +929,7 @@ impl Server {
         if motive.trim().is_empty() {
             return Err(JigError::invalid(msg!(es: "el motivo del land no puede estar vacío", en: "the land reason cannot be empty").get()));
         }
+        let _coming = project.batcher.announce();
         let dry_run = args.flag("dry_run");
         let mut files = parse_files(args.0.get("files").unwrap_or(&Value::Null), dry_run)?;
         let base = since_of(args.0.get("base"))?;
@@ -1601,7 +1623,7 @@ mod tests {
     /// referenced by nothing: a `gc` meanwhile must leave it.
     #[test]
     fn a_gc_while_a_land_is_queued_keeps_what_it_names() {
-        let mut fx = fixture(Some("[batch]\nwindow_ms = 4000\n"));
+        let mut fx = fixture(None);
         drop(fx.server);
         let hosted = || crate::policy::ServerPolicy {
             host_only: true,
@@ -1609,6 +1631,7 @@ mod tests {
         };
         fx.server = Server::open_with(fx._home.path(), fx._work.path(), hosted()).unwrap();
         let project = fx.server.project("demo").unwrap();
+        project.batcher.hold();
         project.store.put_bytes(b"encolado\n").unwrap();
         std::thread::scope(|scope| {
             let files = json!([{"path": "a.txt", "content": "encolado\n"}]);
@@ -1627,7 +1650,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            assert!(!project.batcher.waiting().is_empty(), "gc ran too late");
+            project.batcher.release();
             let entered = landing.join().unwrap();
             assert_eq!(entered["result"]["tx"], 2, "{entered}");
         });
@@ -1635,5 +1658,25 @@ mod tests {
         drop(fx.server);
         fx.server = Server::open_with(fx._home.path(), fx._work.path(), hosted()).unwrap();
         assert_eq!(fx.text("a.txt"), "encolado\n");
+    }
+
+    #[test]
+    fn a_server_that_runs_no_commands_does_not_hold_a_land_for_the_check() {
+        let mut fx = fixture(Some(
+            "[commands]\ncheck = \"true\"\n[batch]\nwindow_ms = 4000\n",
+        ));
+        drop(fx.server);
+        let hosted = crate::policy::ServerPolicy {
+            host_only: true,
+            ..Default::default()
+        };
+        fx.server = Server::open_with(fx._home.path(), fx._work.path(), hosted).unwrap();
+        // The second comes right after somebody else's, which announces company.
+        for (id, agent) in [("l1", "uno"), ("l2", "otro")] {
+            let files = json!([{"path": format!("{id}.txt"), "content": "x\n"}]);
+            let entered = fx.land(id, files, json!({"agent": agent}));
+            let waited = entered["result"]["batch"]["window_ms_waited"].as_u64();
+            assert!(waited.is_some_and(|ms| ms < 2000), "{entered}");
+        }
     }
 }

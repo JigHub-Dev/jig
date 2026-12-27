@@ -57,6 +57,11 @@ pub struct ApplyOptions {
     /// Give a written file the modification time stored with its content (false: the time of the
     /// write, which is what build tools expect when a source changes).
     pub preserve_mtime: bool,
+    /// The folder is a project's: a rule file does not keep what is versioned from being written or
+    /// removed (a local file in the way is dirty like any other). Versioned is what `from` holds, and
+    /// what `to` holds although its own rule files ignore it. What only a local rule hides, the
+    /// built-in names and what jig generated in the folder stay untouched.
+    pub versioned: bool,
 }
 
 /// What [`apply`] did.
@@ -72,8 +77,7 @@ pub struct ApplyOutcome {
     pub skipped_dirty: Vec<RelPath>,
     /// Paths left alone because the folder's ignore rules ignore them.
     pub skipped_ignored: Vec<RelPath>,
-    /// Paths of the project that the folder's rules ignore and that stay in its base anyway (see
-    /// [`write_ignored`]).
+    /// Files written that the caller's own rules ignore (filled in by whoever knows those rules).
     pub ignored_tracked: Vec<RelPath>,
     /// Each file written, with its content and how the disk showed it right after (see
     /// [`crate::StatCache::seed`]).
@@ -129,63 +133,6 @@ pub fn ignored_by_rule_files<'a>(
     Ok(ignored)
 }
 
-/// Writes the files of `to` among `paths` (left out by [`apply`] because a rule file of the folder ignores
-/// them) where nothing is on disk; what is there is never touched. Returns the paths that are files of the
-/// project: the built-in names and what jig generated in the folder are not.
-pub fn write_ignored<'a>(
-    folder: &Path,
-    to: &Manifest,
-    paths: impl IntoIterator<Item = &'a RelPath>,
-    store: &Store,
-    options: ApplyOptions,
-) -> Result<Vec<RelPath>> {
-    let generated = crate::generated::Generated::load(folder);
-    let mut ctx = Ctx {
-        folder,
-        rules: RuleSet::new(folder),
-        chains: HashMap::new(),
-    };
-    let mut names = Names::default();
-    let mut tracked = Vec::new();
-    let mut written = Vec::new();
-    for path in paths {
-        let Some(entry) = to.entries.get(path).filter(|e| e.kind != EntryKind::Dir) else {
-            continue;
-        };
-        if path.components().any(crate::rules::is_builtin_ignored_name)
-            || generated.covers(path.as_str())
-        {
-            continue;
-        }
-        tracked.push(path.clone());
-        let parent = path.parent();
-        if ctx.chain(parent.as_ref())? == Chain::Blocked {
-            continue;
-        }
-        if names.aliased(folder, path.as_str())?.is_some() {
-            continue;
-        }
-        let target = path.to_fs_path(folder);
-        if inspect(&target)?.is_none() {
-            if let Some(p) = &parent {
-                std::fs::create_dir_all(p.to_fs_path(folder))?;
-                ctx.chains.insert(p.as_str().to_string(), Chain::Dirs);
-            }
-            write_entry(&target, entry, store, &None, options)?;
-            names.check(folder, path.as_str())?;
-            written.push((path, entry.kind));
-        }
-    }
-    let files: Vec<&RelPath> = written
-        .iter()
-        .filter(|(_, kind)| matches!(kind, EntryKind::File { .. }))
-        .map(|(path, _)| *path)
-        .collect();
-    let touched: Vec<&RelPath> = written.iter().map(|(path, _)| *path).collect();
-    flush(folder, &files, &touched)?;
-    Ok(tracked)
-}
-
 /// Fails, naming both, when `to` holds two names that the disk of `folder` takes for one.
 pub fn check_writable(folder: &Path, to: &Manifest) -> Result<()> {
     if cfg!(windows)
@@ -212,7 +159,8 @@ pub fn check_writable(folder: &Path, to: &Manifest) -> Result<()> {
 /// mode set, then renamed). Parent directories are created, directories left empty by deletions are
 /// removed, symlinks and the executable bit are restored. A path that exists on disk and does not
 /// match `from` (or `to`, when it is already as wanted) is never destroyed: it is reported in
-/// `skipped_dirty`. Paths ignored by the folder's rule files are never touched.
+/// `skipped_dirty`. Paths ignored by the folder's rule files are never touched, unless
+/// [`ApplyOptions::versioned`] says otherwise.
 ///
 /// Racing writers: the disk is inspected, then the temporary file is prepared, and immediately before
 /// the rename (or the removal) the path is inspected again; if it changed in between it is skipped as
@@ -263,13 +211,22 @@ pub fn apply_with(
     for (path, entry) in deletes.iter().chain(&writes) {
         ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)?;
     }
+    let generated = (options.versioned).then(|| crate::generated::Generated::load(folder));
+    let versioned = |path: &RelPath| {
+        generated.as_ref().is_some_and(|g| {
+            !g.covers(path.as_str())
+                && !path.components().any(crate::rules::is_builtin_ignored_name)
+        })
+    };
+    // Read only when a write would otherwise be skipped.
+    let mut theirs: Option<crate::rules::TreeRules> = None;
     let mut out = ApplyOutcome::default();
     // A path the disk takes for another entry is in the way like any dirty one: what is there is not
     // what the manifest names, so it is neither removed nor written over.
     let mut names = Names::default();
 
     for (path, entry) in deletes {
-        if ctx.rules.is_ignored(path, false)? {
+        if !versioned(path) && ctx.rules.is_ignored(path, false)? {
             out.skipped_ignored.push(path.clone());
             continue;
         }
@@ -331,8 +288,20 @@ pub fn apply_with(
 
     for (path, entry) in writes {
         if ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)? {
-            out.skipped_ignored.push(path.clone());
-            continue;
+            let mut tracked = versioned(path) && from.entries.contains_key(path);
+            if !tracked && versioned(path) {
+                let rules = match &mut theirs {
+                    Some(rules) => rules,
+                    None => theirs.insert(crate::rules::TreeRules::of_tree(to, |e| {
+                        store.read(&e.hash)
+                    })?),
+                };
+                tracked = rules.is_ignored(path);
+            }
+            if !tracked {
+                out.skipped_ignored.push(path.clone());
+                continue;
+            }
         }
         let parent = path.parent();
         match ctx.chain(parent.as_ref())? {
@@ -633,7 +602,10 @@ mod copy_tests {
             let folder = tmp.path().join(format!("folder-{preserve_mtime}"));
             std::fs::create_dir(&folder).unwrap();
             let before = now_ns();
-            let options = ApplyOptions { preserve_mtime };
+            let options = ApplyOptions {
+                preserve_mtime,
+                ..Default::default()
+            };
             let out = apply_with(&folder, &Manifest::new(), &to, &store, options).unwrap();
             assert_eq!(out.written.len(), cases.len());
             for (name, bytes, executable) in cases {

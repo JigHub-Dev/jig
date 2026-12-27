@@ -134,8 +134,9 @@ pub fn replace_older(client: &Client) {
         n => format!("@{n}"),
     };
     let warn = |why: &str| {
+        let how = crate::service::restart_hint(&client.home, pid);
         err(&tr!(
-            es: "Aviso: el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca: reinícialo para usar la versión nueva.\n", en: "Warning: the running jigd is {named} and this jig is @{own}; {why}. It is left alone: restart it to use the new version.\n"
+            es: "Aviso: el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca: para usar la versión nueva, reinícialo así: {how}\n", en: "Warning: the running jigd is {named} and this jig is @{own}; {why}. It is left alone: to use the new version, restart it with: {how}\n"
         ));
     };
     if let Some(why) = why_not(&client.home, pid) {

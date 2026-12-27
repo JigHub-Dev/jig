@@ -365,3 +365,14 @@ pub fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool 
     }
     condition()
 }
+
+/// Somebody else's change enters now, so the next `land` to lead a batch expects company and waits
+/// its window: a lone `land` does not. It moves the trunk by one.
+pub fn warm_up(d: &Daemon) {
+    let (folder, path) = d.start("demo", "antes", "otro-agente");
+    write(&path, "warm/up.txt", "x\n");
+    d.ok(
+        "land",
+        serde_json::json!({"folder": folder, "motive": "antes"}),
+    );
+}

@@ -2367,6 +2367,67 @@ impl Project {
     }
     // lang:end
 
+    // lang:begin
+    /// What a search with no green starts from: the first change with a test command, run now with
+    /// what failed on the tip. `Err` says why no change can be told apart from another.
+    fn prove_base(
+        &self,
+        cfg: &Arc<ProjectConfig>,
+        v: &Verify,
+        f: &Failing<'_>,
+        command: &str,
+        scope: &'static str,
+    ) -> Result<std::result::Result<state::Green, String>> {
+        let tip = f.tip_rec.id.0;
+        // By what that tree itself asks: the rules in force come from later ones.
+        let first = (1..tip).find(|tx| {
+            self.config_at(*tx)
+                .is_some_and(|c| c.verify_resolved().is_some())
+        });
+        let Some(base) = first else {
+            return Ok(Err(
+                tr!(es: "nunca hubo un @verde y no hay ningún cambio anterior con orden de prueba: no se puede saber qué cambio las rompió, así que no se culpa ni se revierte a nadie. Arréglalo con un cambio nuevo.", en: "there has never been a @verde and no earlier change has a test command: which change broke the tests cannot be known, so nobody is blamed and nothing is reverted. Fix it with a new change."),
+            ));
+        };
+        let manifest = self.store.manifest(TxId(base))?;
+        let hash = self.store.put_manifest(&manifest)?;
+        let line = crate::affected::with_env(f.env, command);
+        let mut ex = self.exec_in_verify(
+            cfg,
+            ExecPlan {
+                tree: &manifest,
+                regen: &[],
+                what: What::Command {
+                    command: &line,
+                    timeout: v.timeout,
+                    scope,
+                },
+            },
+        )?;
+        let out = ex.run.take().ok_or_else(|| {
+            JigError::internal(tr!(es: "la corrida no corrió", en: "the run did not happen"))
+        })?;
+        self.note_step("sobre el primer cambio con pruebas", scope, &out); // lang:data
+        let (receipt, _) = self.record_run(&hash, command, scope, &out, tip, true)?;
+        if !out.success() {
+            return Ok(Err(
+                tr!(es: "nunca hubo un @verde y las pruebas tampoco pasan en @{base}, el primer cambio con orden de prueba: no se puede saber qué cambio las rompió, así que no se culpa ni se revierte a nadie. Arréglalo con un cambio nuevo.", en: "there has never been a @verde and the tests do not pass on @{base} either, the first change with a test command: which change broke them cannot be known, so nobody is blamed and nothing is reverted. Fix it with a new change."),
+            ));
+        }
+        Ok(Ok(state::Green {
+            tx: base,
+            manifest: hash,
+            time_ms: now_ms(),
+            scope: scope.to_string(),
+            run: Some(receipt),
+            kind: String::new(),
+            not_run: Vec::new(),
+            previous_rules: false,
+            runner: Value::Null,
+        }))
+    }
+    // lang:end
+
     /// The directories `package` depends on, from the project's `deps` command (F7 §5); empty without
     /// one, or when it fails.
     fn deps_dirs(&self, cfg: &Arc<ProjectConfig>, v: &Verify, package: &str) -> Vec<String> {
@@ -2801,17 +2862,17 @@ impl Project {
             failure.labels().into_iter().take(TESTS_KEEP).collect()
         };
         let output = format!("{}\n{}", f.first.output, second.output);
-        let Some(green) = f.green else {
-            return self.open_incident(IncidentSpec {
-                reason: "no_baseline",
-                tip: tip.0,
-                green: None,
-                suspects: vec![tip.0],
-                responsible: responsible_of(f.tip_rec),
-                tests: all_tests,
-                output: &second.output,
-                runs: 2,
-            });
+        // With no green there is nothing known to pass: nobody is blamed until something does.
+        let proven;
+        let green = match f.green {
+            Some(green) => green,
+            None => match self.prove_base(cfg, v, &f, &command, scope)? {
+                Ok(base) => {
+                    proven = base;
+                    &proven
+                }
+                Err(why) => return self.block(tip.0, why),
+            },
         };
         let green_manifest = self.store.manifest(TxId(green.tx))?;
         let (records, virt) = self.search_chain(green.tx, tip.0, &green_manifest, cfg)?;

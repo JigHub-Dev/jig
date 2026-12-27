@@ -215,6 +215,49 @@ fn a_git_upload_says_which_env_files_go_in() {
 }
 
 #[test]
+fn a_git_upload_says_what_submodules_and_lfs_leave_behind() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("con-submodulo");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo, "a.txt", b"uno\n");
+    write(
+        &repo,
+        ".gitattributes",
+        b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    write(
+        &repo,
+        "datos.bin",
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 5\n",
+    );
+    write(
+        &repo,
+        ".gitmodules",
+        b"[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib\n",
+    );
+    std::fs::create_dir_all(repo.join("vendor/lib")).unwrap();
+    let pointed = "1111111111111111111111111111111111111111";
+    let gitlink = format!("160000,{pointed},vendor/lib");
+    env.git_ok(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    commit(&env, &repo, "A", "2020-01-01T10:00:00+0000");
+    let source = repo.to_str().unwrap();
+    for more in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec!["--project", "nuevo", "--json", "git", "upload", source];
+        args.extend(more);
+        let o = env.jig(&args);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        serde_json::from_str::<Value>(&o.stdout).unwrap();
+        for needle in ["vendor/lib", "datos.bin"] {
+            assert!(o.stderr.contains(needle), "{needle}: {}", o.stderr);
+        }
+        assert!(!o.stderr.contains("a.txt"), "{}", o.stderr);
+    }
+}
+
+#[test]
 fn a_git_upload_over_a_project_says_its_start_and_end_in_the_diary() {
     if !have_git() {
         return;
@@ -244,6 +287,115 @@ fn a_git_upload_over_a_project_says_its_start_and_end_in_the_diary() {
     assert_eq!(types, ["upload_started", "upload_ended"], "{said:?}");
     assert_eq!(said[1]["upload"], said[0]["upload"]);
     assert_eq!(said[1]["outcome"], "applied");
+}
+
+/// Writes a tree object byte by byte, with the modes exactly as given: `git mktree` would mend them.
+fn raw_tree(env: &Env, repo: &Path, entries: &[(&str, &str, &str)]) -> String {
+    let mut bytes = Vec::new();
+    for (mode, name, id) in entries {
+        bytes.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        bytes.extend(
+            (0..id.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()),
+        );
+    }
+    let file = env.scratch.path().join("tree.raw");
+    std::fs::write(&file, bytes).unwrap();
+    let file = file.to_str().unwrap();
+    env.git_ok(
+        repo,
+        &["hash-object", "-t", "tree", "--literally", "-w", file],
+    )
+}
+
+/// What Git says each commit of `main` holds, oldest first.
+fn trees_of(env: &Env, repo: &Path) -> Vec<String> {
+    let commits = env.git_ok(repo, &["rev-list", "--reverse", "--first-parent", "HEAD"]);
+    (commits.lines())
+        .map(|c| env.git_ok(repo, &["ls-tree", "-r", c]))
+        .collect()
+}
+
+/// Redis has, since `b435f64510a0`, folders stored as `040000`, which Git reads as any folder.
+#[test]
+fn a_git_upload_reads_the_old_tree_modes_as_git_does() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("modos");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let blob = |text: &str| {
+        write(&env.sub("blobs"), "b", text.as_bytes());
+        let file = env.sub("blobs").join("b");
+        env.git_ok(&repo, &["hash-object", "-w", file.to_str().unwrap()])
+    };
+    let (one, two, three) = (blob("uno\n"), blob("dos\n"), blob("tres\n"));
+    let tree = |entries: &[(&str, &str, &str)]| raw_tree(&env, &repo, entries);
+    let mut parent: Option<String> = None;
+    let mut add = |root: String, message: &str| {
+        let mut args = vec!["commit-tree", root.as_str(), "-m", message];
+        if let Some(p) = &parent {
+            args.extend(["-p", p.as_str()]);
+        }
+        let made = env.git_ok(&repo, &args);
+        env.git_ok(&repo, &["update-ref", "refs/heads/main", &made]);
+        parent = Some(made);
+    };
+    let d = tree(&[("100644", "x", &one)]);
+    add(tree(&[("40000", "d", &d), ("100644", "f", &one)]), "A");
+    // The redis case: the folder is padded and holds the same, and another file changes.
+    add(tree(&[("040000", "d", &d), ("100644", "f", &two)]), "B");
+    // A padded folder whose content changes, with a padded one inside and old file modes.
+    let inner = tree(&[("100664", "y", &two)]);
+    let d2 = tree(&[
+        ("040000", "in", &inner),
+        ("100775", "run", &three),
+        ("100644", "x", &one),
+    ]);
+    add(tree(&[("040000", "d", &d2), ("100664", "f", &two)]), "C");
+    let source = repo.to_str().unwrap();
+    let upload = |project: &str| {
+        let o = env.jig(&["--project", project, "git", "upload", source]);
+        assert_eq!(o.code, 0, "{project}: {}{}", o.stdout, o.stderr);
+    };
+    let same = |project: &str| {
+        let url = format!("jig::{project}");
+        let out = env.sub("clones").join(project);
+        let _ = std::fs::remove_dir_all(&out);
+        env.git_ok(
+            &env.sub("clones"),
+            &["clone", "-q", &url, out.to_str().unwrap()],
+        );
+        assert_eq!(trees_of(&env, &out), trees_of(&env, &repo), "{project}");
+    };
+    upload("nuevo");
+    same("nuevo");
+
+    // Over a project: from a padded tree to another one, and a folder that only now is padded.
+    let e = tree(&[("100644", "z", &three)]);
+    add(
+        tree(&[
+            ("040000", "d", &d),
+            ("040000", "e", &e),
+            ("100644", "f", &three),
+        ]),
+        "D",
+    );
+    upload("nuevo");
+    same("nuevo");
+
+    let o = env.jig(&[
+        "--project",
+        "importado",
+        "git",
+        "import",
+        source,
+        "--history",
+    ]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    same("importado");
 }
 
 /// A repository with a binary, an executable, a symlink, a rename, a merge and a deletion.
@@ -712,4 +864,127 @@ fn an_upload_to_a_project_with_nothing_takes_the_scan_rules_that_arrive() {
     assert!(!said.contains(key), "{said}");
     let o = env.jig(&["--project", "avisado", "cat", "a.txt"]);
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+}
+
+/// What a commit holds arrives in a new project, `.gitignore` or not; what stays out is named.
+#[test]
+fn an_import_takes_what_git_versions_and_names_what_it_leaves() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("repo");
+    env.git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let write = |path: &str, bytes: &[u8]| std::fs::write(repo.join(path), bytes).unwrap();
+    write(".gitignore", b"*.log\n");
+    write(".jigignore", b"local.txt\n");
+    write("fijo.log", b"fijo\n");
+    write("local.txt", b"mio\n");
+    write("a.txt", b"uno\n");
+    write("herramienta", b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    symlink("../fuera", repo.join("enlace")).unwrap();
+    symlink("a.txt", repo.join("dentro")).unwrap();
+    env.git_ok(&repo, &["add", "-f", "."]);
+    env.git_ok(&repo, &["commit", "-q", "-m", "a"]);
+    let source = repo.to_str().unwrap();
+
+    // Also the first upload, into a project that does not exist and into one made empty before it.
+    let empty = env.sub("vacio-carpeta");
+    let o = env.jig(&["--project", "vacio", "init", empty.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    for (project, args) in [
+        ("hist", &["git", "import", "--history", source][..]),
+        ("snap", &["git", "import", source][..]),
+        ("nuevo", &["git", "upload", source][..]),
+        ("vacio", &["git", "upload", source][..]),
+    ] {
+        let o = env.jig(&[&["--project", project][..], args].concat());
+        let said = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.code, 0, "{said}");
+        for left in ["herramienta", "ELF", "enlace", "local.txt"] {
+            assert!(said.contains(left), "{project}: {left}: {said}");
+        }
+        assert!(!said.contains("fijo.log"), "{project}: {said}");
+        for path in ["fijo.log", "a.txt"] {
+            let o = env.jig(&["--project", project, "cat", path]);
+            assert_eq!(o.code, 0, "{project}: {path}: {}{}", o.stdout, o.stderr);
+        }
+        for path in ["herramienta", "enlace", "local.txt"] {
+            let o = env.jig(&["--project", project, "cat", path]);
+            assert_ne!(o.code, 0, "{project}: {path} entered");
+        }
+        let mirror = env.sub(&format!("espejo-{project}"));
+        let o = env.jig(&[
+            "--project",
+            project,
+            "git",
+            "export",
+            mirror.to_str().unwrap(),
+        ]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(
+            env.git_ok(&mirror, &["ls-tree", "--name-only", "main"]),
+            ".gitignore\n.jigignore\na.txt\ndentro\nfijo.log"
+        );
+    }
+
+    // In a folder, what the trunk holds is versioned whatever `.gitignore` says, as in Git: a change
+    // elsewhere leaves it, its own changes and its deletion go in, and a new ignored file does not.
+    let cat = |path: &str| env.jig(&["--project", "hist", "cat", path]);
+    let start = |task: &str| {
+        let started = env.json(&["--project", "hist", "start", task]);
+        PathBuf::from(started["path"].as_str().unwrap())
+    };
+    let ok = |folder: &Path, args: &[&str]| {
+        let o = env.jig_as("prueba", folder, args);
+        assert_eq!(o.code, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+        o.stdout
+    };
+    let folder = start("toca");
+    let other = start("a la vez");
+    std::fs::write(folder.join("a.txt"), "dos\n").unwrap();
+    ok(&folder, &["land", "cambia a"]);
+    assert_eq!(cat("fijo.log").stdout, "fijo\n");
+
+    std::fs::write(folder.join("fijo.log"), "editado\n").unwrap();
+    std::fs::write(folder.join("nuevo.log"), "no entra\n").unwrap();
+    let status = ok(&folder, &["status"]);
+    assert!(
+        status.contains("fijo.log") && !status.contains("nuevo.log"),
+        "{status}"
+    );
+    ok(&folder, &["land", "cambia fijo"]);
+    assert_eq!(cat("fijo.log").stdout, "editado\n");
+    assert_ne!(
+        cat("nuevo.log").code,
+        0,
+        "an ignored file that is new entered"
+    );
+
+    // The other folder is brought up to date with it, and can discard its own changes to it.
+    ok(&other, &["sync"]);
+    let read = |folder: &Path| std::fs::read_to_string(folder.join("fijo.log")).unwrap();
+    assert_eq!(read(&other), "editado\n");
+    std::fs::remove_file(other.join("fijo.log")).unwrap();
+    ok(&other, &["discard", "fijo.log"]);
+    assert_eq!(read(&other), "editado\n");
+
+    std::fs::remove_file(folder.join("fijo.log")).unwrap();
+    ok(&folder, &["land", "borra fijo"]);
+    assert_ne!(cat("fijo.log").code, 0, "the deletion did not enter");
+    ok(&other, &["sync"]);
+    assert!(!other.join("fijo.log").exists());
+    assert_eq!(cat("a.txt").stdout, "dos\n");
+
+    // A later upload does not bring a change of a file of this kind, and says which one stayed.
+    write("fijo.log", b"nuevo\n");
+    write("a.txt", b"seis\n");
+    env.git_ok(&repo, &["add", "-f", "fijo.log", "a.txt"]);
+    env.git_ok(&repo, &["commit", "-q", "-m", "b"]);
+    let o = env.jig(&["--project", "vacio", "git", "upload", source]);
+    let said = format!("{}{}", o.stdout, o.stderr);
+    assert_eq!(o.code, 0, "{said}");
+    assert!(said.contains("fijo.log"), "{said}");
+    let o = env.jig(&["--project", "vacio", "cat", "fijo.log"]);
+    assert_eq!(o.stdout, "fijo\n", "{}", o.stderr);
 }

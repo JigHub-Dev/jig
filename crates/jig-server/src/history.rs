@@ -385,6 +385,22 @@ fn parse_commit(bytes: &[u8]) -> Result<Commit> {
     })
 }
 
+/// A tree mode as Git reads it: old histories pad a folder's (`040000`) and hold file modes such as
+/// `100664`. What is not a folder, a file or a link stays as written, to be judged by the checks.
+fn canon_mode(mode: &str) -> &str {
+    let Ok(bits) = u32::from_str_radix(mode, 8) else {
+        return mode;
+    };
+    match bits & 0o170000 {
+        0o040000 => DIR,
+        0o100000 if bits & 0o100 != 0 => "100755",
+        0o100000 => "100644",
+        0o120000 => "120000",
+        0o160000 => "160000",
+        _ => mode,
+    }
+}
+
 /// The entries of a tree object: name to mode and object name.
 fn parse_tree(mut bytes: &[u8], length: usize) -> Result<BTreeMap<String, (String, String)>> {
     let unreadable = || {
@@ -416,7 +432,7 @@ fn parse_tree(mut bytes: &[u8], length: usize) -> Result<BTreeMap<String, (Strin
         }
         let id = hex(&bytes[nul + 1..nul + 1 + raw_length]);
         if entries
-            .insert(name.to_string(), (mode.to_string(), id))
+            .insert(name.to_string(), (canon_mode(mode).to_string(), id))
             .is_some()
         {
             return Err(bad_object(
@@ -879,6 +895,13 @@ impl Server {
             .any(|scan| Finder::new(scan).looks());
         screen.scan = (config.filter(|_| takes)).map(|c| effective_scan(c.scan.as_ref()));
         screen.listed = usize::MAX;
+        screen.versioned = match project {
+            Some(p) => {
+                let (tip, manifest, _) = p.tip_state()?;
+                tip.0 == 1 && manifest.is_empty()
+            }
+            None => true,
+        };
         let has = match project {
             Some(p) => p.tip_state()?.1,
             None => Default::default(),
@@ -1291,6 +1314,7 @@ impl Server {
             screen.scan = (config.filter(|_| args.flag("takes_secrets")))
                 .map(|c| effective_scan(c.scan.as_ref()));
             screen.listed = usize::MAX;
+            screen.versioned = true;
             let author = Author {
                 agent: declared(args, "agent")?.unwrap_or_else(|| "agent".into()),
                 model: declared(args, "model")?,

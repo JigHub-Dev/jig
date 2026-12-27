@@ -551,6 +551,7 @@ fn apply_keeps_the_blob_mtime_so_tool_caches_stay_valid() {
         &fx.store,
         ApplyOptions {
             preserve_mtime: true,
+            ..Default::default()
         },
     )
     .unwrap();

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use common::{Daemon, read, synthetic_project, write};
+use common::{Daemon, read, synthetic_project, warm_up, write};
 use serde_json::{Value, json};
 
 /// A project whose `check` counts its runs in `counter` and then runs `extra`.
@@ -287,35 +287,68 @@ fn two_changes_to_the_same_lines_one_enters_and_the_other_names_it() {
 }
 
 #[test]
-fn a_lone_land_pays_the_window_and_its_check_and_does_not_wait_for_a_full_batch() {
+fn a_lone_land_does_not_wait_the_window_and_one_after_somebody_elses_does() {
     let counts = tempfile::tempdir().unwrap();
     let counter = counts.path().join("checks");
     let d = Daemon::launch();
     let p = project(
         &counter,
-        "sleep 0.3",
-        "[batch]\nwindow_ms = 200\nmax_size = 32\n",
+        "true",
+        "[batch]\nwindow_ms = 4000\nmax_size = 32\n",
     );
     d.import("demo", p.path(), true);
     let (f, path) = d.start("demo", "solo", "a1");
-    // Both times are upper bounds on a sleeping server: one late wake-up (the verifier runs this at the
-    // lowest priority) breaks them. Every lone land checks the rest; the bounds hold for the best one,
-    // which a server that waited for a full batch could never meet.
-    let mut best: Option<(u64, Duration)> = None;
-    for attempt in 1..=5 {
+    // One agent alone, land after land: none waits, and its own last one is not company. A window
+    // that far above what a land takes leaves room for a slow machine.
+    for attempt in 1..=3 {
         write(&path, "own.txt", &format!("solo {attempt}"));
-        let started = Instant::now();
         let r = d.ok("land", json!({"folder": f, "motive": "solo"}));
-        let elapsed = started.elapsed();
         assert_eq!(r["batch"]["size"], 1);
         assert_eq!(runs(&counter), attempt);
         let waited = r["batch"]["window_ms_waited"].as_u64().unwrap();
-        best = Some(best.map_or((waited, elapsed), |(w, e)| (w.min(waited), e.min(elapsed))));
-        if waited <= 260 && elapsed < Duration::from_millis(200 + 300 + 1500) {
-            return;
-        }
+        assert!(waited < 2000, "{r}");
     }
-    panic!("no lone land was within bounds: best window and time {best:?}");
+    // Somebody else landed a moment ago: now it waits the whole window for them.
+    warm_up(&d);
+    write(&path, "own.txt", "tras otro");
+    let r = d.ok("land", json!({"folder": f, "motive": "tras otro"}));
+    assert!(
+        r["batch"]["window_ms_waited"].as_u64().unwrap() >= 4000,
+        "{r}"
+    );
+}
+
+#[test]
+fn somebody_elses_land_longer_ago_than_the_window_still_announces_company() {
+    let counts = tempfile::tempdir().unwrap();
+    let counter = counts.path().join("checks");
+    let d = Daemon::launch();
+    let p = project(&counter, "true", "[batch]\nwindow_ms = 100\n");
+    d.import("demo", p.path(), true);
+    let (f, path) = d.start("demo", "solo", "a1");
+    write(&path, "own.txt", "1");
+    warm_up(&d);
+    // Past the window, within the horizon (20 windows).
+    std::thread::sleep(Duration::from_millis(300));
+    let r = d.ok("land", json!({"folder": f, "motive": "tras una pausa"}));
+    assert!(
+        r["batch"]["window_ms_waited"].as_u64().unwrap() >= 100,
+        "{r}"
+    );
+}
+
+#[test]
+fn two_lands_almost_at_once_share_a_batch() {
+    let counts = tempfile::tempdir().unwrap();
+    let counter = counts.path().join("checks");
+    let d = Arc::new(Daemon::launch());
+    let p = project(&counter, "true", "[batch]\nwindow_ms = 1500\n");
+    d.import("demo", p.path(), true);
+    let results = land_together(&d, 2, |i| vec![(format!("own/{i}.txt"), "x".into())]);
+    for (_, _, r) in &results {
+        assert_eq!(r["result"]["batch"]["size"], 2, "{r}");
+    }
+    assert_eq!(runs(&counter), 1);
 }
 
 #[test]
@@ -705,6 +738,7 @@ fn a_clash_with_a_member_the_gate_removes_is_not_returned_to_the_author() {
     write(&a.1, "shared.txt", "uno\nA\ntres\n");
     write(&a.1, "broken.txt", "x");
     write(&b.1, "shared.txt", "uno\nB\ntres\n");
+    warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
     std::thread::sleep(Duration::from_millis(400));
@@ -730,6 +764,7 @@ fn a_clash_with_a_member_that_enters_is_still_a_conflict() {
     let b = d.start("demo", "choca", "agente-b");
     write(&a.1, "shared.txt", "uno\nA\ntres\n");
     write(&b.1, "shared.txt", "uno\nB\ntres\n");
+    warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
     std::thread::sleep(Duration::from_millis(400));
@@ -737,7 +772,7 @@ fn a_clash_with_a_member_that_enters_is_still_a_conflict() {
     assert_eq!(first.join().unwrap()["ok"], true);
     assert_eq!(second["error"]["code"], "Conflict", "{second}");
     let theirs = &second["error"]["details"]["conflicts"][0]["theirs_change"];
-    assert_eq!(theirs["tx"], 2, "{second}");
+    assert_eq!(theirs["tx"], 3, "{second}");
 }
 
 /// F7 §2.3 and §2.4: a `land` with nothing of its own says so; the response of a batch names the
@@ -802,6 +837,7 @@ fn an_empty_land_beside_a_culprit_is_not_told_to_retry() {
     let a = d.start("demo", "rompe", "agente-a");
     let b = d.start("demo", "nada", "agente-b");
     write(&a.1, "broken.txt", "x");
+    warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
     std::thread::sleep(Duration::from_millis(400));

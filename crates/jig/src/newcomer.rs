@@ -231,6 +231,26 @@ fn version_line(name: &str, version: &str, built_from: Option<&str>) -> String {
     }
 }
 
+/// What to say when the running `jigd` (of release `server`) and this `jig` (`own`, at `this`) are
+/// not of the same one.
+fn release_note(
+    server: u64,
+    own: u64,
+    this: &str,
+    restart: impl FnOnce() -> String,
+) -> Option<String> {
+    if server < own {
+        let how = restart();
+        return Some(
+            tr!(es: "El jigd en marcha es anterior a este jig. Para usar la versión nueva, reinícialo así: {how}\n", en: "The running jigd is older than this jig. To use the new version, restart it with: {how}\n"),
+        );
+    }
+    // An older copy of `jig` (another one in `PATH`, or only `jigd` was updated).
+    (server > own).then(|| {
+        tr!(es: "El jigd en marcha es más nuevo que este jig ({this}): actualízalo con jig update, o quita esa copia vieja del PATH.\n", en: "The running jigd is newer than this jig ({this}): update it with jig update, or remove that old copy from PATH.\n")
+    })
+}
+
 /// `jig --version`: this binary, and the server when it is up (it is never started for this).
 pub fn version(home: &Path, json_output: bool) -> u8 {
     let client = Client {
@@ -275,9 +295,17 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         return 0;
     }
     // The line of `jigd` is of the one that is running, which an update does not restart by itself.
-    let older = (server.as_ref())
+    let note = (server.as_ref())
         .zip(crate::stale::own_release())
-        .is_some_and(|(s, own)| crate::stale::release_of(s) < own);
+        .and_then(|(s, own)| {
+            let pid = s["pid"].as_u64().unwrap_or(0) as u32;
+            let this = std::env::current_exe()
+                .map(|p| term::line(&p.to_string_lossy()))
+                .unwrap_or_else(|_| "jig".into());
+            release_note(crate::stale::release_of(s), own, &this, || {
+                crate::service::restart_hint(home, pid)
+            })
+        });
     let server = match server {
         None => msg!(es: "jigd: no responde", en: "jigd: does not answer").get().to_string(),
         Some(s) => match s["version"].as_str() {
@@ -289,10 +317,8 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
         "{}\n{server}\n",
         version_line("jig", own, built_from().map(|n| n.to_string()).as_deref())
     ));
-    if older {
-        out(
-            msg!(es: "El jigd en marcha es anterior a este jig: reinícialo para usar la versión nueva (si lo lleva jig service: jig service install; si no, deténlo y el siguiente comando arranca el nuevo).\n", en: "The running jigd is older than this jig: restart it to use the new version (if jig service runs it: jig service install; if not, stop it and the next command starts the new one).\n").get(),
-        );
+    if let Some(note) = note {
+        out(&note);
     }
     0
 }
@@ -635,6 +661,18 @@ mod tests {
         );
         assert_eq!(source_project(home.path(), &inner, &["otro"]), None);
         assert_eq!(source_project(home.path(), home.path(), &all), None);
+    }
+
+    #[test]
+    fn a_jig_and_a_jigd_of_different_releases_are_told_what_to_do() {
+        let note = |server| release_note(server, 314, "/x/jig", || "kill 7".into());
+        assert_eq!(note(314), None);
+        assert!(note(313).unwrap().contains("reinícialo así: kill 7"));
+        let newer = note(315).unwrap();
+        assert!(
+            newer.contains("/x/jig") && newer.contains("jig update"),
+            "{newer}"
+        );
     }
 
     #[test]

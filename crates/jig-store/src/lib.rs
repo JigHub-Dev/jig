@@ -33,13 +33,14 @@ use jig_types::{Entry, ErrorCode, Hash, JigError, Manifest, RelPath, TxId, TxRec
 pub use backup::{
     BACKUP_PREFIX, BackupManifest, BackupOptions, BackupProgress, BackupReport, MANIFEST_NAME,
     ProjectBackup, RestoreOptions, RestoreReport, RestoredRevocations, VerifyReport, backup,
-    backup_with_progress, blob_files, list_backups, restore, verify_backup,
+    backup_with_progress, blob_files, check_unfinished_restore, list_backups, restore,
+    verify_backup,
 };
 pub use blobs::{BlobCounters, BlobStore};
 pub use blobs::{BlobUsage, Reservation, Trial};
 pub use cache::ByteLru;
 pub use copy::{CopyOptions, CopyReport};
-pub use log::{Recovery, TxAbout, TxHead};
+pub use log::{Recovery, TxAbout, TxHead, TxTouched};
 pub use manifests::ManifestChain;
 pub use mlist::{
     FULL_EVERY, ManifestBase, ManifestRecord, manifest_from_record, manifest_name, manifest_record,
@@ -1117,6 +1118,12 @@ impl Store {
     /// Records whose ids fall in `range`, clamped to `1..=tip`, in order.
     pub fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
         self.log.records(range)
+    }
+
+    /// Which paths the records of `range` touched, by whom and what they link to, clamped and in
+    /// order as [`Store::records`].
+    pub fn records_touched(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxTouched>> {
+        self.log.touched(range)
     }
 
     /// The manifest after transaction `id`; the empty manifest for `@0`.

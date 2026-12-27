@@ -268,6 +268,8 @@ mod tests {
         assert_eq!(
             files(["append", "_unsynced("].concat()),
             [
+                // The history search bench, in its tests: a store nobody else opens.
+                "dossier/logq.rs",
                 "gc/scale_tests.rs",
                 "gitbridge.rs",
                 // A project staged by `push_apply`: nobody can open it yet.

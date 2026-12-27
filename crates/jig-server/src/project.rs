@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use jig_fs::{WriteOptions, write_atomic};
 use jig_scan::{
-    ApplyOptions, ApplyOutcome, StatCache, TreeRules, apply_with, ignored_among, scan,
-    write_ignored,
+    ApplyOptions, ApplyOutcome, StatCache, TreeRules, add_versioned, apply_with, ignored_among,
+    scan,
 };
 use jig_store::Store;
 use jig_types::{ErrorCode, Hash, JigError, Manifest, PhotoId, RelPath, TxId};
@@ -242,6 +242,9 @@ pub(crate) fn write_template(store_dir: &Path, dir: &Path) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct FolderRuntime {
     cache: Option<StatCache>,
+    /// When a command last ran in this folder or a tree was written into it (the verifier's and the
+    /// batch's).
+    used: Option<std::time::SystemTime>,
 }
 
 #[cfg(test)]
@@ -554,7 +557,15 @@ impl Project {
     pub(crate) fn set_aside_bad_cards(&self) -> Result<Vec<(String, u64)>> {
         let mut lost = Vec::new();
         let cards = self.cards_dir();
-        for entry in std::fs::read_dir(&cards)? {
+        let entries = match std::fs::read_dir(&cards) {
+            // On a server it is always empty, and many backup tools do not keep empty directories.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&cards)?;
+                return Ok(lost);
+            }
+            entries => entries?,
+        };
+        for entry in entries {
             let name = entry?.file_name();
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
                 continue;
@@ -1047,6 +1058,12 @@ impl FolderCtx<'_> {
         let held: Vec<&Manifest> = held_base.iter().map(|base| &**base).collect();
         self.p.set_secret_brakes(cache, &held)?;
         let mut out = scan(&folder, &self.p.store, cache)?;
+        let base = self.p.store.manifest_shared(&self.card.base)?;
+        // The cache does not remember these: the hash it noted, if any, is not this photo's.
+        let versioned = add_versioned(&folder, &self.p.store, cache, &base, &mut out.manifest)?;
+        if versioned {
+            out.manifest_hash = None;
+        }
         // A Windows disk keeps no executable bit, and a Windows drive seen from WSL shows it on
         // every file: the bit is the base's, not the disk's.
         let bits_from_base = cfg!(windows) || jig_fs::windows_mount(&folder).is_some();
@@ -1061,7 +1078,7 @@ impl FolderCtx<'_> {
             None => {
                 let hash = self.p.store.put_manifest_valid(&out.manifest)?;
                 // The cache remembers what the disk says, not what was made of it.
-                if !bits_from_base {
+                if !bits_from_base && !versioned {
                     cache.note_manifest_hash(hash);
                 }
                 hash
@@ -1078,6 +1095,22 @@ impl FolderCtx<'_> {
             id: PhotoId(0),
             new_blobs: out.new_blobs.len(),
         })
+    }
+
+    /// What the folder holds, read without writing anything: for a disk with no room. The
+    /// manifest names contents the store may not have.
+    pub(crate) fn look(&mut self) -> Result<Manifest> {
+        let mut cache = StatCache::new();
+        cache.set_hash_only();
+        let base = self.p.store.manifest_shared(&self.card.base)?;
+        self.p.set_secret_brakes(&mut cache, &[&base])?;
+        let folder = self.path();
+        let mut out = scan(&folder, &self.p.store, &mut cache)?;
+        add_versioned(&folder, &self.p.store, &cache, &base, &mut out.manifest)?;
+        if cfg!(windows) || jig_fs::windows_mount(&folder).is_some() {
+            out.manifest = crate::winmount::keep_base_modes(&base, out.manifest)?;
+        }
+        Ok(out.manifest)
     }
 
     /// Scans the folder and records the result as a photo (an unchanged folder reuses the last one).
@@ -1130,14 +1163,31 @@ impl FolderCtx<'_> {
         Ok(())
     }
 
+    /// Before another tree is written where commands run (see [`jig_fs::wait_past_second`]). Without
+    /// a note of the last use (the server just started) it counts from now.
+    pub(crate) fn wait_new_second(&self) {
+        jig_fs::wait_past_second(self.rt.used.unwrap_or_else(std::time::SystemTime::now));
+    }
+
+    /// Notes that the folder was just written into or run in.
+    pub(crate) fn mark_used(&mut self) {
+        self.rt.used = Some(std::time::SystemTime::now());
+    }
+
     /// Writes into the folder only what differs between `from` and `to`.
     pub fn apply(&self, from: &Manifest, to: &Manifest) -> Result<ApplyOutcome> {
+        // Where the server builds and tests, a file that changes always gets the time of the write:
+        // an old time would let a build cache keep what it made of another version.
+        let builds =
+            self.card.id == crate::batch::BATCH_ID || self.card.id == crate::verify::VERIFY_ID;
         let options = ApplyOptions {
-            preserve_mtime: self
-                .p
-                .tip_config()
-                .map(|cfg| cfg.preserve_mtime())
-                .unwrap_or(false),
+            preserve_mtime: !builds
+                && self
+                    .p
+                    .tip_config()
+                    .map(|cfg| cfg.preserve_mtime())
+                    .unwrap_or(false),
+            versioned: true,
         };
         let path = self.path();
         let mut from = std::borrow::Cow::Borrowed(from);
@@ -1333,12 +1383,18 @@ impl FolderCtx<'_> {
                 None => new_base.entries.remove(path),
             };
         }
-        // A file of the trunk that only the draft's own rules ignore is still the trunk's: it is written
-        // and stays in the base, so the draft shows it as deleted (it can be landed as such, or kept by
-        // dropping the rule). One the trunk's own rules ignore leaves the base, as the photo cannot see it.
-        out.ignored_tracked = self.write_draft_ignored(&new_base, from, &out.skipped_ignored)?;
-        out.skipped_ignored
-            .retain(|p| !out.ignored_tracked.contains(p));
+        // What arrived although the draft's own rules ignore it is versioned all the same: it is said.
+        let arrived: Vec<&RelPath> = (out.written.iter())
+            .filter(|p| !from.entries.contains_key(*p))
+            .collect();
+        if !arrived.is_empty() {
+            let mut mine = self.tree_rules(from)?;
+            out.ignored_tracked = (arrived.into_iter())
+                .filter(|p| mine.is_ignored(p))
+                .cloned()
+                .collect();
+        }
+        // What was not written because only a local rule hides it leaves the base.
         for path in &out.skipped_ignored {
             new_base.to_mut().entries.remove(path);
         }
@@ -1366,32 +1422,6 @@ impl FolderCtx<'_> {
     /// The ignore rules the rule files of a tree declare.
     pub(crate) fn tree_rules(&self, tree: &Manifest) -> Result<TreeRules> {
         TreeRules::of_tree(tree, |entry| self.p.store.read(&entry.hash))
-    }
-
-    /// Among `skipped` (paths `apply` left out as ignored), the files of `trunk` that the rule files of
-    /// `draft` ignore and the trunk's own do not, written where the disk has nothing. Rules that are not
-    /// part of the draft (the generated `.ignore`) do not count: the folder never claims those paths.
-    fn write_draft_ignored(
-        &self,
-        trunk: &Manifest,
-        draft: &Manifest,
-        skipped: &[RelPath],
-    ) -> Result<Vec<RelPath>> {
-        if skipped.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (mut theirs, mut mine) = (self.tree_rules(trunk)?, self.tree_rules(draft)?);
-        let ours: Vec<&RelPath> = skipped
-            .iter()
-            .filter(|p| mine.is_ignored(p) && !theirs.is_ignored(p))
-            .collect();
-        write_ignored(
-            &self.path(),
-            trunk,
-            ours,
-            &self.p.store,
-            ApplyOptions::default(),
-        )
     }
 
     /// The variables the folder's commands run with.
@@ -1576,10 +1606,21 @@ mod tests {
             }
             ctx.scan().map(drop)
         };
+        // A file written moments before a scan is read again by a later one, which marks its entry
+        // as settled: that is a change too, and on a slow disk it happens at the next scan. So
+        // the counts below start from a cache with nothing left to settle.
+        let settled = || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            project
+                .with_folder(&id, |ctx| ctx.scan().map(drop))
+                .unwrap();
+            project.save_folder_caches();
+            written()
+        };
         project
             .with_folder(&id, |ctx| edit(ctx, 0, 100, "first"))
             .unwrap();
-        let first = written();
+        let first = settled();
         project
             .with_folder(&id, |ctx| edit(ctx, 0, 3, "second"))
             .unwrap();
@@ -1589,8 +1630,8 @@ mod tests {
         project
             .with_folder(&id, |ctx| edit(ctx, 0, 90, "third"))
             .unwrap();
-        let third = written();
-        assert!(third != first, "many do");
+        assert!(written() != first, "many do");
+        let third = settled();
         project
             .with_folder(&id, |ctx| edit(ctx, 0, 1, "fourth"))
             .unwrap();

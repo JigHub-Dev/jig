@@ -21,8 +21,9 @@ use jig_types::lang::Text;
 use jig_types::{msg, tr};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -75,6 +76,14 @@ const INLINE_TOTAL: u64 = 1024 * 1024;
 const PART: usize = 2 * 1024 * 1024;
 /// The most contents asked for at once.
 const BLOB_BATCH: usize = 500;
+/// The most content the server puts in one answer of `trunk_blobs`.
+const BLOB_PAGE: u64 = 2 * 1024 * 1024;
+/// The pages of contents asked at once, each over its own connection (the runner's client keeps as
+/// many). Memory: a lane holds one answer (at most 16 MiB uncompressed, `jig_runner::client`) and
+/// hands its contents over before asking again, so there are at most this many times that in flight,
+/// besides the page being stored. A content bigger than a page is put together by one lane only: at
+/// most two are held, the one arriving and the one being stored.
+const LANES: usize = 6;
 
 /// Where the trunk of a replica is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,45 +255,87 @@ fn server_error(replica: &Replica, error: &Value) -> JigError {
 
 /// One request to the server of a replica; `home` is the home of that server.
 fn ask(home: &Path, replica: &Replica, id: &str, op: &str, args: &Value) -> Result<Value> {
-    let anonymous = !has_session(home);
-    if anonymous && !PUBLIC_READS.contains(&op) {
-        return Err(read_only_clone(replica));
+    Source::new(home, replica).ask(id, op, args)
+}
+
+/// Whether the server of a copy follows renamed files when it merges; a server that does not say so
+/// (or does not answer) does not, and then neither does the copy.
+pub(crate) fn follows_renames(home: &Path, replica: &Replica) -> bool {
+    ask(home, replica, &request_id(), "ping", &json!({})).is_ok_and(|ping| {
+        ping["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c == "follow_renames"))
+    })
+}
+
+/// The server of a copy for one operation: what it asks goes over connections already open, so
+/// that a page does not pay for a new TCP and TLS handshake.
+struct Source<'a> {
+    home: &'a Path,
+    replica: &'a Replica,
+    remote: OnceLock<Remote>,
+}
+
+impl<'a> Source<'a> {
+    fn new(home: &'a Path, replica: &'a Replica) -> Source<'a> {
+        Source {
+            home,
+            replica,
+            remote: OnceLock::new(),
+        }
     }
-    let mut args = args.clone();
-    if let (Some(trunk), Some(map)) = (&replica.trunk, args.as_object_mut()) {
-        map.entry("trunk").or_insert_with(|| json!(trunk));
+
+    fn remote(&self) -> Result<&Remote> {
+        if let Some(remote) = self.remote.get() {
+            return Ok(remote);
+        }
+        let opened = Remote::open_reader(self.home, &self.replica.url)?;
+        Ok(self.remote.get_or_init(|| opened))
     }
-    let args = &args;
-    let reply = Remote::open_reader(home, &replica.url)
-        .and_then(|remote| remote.request(id, op, args))
-        .map_err(|e| {
-            if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden {
-                refused(replica, &e.message)
-            } else {
-                offline(replica, &e.message)
-            }
-        })?;
-    if reply["ok"] == true {
-        Ok(reply["result"].clone())
-    } else if anonymous {
-        Err(anonymous_error(replica, &reply["error"]))
-    } else if op == "trunk_records" && reply["error"]["code"] == "NotFound" {
-        Err(JigError::new(
-            ErrorCode::NotFound,
-            tr!(es: "{} ya no tiene el proyecto {} (se borró o cambió de nombre); lo que hay en este equipo no se toca", en: "{} no longer has project {} (it was deleted or renamed); what is on this computer is not touched", replica.url, replica.project),
-        ))
-    } else {
-        Err(server_error(replica, &reply["error"]))
+
+    fn ask(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
+        let (home, replica) = (self.home, self.replica);
+        let anonymous = !has_session(home);
+        if anonymous && !PUBLIC_READS.contains(&op) {
+            return Err(read_only_clone(replica));
+        }
+        let mut args = args.clone();
+        if let (Some(trunk), Some(map)) = (&replica.trunk, args.as_object_mut()) {
+            map.entry("trunk").or_insert_with(|| json!(trunk));
+        }
+        let args = &args;
+        let reply = self
+            .remote()
+            .and_then(|remote| remote.request(id, op, args))
+            .map_err(|e| {
+                if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden {
+                    refused(replica, &e.message)
+                } else {
+                    offline(replica, &e.message)
+                }
+            })?;
+        if reply["ok"] == true {
+            Ok(reply["result"].clone())
+        } else if anonymous {
+            Err(anonymous_error(replica, &reply["error"]))
+        } else if op == "trunk_records" && reply["error"]["code"] == "NotFound" {
+            Err(JigError::new(
+                ErrorCode::NotFound,
+                tr!(es: "{} ya no tiene el proyecto {} (se borró o cambió de nombre); lo que hay en este equipo no se toca", en: "{} no longer has project {} (it was deleted or renamed); what is on this computer is not touched", replica.url, replica.project),
+            ))
+        } else {
+            Err(server_error(replica, &reply["error"]))
+        }
     }
 }
 // lang:end
 
 /// A read of the copy: waits its turn while the server serves others.
-fn bulk(home: &Path, replica: &Replica, op: &str, args: &Value) -> Result<Value> {
+fn bulk(source: &Source<'_>, op: &str, args: &Value) -> Result<Value> {
     let started = Instant::now();
     let mut pause = Duration::from_millis(200);
     loop {
-        match ask(home, replica, &request_id(), op, args) {
+        match source.ask(&request_id(), op, args) {
             // A server that says when to come back is not asked before, nor waited for past the limit.
             Err(e)
                 if (e.code == ErrorCode::Busy || e.details["retry_after_s"].is_number())
@@ -311,15 +362,23 @@ fn decode(value: &Value) -> Result<Vec<u8>> {
 }
 // lang:end
 
-/// The manifest of `@tx` (the server's tip without it): `(tx, manifest)`.
-fn fetch_tree(home: &Path, replica: &Replica, tx: Option<u64>) -> Result<(u64, Manifest)> {
-    let mut args = json!({"project": replica.project});
+/// The manifest of `@tx` (the server's tip without it): `(tx, manifest)`. `first` is its first page,
+/// when the caller already asked for it.
+fn fetch_tree(
+    source: &Source<'_>,
+    tx: Option<u64>,
+    mut first: Option<Value>,
+) -> Result<(u64, Manifest)> {
+    let mut args = json!({"project": source.replica.project});
     if let Some(tx) = tx {
         args["tx"] = json!(tx);
     }
     let mut bytes = Vec::new();
     loop {
-        let page = bulk(home, replica, "trunk_tree", &args)?;
+        let page = match first.take() {
+            Some(page) => page,
+            None => bulk(source, "trunk_tree", &args)?,
+        };
         bytes.extend(decode(&page["data"])?);
         // The following pages are of the same `@N`, whatever enters meanwhile.
         args["tx"] = page["tx"].clone();
@@ -334,28 +393,20 @@ fn fetch_tree(home: &Path, replica: &Replica, tx: Option<u64>) -> Result<(u64, M
 }
 
 /// Downloads what `tree` (the one of `@tx`) has and this store does not.
-fn fetch_blobs(
-    home: &Path,
-    replica: &Replica,
-    store: &Store,
-    tx: u64,
-    tree: &Manifest,
-) -> Result<()> {
-    let missing: Vec<String> = tree
+fn fetch_blobs(source: &Source<'_>, store: &Store, tx: u64, tree: &Manifest) -> Result<()> {
+    let missing: BTreeMap<String, u64> = tree
         .entries
         .values()
         .filter(|e| e.kind != EntryKind::Dir && !store.has_content(&e.hash, e.size))
-        .map(|e| e.hash.to_hex())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .map(|e| (e.hash.to_hex(), e.size))
         .collect();
-    fetch_these(home, replica, store, tx, &missing)
+    fetch_these(source, store, tx, missing)
 }
 
 /// Stores again the contents of the tip that no longer read as their hash says (a power cut can
 /// leave one of zeros with its length, which [`fetch_blobs`] takes for present). Hashing the whole
 /// tip is done once per store in the life of this process: a cut ends it.
-fn repair_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
+fn repair_once(source: &Source<'_>, store: &Store) -> Result<()> {
     static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     let checked = || CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     let root = store.root_dir();
@@ -363,51 +414,122 @@ fn repair_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     if tip == 0 || checked().get_or_insert_default().contains(root) {
         return Ok(());
     }
-    let damaged: Vec<String> = store
+    let damaged: BTreeMap<String, u64> = store
         .manifest(TxId(tip))?
         .entries
         .values()
         .filter(|e| e.kind != EntryKind::Dir && store.read(&e.hash).is_err())
-        .map(|e| e.hash.to_hex())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .map(|e| (e.hash.to_hex(), e.size))
         .collect();
-    fetch_these(home, replica, store, tip, &damaged)?;
+    fetch_these(source, store, tip, damaged)?;
     store.sync_blobs()?;
     checked().get_or_insert_default().insert(root.to_path_buf());
     Ok(())
 }
 
-// lang:begin
+/// The contents of one request each, by the sizes the tree says: `(alone, pages)`, those bigger
+/// than a page apart. The sizes only share out the work: whatever an answer leaves is asked again.
+fn shared_out(missing: BTreeMap<String, u64>) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let (mut alone, mut pages) = (Vec::new(), Vec::new());
+    let (mut page, mut held) = (Vec::new(), 0u64);
+    for (hash, size) in missing {
+        if size > BLOB_PAGE {
+            alone.push(vec![hash]);
+            continue;
+        }
+        if page.len() == BLOB_BATCH || held + size > BLOB_PAGE {
+            pages.push(std::mem::take(&mut page));
+            held = 0;
+        }
+        page.push(hash);
+        held += size;
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    (alone, pages)
+}
+
+/// Asks for the contents in [`LANES`] pages at once and stores them as they arrive. Only this thread
+/// writes, so the store sees one writer and the operation's trial (`jig_store::Trial`, which follows
+/// the thread) still covers it. The first failure stops the lanes and is the answer.
 fn fetch_these(
-    home: &Path,
-    replica: &Replica,
+    source: &Source<'_>,
     store: &Store,
     tx: u64,
-    missing: &[String],
+    missing: BTreeMap<String, u64>,
+) -> Result<()> {
+    let (alone, pages) = shared_out(missing);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let lang = jig_types::lang::current();
+    std::thread::scope(|scope| {
+        let (hand, arrived) = sync_channel::<Result<Vec<Vec<u8>>>>(0);
+        let (next, stop, pages) = (&next, &stop, &pages);
+        // What is bigger than a page goes by the first lane only, one after another.
+        let mut first = alone.as_slice();
+        for _ in 0..LANES.min(alone.len() + pages.len()) {
+            let (hand, alone) = (hand.clone(), std::mem::take(&mut first));
+            scope.spawn(move || {
+                let _lang = jig_types::lang::enter(Some(lang));
+                let queued = std::iter::from_fn(|| pages.get(next.fetch_add(1, Ordering::Relaxed)));
+                for wanted in alone.iter().chain(queued) {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Err(e) = fetch_page(source, tx, wanted, stop, &hand) {
+                        let _ = hand.send(Err(e));
+                        return;
+                    }
+                }
+            });
+        }
+        drop(hand);
+        // Leaving drops `arrived`, so a lane waiting to hand over is let go.
+        let done = arrived.into_iter().try_for_each(|contents| {
+            contents?
+                .iter()
+                .try_for_each(|bytes| store.put_bytes(bytes).map(drop))
+        });
+        stop.store(true, Ordering::Relaxed);
+        done
+    })
+}
+
+// lang:begin
+/// One page: asks for `wanted` until all of them are here, checking each against its hash before
+/// handing it over.
+fn fetch_page(
+    source: &Source<'_>,
+    tx: u64,
+    wanted: &[String],
+    stop: &AtomicBool,
+    hand: &SyncSender<Result<Vec<Vec<u8>>>>,
 ) -> Result<()> {
     let (mut at, mut offset, mut bytes) = (0usize, 0u64, Vec::new());
-    while at < missing.len() {
-        let wanted = &missing[at..missing.len().min(at + BLOB_BATCH)];
+    while at < wanted.len() && !stop.load(Ordering::Relaxed) {
         let reply = bulk(
-            home,
-            replica,
+            source,
             "trunk_blobs",
-            &json!({"project": replica.project, "tx": tx, "hashes": wanted, "offset": offset}),
+            &json!({"project": source.replica.project, "tx": tx, "hashes": &wanted[at..], "offset": offset}),
         )?;
         let before = (at, offset);
+        let mut whole = Vec::new();
         for blob in reply["blobs"].as_array().into_iter().flatten() {
             bytes.extend(decode(&blob["data"])?);
             if let Some(next) = blob["next"].as_u64() {
                 offset = next;
                 break;
             }
-            if store.put_bytes(&bytes)?.to_hex() != missing[at] {
+            if wanted
+                .get(at)
+                .is_none_or(|hash| Hash::of(&bytes).to_hex() != *hash)
+            {
                 return Err(JigError::corrupt(
                     tr!(es: "un contenido llegó distinto del pedido", en: "a content arrived different from the one asked for"),
                 ));
             }
-            bytes.clear();
+            whole.push(std::mem::take(&mut bytes));
             offset = 0;
             at += 1;
         }
@@ -415,6 +537,11 @@ fn fetch_these(
             return Err(JigError::corrupt(
                 tr!(es: "el servidor no envió el contenido pedido", en: "the server did not send the content asked for"),
             ));
+        }
+        drop(reply);
+        // Nobody listens: the copy has already failed.
+        if hand.send(Ok(whole)).is_err() {
+            return Ok(());
         }
     }
     Ok(())
@@ -449,9 +576,9 @@ fn placeholder(id: u64, manifest: Hash) -> TxRecord {
 }
 
 /// The first copy: the tree of the server's tip, under the server's `@N`.
-fn first_copy(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
-    let (tip, tree) = fetch_tree(home, replica, None)?;
-    fetch_blobs(home, replica, store, tip, &tree)?;
+fn first_copy(source: &Source<'_>, store: &Store, first: Value) -> Result<()> {
+    let (tip, tree) = fetch_tree(source, None, Some(first))?;
+    fetch_blobs(source, store, tip, &tree)?;
     store.put_bytes(&[])?;
     let hash = store.put_manifest(&tree)?;
     store.sync_blobs()?;
@@ -488,9 +615,9 @@ fn applied(mut tree: Manifest, changes: &[Change]) -> Manifest {
 
 /// What entered in the server since the copy. A tree that does not match its record can be the
 /// server's rules on what this copy may see changing between two answers: it is asked once more.
-fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
-    match catch_up_once(home, replica, store) {
-        Err(e) if e.details["reason"] == "tree_mismatch" => catch_up_once(home, replica, store),
+fn catch_up(source: &Source<'_>, store: &Store) -> Result<()> {
+    match catch_up_once(source, store) {
+        Err(e) if e.details["reason"] == "tree_mismatch" => catch_up_once(source, store),
         done => done,
     }
 }
@@ -498,11 +625,12 @@ fn catch_up(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
 // lang:begin
 /// The server's records from `@from` to its tip; `have` is the tip of the copy, which the server's
 /// may not be behind.
-fn records_from(home: &Path, replica: &Replica, have: u64, from: u64) -> Result<Vec<TxRecord>> {
+fn records_from(source: &Source<'_>, have: u64, from: u64) -> Result<Vec<TxRecord>> {
+    let replica = source.replica;
     let mut args = json!({"project": replica.project, "from": from});
     let mut bytes = Vec::new();
     loop {
-        let page = bulk(home, replica, "trunk_records", &args)?;
+        let page = bulk(source, "trunk_records", &args)?;
         if page["tip"].as_u64().is_some_and(|tip| tip < have) {
             return Err(JigError::new(
                 ErrorCode::Conflict,
@@ -526,9 +654,9 @@ fn records_from(home: &Path, replica: &Replica, have: u64, from: u64) -> Result<
 /// Record by record; only the contents of the new tip. Nothing is written until all of them match,
 /// and a tree that differs from the one built here (a copy made before logging in, or under other
 /// rules) is fetched whole.
-fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
+fn catch_up_once(source: &Source<'_>, store: &Store) -> Result<()> {
     let have = store.tip().0;
-    let records = records_from(home, replica, have, have + 1)?;
+    let records = records_from(source, have, have + 1)?;
     let Some(last) = records.last().map(|r| r.id.0) else {
         return Ok(());
     };
@@ -536,14 +664,14 @@ fn catch_up_once(home: &Path, replica: &Replica, store: &Store) -> Result<()> {
     for record in &records {
         tree = applied(tree, &record.changes);
         if store.put_manifest(&tree)? != record.manifest {
-            tree = fetch_tree(home, replica, Some(record.id.0))?.1;
+            tree = fetch_tree(source, Some(record.id.0), None)?.1;
             if store.put_manifest(&tree)? != record.manifest {
                 return Err(JigError::corrupt(tr!(es: "el árbol de {} no coincide con su registro", en: "the tree of {} does not match its record", record.id))
                 .with_details(json!({"reason": "tree_mismatch"})));
             }
         }
     }
-    fetch_blobs(home, replica, store, last, &tree)?;
+    fetch_blobs(source, store, last, &tree)?;
     store.sync_blobs()?;
     for record in &records {
         store.append_unsynced(record)?;
@@ -646,14 +774,23 @@ impl Project {
         Some(replica)
     }
 
+    /// For a copy of a project of another server: asks that server, when called, whether it follows
+    /// renames too.
+    pub(crate) fn copy_follows_renames(&self) -> Option<crate::trunkhist::CopyFollows> {
+        let replica = self.replica()?;
+        let home = self.home.clone();
+        Some(Box::new(move || follows_renames(&home, &replica)))
+    }
+
     /// Brings the replica up to the server's tip; nothing for a project of this machine.
     pub(crate) fn pull(&self) -> Result<()> {
         let Some(replica) = self.replica() else {
             return Ok(());
         };
         let _one = one_pull();
-        catch_up(&self.home, &replica, &self.store)?;
-        repair_once(&self.home, &replica, &self.store)
+        let source = Source::new(&self.home, &replica);
+        catch_up(&source, &self.store)?;
+        repair_once(&source, &self.store)
     }
 
     /// [`Project::pull`] when the server says its tip is not the copy's: one small request, so it can
@@ -857,10 +994,11 @@ impl Project {
         of: u64,
     ) -> Result<(Vec<TxRecord>, Manifest, Manifest)> {
         self.pull()?;
-        let records = records_from(&self.home, replica, self.store.tip().0, of)?;
+        let source = Source::new(&self.home, replica);
+        let records = records_from(&source, self.store.tip().0, of)?;
         let tree = |tx: u64| -> Result<Manifest> {
-            let tree = fetch_tree(&self.home, replica, Some(tx))?.1;
-            fetch_blobs(&self.home, replica, &self.store, tx, &tree)?;
+            let tree = fetch_tree(&source, Some(tx), None)?.1;
+            fetch_blobs(&source, &self.store, tx, &tree)?;
             Ok(tree)
         };
         let (before, after) = (tree(of.saturating_sub(1).max(1))?, tree(of)?);
@@ -874,8 +1012,9 @@ impl Project {
         let Some(replica) = self.replica().filter(|_| tx != self.store.tip()) else {
             return self.store.manifest_at(tx);
         };
-        let tree = fetch_tree(&self.home, &replica, Some(tx.0))?.1;
-        fetch_blobs(&self.home, &replica, &self.store, tx.0, &tree)?;
+        let source = Source::new(&self.home, &replica);
+        let tree = fetch_tree(&source, Some(tx.0), None)?.1;
+        fetch_blobs(&source, &self.store, tx.0, &tree)?;
         self.store.sync_blobs()?;
         Ok(std::sync::Arc::new(tree))
     }
@@ -1346,8 +1485,9 @@ impl Server {
         }
         jig_types::trunk::valid_name(trunk)?;
         replica.trunk = Some(trunk.to_string());
-        let (tip, tree) = fetch_tree(&self.home, &replica, None)?;
-        fetch_blobs(&self.home, &replica, &root.store, tip, &tree)?;
+        let source = Source::new(&self.home, &replica);
+        let (tip, tree) = fetch_tree(&source, None, None)?;
+        fetch_blobs(&source, &root.store, tip, &tree)?;
         root.store.put_bytes(&[])?;
         let hash = root.store.put_manifest(&tree)?;
         root.store.sync_blobs()?;
@@ -1420,7 +1560,9 @@ impl Server {
         let _one = one_pull();
         // The copy takes the server's casing of the name, and nothing else from it.
         let asked = json!({"project": replica.project});
-        let first = bulk(&self.home, &replica, "trunk_tree", &asked)?;
+        let source = Source::new(&self.home, &replica);
+        let first = bulk(&source, "trunk_tree", &asked)?;
+        let remote = source.remote;
         let receive_only = first["receive_only"] == true;
         if let Some(stored) = first["project"]
             .as_str()
@@ -1429,14 +1571,29 @@ impl Server {
             replica.project = stored.to_string();
         }
         let staged = Store::stage(&self.home, &replica.project)?;
-        std::fs::write(
-            staged.dir().join(REPLICA_FILE),
-            serde_json::to_vec_pretty(&replica)?,
-        )?;
-        self.intake.apply_entry_rules(staged.blobs());
-        first_copy(&self.home, &replica, &staged)?;
-        // Its content comes from another server: born off.
-        jig_store::write_server_exec(staged.dir(), false, false)?;
+        let staging = staged.dir().to_path_buf();
+        let copied = (|| -> Result<()> {
+            std::fs::write(
+                staged.dir().join(REPLICA_FILE),
+                serde_json::to_vec_pretty(&replica)?,
+            )?;
+            self.intake.apply_entry_rules(staged.blobs());
+            let source = Source {
+                home: &self.home,
+                replica: &replica,
+                remote,
+            };
+            first_copy(&source, &staged, first)?;
+            // Its content comes from another server: born off.
+            jig_store::write_server_exec(staged.dir(), false, false)
+        })();
+        // Half a copy is not left taking the room the next try needs.
+        if let Err(e) = copied {
+            drop(staged);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        crate::util::crash_point("clone_copied");
         let tx = staged.tip().0;
         let store = staged.publish()?;
         self.serve_new_project(&replica.project, store);
@@ -1457,6 +1614,28 @@ mod tests {
         assert_eq!(given_name(Some("robot"), Some("ana")), Some("robot"));
         assert_eq!(given_name(Some("ana"), Some("ana")), None);
         assert_eq!(given_name(None, Some("ana")), None);
+    }
+
+    #[test]
+    fn the_contents_are_shared_out_in_pages_that_one_answer_holds() {
+        let missing: BTreeMap<String, u64> = (0..2000u64)
+            .map(|n| {
+                let size = if n % 700 == 0 {
+                    BLOB_PAGE + 1
+                } else {
+                    n * 13 % 9000
+                };
+                (format!("{n:04}"), size)
+            })
+            .collect();
+        let (alone, pages) = shared_out(missing.clone());
+        assert_eq!(alone, [["0000"], ["0700"], ["1400"]]);
+        for page in &pages {
+            assert!(!page.is_empty() && page.len() <= BLOB_BATCH);
+            assert!(page.iter().map(|h| missing[h]).sum::<u64>() <= BLOB_PAGE);
+        }
+        let all: BTreeSet<&String> = alone.iter().chain(&pages).flatten().collect();
+        assert_eq!(all.len(), missing.len());
     }
 
     #[test]

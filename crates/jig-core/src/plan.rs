@@ -4,6 +4,7 @@ use std::fmt;
 use jig_types::{Change, Entry, EntryKind, Manifest, RelPath, name_key};
 
 use crate::diff::diff;
+use crate::follow::{Moved, RenameClash};
 use crate::merge::{ContentMerger, FileConflict, MergeNote, RegenRequest, merge_files};
 use crate::sequence::Renumbered;
 
@@ -38,6 +39,8 @@ pub enum LandPlan {
         regenerate: Vec<RegenRequest>,
         /// Migrations renamed to a free number.
         renumbered: Vec<Renumbered>,
+        /// Files that entered under the name one side gave them.
+        moved: Vec<Moved>,
     },
 }
 
@@ -63,6 +66,7 @@ pub fn land_plan(
         joined: result.joined,
         regenerate: result.regenerate,
         renumbered: result.renumbered,
+        moved: result.moved,
     })
 }
 
@@ -143,9 +147,19 @@ pub fn sync_plan(
     let mut new_base = tip.clone();
     for conflict in &result.conflicts {
         match conflict.base {
-            Some(entry) => new_base.entries.insert(conflict.path.clone(), entry),
-            None => new_base.entries.remove(&conflict.path),
+            // A conflict about names has no base under the folder's new one.
+            Some(entry) if conflict.rename.is_none() || conflict.mine.is_none() => {
+                new_base.entries.insert(conflict.path.clone(), entry)
+            }
+            _ => new_base.entries.remove(&conflict.path),
         };
+        // What it holds back keeps the old base, or the conflict would be gone the next time.
+        for path in conflict.rename.iter().flat_map(RenameClash::held) {
+            match base.get(path) {
+                Some(entry) => new_base.entries.insert(path.clone(), *entry),
+                None => new_base.entries.remove(path),
+            };
+        }
     }
     new_base.prune_dirs();
     SyncPlan {

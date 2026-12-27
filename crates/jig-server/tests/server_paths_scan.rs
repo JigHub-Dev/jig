@@ -25,13 +25,22 @@ const PATH_NAMES: [&str; 10] = [
 
 /// `(file, a piece of the call)`: errors that never leave by the network, or that write a path of a
 /// configuration or a manifest and not of this disk.
-const ALLOWED: [(&str, &str); 4] = [
+const ALLOWED: [(&str, &str); 6] = [
     ("jig-server/src/server.rs", "ya hay un jigd usando"),
     ("jig-server/src/settings.rs", "sandbox_write: ruta inválida"),
     ("jig-server/src/net/config.rs", "no se pudo leer"),
     (
         "jig-store/src/backup.rs",
         "nombra una carpeta que un respaldo no lleva",
+    ),
+    // Said when a server starts on this machine, before it listens.
+    (
+        "jig-store/src/backup_unfinished.rs",
+        "hay una restauración sin terminar sobre",
+    ),
+    (
+        "jig-store/src/backup_unfinished.rs",
+        "hay una restauración sin terminar junto a",
     ),
 ];
 

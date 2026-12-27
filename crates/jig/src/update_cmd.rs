@@ -4,7 +4,9 @@
 //! signature over the manifest and the sha256 of every file it names are verified. It only downloads.
 //!
 //! The address holds `manifest.json`, `manifest.json.sig` (base64 of the 64 bytes of the signature of
-//! the manifest's exact bytes) and the files the manifest names:
+//! the manifest's exact bytes) and the files the manifest names.
+//! After replacing `jigd`, the one that answers is asked for its release: see [`settle_jigd`].
+//! The manifest reads:
 //! `{"version": "0.2.0", "built_from": 250, "platforms": {"macos-aarch64": [{"name": "jig",
 //! "file": "jig-macos-aarch64", "sha256": "<hex>"}, {"name": "jigd", ...}]}}`
 
@@ -13,6 +15,8 @@ use jig_fs::os::PermissionsExt;
 use jig_types::{msg, tr};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -22,7 +26,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 
 use crate::discover::default_home;
-use crate::{App, EXIT_OTHER, EXIT_USAGE, err, newcomer, out, term};
+use crate::{App, EXIT_OTHER, EXIT_USAGE, err, newcomer, out, service, stale, term};
 
 /// The public key of the releases, when whoever built this binary compiled one in (base64).
 const BUILT_IN_KEY: Option<&str> = option_env!("JIG_UPDATE_PUBKEY");
@@ -312,6 +316,108 @@ fn update(
     ))
 }
 
+/// How long the `jigd` just restarted is given to answer with the new release.
+const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// What became of the running `jigd`.
+#[derive(Debug, Default)]
+struct Settled {
+    /// The service restarted, or why it could not be.
+    service: Option<Result<String, String>>,
+    /// The release of the `jigd` that still answers when it is older than `want`, and its process id.
+    older: Option<(u64, u32)>,
+    /// The release of the `jigd` that answers, when it is the one wanted.
+    current: Option<u64>,
+}
+
+impl Settled {
+    fn failed(&self) -> bool {
+        self.older.is_some() || matches!(self.service, Some(Err(_)))
+    }
+
+    /// What to tell the person, one line each.
+    fn text(&self, home: &Path, want: u64) -> String {
+        let mut text = String::new();
+        match &self.service {
+            Some(Ok(label)) => text.push_str(
+                &tr!(es: "Servicio {label} reiniciado.\n", en: "Service {label} restarted.\n"),
+            ),
+            Some(Err(message)) => text.push_str(&tr!(
+                es: "No se pudo reiniciar el servicio: {}\n", en: "Could not restart the service: {}\n",
+                term::line(message)
+            )),
+            None => {}
+        }
+        if let Some((old, pid)) = self.older {
+            let named = match old {
+                0 => msg!(es: "uno anterior", en: "an older one")
+                    .get()
+                    .to_string(),
+                n => format!("@{n}"),
+            };
+            text.push_str(&tr!(
+                es: "El jigd que responde sigue siendo {named}, no el de @{want}. Reinícialo así: {}\n", en: "The jigd that answers is still {named}, not the one of @{want}. Restart it with: {}\n",
+                service::restart_hint(home, pid)
+            ));
+        } else if let Some(release) = self.current {
+            text.push_str(&tr!(es: "El jigd en marcha es el de @{release}.\n", en: "The running jigd is the one of @{release}.\n"));
+        } else if matches!(self.service, Some(Ok(_))) {
+            text.push_str(msg!(es: "jigd todavía no responde: mira jig service status.\n", en: "jigd does not answer yet: see jig service status.\n").get());
+        } else {
+            text.push_str(msg!(es: "No hay ningún jigd en marcha: el siguiente comando arranca el nuevo.\n", en: "No jigd is running: the next command starts the new one.\n").get());
+        }
+        text
+    }
+}
+
+/// The release of the `jigd` answering on the socket of `home`, and its process id.
+fn answering(home: &Path) -> Option<(u64, u32)> {
+    let ping = service::running(&jig_fs::socket_path(home))?;
+    let pid = ping["pid"].as_u64()? as u32;
+    Some((stale::release_of(&ping), pid))
+}
+
+/// Makes the `jigd` of `home` be at least of release `want`: restarts its service, has the `jig`
+/// just installed stop the ones started on demand (also those of the clones), and asks who answers.
+/// `replaced` says a new `jigd` was just written; without it nothing is touched unless the running
+/// one is older.
+fn settle_jigd(home: &Path, jig: &Path, jigd: &Path, want: u64, replaced: bool) -> Settled {
+    let mut settled = Settled::default();
+    let before = answering(home);
+    if !replaced && before.is_none_or(|(release, _)| release >= want) {
+        settled.current = before.map(|(release, _)| release);
+        return settled;
+    }
+    settled.service = service::restart_managed(home, jigd).transpose();
+    // Best effort: what it could not stop is seen below.
+    let _ = Command::new(jig)
+        .arg("--version")
+        .env("JIG_HOME", home)
+        .env("JIG_STOP_STALE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    let restarted = matches!(settled.service, Some(Ok(_)));
+    let started = Instant::now();
+    loop {
+        match answering(home) {
+            Some((release, _)) if release >= want => {
+                settled.current = Some(release);
+                return settled;
+            }
+            // Nobody to wait for.
+            None if !restarted => return settled,
+            found => {
+                if !restarted || started.elapsed() >= RESTART_WAIT {
+                    settled.older = found;
+                    return settled;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 impl App {
     /// `jig update [--check]`.
     pub(crate) fn update(&self, check: bool) -> u8 {
@@ -337,6 +443,7 @@ impl App {
             }
             return EXIT_USAGE;
         }
+        // Once: after the update the running binary has been moved aside.
         let done = std::env::current_exe()
             .and_then(jig_fs::canonicalize)
             .map_err(
@@ -344,9 +451,10 @@ impl App {
             )
             .and_then(|jig| {
                 let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-                update(&from, &jig, &own, &platform, check, &fetch)
+                let (outcome, published) = update(&from, &jig, &own, &platform, check, &fetch)?;
+                Ok((jig, outcome, published))
             });
-        let (outcome, published) = match done {
+        let (jig, outcome, published) = match done {
             Ok(done) => done,
             Err(message) => {
                 if self.cli.json {
@@ -365,20 +473,32 @@ impl App {
             Outcome::Available => ("available", Vec::new()),
             Outcome::Installed(files) => ("installed", files.clone()),
         };
-        // Only a new `jigd` asks for a restart, and only of the one `jig service` runs.
-        // The path, not `current_exe` again: the running binary has just been moved aside.
-        let restarted = replaced
-            .iter()
-            .find(|f| f.file_stem().is_some_and(|n| n == "jigd"))
-            .map(|jigd| self.restart_managed(jigd));
+        // Also when already up to date: a `jigd` that survived an earlier update is restarted now.
+        // Of the user's home, not of the clone the command happens to run in: that is the one a
+        // service serves.
+        let jigd = jig.with_file_name(format!("jigd{}", std::env::consts::EXE_SUFFIX));
+        let wanted = match &outcome {
+            Outcome::Current => own.built_from,
+            Outcome::Available => None,
+            Outcome::Installed(_) => published.built_from,
+        };
+        let new_jigd = replaced.contains(&jigd);
+        let settled = wanted
+            .filter(|_| jigd.is_file())
+            .map(|want| (want, settle_jigd(&home, &jig, &jigd, want, new_jigd)));
         if self.cli.json {
-            let restart = restarted.as_ref().map(|r| match r {
+            let restart = settled.as_ref().and_then(|(_, s)| s.service.as_ref());
+            let restart = restart.map(|r| match r {
                 Ok(label) => json!({"restarted": label}),
                 Err(message) => json!({"error": message}),
             });
+            let running = settled.as_ref().and_then(|(_, s)| {
+                (s.current.map(|n| json!({"built_from": n, "current": true})))
+                    .or_else(|| s.older.map(|(n, pid)| json!({"built_from": n, "current": false, "restart": service::restart_hint(&home, pid)})))
+            });
             out(&format!(
                 "{}\n",
-                json!({"status": status, "current": current, "published": {"version": published.version, "built_from": published.built_from}, "replaced": replaced, "service": restart})
+                json!({"status": status, "current": current, "published": {"version": published.version, "built_from": published.built_from}, "replaced": replaced, "service": restart, "jigd": running})
             ));
         } else {
             let mut text = match outcome {
@@ -398,20 +518,15 @@ impl App {
                     own.shown()
                 ),
             };
-            match &restarted {
-                Some(Ok(Some(label))) => text.push_str(&tr!(es: "Servicio {label} reiniciado.\n", en: "Service {label} restarted.\n")),
-                Some(Ok(None)) => text.push_str(
-                    msg!(es: "jigd no es un servicio de jig: si está en marcha, reinícialo tú para usar el nuevo.\n", en: "jigd is not a jig service: if it is running, restart it yourself to use the new one.\n").get(),
-                ),
-                Some(Err(message)) => text.push_str(&tr!(
-                    es: "No se pudo reiniciar el servicio: {}\n", en: "Could not restart the service: {}\n",
-                    term::line(message)
-                )),
-                None => {}
+            // Nothing to say of a `jigd` nobody had to touch.
+            if let Some((want, s)) = &settled
+                && (new_jigd || s.service.is_some() || s.older.is_some())
+            {
+                text.push_str(&s.text(&home, *want));
             }
             out(&text);
         }
-        u8::from(matches!(restarted, Some(Err(_)))) * EXIT_OTHER
+        u8::from(settled.is_some_and(|(_, s)| s.failed())) * EXIT_OTHER
     }
 }
 
@@ -573,6 +688,33 @@ mod tests {
         ]
         .map(|(a, b)| (a.to_string(), b.to_string()));
         assert_eq!(contents(dir.path()), want);
+    }
+
+    #[test]
+    fn a_jigd_that_stayed_old_fails_and_says_how_to_restart_it() {
+        let home = tempfile::tempdir().unwrap();
+        let settled = Settled {
+            service: Some(Ok("dev.jig.jigd".into())),
+            older: Some((313, 4242)),
+            current: None,
+        };
+        assert!(settled.failed());
+        let said = settled.text(home.path(), 314);
+        assert!(said.contains("@313") && said.contains("@314"), "{said}");
+        let how = if cfg!(windows) {
+            "taskkill /PID 4242 /F"
+        } else {
+            "kill 4242"
+        };
+        assert!(said.contains(how), "{said}");
+    }
+
+    #[test]
+    fn without_a_jigd_running_there_is_nothing_to_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let jig = home.path().join("jig");
+        let settled = settle_jigd(home.path(), &jig, &jig.with_file_name("jigd"), 314, false);
+        assert!(!settled.failed() && settled.service.is_none() && settled.current.is_none());
     }
 
     #[test]

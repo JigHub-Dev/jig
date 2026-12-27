@@ -8,7 +8,8 @@
 //! read from the verifier's state. Incidents from before that file existed are not counted.
 //!
 //! To answer fast, one light row per record is kept in memory ([`Index`]), filled from where it stopped the
-//! last time. It is derived from the log: dropping it costs one pass to rebuild it.
+//! last time. It is derived from the log: dropping it costs one pass to rebuild it, and the rows of a
+//! project nobody asks about leave with the rest of the idle memory ([`release_unused`]).
 
 // lang:file
 
@@ -16,6 +17,7 @@ use jig_types::{msg, tr};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use jig_types::{JigError, LinkKind, TxKind};
 use serde_json::{Value, json};
@@ -132,11 +134,30 @@ struct Row {
 struct Index {
     /// `rows[i].id == i + 1`.
     rows: Vec<Row>,
+    /// When `stats` last read them.
+    used: Option<Instant>,
 }
 
 fn caches() -> &'static Mutex<HashMap<PathBuf, Index>> {
     static CACHES: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
     CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Lets go of the rows of the projects `stats` did not read in the last `after`. Whether any left.
+pub(crate) fn release_unused(after: Duration) -> bool {
+    let mut caches = lock(caches());
+    let before = caches.len();
+    caches.retain(|_, index| index.used.is_some_and(|used| used.elapsed() < after));
+    let left = caches.len() < before;
+    if left {
+        caches.shrink_to_fit();
+    }
+    left
+}
+
+/// How many rows are kept, of all projects.
+pub(crate) fn rows_held() -> u64 {
+    lock(caches()).values().map(|i| i.rows.len() as u64).sum()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -327,6 +348,7 @@ impl Project {
 
         let mut caches = lock(caches());
         let index = caches.entry(self.store.dir().to_path_buf()).or_default();
+        index.used = Some(Instant::now());
         let have = index.rows.len() as u64;
         if have < tip {
             for r in self.store.records(have + 1..=tip)? {

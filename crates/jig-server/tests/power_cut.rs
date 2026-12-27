@@ -67,18 +67,51 @@ fn zeroed_folder_cards_are_set_aside_and_jigd_starts() {
 }
 
 #[test]
+fn a_project_copied_without_its_empty_directories_opens() {
+    let mut d = Daemon::launch();
+    let project = synthetic_project(&[]);
+    d.import("demo", project.path(), true);
+    d.ok(
+        "trunk_create",
+        json!({"project": "demo", "name": "v1", "origin": "principal@1", "purpose": "x"}),
+    );
+    d.stop();
+    let store = d.home.path().join("projects/demo");
+    for empty in ["folders", "trunks/v1/folders"] {
+        std::fs::remove_dir(store.join(empty)).unwrap();
+    }
+
+    d.restart();
+
+    assert_eq!(d.tip("demo"), 1);
+    let (folder, dir) = d.start("demo", "sigue", "a1");
+    write(&dir, "README.md", "nuevo");
+    d.ok("land", json!({"folder": folder, "motive": "entra"}));
+    d.ok(
+        "start",
+        json!({"project": "demo", "task": "t", "agent": "a2", "trunk": "v1"}),
+    );
+}
+
+#[test]
 fn a_project_that_cannot_recover_does_not_take_the_server_down() {
     let mut d = Daemon::launch();
     let project = synthetic_project(&[]);
     d.import("demo", project.path(), true);
     d.import("sano", project.path(), true);
+    d.import("falta", project.path(), true);
     d.stop();
     zero(&d.home.path().join("projects/demo/project.json"));
+    std::fs::remove_file(d.home.path().join("projects/falta/log/trunk.log")).unwrap();
 
     d.restart();
 
     d.ok("log", json!({"project": "sano"}));
     d.err("log", json!({"project": "demo"}));
+    // Still there: whoever asks must not take it for deleted.
+    let missing = d.err("log", json!({"project": "falta"}));
+    assert_ne!(missing["code"], "NotFound", "{missing}");
+    assert_eq!(missing["details"]["reason"], "project_failed", "{missing}");
     let health = d.ok("health", json!({}))["problems"].to_string();
     assert!(health.contains("demo"), "{health}");
 }

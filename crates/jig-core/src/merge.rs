@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use jig_types::{Entry, Manifest, RelPath, name_key};
 
 use crate::diff::deltas;
+use crate::follow::{History, Moved, RenameClash, follow};
 use crate::lines::ConflictHunk;
 use crate::sequence::{Renumbered, SequenceOutcome};
 
@@ -84,6 +85,12 @@ pub trait ContentMerger {
     ) -> SequenceOutcome {
         SequenceOutcome::default()
     }
+
+    /// How the trunk got to its tip, to follow the files it or the folder renamed. `None` (the
+    /// default) merges each path by itself.
+    fn history(&self) -> Option<&dyn History> {
+        None
+    }
 }
 
 /// The F1 merger: never merges content, so every double change is a conflict.
@@ -136,6 +143,8 @@ pub struct FileConflict {
     pub theirs: Option<Entry>,
     /// What a content rule found, when one ran.
     pub detail: Option<ConflictInfo>,
+    /// Set when the two sides disagree about a name.
+    pub rename: Option<RenameClash>,
 }
 
 /// Outcome of [`merge_files`].
@@ -155,6 +164,8 @@ pub struct MergeResult {
     pub regenerate: Vec<RegenRequest>,
     /// Migrations renamed to give them a free number.
     pub renumbered: Vec<Renumbered>,
+    /// Files merged under the name one side gave them.
+    pub moved: Vec<Moved>,
 }
 
 fn classify(base: Option<&Entry>, mine: Option<&Entry>, theirs: Option<&Entry>) -> ConflictKind {
@@ -226,7 +237,52 @@ fn find_clashes(
 /// the `merger` is asked; if it declines the path is a conflict and `merged` keeps `mine`.
 /// A result that would need a file and a directory (or two case variants) at once is also reported
 /// as a conflict on every path that would change the folder.
+///
+/// With a [`ContentMerger::history`], a file one side renamed and the other edited is merged under
+/// the new name.
 pub fn merge_files(
+    base: &Manifest,
+    mine: &Manifest,
+    theirs: &Manifest,
+    merger: &dyn ContentMerger,
+) -> MergeResult {
+    let Some(history) = merger.history() else {
+        return merge_paths(base, mine, theirs, merger);
+    };
+    let followed = follow(base, mine, theirs, history);
+    let mut out = merge_paths(&followed.base, &followed.mine, &followed.theirs, merger);
+    out.moved = followed.moved;
+    if out.moved.is_empty() && followed.clashes.is_empty() {
+        return out;
+    }
+    let held: HashSet<&RelPath> = followed
+        .clashes
+        .iter()
+        .flat_map(|c| {
+            let others = c.rename.iter().flat_map(RenameClash::held);
+            others.chain(std::iter::once(&c.path))
+        })
+        .collect();
+    out.conflicts.retain(|c| !held.contains(&c.path));
+    for path in &held {
+        put(&mut out.merged.entries, path, mine.get(path));
+    }
+    out.moved
+        .retain(|m| !held.contains(&m.from) && !held.contains(&m.to));
+    out.merged.prune_dirs();
+    out.joined.retain(|j| !held.contains(&j.path));
+    out.regenerate.retain(|r| !held.contains(&r.path));
+    out.kept_mine.retain(|p| !held.contains(p));
+    out.conflicts.extend(followed.clashes.iter().cloned());
+    out.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    out.taken_from_theirs = deltas(mine, &out.merged)
+        .into_iter()
+        .map(|(p, _, _)| p.clone())
+        .collect();
+    out
+}
+
+fn merge_paths(
     base: &Manifest,
     mine: &Manifest,
     theirs: &Manifest,
@@ -281,6 +337,7 @@ pub fn merge_files(
                 mine: m.copied(),
                 theirs: t.copied(),
                 detail,
+                rename: None,
             },
         );
     }
@@ -295,6 +352,7 @@ pub fn merge_files(
                 mine: mine.get(&path).copied(),
                 theirs: None,
                 detail: None,
+                rename: None,
                 path,
             },
         );
@@ -326,6 +384,7 @@ pub fn merge_files(
         joined,
         regenerate,
         renumbered: after.renumbered,
+        moved: Vec::new(),
     }
 }
 
@@ -362,6 +421,7 @@ fn resolve_clashes(
                         mine: mine.get(&path).copied(),
                         theirs: theirs.get(&path).copied(),
                         detail: None,
+                        rename: None,
                     });
                 reverted.insert(path);
             }

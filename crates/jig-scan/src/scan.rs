@@ -75,8 +75,8 @@ struct Job {
 /// right after the read (for the racy rule, as when files were read one by one).
 type Read = Result<(Hash, Stat, bool, i64)>;
 
-fn read_one(store: &Store, path: &Path, st: Stat) -> Read {
-    let (hash, stable, is_new) = read_stable(store, path, st)?;
+fn read_one(store: &Store, path: &Path, st: Stat, hash_only: bool) -> Read {
+    let (hash, stable, is_new) = read_stable(store, path, st, hash_only)?;
     Ok((hash, stable, is_new, now_ns()))
 }
 
@@ -166,7 +166,7 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
         .iter()
         .map(|f| (f.rel.clone(), f.entry))
         .collect();
-    if add_empty_dirs(folder, &acc.wdirs, &mut entries)? {
+    if add_empty_dirs(folder, &acc.wdirs, &mut entries)? && !acc.hash_only {
         // Every empty-directory entry names the content of no bytes: it must be in the store like any other.
         let existed = store.contains(&EntryKind::DIR_HASH);
         store.put_bytes(&[])?;
@@ -200,6 +200,56 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
     })
 }
 
+/// Adds to a photo of `folder` what `base` holds that only a rule file of the folder hides: as in
+/// Git, a versioned file stays versioned, so its changes are seen and, once it is gone, its deletion.
+/// What the built-in names or jig's generated rules cover is not the folder's to claim. Whether
+/// anything was added.
+pub fn add_versioned(
+    folder: &Path,
+    store: &Store,
+    cache: &StatCache,
+    base: &Manifest,
+    photo: &mut Manifest,
+) -> Result<bool> {
+    let mut names = jig_fs::Names::default();
+    let mut there = Vec::new();
+    'base: for (path, entry) in &base.entries {
+        if entry.kind == EntryKind::Dir || photo.entries.contains_key(path) {
+            continue;
+        }
+        // Never through a link, and only under the name the base gives it.
+        for (end, _) in path.as_str().match_indices('/') {
+            let above = folder.join(&path.as_str()[..end]);
+            if !matches!(lstat(&above), Ok(st) if st.kind == FileKind::Dir) {
+                continue 'base;
+            }
+        }
+        let on_disk = path.to_fs_path(folder);
+        if matches!(lstat(&on_disk), Ok(st) if matches!(st.kind, FileKind::File | FileKind::Symlink))
+            && names.aliased(folder, path.as_str())?.is_none()
+        {
+            there.push(path);
+        }
+    }
+    if there.is_empty() {
+        return Ok(false);
+    }
+    let hidden = crate::apply::ignored_by_rule_files(folder, there)?;
+    let mut acc = Acc::new(cache);
+    for path in &hidden {
+        acc.visit_file(folder, store, cache, None, &path.to_fs_path(folder))?;
+    }
+    if !acc.blocked.is_empty() {
+        return Err(blocked_error(&acc.blocked));
+    }
+    acc.flush(store)?;
+    let added = !acc.wfiles.is_empty();
+    for file in acc.wfiles {
+        photo.insert(file.rel, file.entry);
+    }
+    Ok(added)
+}
+
 /// What a scan collects while it looks at files.
 struct Acc {
     next_cache: BTreeMap<String, CacheEntry>,
@@ -217,6 +267,8 @@ struct Acc {
     intake_left: u64,
     /// `.env` and key files are taken like any other.
     lets_secrets: bool,
+    /// Nothing is stored ([`StatCache::set_hash_only`]).
+    hash_only: bool,
     /// The files the disk spells other than their path, as `(path, raw)`.
     respelled: Vec<(String, String)>,
 }
@@ -236,6 +288,7 @@ impl Default for Acc {
             warm_ok: true,
             intake_left: u64::MAX,
             lets_secrets: false,
+            hash_only: false,
         }
     }
 }
@@ -265,6 +318,7 @@ impl Acc {
         Acc {
             intake_left: cache.intake.0.unwrap_or(u64::MAX),
             lets_secrets: cache.lets_secrets.0,
+            hash_only: cache.hash_only.0,
             ..Acc::default()
         }
     }
@@ -323,8 +377,11 @@ impl Acc {
                     self.flush(store)?;
                     let target = jig_fs::os::read_link(path)?;
                     let bytes = target.as_os_str().as_bytes();
-                    let existed = store.contains(&Hash::of(bytes));
-                    let hash = store.put_bytes(bytes)?;
+                    let existed = self.hash_only || store.contains(&Hash::of(bytes));
+                    let hash = match self.hash_only {
+                        true => Hash::of(bytes),
+                        false => store.put_bytes(bytes)?,
+                    };
                     if !existed && self.seen_blobs.insert(hash) {
                         self.new_blobs.push(hash);
                     }
@@ -403,8 +460,9 @@ impl Acc {
         }
         // The readers are other threads: they store under the trial of this one.
         let trial = jig_store::Trial::current();
+        let hash_only = self.hash_only;
         let reads = par_collect_min(jobs.len(), PAR_READ_MIN, |i| {
-            let read = || read_one(store, &jobs[i].path, jobs[i].st);
+            let read = || read_one(store, &jobs[i].path, jobs[i].st, hash_only);
             match &trial {
                 Some(trial) => trial.run(read),
                 None => read(),
@@ -646,10 +704,18 @@ fn walk_error(err: &ignore::Error) -> JigError {
 }
 
 /// Stores the file and returns its hash plus the stat taken after reading, retrying if it changed meanwhile.
-fn read_stable(store: &Store, path: &Path, mut before: Stat) -> Result<(Hash, Stat, bool)> {
+fn read_stable(
+    store: &Store,
+    path: &Path,
+    mut before: Stat,
+    hash_only: bool,
+) -> Result<(Hash, Stat, bool)> {
     let mut is_new = false;
     for _ in 0..READ_ATTEMPTS {
-        let (hash, new) = store.put_file_flagged(path)?;
+        let (hash, new) = match hash_only {
+            true => (Hash::of_reader(std::fs::File::open(path)?)?, false),
+            false => store.put_file_flagged(path)?,
+        };
         is_new |= new;
         let after = lstat(path)?;
         if after.kind == FileKind::File
@@ -985,7 +1051,7 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
         admit(store, &files, acc.intake_left)?;
     }
     let mut reads = par_collect_min(todo.len(), PAR_READ_MIN, |i| {
-        read_one(store, &todo[i].0, todo[i].1)
+        read_one(store, &todo[i].0, todo[i].1, false)
     })
     .into_iter();
     for (i, verdict) in checked.files.into_iter().enumerate() {

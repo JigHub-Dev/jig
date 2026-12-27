@@ -840,7 +840,9 @@ impl Server {
         source: &mut dyn Source,
     ) -> Result<Walked> {
         let _gate = project.ext.gate.enter();
-        let (_, mut tree, cfg) = project.tip_state()?;
+        let (tip, mut tree, cfg) = project.tip_state()?;
+        // The first upload into an empty project makes it, as an import does.
+        let versioned = tip.0 == 1 && tree.is_empty();
         let store = &project.store;
         let caps = project.tree_caps;
         let mut stored: HashMap<String, (Hash, u64)> = HashMap::new();
@@ -850,6 +852,7 @@ impl Server {
         let mut screen = leave_out.then(|| {
             let mut screen = ImportScreen::new(&cfg.land, project.widens_filter());
             screen.deadline = Some(deadline);
+            screen.versioned = versioned;
             screen
         });
         let mut excluded = Vec::new();
@@ -931,6 +934,21 @@ impl Server {
                     }
                 };
                 let link = raw.new_mode == "120000";
+                // Making a project, a link jig does not take is left out and named, as by an import.
+                // Later it refuses the upload.
+                if link && versioned && screen.is_some() {
+                    let most = jig_scan::MAX_LINK + 1;
+                    let target = store.blobs().read_range(&hash, 0, most);
+                    if !jig_scan::link_stays_inside(&path, &target.map_err(wrap)?) {
+                        names.remove(&raw.path);
+                        if listed.insert(path.clone()) {
+                            excluded.push(json!({"path": path.as_str(), "commit": commit.sha,
+                                "why": crate::landfilter::LEFT_LINK.get(), "exposed_in_git": false,
+                                "kept_by_filter": false}));
+                        }
+                        continue;
+                    }
+                }
                 let looked = match &arriving {
                     Some(scan) => {
                         look_inside(store, scan, public, &path, link, &hash).map_err(wrap)?
@@ -950,7 +968,10 @@ impl Server {
                     continue;
                 }
                 warned.add(looked.warnings);
-                files.push(InlineFile::stored(path, hash, size, &raw.new_mode));
+                files.push(InlineFile {
+                    versioned,
+                    ..InlineFile::stored(path, hash, size, &raw.new_mode)
+                });
             }
             let mut next = None;
             if !files.is_empty() {
@@ -1483,20 +1504,52 @@ mod tests {
     }
 
     #[test]
+    fn the_upload_after_a_refused_one_enters_at_once() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        write(&fx, "base.txt", "base\n");
+        save(&fx, "uno");
+        assert_eq!(fx.upload("p", "main", false)["ok"], true);
+        let base = fx.git(&["rev-parse", "HEAD"]);
+        write(&fx, ".gitignore", "private.txt\n");
+        write(&fx, "good.txt", "invented-good\n");
+        save(&fx, "dos");
+        write(&fx, "private.txt", "invented-ignored\n");
+        save(&fx, "tres");
+        assert_eq!(fx.upload("p", "main", false)["ok"], false);
+        // The same content again, without what was refused.
+        fx.git(&["reset", "-q", "--hard", base.trim()]);
+        write(&fx, "good.txt", "invented-good\n");
+        save(&fx, "cuatro");
+        let reply = fx.upload("p", "main", false);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            left(&fx, "p", &["invented-good\n"]),
+            ["blob \"invented-good\\n\""]
+        );
+    }
+
+    #[test]
     fn what_a_first_upload_leaves_out_is_not_kept() {
         let fx = fixture();
         fx.ok("project_create", json!({"project": "p"}));
         write(&fx, ".gitignore", "private.txt\n");
         write(&fx, "private.txt", "invented-ignored\n");
         save(&fx, "uno");
+        write(&fx, ".jigignore", "local.txt\n");
+        write(&fx, "local.txt", "invented-local\n");
+        save(&fx, "dos");
         let reply = fx.upload("p", "main", false);
+        // Git versions `private.txt` whatever `.gitignore` says; `.jigignore` is jig's own.
+        assert_eq!(reply["result"]["excluded_count"], 1, "{reply}");
         assert_eq!(
-            reply["result"]["excluded"][0]["path"], "private.txt",
+            reply["result"]["excluded"][0]["path"], "local.txt",
             "{reply}"
         );
+        assert_eq!(left(&fx, "p", &["invented-local\n"]), Vec::<String>::new());
         assert_eq!(
             left(&fx, "p", &["invented-ignored\n"]),
-            Vec::<String>::new()
+            ["blob \"invented-ignored\\n\""]
         );
     }
 

@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Converts a path to a C string, failing on interior NUL bytes.
@@ -17,15 +17,21 @@ pub(crate) fn cstr(path: &Path) -> io::Result<CString> {
 /// Flushes `file` all the way to stable storage (`F_FULLFSYNC` on macOS, `fsync` elsewhere).
 ///
 /// On Linux `fsync` already asks the device to flush its cache (barriers are on by default), so the
-/// [`fsync_submit`] each call starts with is what makes the data durable; the shared flush that follows
-/// is a second `fsync` and costs next to nothing.
+/// [`fsync_submit`] each call starts with is the whole flush: a second `fsync` of the same file would
+/// add nothing but a wait behind other callers' flushes.
 ///
-/// The file's data is first submitted with a plain `fsync`; then the drive's cache is flushed. The
-/// flush is shared: threads that ask while a flush is running wait for the next one and all of them
+/// On macOS the file's data is first submitted with a plain `fsync`; then the drive's cache is
+/// flushed. The flush is shared: threads that ask while a flush is running wait for the next one and all of them
 /// are served by it (see [`drive_flushes`]), so fifty concurrent commits cost two flushes, not fifty.
 /// A flush that started after a caller submitted its data covers that data, whatever file asked for it.
 pub fn full_fsync(file: &File) -> io::Result<()> {
     fsync_submit(file)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        FLUSHES.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
     shared_flush(flusher(), || {
         let result = drive_flush(file);
         FLUSHES.fetch_add(1, Ordering::SeqCst);
@@ -50,6 +56,7 @@ static SUBMITS: AtomicU64 = AtomicU64::new(0);
 
 /// Progress of the shared drive flush: `started` flushes have begun, `finished` have completed.
 #[derive(Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct FlushState {
     started: u64,
     finished: u64,
@@ -61,17 +68,20 @@ struct FlushState {
 }
 
 #[derive(Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Flusher {
     state: Mutex<FlushState>,
     done: Condvar,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn flusher() -> &'static Flusher {
     static FLUSHER: OnceLock<Flusher> = OnceLock::new();
     FLUSHER.get_or_init(Flusher::default)
 }
 
 /// Waits for a drive flush that begins after this call and completes, leading one if none is running.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn shared_flush(flusher: &Flusher, drive: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut state = flusher.state.lock().unwrap_or_else(|e| e.into_inner());
     // The first flush that starts from now on: one already running began before the data was submitted.
@@ -110,6 +120,7 @@ fn shared_flush(flusher: &Flusher, drive: impl FnOnce() -> io::Result<()>) -> io
 }
 
 /// Asks the drive to flush its cache: `F_FULLFSYNC` on macOS (`fsync` where the filesystem lacks it).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn drive_flush(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -172,22 +183,69 @@ pub fn full_fsync_path(path: &Path) -> io::Result<()> {
 /// Makes a batch of writes under `root` durable with one drive flush: each of `files` and `dirs` is
 /// submitted with a plain `fsync`, then `root` is flushed with [`full_fsync`]. A path that is gone,
 /// became a link or cannot be opened is passed over: there is nothing of ours to flush in it.
+///
+/// The submits run on up to [`FLUSH_THREADS`] threads: the file system commits its journal once for
+/// the `fsync`s that wait together, where one after another pays a commit each. The guarantee is that
+/// of a serial loop: every path has had its own `fsync` return, with its own error, before `root` is
+/// flushed and this returns, and nothing relies on the order among them.
+///
+/// On Linux every file's writeback is started first (`sync_file_range`, which waits for nothing), so
+/// that the `fsync`s find their data on its way instead of writing it one file at a time. It promises
+/// nothing and nothing counts on it: the `fsync`s follow all the same, and report a failed write.
 pub fn flush_batch(root: &Path, files: &[PathBuf], dirs: &[PathBuf]) -> io::Result<()> {
-    for path in files.iter().chain(dirs) {
+    let paths: Vec<&PathBuf> = files.iter().chain(dirs).collect();
+    #[cfg(target_os = "linux")]
+    on_each(&paths[..files.len()], |file| {
+        // SAFETY: the descriptor is valid for the lifetime of `file`; the other arguments are plain
+        // integers (offset 0 and length 0 are the whole file).
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+        Ok(())
+    })?;
+    on_each(&paths, fsync_submit)?;
+    full_fsync_path(root)
+}
+
+/// Runs `op` on each of `paths`, opened read-only, on up to [`FLUSH_THREADS`] threads; the first
+/// error stops the rest. What [`flush_batch`] passes over is passed over here.
+fn on_each(paths: &[&PathBuf], op: impl Fn(&File) -> io::Result<()> + Sync) -> io::Result<()> {
+    // Handed out one at a time, so a thread held by a large file does not hold back the others.
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let one = |path: &PathBuf| -> io::Result<()> {
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path);
         match opened {
-            Ok(file) => fsync_submit(&file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
-            Err(e) => return Err(e),
+            Ok(file) => op(&file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(()),
+            Err(e) => Err(e),
         }
-    }
-    full_fsync_path(root)
+    };
+    let work = || -> io::Result<()> {
+        while !failed.load(Ordering::Relaxed)
+            && let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            one(path).inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        // One of them is this thread; a thread that cannot be made is work the others do.
+        let others: Vec<_> = (1..FLUSH_THREADS.min(paths.len()))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+            .collect();
+        let mine = work();
+        others
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .fold(mine, io::Result::and)
+    })
 }
+
+const FLUSH_THREADS: usize = 8;
 
 /// Whether reading failed because of the file itself (a bad sector, its permissions, not a file), so
 /// that trying again gets the same: running out of descriptors or memory is not.

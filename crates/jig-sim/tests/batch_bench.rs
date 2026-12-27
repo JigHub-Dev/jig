@@ -1,7 +1,9 @@
 //! Batch entry with real processes (contract F2 §B): a quick check in the regular suite and the
 //! measurements of the F2-B report (`-- --ignored --nocapture`).
 
-use jig_sim::batch_bench::{owner_case, queue_only, swarm, with_batches, without_batches};
+use jig_sim::batch_bench::{
+    land_loop, owner_case, queue_only, swarm, with_batches, without_batches,
+};
 use jig_sim::swarm::assert_clean;
 
 #[test]
@@ -86,4 +88,49 @@ fn the_owners_case_28_changes_at_once() {
         );
     }
     assert!(walls[2].1 < walls[0].1);
+}
+
+/// The two cases that decide a change to the wait for company: the lone agent and agents that land
+/// now and then. Run like [`batch_window_perf`].
+#[test]
+#[ignore = "measurements of the batch window: under a minute per build"]
+fn batch_window_deciding_cases() {
+    let tuning = || with_batches(0);
+    eprintln!("{}", land_loop(1, 60, 0, 120, tuning()).line("solo"));
+    let paced = land_loop(8, 20, 300, 0, tuning());
+    eprintln!("{}", paced.line("8 agents, pause 0-300 ms"));
+}
+
+/// The wait for company (`[batch] window_ms`), to compare two builds: run it once per build with
+/// `JIG_SIM_BIN_DIR` pointing at its `jig` and `jigd`, taking turns.
+#[test]
+#[ignore = "measurements of the batch window: about a minute per build"]
+fn batch_window_perf() {
+    let tuning = || with_batches(0);
+    // One agent, a moment between lands (as one that edits): the lone `land`.
+    let lone = land_loop(1, 60, 0, 120, tuning());
+    eprintln!("{}", lone.line("solo"));
+    for agents in [8, 20] {
+        let tight = land_loop(agents, 25, 0, 0, tuning());
+        eprintln!("{}", tight.line(&format!("{agents} agents back to back")));
+        let paced = land_loop(agents, 20, 300, 0, tuning());
+        eprintln!(
+            "{}",
+            paced.line(&format!("{agents} agents, pause 0-300 ms"))
+        );
+        let burst: Vec<_> = (0..5).map(|_| owner_case(agents, tuning())).collect();
+        let mut walls: Vec<f64> = burst
+            .iter()
+            .map(|r| r.wall.as_secs_f64() * 1000.0)
+            .collect();
+        walls.sort_by(f64::total_cmp);
+        let batches: usize = burst.iter().map(|r| r.check_runs).sum();
+        let landed: usize = burst.iter().map(|r| r.landed).sum();
+        eprintln!(
+            "RESULT {agents} agents, one burst from idle (5 times): wall p50 {:.1} ms, {:.2} changes/batch, {:.3} batches/change",
+            walls[2],
+            landed as f64 / batches.max(1) as f64,
+            batches as f64 / landed.max(1) as f64
+        );
+    }
 }

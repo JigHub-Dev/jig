@@ -665,6 +665,135 @@ fn a_copy_refuses_a_record_that_holds_another_tree() {
     assert!(wrong.is_empty(), "copied without complaint: {wrong:#?}");
 }
 
+/// Which content is damaged and how.
+#[derive(Debug, Clone, Copy)]
+enum Rot {
+    Bit,
+    Cut,
+}
+
+#[test]
+fn a_copy_refuses_a_damaged_content() {
+    let mut wrong = Vec::new();
+    for rot in [Rot::Bit, Rot::Cut] {
+        for packed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let mut h = History::new(home.path());
+            // Long and without repetition, so that a pack keeps it as it is or compressed, and it
+            // is what the pack mostly holds.
+            let old: String = (0..4000u32)
+                .map(|i| Hash::of(&i.to_le_bytes()).to_hex())
+                .collect();
+            h.file("a.txt", &old);
+            h.land(Kept::Follows);
+            h.file("a.txt", "new");
+            h.land(Kept::Follows);
+            h.file("b.txt", "more");
+            h.land(Kept::Follows);
+            let src = h.store;
+            let file = if packed {
+                pack_all(&src);
+                let packs = src.blobs().packs_dir();
+                files_under(&packs)
+                    .into_iter()
+                    .map(|name| packs.join(name))
+                    .find(|p| p.extension().is_some_and(|e| e == "pack"))
+                    .unwrap()
+            } else {
+                src.get_path(&Hash::of(old.as_bytes()))
+            };
+            let mut bytes = std::fs::read(&file).unwrap();
+            let half = bytes.len() / 2;
+            match rot {
+                Rot::Bit => bytes[half] ^= 1,
+                Rot::Cut => bytes.truncate(half),
+            }
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            drop(src);
+            // A pack cut short may take the tip's tree with it: then opening already says so.
+            let src = match Store::open(home.path(), "origen") {
+                Ok(src) => src,
+                Err(e) if e.code == ErrorCode::Corrupt && packed => continue,
+                Err(e) => panic!("{rot:?} packed={packed}: {e:?}"),
+            };
+            for (name, until) in [("entero", None), ("corte", Some(2))] {
+                let o = CopyOptions {
+                    until,
+                    ..opts(ShareMode::Clone)
+                };
+                let staged = Store::stage(home.path(), name).unwrap();
+                let got = src.copy_history_into(&staged, &o);
+                if !matches!(got.map_err(|e| e.code), Err(ErrorCode::Corrupt)) {
+                    wrong.push(format!("{rot:?} packed={packed} until={until:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "copied without complaint: {wrong:#?}");
+}
+
+#[test]
+fn a_tree_kept_in_memory_does_not_hide_a_damaged_record() {
+    let home = tempfile::tempdir().unwrap();
+    let mut h = History::new(home.path());
+    h.file("b.txt", "one");
+    h.land(Kept::Follows);
+    h.file("b.txt", "two");
+    let victim = h.land(Kept::Follows);
+    h.file("b.txt", "six");
+    let other = h.land(Kept::Hangs(0));
+    let src = h.store;
+    src.manifest_shared(&victim).unwrap();
+    let file = crate::manifests::record_path(&src.root_dir().join("blobs"), &victim);
+    let wrong = src.blobs().manifest_record(&other).unwrap().unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, wrong).unwrap();
+    let staged = Store::stage(home.path(), "copia").unwrap();
+    let got = src.copy_history_into(&staged, &opts(ShareMode::Clone));
+    assert_eq!(got.unwrap_err().code, ErrorCode::Corrupt);
+}
+
+/// Trees of many blocks, changed in place, grown and shrunk: the walk hashes what changed only.
+#[test]
+fn the_walk_proves_large_trees_that_grow_and_shrink() {
+    let home = tempfile::tempdir().unwrap();
+    let mut h = History::new(home.path());
+    for i in 0..600 {
+        h.file(&format!("d{}/file{i:04}.rs", i % 7), &format!("{i}"));
+    }
+    h.land(Kept::Follows);
+    for step in 0..40usize {
+        let i = step * 37 % 600;
+        match step % 4 {
+            0 => h.file(&format!("d{}/file{i:04}.rs", i % 7), &"x".repeat(3 + step)),
+            1 => h.file(&format!("d{}/new{step}.rs", step % 7), "n"),
+            2 => {
+                h.tree.entries.pop_first();
+            }
+            _ => {
+                let keep = h.tree.entries.len() * 2 / 3;
+                while h.tree.entries.len() > keep {
+                    h.tree.entries.pop_last();
+                }
+            }
+        }
+        h.land(Kept::Follows);
+    }
+    let records = h.store.records(1..).unwrap();
+    let mut trees = crate::copy::Trees::new(
+        |x: &Hash| h.store.blobs().manifest_record(x),
+        |x: &Hash| h.store.blobs().read(x),
+        true,
+    );
+    // Forwards and then backwards, which takes links back.
+    for r in records.iter().chain(records.iter().rev()) {
+        trees
+            .visit(&r.manifest, &mut |_, _| {}, &mut |_, _| {})
+            .unwrap();
+    }
+}
+
 fn median(mut times: Vec<f64>) -> f64 {
     times.sort_by(f64::total_cmp);
     times[times.len() / 2]

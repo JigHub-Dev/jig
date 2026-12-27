@@ -25,6 +25,60 @@ const DRAFTS_KEPT: usize = 1024;
 /// How many files of the draft the refusal of a `release` names in its message.
 const UNLANDED_NAMED: usize = 10;
 
+/// Whether `e` says that the disk has no room left.
+fn no_room(e: &JigError) -> bool {
+    e.details["reason"] == "disk_full"
+}
+
+/// The first of `changes`, by name.
+fn named_of(changes: &[&jig_types::Change]) -> String {
+    let named: Vec<&str> = changes
+        .iter()
+        .take(UNLANDED_NAMED)
+        .map(|c| c.path.as_str())
+        .collect();
+    let more = match changes.len() - named.len() {
+        0 => String::new(),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
+    };
+    format!("{}{more}", named.join(", "))
+}
+
+/// `release` without `discard` of a draft that there is no room to keep.
+fn unkept(folder: &str, held: &[&jig_types::Change]) -> JigError {
+    let (count, names) = (held.len(), named_of(held));
+    JigError::new(
+        ErrorCode::Unlanded,
+        tr!(es: "no se soltó {folder}: tiene cambios sin entrar (archivos: {count}; {names}) y no queda sitio en el disco para guardarlos en una foto. Libera espacio y repite, o, si ya no los quieres, jig release --discard, que los borra junto con la carpeta", en: "{folder} was not released: it has changes not landed (files: {count}; {names}) and the disk has no room to keep them in a snapshot. Free some space and try again or, if you no longer want them, jig release --discard, which deletes them with the folder"),
+    )
+    .with_details(json!({"reason": "disk_full", "total": count}))
+}
+
+/// The draft that went with a folder deleted for room.
+fn lost(held: &[&jig_types::Change]) -> String {
+    if held.is_empty() {
+        return msg!(es: "no quedaba sitio en el disco: la carpeta se borró para hacerlo; no tenía cambios sin entrar", en: "the disk was full: the folder was deleted to make room; it had nothing left to land").get().into();
+    }
+    let (count, names) = (held.len(), named_of(held));
+    tr!(es: "no quedaba sitio en el disco: la carpeta se borró, y su borrador no se pudo guardar en una foto y ya no está (archivos: {count}; {names})", en: "the disk was full: the folder was deleted, and its draft could not be kept in a snapshot and is gone (files: {count}; {names})")
+}
+
+/// Not even the card of a released folder could be written.
+fn still_full(folder: &str, deleted: bool, discard: bool) -> JigError {
+    let message = match (deleted, discard) {
+        (true, _) => {
+            tr!(es: "{folder} sigue a tu nombre: sus archivos ya se borraron, pero ni así queda sitio en el disco para anotarlo. Libera espacio y repite jig release --discard", en: "{folder} is still in your name: its files were deleted, but the disk still has no room to note it. Free some space and run jig release --discard again")
+        }
+        (false, true) => {
+            tr!(es: "no se soltó {folder}: no queda sitio en el disco para anotarlo. Libera espacio y repite", en: "{folder} was not released: the disk has no room to note it. Free some space and try again")
+        }
+        (false, false) => {
+            tr!(es: "no se soltó {folder}: no queda sitio en el disco para anotarlo. Libera espacio y repite, o jig release --discard, que además borra la carpeta y hace sitio", en: "{folder} was not released: the disk has no room to note it. Free some space and try again, or jig release --discard, which also deletes the folder and makes room")
+        }
+    };
+    JigError::new(ErrorCode::Io, message).with_details(json!({"reason": "disk_full"}))
+}
+
 fn unlanded(
     folder: &str,
     photo: u64,
@@ -586,7 +640,9 @@ impl FolderCtx<'_> {
         let (tip, tip_manifest) = (snap.0, &snap.1);
         self.check_respelling(&base, tip_manifest)?;
         let cfg = &draft_config(&self.p.store, &base, &photo.manifest, tip_manifest, &snap.2)?;
-        let kit = MergeKit::new(&self.p.store, cfg)?.by_hand(!self.p.runs_commands());
+        let kit = MergeKit::new(&self.p.store, cfg)?
+            .by_hand(!self.p.runs_commands())
+            .following(self.p);
         // Files with conflict marks are planned as the folder's own lines; what the agent already
         // edited by hand waits for `jig resolve` untouched.
         let seen = self.plan_photo(&photo.manifest, tip_manifest)?;
@@ -1181,7 +1237,9 @@ impl Project {
             let base = ctx.base()?;
             let (tip, tip_manifest, cfg) = self.tip_state()?;
             let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
-            let kit = MergeKit::new(&self.store, &cfg)?.by_hand(!self.runs_commands());
+            let kit = MergeKit::new(&self.store, &cfg)?
+                .by_hand(!self.runs_commands())
+                .following(self);
             // Resolved by hand and the trunk moved since: take in what does not touch the resolution.
             let followed = if edited {
                 ctx.follow_trunk(&path, &photo.manifest, &base, &tip_manifest, &cfg)?
@@ -1195,7 +1253,8 @@ impl Project {
             let seen = ctx.plan_photo(&current, &tip_manifest)?;
             let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
             let was_marked = ctx.card.marked.iter().any(|m| m.path == path.as_str());
-            if !merged.conflicts.iter().any(|c| c.path == path) && !was_marked {
+            let open = merged.conflicts.iter().find(|c| c.path == path);
+            if open.is_none() && !was_marked {
                 return Err(JigError::invalid(tr!(es: "{path} no tiene un conflicto abierto en la carpeta {}", en: "{path} has no open conflict in folder {}",
                     ctx.card.id
                 )));
@@ -1217,6 +1276,21 @@ impl Project {
             }
             // What the choice throws away, counted before anything is written.
             let content = |e: Option<&jig_types::Entry>| e.and_then(|e| self.store.read(&e.hash).ok());
+            // A file the trunk renamed is resolved at its new name: the folder moves it there.
+            let (mut base, mut current) = (base, current);
+            if let Some(moved) = merged
+                .moved
+                .iter()
+                .find(|m| m.folder_moves && m.to == path)
+            {
+                for tree in [&mut base, &mut current] {
+                    if let Some(entry) = tree.entries.remove(&moved.from) {
+                        tree.entries.insert(moved.to.clone(), entry);
+                        tree.prune_dirs();
+                    }
+                }
+            }
+            let renamed = open.and_then(|c| c.rename.as_ref());
             let discarded = {
                 let (b, m, t) = (
                     content(base.get(&path)).unwrap_or_default(),
@@ -1239,7 +1313,28 @@ impl Project {
                     _ => Value::Null,
                 }
             };
-            let resolution = resolve(&base, &tip_manifest, &path, take);
+            // A conflict about names closes every path it holds at once.
+            let (resolution, renamed_tree) = match renamed {
+                Some(rename) if !edited => {
+                    let (new_base, after) = jig_core::resolve_rename(
+                        &base,
+                        &current,
+                        &tip_manifest,
+                        &path,
+                        rename,
+                        take == Take::Theirs,
+                        &kit.merger(),
+                    );
+                    after.validate()?;
+                    let resolution = jig_core::Resolution {
+                        path: path.clone(),
+                        new_base,
+                        folder: FolderAction::Keep,
+                    };
+                    (resolution, Some(after))
+                }
+                _ => (resolve(&base, &tip_manifest, &path, take), None),
+            };
             if let Err(e) = resolution.new_base.validate() {
                 // The trunk made a file a directory (or the reverse) and the other paths of that
                 // clash are still conflicts: closing this one first would give an impossible base.
@@ -1255,7 +1350,7 @@ impl Project {
                 ))
                 .with_details(json!({"reason": "resolve_order", "path": path.as_str(), "first": other})));
             }
-            let mut after = current.clone();
+            let mut after = renamed_tree.unwrap_or_else(|| current.clone());
             match resolution.folder {
                 FolderAction::Keep => {
                     // `--mine` over a file that still has marks: back to the folder's own lines.
@@ -1442,13 +1537,26 @@ impl Project {
     ) -> Result<Value> {
         let trial = jig_store::Trial::new(false);
         let mut unsaved = false;
+        // What could not be kept or had to be deleted for lack of room, said to who released.
+        let mut deleted = false;
         let released = trial.run(|| self.with_folder_letting_go(folder, scratch, |ctx| {
             if ctx.check_owner(caller).is_err() {
                 return Ok(json!({"folder": ctx.card.id, "released": true, "already": true}));
             }
             // Letting go of a folder never needs its draft to be stored.
+            let mut full = false;
             let photo = match ctx.photo("release") {
                 Ok(photo) => Some(photo),
+                Err(e) if no_room(&e) => {
+                    full = true;
+                    // Stored if it fits, and then the card keeps it: written once there is room.
+                    ctx.scan().ok().map(|mut photo| {
+                        photo.id = ctx.card.add_photo(photo.hash, "release");
+                        photo
+                    })
+                }
+                // Deleted already, by a release that could not write the card.
+                Err(_) if discard && !ctx.path().exists() => None,
                 Err(e) if refused_for_room(&e) => {
                     unsaved = true;
                     None
@@ -1462,6 +1570,7 @@ impl Project {
             self.store.sync_blobs()?;
             let pending = match &photo {
                 Some(photo) => draft(&ctx.base()?, &photo.manifest),
+                None if full => draft(&ctx.base()?, &ctx.look()?),
                 None => Vec::new(),
             };
             // A scratch notes file is not work: it does not keep a folder busy.
@@ -1469,11 +1578,23 @@ impl Project {
                 .iter()
                 .filter(|c| !is_scratch_notes(c.path.as_str()))
                 .collect();
+            if full && !discard && !held.is_empty() {
+                return Err(unkept(&ctx.card.id, &held));
+            }
             if let Some(photo) = &photo
                 && !discard
                 && !held.is_empty()
             {
                 return Err(unlanded(&ctx.card.id, photo.id.0, &held, &pending));
+            }
+            // The card needs room to be written, and what was asked to be thrown away gives it.
+            if full && discard {
+                match std::fs::remove_dir_all(ctx.path()) {
+                    Ok(()) => deleted = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                ctx.forget_scan();
             }
             let (agent, task) = (ctx.card.agent.clone(), ctx.card.task.clone());
             let parent_folder = ctx.card.lineage.parent.clone();
@@ -1486,7 +1607,12 @@ impl Project {
             ctx.forget_pending();
             crate::util::crash_point("release_before_save");
             ctx.card.free();
-            ctx.save()?;
+            if let Err(e) = ctx.save() {
+                if !no_room(&e) {
+                    return Err(e);
+                }
+                return Err(still_full(&ctx.card.id, deleted, discard));
+            }
             crate::util::crash_point("release_after_save");
             ctx.drop_memory();
             self.emit(
@@ -1513,6 +1639,16 @@ impl Project {
                 .into_iter()
                 .collect();
             let Some(photo) = photo else {
+                if deleted {
+                    return Ok(json!({
+                        "folder": ctx.card.id,
+                        "photo": null,
+                        "unlanded": null,
+                        "draft_saved": false,
+                        "deleted": true,
+                        "warning": lost(&held),
+                    }));
+                }
                 if !unsaved {
                     return Ok(json!({"folder": ctx.card.id, "photo": null, "warnings": warnings}));
                 }
@@ -1531,6 +1667,10 @@ impl Project {
             });
             if !warnings.is_empty() {
                 released["warnings"] = Value::Array(warnings);
+            }
+            if deleted {
+                released["deleted"] = json!(true);
+                released["warning"] = json!(msg!(es: "no quedaba sitio en el disco: la carpeta se borró para hacerlo", en: "the disk was full: the folder was deleted to make room").get());
             }
             Ok(released)
         }));
@@ -1598,66 +1738,109 @@ impl Project {
 
     /// `status(folder)`: the folder's draft, conflicts and distance from the trunk.
     pub fn status(&self, folder: &str, caller: Option<&str>, no_photo: bool) -> Result<Value> {
-        self.even_when_full(folder, |ctx| {
-            ctx.check_owner(caller)?;
-            // The scan is recorded as a photo (an unchanged folder reuses the last one): `folders`,
-            // `board` and the dashboard read the latest photo and must agree with what `status` just
-            // counted (contract F7 §2.5). `no_photo` is for programs that refresh often: they only scan.
-            let photo = if no_photo {
-                ctx.scan()?
-            } else {
-                ctx.photo("status")?
-            };
-            let base = ctx.base()?;
-            let (tip, tip_manifest, cfg) = self.tip_state()?;
-            let cfg = draft_config(&self.store, &base, &photo.manifest, &tip_manifest, &cfg)?;
-            let kit = MergeKit::new(&self.store, &cfg)?.by_hand(!self.runs_commands());
-            let seen = ctx.plan_photo(&photo.manifest, &tip_manifest)?;
+        let saving = self.even_when_full(folder, |ctx| self.status_of(ctx, caller, Some(no_photo)));
+        match saving {
+            // With no room on the disk it still answers: it only reads, and says what it left out.
+            Err(e) if no_room(&e) => {
+                self.with_folder_letting_go(folder, false, |ctx| self.status_of(ctx, caller, None))
+            }
+            other => other,
+        }
+    }
+
+    /// [`Project::status`]: with `saving` (its `no_photo`) the scan is stored; without it nothing
+    /// is written and the folder is not merged with the trunk.
+    fn status_of(
+        &self,
+        ctx: &mut FolderCtx<'_>,
+        caller: Option<&str>,
+        saving: Option<bool>,
+    ) -> Result<Value> {
+        ctx.check_owner(caller)?;
+        // The scan is recorded as a photo (an unchanged folder reuses the last one): `folders`,
+        // `board` and the dashboard read the latest photo and must agree with what `status` just
+        // counted (contract F7 §2.5). `no_photo` is for programs that refresh often: they only scan.
+        let manifest = match saving {
+            Some(true) => ctx.scan()?.manifest,
+            Some(false) => ctx.photo("status")?.manifest,
+            None => ctx.look()?,
+        };
+        let base = ctx.base()?;
+        let (tip, tip_manifest, cfg) = self.tip_state()?;
+        // Joining the draft with the trunk reads what the draft holds from the store.
+        let (cfg, behind, behind_total, conflicts, joined) = if saving.is_some() {
+            let cfg = draft_config(&self.store, &base, &manifest, &tip_manifest, &cfg)?;
+            let kit = MergeKit::new(&self.store, &cfg)?
+                .by_hand(!self.runs_commands())
+                .following(self);
+            let seen = ctx.plan_photo(&manifest, &tip_manifest)?;
             let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
             let mut conflicts = self.conflict_list(ctx.card.base_tx, &merged.conflicts);
             ctx.annotate_marks(&mut conflicts, &seen);
-            let c = &ctx.card;
-            Ok(json!({
-                "folder": c.id,
-                "path": c.path,
-                "project": c.project,
-                "state": c.state,
-                "task": c.task,
-                "agent": c.agent,
-                "model": c.model,
-                "human": c.human,
-                "responsible": c.responsible,
-                "identity": {"model": "declared", "human": "declared", "responsible": c.responsible.as_ref().map(|r| if r.verified { "verified" } else { "declared" })},
-                "slot": c.slot,
-                "port_base": cfg.port_base(c.slot),
-                "base_tx": c.base_tx,
-                "tip": tip.0,
-                "lineage": c.lineage,
-                "children": self.children_of(&c.id),
-                "draft": change_summary(&draft(&base, &photo.manifest), LIST_CAP),
-                "overlaps": self.overlap_notices(
-                    &c.id,
-                    &cfg,
-                    &draft(&base, &photo.manifest)
-                        .iter()
-                        .map(|d| d.path.as_str().to_string())
-                        .collect::<Vec<_>>(),
-                )?,
-                "behind": change_list(&diff(&photo.manifest, &merged.merged), LIST_CAP),
-                "behind_total": merged.taken_from_theirs.len(),
-                "conflicts": conflicts,
-                "joined": joined_list(&merged.joined),
-                "photos": c.photos.len(),
-                "last_photo": c.photos.last().map(|p| p.id.0),
-                "commands": {"test": cfg.commands.test, "check": cfg.commands.check, "agent_test": cfg.commands.agent_test, "test_timeout_s": cfg.test_timeout_s(), "agents_test": cfg.verify.agents_test()},
-                "notices": cfg
-                    .notices()
-                    .into_iter()
-                    .chain(self.ignored_unconfined(&cfg))
+            (
+                cfg,
+                change_list(&diff(&manifest, &merged.merged), LIST_CAP),
+                merged.taken_from_theirs.len(),
+                conflicts,
+                joined_list(&merged.joined),
+            )
+        } else {
+            (cfg, json!([]), 0, json!([]), json!([]))
+        };
+        let drafted = draft(&base, &manifest);
+        let c = &ctx.card;
+        let mut status = json!({
+            "folder": c.id,
+            "path": c.path,
+            "project": c.project,
+            "state": c.state,
+            "task": c.task,
+            "agent": c.agent,
+            "model": c.model,
+            "human": c.human,
+            "responsible": c.responsible,
+            "identity": {"model": "declared", "human": "declared", "responsible": c.responsible.as_ref().map(|r| if r.verified { "verified" } else { "declared" })},
+            "slot": c.slot,
+            "port_base": cfg.port_base(c.slot),
+            "base_tx": c.base_tx,
+            "tip": tip.0,
+            "lineage": c.lineage,
+            "children": self.children_of(&c.id),
+            "draft": change_summary(&drafted, LIST_CAP),
+            "overlaps": self.overlap_notices(
+                &c.id,
+                &cfg,
+                &drafted
+                    .iter()
+                    .map(|d| d.path.as_str().to_string())
                     .collect::<Vec<_>>(),
-                "approvals": self.approval_notices(c.agent.as_deref().filter(|_| c.agent_explicit)),
-            }))
-        })
+            )?,
+            "behind": behind,
+            "behind_total": behind_total,
+            "conflicts": conflicts,
+            "joined": joined,
+            "photos": c.photos.len(),
+            "last_photo": c.photos.last().map(|p| p.id.0),
+            "commands": {"test": cfg.commands.test, "check": cfg.commands.check, "agent_test": cfg.commands.agent_test, "test_timeout_s": cfg.test_timeout_s(), "agents_test": cfg.verify.agents_test()},
+            "notices": cfg
+                .notices()
+                .into_iter()
+                .chain(self.ignored_unconfined(&cfg))
+                .collect::<Vec<_>>(),
+            "approvals": self.approval_notices(c.agent.as_deref().filter(|_| c.agent_explicit)),
+        });
+        if saving.is_none() {
+            let said = msg!(es: "no queda sitio en el disco: esto se leyó sin guardar foto y sin comparar con el tronco. Libera espacio (jig release --discard suelta la carpeta y la borra, con su borrador)", en: "the disk is full: this was read without saving a snapshot and without comparing with the trunk. Free some space (jig release --discard releases the folder and deletes it, draft included)").get();
+            status["disk_full"] = json!(true);
+            let half = msg!(es: "la carpeta quedó a medio poner al día con el tronco: con sitio, jig sync la termina", en: "the folder was left half brought up to date with the trunk: with room, jig sync finishes it").get();
+            if let Some(notices) = status["notices"].as_array_mut() {
+                notices.push(json!(said));
+                if ctx.stuck.is_some() {
+                    notices.push(json!(half));
+                }
+            }
+        }
+        Ok(status)
     }
 
     /// `folders(project)`: every folder with its state and draft size.

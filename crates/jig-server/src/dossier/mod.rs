@@ -210,14 +210,11 @@ impl Project {
         let mut ix = lock(&slot);
         let tip = self.store.tip().0;
         if ix.upto < tip {
-            for r in self.store.records(ix.upto + 1..=tip)? {
+            for r in self.store.records_touched(ix.upto + 1..=tip)? {
                 let id = r.id.0;
-                for c in &r.changes {
-                    ix.weight += c.path.as_str().len() as u64 + 96;
-                    ix.paths
-                        .entry(c.path.as_str().to_string())
-                        .or_default()
-                        .push(id);
+                for c in r.changes {
+                    ix.weight += c.path.len() as u64 + 96;
+                    ix.paths.entry(c.path).or_default().push(id);
                 }
                 for l in &r.dossier.links {
                     ix.links_in
@@ -228,10 +225,7 @@ impl Project {
                 if let TxKind::Revert { of } = r.kind {
                     ix.links_in.entry(of.0).or_default().push((id, "reverts"));
                 }
-                ix.agents
-                    .entry(r.author.agent.clone())
-                    .or_default()
-                    .push(id);
+                ix.agents.entry(r.author.agent).or_default().push(id);
             }
             ix.upto = tip;
         }

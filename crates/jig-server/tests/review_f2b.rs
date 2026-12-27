@@ -4,11 +4,11 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{Daemon, read, synthetic_project, write};
+use common::{Daemon, read, synthetic_project, warm_up, write};
 use serde_json::{Value, json};
 
 fn project(check: &str, config: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
@@ -54,6 +54,8 @@ fn land_staggered(d: &Arc<Daemon>, gap: Duration, changes: Vec<Vec<(&str, &str)>
             write(path, rel, text);
         }
     }
+    // The first to arrive waits for the rest.
+    warm_up(d);
     let handles: Vec<_> = folders
         .into_iter()
         .enumerate()
@@ -69,6 +71,56 @@ fn land_staggered(d: &Arc<Daemon>, gap: Duration, changes: Vec<Vec<(&str, &str)>
         })
         .collect();
     handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+/// Like [`land_staggered`], but the batch is formed without counting on times: a first `land` is
+/// held in its `check` (which waits while `gate` exists) until all of `changes` are queued, one
+/// after another, so they enter together as the next batch, in the order of the list.
+fn land_together(d: &Arc<Daemon>, gate: &Path, changes: Vec<Vec<(&str, &str)>>) -> Vec<Value> {
+    let folders: Vec<(String, PathBuf)> = (0..changes.len())
+        .map(|i| d.start("demo", &format!("tarea {i}"), &format!("agente{i}")))
+        .collect();
+    for (files, (_, path)) in changes.iter().zip(&folders) {
+        for (rel, text) in files {
+            write(path, rel, text);
+        }
+    }
+    let until = |what: &str, met: &dyn Fn(&Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let queue = d.ok("queue", json!({"project": "demo"}));
+            if met(&queue) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {queue}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let waiting = |queue: &Value| queue["waiting"].as_array().unwrap().len();
+    std::fs::write(gate, "").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| warm_up(d));
+        until("the first land never ran", &|q| {
+            !q["running"].is_null() && waiting(q) == 0
+        });
+        let handles: Vec<_> = folders
+            .into_iter()
+            .enumerate()
+            .map(|(i, (folder, _))| {
+                let handle = scope.spawn(move || {
+                    d.call(
+                        "land",
+                        json!({"folder": folder, "motive": format!("cambio {i}")}),
+                    )
+                });
+                until("a land never reached the queue", &|q| waiting(q) == i + 1);
+                handle
+            })
+            .collect();
+        std::fs::remove_file(gate).unwrap();
+        first.join().unwrap();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
 }
 
 #[test]
@@ -95,7 +147,7 @@ fn ra2_a_tree_the_folders_ignore_rules_would_hide_does_not_enter() {
         );
         assert_eq!(r["error"]["details"]["paths"], json!(["hidden.txt"]));
     }
-    assert_eq!(d.tip("demo"), before, "nothing entered");
+    assert_eq!(d.tip("demo"), before + 1, "nothing but the warm-up entered");
 }
 
 #[test]
@@ -163,17 +215,19 @@ const LOCK_RULE: &str = "[[merge.rules]]\npaths = [\"lock.txt\"]\nrule = \"regen
 #[test]
 fn ra9_only_the_last_member_of_a_batch_is_told_it_was_regenerated() {
     let d = Arc::new(Daemon::launch());
+    let outside = tempfile::tempdir().unwrap();
+    let gate = outside.path().join("gate");
     let p = project(
-        "true",
-        &format!("[batch]\nwindow_ms = 2500\n{LOCK_RULE}"),
+        &format!("while [ -e '{}' ]; do sleep 0.05; done", gate.display()),
+        &format!("[batch]\nwindow_ms = 0\n{LOCK_RULE}"),
         &[("lock.txt", "base\n"), ("in/0.txt", "zero\n")],
     );
     d.import("demo", p.path(), true);
     // A and B change `lock.txt` differently (B asks for regeneration, A just enters), C and D are
     // unrelated and arrive after B: B is not the last member.
-    let results = land_staggered(
+    let results = land_together(
         &d,
-        Duration::from_millis(150),
+        &gate,
         vec![
             vec![("lock.txt", "lockA\n"), ("in/1.txt", "uno\n")],
             vec![("lock.txt", "lockB\n"), ("in/2.txt", "dos\n")],

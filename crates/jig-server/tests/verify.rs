@@ -1288,3 +1288,92 @@ fn a_cancelled_round_is_killed_blames_nobody_and_does_not_start_again_by_itself(
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(runs(scratch.path()), before, "it started again by itself");
 }
+
+/// With no `@verde` yet the newest change is not blamed for what an earlier one broke: the first
+/// change is run, and since it passes, the search starts from it.
+#[test]
+fn with_no_green_yet_the_first_change_is_run_and_the_one_that_breaks_is_found() {
+    let scratch = tempfile::tempdir().unwrap();
+    let d = Arc::new(Daemon::launch());
+    let p = project(scratch.path(), "mode = \"manual\"\n");
+    d.import("demo", p.path(), true);
+    let mut culprit = 0;
+    for (agent, text) in [("a1", "fine\n"), ("a2", "BREAK\n"), ("a3", "fine\n")] {
+        let file = format!("src/{agent}.txt");
+        let results = land_together(&d, &[(agent, vec![(file.as_str(), text)])]);
+        if agent == "a2" {
+            culprit = tx(&results[0].2);
+        }
+    }
+    d.ok("verify_now", json!({"project": "demo"}));
+    let s = wait_status(&d, "the reversion", |s| {
+        s["reverts"].as_array().is_some_and(|r| r.len() == 1) && s["running"].is_null()
+    });
+    assert_eq!(s["reverts"][0]["tx"], json!(culprit), "{s}");
+    assert_eq!(s["incident"], Value::Null, "{s}");
+}
+
+/// When the first change already fails there is nothing to compare with: no change is blamed or
+/// reverted, and the status says there has never been a green.
+#[test]
+fn with_no_green_and_a_broken_first_change_nobody_is_blamed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let d = Arc::new(Daemon::launch());
+    let p = project(scratch.path(), "mode = \"manual\"\n");
+    std::fs::write(p.path().join("src/seed.txt"), "BREAK\n").unwrap();
+    d.import("demo", p.path(), true);
+    land_together(&d, &[("a1", vec![("src/a1.txt", "fine\n")])]);
+    land_together(&d, &[("a2", vec![("src/a2.txt", "fine\n")])]);
+    d.ok("verify_now", json!({"project": "demo"}));
+    let s = wait_status(&d, "the verdict", |s| {
+        s["blocked"].is_object() && s["running"].is_null()
+    });
+    assert!(
+        s["blocked"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("nunca hubo un @verde"),
+        "{s}"
+    );
+    assert_eq!(s["incident"], Value::Null, "{s}");
+    assert_eq!(s["stats"]["reverts"], 0, "{s}");
+    assert_eq!(s["stats"]["incidents"], 0, "{s}");
+    assert_eq!(s["green"], Value::Null, "{s}");
+}
+
+/// Python (and others) keep what they built of a file while its size and its time in whole seconds
+/// stay the same: two versions written in the verifier's folder never share both.
+#[test]
+fn two_versions_of_a_file_never_share_the_second_in_the_verifiers_folder() {
+    let scratch = tempfile::tempdir().unwrap();
+    let seen = scratch.path().join("seen");
+    let toml = "[verify]\nenabled = true\nmode = \"manual\"\ncommand = \"sh tests.sh\"\n";
+    // Fails from the fifth version on, so that the search runs one tree right after another.
+    let script = format!(
+        "echo \"$(date -r v.txt +%s) $(cat v.txt)\" >> \"{}\"\n\
+         if [ \"$(cut -c2- v.txt)\" -ge 5 ]; then echo 'test v::broken ... FAILED'; exit 1; fi\n",
+        seen.display()
+    );
+    let p = synthetic_project(&[("jig.toml", toml), ("tests.sh", &script), ("v.txt", "v0\n")]);
+    let d = Arc::new(Daemon::launch());
+    d.import("demo", p.path(), true);
+    d.ok("verify_now", json!({"project": "demo"}));
+    wait_status(&d, "the import verifies green", |s| s["green"]["tx"] == 1);
+    for i in 1..9 {
+        let (agent, text) = (format!("a{i}"), format!("v{i}\n"));
+        land_together(&d, &[(agent.as_str(), vec![("v.txt", text.as_str())])]);
+    }
+    d.ok("verify_now", json!({"project": "demo"}));
+    // Every later change rewrote the same line: the culprit cannot be undone, and stays.
+    wait_status(&d, "the search ends", |s| {
+        s["incident"].is_object() && s["running"].is_null()
+    });
+    let seen = std::fs::read_to_string(seen).unwrap();
+    let mut at = std::collections::BTreeMap::new();
+    for line in seen.lines() {
+        let (second, content) = line.split_once(' ').unwrap();
+        let held = at.entry(second).or_insert(content);
+        assert_eq!(*held, content, "two versions in one second:\n{seen}");
+    }
+    assert!(at.len() > 3, "{seen}");
+}

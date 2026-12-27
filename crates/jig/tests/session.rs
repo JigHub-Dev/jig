@@ -9,6 +9,9 @@ use std::sync::Once;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
+mod volume;
+
 struct Out {
     code: i32,
     stdout: String,
@@ -1342,5 +1345,227 @@ fn what_a_client_decides_on_comes_as_data() {
     assert_eq!(
         v["error"]["details"]["next"], "jig login https://h.test",
         "{v}"
+    );
+}
+
+/// `jig` in Spanish, whatever the machine speaks.
+#[cfg(target_os = "macos")]
+fn es(env: &Env, cwd: &Path, args: &[&str]) -> Out {
+    env.jig_full(
+        cwd,
+        args,
+        true,
+        Some("agente-prueba"),
+        &[("JIG_LANG", "es")],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ok(out: Out) -> String {
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    out.stdout
+}
+
+#[cfg(target_os = "macos")]
+fn says_full(out: Out) {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 0, "{text}");
+    assert!(
+        text.contains("no queda sitio en el disco") && text.contains("libera espacio"),
+        "{text}"
+    );
+}
+
+/// A home or a folder on a disk of 40 MB.
+#[cfg(target_os = "macos")]
+fn env_on(home: Option<&volume::Volume>, work: &volume::Volume) -> Env {
+    let on = |dir: std::path::PathBuf, prefix: &str| {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(dir)
+            .unwrap()
+    };
+    Env {
+        home: on(
+            home.map_or_else(|| "/tmp".into(), volume::Volume::path),
+            "h",
+        ),
+        work: on(work.path(), "w"),
+    }
+}
+
+/// Big enough not to fit in what a full disk has left.
+#[cfg(target_os = "macos")]
+fn big(seed: u32) -> String {
+    let mut x = seed;
+    (0..60_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            format!("{x:08x}\n")
+        })
+        .collect()
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a disk image and fills it"]
+fn a_full_disk_in_land_sync_and_release_is_said_and_nothing_is_lost() {
+    let disk = volume::Volume::new();
+    let env = env_on(Some(&disk), &disk);
+    let src = env.project(&[]);
+    ok(es(
+        &env,
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    ));
+    let start = |task: &str| {
+        let out = ok(es(
+            &env,
+            env.work.path(),
+            &["--project", "demo", "start", task],
+        ));
+        PathBuf::from(out.lines().next().unwrap())
+    };
+    let (mine, other) = (start("uno"), start("dos"));
+    write(&mine, "nuevo.txt", &big(7));
+
+    disk.fill();
+    says_full(es(&env, &mine, &["land", "grande"]));
+    let status = ok(es(&env, &mine, &["status"]));
+    assert!(status.contains("nuevo.txt"), "{status}");
+    assert_eq!(
+        std::fs::read_to_string(mine.join("nuevo.txt")).unwrap(),
+        big(7)
+    );
+    disk.empty();
+    let log = ok(es(&env, &mine, &["log"]));
+    assert!(log.contains("@1") && !log.contains("@2"), "{log}");
+    ok(es(&env, &mine, &["land", "grande"]));
+    assert_eq!(ok(es(&env, &mine, &["cat", "nuevo.txt"])), big(7));
+
+    write(&other, "src/m0/f0.txt", "lo mio\n");
+    disk.fill();
+    says_full(es(&env, &other, &["sync"]));
+    disk.empty();
+    ok(es(&env, &other, &["sync"]));
+    assert_eq!(
+        std::fs::read_to_string(other.join("nuevo.txt")).unwrap(),
+        big(7)
+    );
+    assert_eq!(
+        std::fs::read_to_string(other.join("src/m0/f0.txt")).unwrap(),
+        "lo mio\n"
+    );
+    let status = ok(es(&env, &other, &["status"]));
+    assert!(
+        status.contains("1 modificado") || status.contains("src/m0/f0.txt"),
+        "{status}"
+    );
+    assert!(!status.contains("jig-tmp"), "{status}");
+
+    // A `jigd` that cannot even start says it too.
+    env.kill_daemon();
+    disk.fill();
+    says_full(es(&env, &other, &["status"]));
+    disk.empty();
+    ok(es(&env, &other, &["status"]));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a disk image and fills it"]
+fn with_a_full_disk_status_answers_and_release_discard_makes_room() {
+    let disk = volume::Volume::new();
+    let env = env_on(Some(&disk), &disk);
+    let src = env.project(&[]);
+    ok(es(
+        &env,
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    ));
+    let start = |task: &str| {
+        let out = ok(es(
+            &env,
+            env.work.path(),
+            &["--project", "demo", "start", task],
+        ));
+        PathBuf::from(out.lines().next().unwrap())
+    };
+    let (mine, clean) = (start("uno"), start("dos"));
+    write(&mine, "nuevo.txt", &big(7));
+    write(&mine, "src/m0/f0.txt", "cambiado\n");
+
+    disk.fill();
+    for (folder, parts) in [
+        (&mine, &["nuevo.txt", "src/m0/f0.txt", "no queda sitio"][..]),
+        (&clean, &["Borrador vac", "no queda sitio"][..]),
+    ] {
+        let status = ok(es(&env, folder, &["status"]));
+        for part in parts {
+            assert!(status.contains(part), "{part}: {status}");
+        }
+        assert!(!status.contains("jig land"), "{status}");
+    }
+    // Without `--discard` the draft stays where it is.
+    let kept = es(&env, &mine, &["release"]);
+    assert_ne!(kept.code, 0, "{}", kept.stdout);
+    assert!(
+        kept.stderr.contains("no se solt") && kept.stderr.contains("nuevo.txt"),
+        "{}",
+        kept.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(mine.join("nuevo.txt")).unwrap(),
+        big(7)
+    );
+
+    let gone = ok(es(&env, &mine, &["release", "--discard"]));
+    assert!(
+        gone.contains("liberada") && gone.contains("se borr"),
+        "{gone}"
+    );
+    assert!(!mine.exists(), "the folder is still there");
+    disk.empty();
+    let again = start("tres");
+    assert!(again.join("src/m0/f0.txt").is_file());
+    assert!(!again.join("nuevo.txt").exists());
+    let status = ok(es(&env, &again, &["status"]));
+    assert!(status.contains("Borrador vac"), "{status}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a disk image and fills it"]
+fn a_full_disk_in_start_leaves_no_half_folder() {
+    let disk = volume::Volume::new();
+    // The home on another disk: the files of the folder are copied, not shared.
+    let env = env_on(None, &disk);
+    let big_file = big(11);
+    let src = env.project(&[("grande.txt", &big_file)]);
+    ok(es(
+        &env,
+        env.work.path(),
+        &["import", src.path().to_str().unwrap(), "--project", "demo"],
+    ));
+    disk.fill();
+    says_full(es(
+        &env,
+        env.home.path(),
+        &["--project", "demo", "start", "uno"],
+    ));
+    disk.empty();
+    let folder = env.work.path().join("demo/demo-01");
+    assert!(!folder.exists(), "half a folder was left");
+    let out = ok(es(
+        &env,
+        env.work.path(),
+        &["--project", "demo", "start", "uno"],
+    ));
+    let folder = PathBuf::from(out.lines().next().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("grande.txt")).unwrap(),
+        big_file
     );
 }

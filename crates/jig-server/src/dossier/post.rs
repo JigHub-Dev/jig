@@ -162,8 +162,15 @@ impl PostNotes {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        f.write_all(&frame(&payload))?;
-        jig_fs::full_fsync(&f)?;
+        let end = f.metadata()?.len();
+        let written = f
+            .write_all(&frame(&payload))
+            .and_then(|()| jig_fs::full_fsync(&f));
+        if let Err(e) = written {
+            // Half a note left here would hide every one written after it.
+            let _ = f.set_len(end);
+            return Err(e.into());
+        }
         Ok(())
     }
 

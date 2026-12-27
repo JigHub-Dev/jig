@@ -362,3 +362,54 @@ fn push_sends_main_to_a_local_bare_remote() {
     let theirs = out(&remote, &["rev-parse", "refs/heads/main"]);
     assert_eq!(theirs.trim(), r["head"].as_str().unwrap());
 }
+
+/// Names that only change case, on a disk that takes both for one (macOS).
+#[test]
+fn a_rename_that_only_changes_case_reaches_the_mirror_and_its_folder() {
+    if !have_git() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::create(home.path(), "demo").unwrap();
+    let t1 = state(&[
+        ("Leeme.md", Item::File("x\n")),
+        ("Dir/a.txt", Item::File("a\n")),
+    ]);
+    push(&store, &t1, TxKind::Import, "importación");
+    let t2 = state(&[
+        ("LEEME.md", Item::File("x\n")),
+        ("dir/a.txt", Item::File("a\n")),
+    ]);
+    push(&store, &t2, TxKind::Land, "renombra");
+    let dir = tempfile::tempdir().unwrap();
+    // Both ways a mirror grows: at once, and one change after the other.
+    for (name, bare, steps) in [
+        ("full", false, &[2][..]),
+        ("step", false, &[1, 2]),
+        ("bare", true, &[1, 2]),
+    ] {
+        let repo = dir.path().join(name);
+        for &upto in steps {
+            let opts = MirrorOpts {
+                upto: TxId(upto),
+                push: None,
+                marks: &[],
+            };
+            export_to(&store, &repo, &opts, bare).unwrap();
+        }
+        check_trees(&store, &repo, 2);
+        if !bare {
+            let listed = |at: &Path| {
+                let mut names: Vec<String> = std::fs::read_dir(at)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n != ".git")
+                    .collect();
+                names.sort();
+                names
+            };
+            assert_eq!(listed(&repo), ["LEEME.md", "dir"], "{name}");
+            assert_eq!(out(&repo, &["status", "--porcelain"]), "", "{name}");
+        }
+    }
+}

@@ -313,6 +313,19 @@ fn renameable(e: &Entry) -> bool {
     matches!(e.kind, EntryKind::File { .. }) && e.size > 0 && e.size <= FILE_MAX_BYTES
 }
 
+/// Whether two files look like one: the same content, or small text files with at least
+/// `RENAME_MIN_PCT` of their lines in common.
+pub(crate) fn alike(store: &jig_store::Store, a: &Entry, b: &Entry) -> bool {
+    if a.hash == b.hash {
+        return true;
+    }
+    if !renameable(a) || !renameable(b) {
+        return false;
+    }
+    let read = |e: &Entry| store.read(&e.hash).ok().and_then(|bytes| signature(&bytes));
+    matches!((read(a), read(b)), (Some(x), Some(y)) if similarity(&x, &y) >= RENAME_MIN_PCT)
+}
+
 impl Project {
     /// Where the file `path`, born in the change `changes`, came from when that change renamed it
     /// (same rule as `diff`: identical content or at least 50 % of the lines): the old path and

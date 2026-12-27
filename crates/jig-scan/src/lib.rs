@@ -19,7 +19,7 @@ mod tests;
 
 pub use apply::{
     ApplyOptions, ApplyOutcome, apply, apply_with, check_writable, ignored_among,
-    ignored_by_rule_files, write_ignored,
+    ignored_by_rule_files,
 };
 pub use cache::StatCache;
 pub use respell::{Discard, Respelling, finish_renames, respell};
@@ -27,6 +27,6 @@ pub use rules::{
     MAX_LINK, MAX_RULE_BYTES, MAX_TREE_RULE_BYTES, MAX_TREE_RULE_PATTERNS, RULE_FILES, TreeRules,
     blocked_message, is_blocked_name, is_blocked_path, is_builtin_ignored_name, link_stays_inside,
 };
-pub use scan::{ScanOutcome, ScanStats, scan};
+pub use scan::{ScanOutcome, ScanStats, add_versioned, scan};
 pub use tree::clone_tree;
 pub use warm::bump_epoch;

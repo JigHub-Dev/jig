@@ -29,6 +29,8 @@ at once with nobody free to referee. Each agent works in its own folder and land
 `@2`, `@3`. The server merges first and tests afterwards, and reverts the change that broke the tests. There are no
 branches to manage and nothing to rebase. Written in Rust, with no Git underneath.
 
+<img src="docs/assets/jig-demo.webp" width="100%" alt="Twenty agents land their changes into one trunk. Something breaks the tests, jig halves the suspects until one change is left, takes it out, and the other nineteen stay.">
+
 > **Early.** Do not rely on it yet as the only copy of code you cannot lose.
 
 ## How it works

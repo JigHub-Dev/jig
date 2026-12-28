@@ -12,9 +12,9 @@ in an issue: [SECURITY.md](SECURITY.md) says how to send it in private.
 ## Build
 
 You need macOS or Linux (on Windows, WSL2), [rustup](https://rustup.rs), a C compiler and Git (some tests run it).
-The commands below were run on macOS; on Linux only the build, format and lint ones were. `rust-toolchain.toml` pins the Rust version. On Debian or Ubuntu,
+The commands below were run on macOS and Linux. `rust-toolchain.toml` pins the Rust version. On Debian or Ubuntu,
 [docs/LINUX.md](docs/LINUX.md) lists the packages (`build-essential pkg-config bubblewrap procps`, and `attr` for one
-test).
+test; two more tests also need `lsof`).
 
 ```sh
 git clone https://github.com/jighub-dev/jig && cd jig
@@ -24,7 +24,6 @@ cargo build --release -j 3
 ## Test
 
 ```sh
-ulimit -n 10240        # macOS only: raises the default limit of 256 open files
 cargo fmt --check
 cargo clippy --workspace --all-targets -j 3 -- -D warnings
 cargo test --workspace -j 3 -- --test-threads=3
@@ -32,7 +31,8 @@ cargo test --workspace -j 3 -- --test-threads=3
 
 Keep `-j 3` and `--test-threads=3`: the tests start real `jigd` processes. For one crate, use `cargo test -p <crate>`
 with the same limits. The whole suite takes about half an hour on a 10-core Mac. A few tests measure time and can fail
-on a busy machine: run a failed one again on its own. A change comes with a test that fails without it.
+on a busy machine: run a failed one again on its own, when the machine is
+quiet. A change comes with a test that fails without it.
 
 ## Send a change
 

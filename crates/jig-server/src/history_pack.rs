@@ -239,6 +239,8 @@ struct Lot<'a> {
     held: u64,
     files: usize,
     total: u64,
+    /// Contents the room may hold.
+    most: u64,
     added: u64,
     batch: staging::Batch,
 }
@@ -253,10 +255,11 @@ impl Lot<'_> {
             )
             .with_details(json!({"reason": "upload_too_large", "max": self.total})));
         }
-        if self.files + self.batch.len() >= ROOM_FILES {
+        let most = self.most;
+        if (self.files + self.batch.len()) as u64 >= most {
             return Err(bad(
                 "too_large",
-                tr!(es: "una subida de historia no pasa de {ROOM_FILES} objetos", en: "a history upload holds at most {ROOM_FILES} objects"),
+                tr!(es: "una subida de historia no pasa de {most} objetos ([intake] history_objects_max de jigd.toml)", en: "a history upload holds at most {most} objects ([intake] history_objects_max in jigd.toml)"),
             ));
         }
         self.batch.add(*hash, record, kept);
@@ -327,6 +330,7 @@ impl Server {
             held,
             files,
             total,
+            most: self.intake.history_objects_max,
             added: 0,
             batch: staging::Batch::default(),
         };
@@ -534,6 +538,34 @@ mod tests {
         put(&mut out, Hash::of(&three), &record);
         send(&fx, &STANDARD.encode(out));
         assert_eq!(staging::of(&room).cached_bytes(), 0);
+    }
+
+    #[test]
+    fn a_room_holds_as_many_contents_as_jigd_toml_says() {
+        let mut fx = with_project();
+        let most = |fx: &mut Fixture, n: u64| fx.server.intake.history_objects_max = n;
+        let one = |content: &[u8]| {
+            json!({"project": "p", "new": false, "hash": Hash::of(content).to_hex(), "offset": 0,
+                   "last": true, "data": STANDARD.encode(content)})
+        };
+        most(&mut fx, 2);
+        send(&fx, &lot(&[b"a", b"b"]));
+        for (op, args) in [
+            (
+                "history_pack",
+                json!({"project": "p", "data": lot(&[b"c"])}),
+            ),
+            ("history_put", one(b"c")),
+        ] {
+            let reply = fx.call(op, args);
+            assert_eq!(reply["error"]["details"]["reason"], "too_large", "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(" 2 "), "{reply}");
+        }
+        assert_eq!(missing(&fx, &[Hash::of(b"c")]), 1);
+        most(&mut fx, 3);
+        fx.ok("history_put", one(b"c"));
+        assert_eq!(missing(&fx, &[Hash::of(b"c")]), 0);
     }
 
     #[test]

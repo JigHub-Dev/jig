@@ -866,3 +866,126 @@ fn caching_a_packed_blob_counts_it_without_walking_the_store() {
     let usage = store.usage();
     assert_eq!((usage.loose_count, usage.loose_bytes), (1, 4000));
 }
+
+#[test]
+fn a_damaged_link_rebuilt_on_the_way_is_never_served_as_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let vs = versions(3, 8_000);
+    let mut bad = vs[1].clone();
+    bad[100] ^= 1;
+    // The delta of the middle version builds another content of the same length, and the one on
+    // top of it was made against that: the top one still comes out right.
+    let chain = [(&vs[0], &bad), (&bad, &vs[2])];
+    let mut records = vec![Raw::full(&vs[0])];
+    for (n, (from, to)) in (1..).zip(chain) {
+        records.push(Raw {
+            hash: Hash::of(&vs[n]),
+            kind: 1,
+            size: to.len() as u64,
+            depth: n as u8,
+            base: Hash::of(&vs[n - 1]),
+            payload: crate::delta::encode(from, to, to.len() / 2).unwrap(),
+        });
+    }
+    hand_pack(dir.path(), PACK_MAGIC, &records);
+    let store = BlobStore::open(dir.path()).unwrap();
+    let middle = Hash::of(&vs[1]);
+    let walked = store.read_range(&middle, 0, vs[1].len()).unwrap();
+    assert_eq!(store.read(&Hash::of(&vs[2])).unwrap(), vs[2]);
+    for _ in 0..2 {
+        assert_eq!(store.read(&middle).unwrap_err().code, ErrorCode::Corrupt);
+    }
+    // A range walks the chain as it did with nothing held.
+    assert_eq!(store.read_range(&middle, 0, vs[1].len()).unwrap(), walked);
+    assert_eq!(store.read(&Hash::of(&vs[2])).unwrap(), vs[2]);
+}
+
+#[test]
+fn a_range_reads_the_same_walked_or_from_the_rebuilt_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let vs = versions(12, 8_000);
+    let hashes: Vec<Hash> = vs.iter().map(|v| store.put_bytes(v).unwrap()).collect();
+    store.sync().unwrap();
+    let live = |_: &Hash| true;
+    let r = store
+        .repack(&opts(&chain_hints(&hashes), &live, 50))
+        .unwrap();
+    assert_eq!(r.max_depth_seen, 11, "{r:?}");
+    drop(store);
+    // Opened again, so that nothing rebuilt before is at hand.
+    let store = BlobStore::open(dir.path()).unwrap();
+    let ranges = |len: usize| {
+        [
+            (0, 0),
+            (0, 1),
+            (0, 64),
+            (len / 2, 100),
+            (len - 5, 5),
+            (len - 5, 100),
+            (len, 10),
+            (len + 7, 10),
+            (3, usize::MAX),
+        ]
+    };
+    let read = |store: &BlobStore| -> Vec<Vec<u8>> {
+        (vs.iter().zip(&hashes))
+            .flat_map(|(v, h)| {
+                ranges(v.len()).map(|(off, len)| {
+                    let got = store.read_range(h, off as u64, len).unwrap();
+                    let from = off.min(v.len());
+                    assert_eq!(got, v[from..from.saturating_add(len).min(v.len())]);
+                    got
+                })
+            })
+            .collect()
+    };
+    let walked = read(&store);
+    for h in &hashes {
+        store.read(h).unwrap();
+    }
+    assert_eq!(read(&store), walked);
+    assert_eq!(
+        (store.read_range(&Hash::of(b"nobody"), 0, 4))
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn a_damaged_delta_in_the_middle_of_a_chain_fails_ranges_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let vs = versions(6, 8_000);
+    let mut records = vec![Raw::full(&vs[0])];
+    for n in 1..vs.len() {
+        let delta = crate::delta::encode(&vs[n - 1], &vs[n], vs[n].len() / 2).unwrap();
+        // The fourth one says it is compressed and is not.
+        records.push(Raw {
+            hash: Hash::of(&vs[n]),
+            kind: if n == 3 { 1 | 2 } else { 1 },
+            size: vs[n].len() as u64,
+            depth: n as u8,
+            base: Hash::of(&vs[n - 1]),
+            payload: delta,
+        });
+    }
+    hand_pack(dir.path(), PACK_MAGIC, &records);
+    let store = BlobStore::open(dir.path()).unwrap();
+    // What is under the damage is read, and stays at hand.
+    for v in &vs[..3] {
+        assert_eq!(&store.read(&Hash::of(v)).unwrap(), v);
+    }
+    for v in &vs[3..] {
+        let h = Hash::of(v);
+        for _ in 0..2 {
+            assert_eq!(store.read(&h).unwrap_err().code, ErrorCode::Corrupt);
+            let ranged = store.read_range(&h, 0, v.len());
+            assert_eq!(ranged.unwrap_err().code, ErrorCode::Corrupt);
+        }
+    }
+    assert_eq!(
+        store.read_range(&Hash::of(&vs[2]), 0, 64).unwrap(),
+        vs[2][..64]
+    );
+}

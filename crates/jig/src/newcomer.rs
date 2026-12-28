@@ -11,7 +11,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::client::{Client, new_request_id};
 use crate::discover::find_folder;
-use crate::{App, EXIT_OTHER, EXIT_USAGE, absolute, err, out, render_verify, term};
+use crate::{App, EXIT_OTHER, EXIT_USAGE, absolute, err, out, render_verify, style, term};
 use jig_types::{msg, tr};
 
 // lang:begin
@@ -60,6 +60,35 @@ pub fn git_hint(verb: &str) -> Option<&'static str> {
         "clone" => {
             msg!(es: "`git clone` en jig es jig clone <https://servidor/proyecto> (antes: jig login).", en: "`git clone` in jig is jig clone <https://server/project> (first: jig login).").get()
         }
+        _ => return None,
+    })
+}
+
+/// [`git_hint`] as it is shown to whoever reads text; `--json` keeps the other.
+pub fn git_short(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "add" => msg!(es: "comando desconocido  add\n  todo lo que cambias en tu carpeta entra con land\n  siguiente: jig land \"por qué\" (solo una parte: --paths <rutas>)", en: "unknown command  add\n  everything you change in your folder goes in with land\n  next: jig land \"why\" (only a part: --paths <paths>)").get(),
+        "commit" => msg!(es: "comando desconocido  commit\n  guardar y entrar en el tronco es un solo paso\n  siguiente: jig land \"por qué\"", en: "unknown command  commit\n  saving and landing in the trunk is one step\n  next: jig land \"why\"").get(),
+        "checkout" => msg!(es: "comando desconocido  checkout\n  no hay ramas: cada tarea tiene su carpeta (jig folders, jig open <carpeta>)\n  descartar cambios: jig discard, o jig undo <foto>\n  siguiente: jig start \"tarea\"", en: "unknown command  checkout\n  no branches: each task has its folder (jig folders, jig open <folder>)\n  discard changes: jig discard, or jig undo <photo>\n  next: jig start \"task\"").get(),
+        "switch" => msg!(es: "comando desconocido  switch\n  no hay ramas: cada tarea tiene su carpeta (jig folders, jig open <carpeta>)\n  descartar cambios: jig discard, o jig undo <foto>\n  siguiente: jig start \"tarea\"", en: "unknown command  switch\n  no branches: each task has its folder (jig folders, jig open <folder>)\n  discard changes: jig discard, or jig undo <photo>\n  next: jig start \"task\"").get(),
+        "pull" => msg!(es: "comando desconocido  pull\n  siguiente: jig sync (trae el tronco a tu carpeta)", en: "unknown command  pull\n  next: jig sync (brings the trunk into your folder)").get(),
+        "fetch" => msg!(es: "comando desconocido  fetch\n  siguiente: jig sync (trae el tronco a tu carpeta)", en: "unknown command  fetch\n  next: jig sync (brings the trunk into your folder)").get(),
+        "push" => msg!(es: "comando desconocido  push\n  jig land \"por qué\" ya deja tu cambio en el tronco del servidor\n  si además quieres un repositorio Git: jig git export\n  siguiente: jig push, para subir el proyecto a otro servidor jig (jig help push)", en: "unknown command  push\n  jig land \"why\" already leaves your change in the server’s trunk\n  if you also want a Git repository: jig git export\n  next: jig push, to upload the project to another jig server (jig help push)").get(),
+        "stash" => msg!(es: "comando desconocido  stash\n  el borrador se queda en su carpeta; volver atrás en esta: jig photos y jig undo <foto>\n  siguiente: jig start \"tarea\"", en: "unknown command  stash\n  the draft stays in its folder; to go back in this one: jig photos and jig undo <photo>\n  next: jig start \"task\"").get(),
+        "reset" => msg!(es: "comando desconocido  reset\n  jig discard descarta los cambios de tu carpeta; jig undo <foto> vuelve atrás (jig photos)\n  siguiente: jig revert @N, si el cambio ya entró", en: "unknown command  reset\n  jig discard drops the changes of your folder; jig undo <photo> goes back (jig photos)\n  next: jig revert @N, if the change already landed").get(),
+        "branch" => msg!(es: "comando desconocido  branch\n  una carpeta por tarea (jig start, jig folders); líneas largas: troncos (jig help troncos)\n  siguiente: jig trunk list", en: "unknown command  branch\n  one folder per task (jig start, jig folders); long lines: trunks (jig help troncos)\n  next: jig trunk list").get(),
+        "merge" => msg!(es: "comando desconocido  merge\n  jig land \"por qué\" une al entrar (jig help choques)\n  siguiente: jig sync", en: "unknown command  merge\n  jig land \"why\" merges as it lands (jig help choques)\n  next: jig sync").get(),
+        "rebase" => msg!(es: "comando desconocido  rebase\n  jig land \"por qué\" une al entrar (jig help choques)\n  siguiente: jig sync", en: "unknown command  rebase\n  jig land \"why\" merges as it lands (jig help choques)\n  next: jig sync").get(),
+        "tag" => msg!(es: "comando desconocido  tag\n  siguiente: jig mark create <nombre> @N (jig mark list)", en: "unknown command  tag\n  next: jig mark create <name> @N (jig mark list)").get(),
+        // `clone` reaches the parser only with an option before it.
+        "clone" => msg!(es: "comando desconocido  clone\n  siguiente: jig clone <https://servidor/proyecto> (antes: jig login)", en: "unknown command  clone\n  next: jig clone <https://server/project> (first: jig login)").get(),
+        // Not Git's, but typed as often: the command that answers each.
+        "ls" => msg!(es: "comando desconocido  ls\n  siguiente: jig tree [@N] <dir>", en: "unknown command  ls\n  next: jig tree [@N] <dir>").get(),
+        "grep" => msg!(es: "comando desconocido  grep\n  en otro cambio: jig export @N <dir> y luego rg\n  siguiente: rg en tu carpeta", en: "unknown command  grep\n  at another change: jig export @N <dir>, then rg\n  next: rg in your folder").get(),
+        "trunks" => msg!(es: "comando desconocido  trunks\n  siguiente: jig trunk list", en: "unknown command  trunks\n  next: jig trunk list").get(),
+        "where" => msg!(es: "comando desconocido  where\n  todas las carpetas: jig folders\n  siguiente: jig open [<carpeta o tarea>] (la ruta de tu carpeta)", en: "unknown command  where\n  every folder: jig folders\n  next: jig open [<folder or task>] (the path of your folder)").get(),
+        "who" => msg!(es: "comando desconocido  who\n  lo pendiente del proyecto: jig board\n  siguiente: jig blame <ruta> (qué cambio escribió cada línea)", en: "unknown command  who\n  what is pending in the project: jig board\n  next: jig blame <path> (which change wrote each line)").get(),
+        "history" => msg!(es: "comando desconocido  history\n  siguiente: jig log [--path <ruta>]", en: "unknown command  history\n  next: jig log [--path <path>]").get(),
         _ => return None,
     })
 }
@@ -159,6 +188,14 @@ pub fn source_project(home: &Path, cwd: &Path, projects: &[&str]) -> Option<Stri
         .map(str::to_string)
 }
 
+fn not_created() -> String {
+    style::bad(msg!(es: "No creado", en: "Not created").get())
+}
+
+fn no_folder() -> String {
+    style::bad(msg!(es: "Sin carpeta", en: "No folder").get())
+}
+
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or("")
 }
@@ -224,9 +261,10 @@ fn open_editor(path: &Path) -> Result<(), String> {
 
 fn version_line(name: &str, version: &str, built_from: Option<&str>) -> String {
     match built_from {
-        // lang:end
-        Some(tx) => format!("{name} {version} (tronco @{})", tx.trim_start_matches('@')),
-        // lang:begin
+        Some(tx) => {
+            let tx = tx.trim_start_matches('@');
+            tr!(es: "{name} {version} (tronco @{tx})", en: "{name} {version} (trunk @{tx})")
+        }
         None => format!("{name} {version}"),
     }
 }
@@ -412,7 +450,8 @@ impl App {
     /// `jig init [<dir>]`: the directory becomes a project and the caller gets a folder of it.
     pub(crate) fn init(&self, dir: Option<&str>, template: bool) -> u8 {
         if self.client.remote.is_some() {
-            err(msg!(es: "jig init crea el proyecto en esta máquina: quita --server o JIG_REMOTE.\n", en: "jig init creates the project on this machine: remove --server or JIG_REMOTE.\n").get());
+            let why = msg!(es: "jig init crea el proyecto en esta máquina: quita --server o JIG_REMOTE", en: "jig init creates the project on this machine: remove --server or JIG_REMOTE").get();
+            err(&style::head(not_created(), why));
             return EXIT_USAGE;
         }
         let asked = absolute(dir.unwrap_or("."));
@@ -420,34 +459,32 @@ impl App {
         {
             Ok(abs) => abs,
             Err(e) => {
-                err(
-                    &tr!(es: "No se puede usar {}: {e}\n", en: "Cannot use {}: {e}\n",
+                err(&style::head(
+                    not_created(),
+                    &tr!(es: "no se puede usar {}: {e}", en: "cannot use {}: {e}",
                         term::line(&asked.to_string_lossy())
                     ),
-                );
+                ));
                 return EXIT_OTHER;
             }
         };
         let shown = term::line(&abs.to_string_lossy());
         if find_folder(&abs).is_some() {
-            err(
-                &tr!(es: "{shown} ya es una carpeta de jig: trabaja en ella (jig status).\n", en: "{shown} is already a jig folder: work in it (jig status).\n"
-                ),
-            );
+            let why = tr!(es: "{shown} ya es una carpeta de jig: trabaja en ella", en: "{shown} is already a jig folder: work in it");
+            err(&(style::head(not_created(), &why) + &style::next("jig status")));
             return EXIT_USAGE;
         }
         let user_dir = std::env::var_os("HOME").and_then(|h| jig_fs::canonicalize(h).ok());
         if abs.parent().is_none() || user_dir.as_ref() == Some(&abs) {
-            err(
-                &tr!(es: "jig init no convierte {shown} entera en un proyecto: entra en la carpeta del proyecto o dila: jig init <carpeta>.\n", en: "jig init does not turn the whole of {shown} into a project: go into the project folder or name it: jig init <folder>.\n"
-                ),
-            );
+            let why = tr!(es: "jig init no convierte {shown} entera en un proyecto", en: "jig init does not turn the whole of {shown} into a project");
+            let how = msg!(es: "entra en la carpeta del proyecto o dila: jig init <carpeta>", en: "go into the project folder or name it: jig init <folder>").get();
+            err(&(style::head(not_created(), &why) + &style::next(how)));
             return EXIT_USAGE;
         }
         let Some(project) = self.cli.project.clone().or_else(|| project_name_for(&abs)) else {
-            err(
-                msg!(es: "El nombre de la carpeta no sirve para un proyecto: jig init <carpeta> --project <nombre>.\n", en: "The folder name does not work for a project: jig init <folder> --project <name>.\n").get(),
-            );
+            let why = msg!(es: "el nombre de la carpeta no sirve para un proyecto", en: "the folder name does not work for a project").get();
+            let how = msg!(es: "jig init <carpeta> --project <nombre>", en: "jig init <folder> --project <name>").get();
+            err(&(style::head(not_created(), why) + &style::next(how)));
             return EXIT_USAGE;
         };
         let mut imported = match self.request(
@@ -457,10 +494,9 @@ impl App {
             Ok(r) => r,
             Err(fail) => {
                 let code = self.report(fail);
-                err(
-                    &tr!(es: "Si el proyecto ya existe: jig start \"tarea\" --project {project}; para crear otro, jig init --project <nombre>.\n", en: "If the project already exists: jig start \"task\" --project {project}; to create another, jig init --project <name>.\n"
-                    ),
-                );
+                err(&style::next(
+                    &tr!(es: "si el proyecto ya existe: jig start \"tarea\" --project {project}; para crear otro: jig init --project <nombre>", en: "if the project already exists: jig start \"task\" --project {project}; to create another: jig init --project <name>"),
+                ));
                 return code;
             }
         };
@@ -468,7 +504,8 @@ impl App {
         size_left_out(&mut imported["result"], &abs);
         let left_out = left_out_text(&imported["result"]);
         let files = imported["result"]["files"].as_u64().unwrap_or(0);
-        let summary = tr!(es: "Proyecto {project} creado desde {shown} (@1, {files} archivo(s)). Esa carpeta queda como está: edita en la de jig.\n", en: "Project {project} created from {shown} (@1, {files} file(s)). That folder stays as it is: edit in the jig one.\n"
+        let summary = style::plain(
+            &tr!(es: "proyecto {project} creado desde {shown} (@1, {files} archivo(s)); esa carpeta queda como está: edita en la de jig", en: "project {project} created from {shown} (@1, {files} file(s)); that folder stays as it is: edit in the jig one"),
         );
         let (model, human) = (self.declared_model(), self.declared_human());
         let (responsible, responsible_kind) = (
@@ -482,10 +519,13 @@ impl App {
             // lang:begin
         );
         if started.is_err() {
-            err(
-                &tr!(es: "{summary}{left_out}Falta tu carpeta: jig start \"tarea\" --project {project}\n", en: "{summary}{left_out}Your folder is missing: jig start \"task\" --project {project}\n"
-                ),
-            );
+            let word = style::bad(msg!(es: "Falta tu carpeta", en: "Your folder is missing").get());
+            let how = tr!(es: "jig start \"tarea\" --project {project}", en: "jig start \"task\" --project {project}");
+            err(&format!(
+                "{}{summary}{left_out}{}",
+                style::head(word, ""),
+                style::next(&how)
+            ));
         }
         let started = started.map(|mut started| {
             for key in ["excluded", "excluded_count", "secrets_entered"] {
@@ -494,7 +534,12 @@ impl App {
             started
         });
         self.finish(started, |v| {
-            format!("{}{summary}{left_out}", render_verify::start(v))
+            let answer = render_verify::start(v);
+            // The path stays the first line, and whatever to do next the last one.
+            match answer.split_once('\n') {
+                Some((path, rest)) => format!("{path}\n{summary}{left_out}{rest}"),
+                None => format!("{answer}\n{summary}{left_out}"),
+            }
         })
     }
 
@@ -562,14 +607,15 @@ impl App {
                 match found.as_slice() {
                     [one] => (PathBuf::from(text(one, "path")), text(one, "folder").into()),
                     [] => {
-                        err(
-                            msg!(es: "No hay ninguna carpeta así: jig folders las lista y jig start \"tarea\" crea una.\n", en: "There is no such folder: jig folders lists them and jig start \"task\" creates one.\n").get(),
-                        );
+                        let why = msg!(es: "no hay ninguna así (jig folders las lista)", en: "there is none like that (jig folders lists them)").get();
+                        let how = msg!(es: "jig start \"tarea\"", en: "jig start \"task\"").get();
+                        err(&(style::head(no_folder(), why) + &style::next(how)));
                         return EXIT_USAGE;
                     }
                     many => {
-                        let mut list =
-                            String::from(msg!(es: "Hay varias carpetas; di cuál con jig open <carpeta>:\n", en: "There are several folders; say which with jig open <folder>:\n").get());
+                        let word =
+                            style::bad(msg!(es: "Varias carpetas", en: "Several folders").get());
+                        let mut list = style::head(word, "");
                         for r in many {
                             list.push_str(&format!(
                                 "  {}  {}\n",
@@ -577,6 +623,9 @@ impl App {
                                 term::line(&jig_types::stored::shown_name(text(r, "task")))
                             ));
                         }
+                        list.push_str(&style::next(
+                            msg!(es: "jig open <carpeta>", en: "jig open <folder>").get(),
+                        ));
                         err(&list);
                         return EXIT_USAGE;
                     }
@@ -589,7 +638,8 @@ impl App {
             out(&format!("{}\n", term::line(&path.to_string_lossy())));
         }
         if editor && let Err(message) = open_editor(&path) {
-            err(&tr!(es: "No se abrió: {}\n", en: "Not opened: {}\n", term::line(&message)));
+            let word = style::bad(msg!(es: "No abierto", en: "Not opened").get());
+            err(&style::head(word, &term::line(&message)));
             return EXIT_OTHER;
         }
         0
@@ -677,10 +727,14 @@ mod tests {
 
     #[test]
     fn the_version_names_the_trunk_it_was_built_from_when_known() {
-        assert_eq!(version_line("jig", "1.2.3", None), "jig 1.2.3");
-        assert_eq!(
-            version_line("jig", "1.2.3", Some("@9")),
-            "jig 1.2.3 (tronco @9)"
-        );
+        use jig_types::lang::{self, Lang};
+        for (lang, said) in [
+            (Lang::Es, "jig 1.2.3 (tronco @9)"),
+            (Lang::En, "jig 1.2.3 (trunk @9)"),
+        ] {
+            let _speaking = lang::enter(Some(lang));
+            assert_eq!(version_line("jig", "1.2.3", None), "jig 1.2.3");
+            assert_eq!(version_line("jig", "1.2.3", Some("@9")), said);
+        }
     }
 }

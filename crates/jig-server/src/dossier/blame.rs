@@ -1,6 +1,8 @@
 //! Which change introduced a line (contract F6 §2.5): the file's history walked backwards, one
 //! `line_hunks` diff per change that touched it. No renames: a delete and a later add start over.
 
+use std::borrow::Cow;
+
 use jig_core::line_hunks;
 
 /// One step of a file's history, newest first when passed to [`origin_of_line`].
@@ -15,50 +17,62 @@ pub struct Step {
 /// Walks `steps` (newest first; `after` of the first is the content being asked about) and returns
 /// the change that introduced 0-based line `line` of the content `current`.
 ///
-/// `contents` supplies, lazily, the content `before` each step is already given; the content after a
-/// step is the `before` of the step that follows it in time, i.e. the previous element walked.
-pub fn origin_of_line(current: &[u8], steps: &[Step], line: usize) -> Option<u64> {
-    let mut after: &[u8] = current;
+/// A step is asked for only while the line is not placed, so whoever reads its content when asked
+/// reads no more history than that. The content after a step is the `before` of the step that
+/// follows it in time, i.e. the previous element walked.
+pub fn origin_of_line<E>(
+    current: &[u8],
+    steps: impl IntoIterator<Item = Result<Step, E>>,
+    line: usize,
+) -> Result<Option<u64>, E> {
+    let mut after = Cow::Borrowed(current);
     let mut pos = line;
     for step in steps {
-        let Some(before) = &step.before else {
-            return Some(step.tx);
+        let step = step?;
+        let Some(before) = step.before else {
+            return Ok(Some(step.tx));
         };
         let mut shift: isize = 0;
-        for h in line_hunks(before, after) {
+        for h in line_hunks(&before, &after) {
             if h.b_start <= pos && pos < h.b_end {
-                return Some(step.tx);
+                return Ok(Some(step.tx));
             }
             if h.b_end <= pos {
                 shift += (h.b_end - h.b_start) as isize - (h.a_end - h.a_start) as isize;
             }
         }
         pos = (pos as isize - shift).max(0) as usize;
-        after = before;
+        after = Cow::Owned(before);
     }
-    None
+    Ok(None)
 }
 
 /// The change that introduced every line of `current`, in one walk over `steps` (newest first, as
-/// for [`origin_of_line`]). `None` for a line whose origin cannot be told (the history that
-/// created the file is missing). Costs one diff per step, however many lines the file has.
-pub fn owners(current: &[u8], steps: &[Step]) -> Vec<Option<u64>> {
+/// for [`origin_of_line`]) that stops when no line is left to place. `None` for a line whose origin
+/// cannot be told (the history that created the file is missing). Costs one diff per step, however
+/// many lines the file has.
+pub fn owners<E>(
+    current: &[u8],
+    steps: impl IntoIterator<Item = Result<Step, E>>,
+) -> Result<Vec<Option<u64>>, E> {
     let total = jig_core::split_lines(current).len();
     let mut owner: Vec<Option<u64>> = vec![None; total];
     // The lines not placed yet: (position in the content after the step, line of `current`).
     let mut live: Vec<(usize, usize)> = (0..total).map(|i| (i, i)).collect();
-    let mut after: &[u8] = current;
-    for step in steps {
-        if live.is_empty() {
+    let mut after = Cow::Borrowed(current);
+    let mut steps = steps.into_iter();
+    while !live.is_empty() {
+        let Some(step) = steps.next() else {
             break;
-        }
-        let Some(before) = &step.before else {
+        };
+        let step = step?;
+        let Some(before) = step.before else {
             for (_, line) in live.drain(..) {
                 owner[line] = Some(step.tx);
             }
             break;
         };
-        let hunks = line_hunks(before, after);
+        let hunks = line_hunks(&before, &after);
         let mut next = Vec::with_capacity(live.len());
         let (mut h, mut shift) = (0usize, 0isize);
         for (pos, line) in live {
@@ -74,14 +88,41 @@ pub fn owners(current: &[u8], steps: &[Step]) -> Vec<Option<u64>> {
             }
         }
         live = next;
-        after = before;
+        after = Cow::Owned(before);
     }
-    owner
+    Ok(owner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(steps: &[Step]) -> impl Iterator<Item = Result<Step, ()>> + '_ {
+        steps.iter().cloned().map(Ok)
+    }
+
+    fn origin_of_line(current: &[u8], steps: &[Step], line: usize) -> Option<u64> {
+        super::origin_of_line(current, read(steps), line).unwrap()
+    }
+
+    fn owners(current: &[u8], steps: &[Step]) -> Vec<Option<u64>> {
+        super::owners(current, read(steps)).unwrap()
+    }
+
+    #[test]
+    fn nothing_older_than_the_answer_is_asked_for() {
+        let (now, steps) = history();
+        // Fails if the walk asks for what comes after `n` steps.
+        let only = |n: usize| read(&steps[..n]).chain(std::iter::once_with(|| Err(())));
+        assert_eq!(super::origin_of_line(&now, only(1), 0), Err(()));
+        assert_eq!(super::origin_of_line(&now, only(3), 0), Ok(Some(2)));
+        assert_eq!(super::origin_of_line(&now, only(2), 2), Ok(Some(3)));
+        assert_eq!(
+            super::owners(&now, only(4)),
+            Ok(vec![Some(2), Some(1), Some(3)])
+        );
+        assert_eq!(super::owners(b"", only(0)), Ok(Vec::new()));
+    }
 
     fn step(tx: u64, before: Option<&str>) -> Step {
         Step {

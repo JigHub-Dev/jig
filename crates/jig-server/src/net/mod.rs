@@ -108,6 +108,11 @@ pub fn load_memory(home: &Path, explicit: Option<&Path>) -> Result<(u64, u64)> {
     config::load_memory(home, explicit)
 }
 
+/// `[auto_photos]`; a file that cannot be read has already stopped `jigd` at its start.
+pub(crate) fn load_auto_photos(home: &Path, explicit: Option<&Path>) -> crate::autophoto::Tuning {
+    config::load_auto_photos(home, explicit).unwrap_or_default()
+}
+
 /// `[server] shutdown_grace_s`: how long [`Server::drain`] lets what is being served finish.
 pub fn load_shutdown_grace(home: &Path, explicit: Option<&Path>) -> Result<std::time::Duration> {
     config::load_shutdown_grace(home, explicit)
@@ -154,6 +159,7 @@ impl Server {
         self.copies.configure(cfg.limits.copies);
         self.reads.configure(cfg.limits.copy_reads_per_identity);
         self.set_send_pace(cfg.send_window, cfg.send_min);
+        crate::draft_names::serves_network(self.home());
         // A second listener of the same server would leave the first one's: both see one clock.
         let _ = self.dpop_clock.set(auth.clock_notice());
         auth.check_keys(http::wall_clock_ms()).map_err(|e| {

@@ -79,6 +79,8 @@ impl Lab {
         std::fs::write(src.path().join("jig.toml"), toml).unwrap();
         std::fs::create_dir(src.path().join("src")).unwrap();
         std::fs::write(src.path().join("src/a.txt"), "ok\n").unwrap();
+        // The servers of every test live in this one process: 256 open files, what macOS gives, are few.
+        jig_fs::raise_nofile_limit();
         // A claim a test leaves unanswered comes back long before the test gives up.
         let server = Server::open_with(home.path(), work.path(), policy)
             .unwrap()

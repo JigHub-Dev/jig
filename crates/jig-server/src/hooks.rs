@@ -17,6 +17,7 @@
 // lang:file
 
 use jig_types::msg;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::batch::{GateRun, Regenerated};
@@ -113,6 +114,33 @@ pub(crate) trait Folders: std::fmt::Debug + Send + Sync {
 
     /// Before a collection: drops what free folders still name of refused changes.
     fn forget_refused_photos(&self, p: &Project) -> Result<()>;
+
+    /// Starts the automatic photos of the open folders once `server` serves; `None` where no agent
+    /// works in folders. `net_config` is the file `jigd` was told to read instead of its own.
+    fn photograph(
+        &self,
+        _server: &Arc<Server>,
+        _net_config: Option<&Path>,
+    ) -> Option<Box<dyn AutoPhotographer>> {
+        None
+    }
+}
+
+/// The automatic photos of a serving program, as the server has to think of them.
+pub(crate) trait AutoPhotographer: std::fmt::Debug + Send + Sync {
+    /// Folders may have been opened or released.
+    fn resync(&self);
+    /// The server is stopping.
+    fn stop(&self);
+    /// How many open folders are watched.
+    fn watching(&self) -> usize;
+    /// An order did not fit under the limit on bytes of the project these are the trunks of, short
+    /// by `short` bytes: drops the oldest automatic photos that free that much, and no more, so
+    /// that they are never why an order does not fit. Whether anything went, and so whether to ask
+    /// again.
+    fn make_room(&self, trunks: &[Arc<Project>], short: u64) -> bool;
+    /// What `status` says while none are being taken for lack of room.
+    fn notice(&self) -> Option<&'static str>;
 }
 
 /// What the program adds around the verifier: today, the repairer.

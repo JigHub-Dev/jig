@@ -155,13 +155,13 @@ fn a_batch_equals_landing_the_same_changes_one_at_a_time() {
         let (sequential, entered) = plan_one_by_one(&tip, &inputs);
         let members: Vec<usize> = plan.members.iter().map(|m| m.index).collect();
         assert_eq!(members, entered);
-        let last = plan.members.last().map_or(tip.clone(), |m| m.after.clone());
-        assert_eq!(last, sequential);
+        let last = plan.members.last().map_or(&tip, |m| &*m.after);
+        assert_eq!(*last, sequential);
         // Every member's tree is the previous one plus its own changes.
-        let mut prev = tip.clone();
+        let mut prev = &tip;
         for m in &plan.members {
-            assert_eq!(apply(&prev, &m.changes), m.after);
-            prev = m.after.clone();
+            assert_eq!(apply(prev, &m.changes), *m.after);
+            prev = &m.after;
         }
         // Every input is a member or has a rejection, once.
         assert_eq!(plan.members.len() + plan.rejected.len(), n);

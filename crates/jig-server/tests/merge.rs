@@ -76,8 +76,9 @@ fn same_lines_conflict_with_an_exact_report_and_the_trunk_does_not_change() {
     assert_eq!(c["theirs_change"]["tx"], a["tx"]);
     assert_eq!(c["theirs_change"]["motive"], "cambia la cinco a A");
     assert_eq!(c["theirs_change"]["agent"], "a1");
-    // No conflict marks anywhere: the folder keeps its own version.
-    assert_eq!(read(&p2, "doc.txt"), NINE.replace("l5", "FIVE-B"));
+    // The clashing file carries the marks, with the folder's own version inside.
+    let marked = "<<<<<<< mine\nFIVE-B\n||||||| base\nl5\n=======\nFIVE-A\n>>>>>>> theirs";
+    assert_eq!(read(&p2, "doc.txt"), NINE.replace("l5", marked));
 }
 
 #[test]

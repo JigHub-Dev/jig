@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use jig_agentkit::{Lang, hooks, texts};
 use jig_types::{msg, tr};
 
+use crate::style;
+
 fn claude_dir() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(d));
@@ -60,12 +62,19 @@ pub fn install_global() -> Result<String, String> {
         }
         write(&settings, &text)?;
     }
-    Ok(tr!(
-        es: "Kit de jig instalado para todos tus proyectos: {}, {} y los hooks en {} (copia previa: settings.json.jig-backup). Los hooks no hacen nada fuera de una carpeta de jig.\n", en: "jig kit installed for all your projects: {}, {} and the hooks in {} (previous copy: settings.json.jig-backup). The hooks do nothing outside a jig folder.\n",
-        rules.display(),
-        skill.display(),
+    let word = msg!(es: "Kit instalado", en: "Kit installed").get();
+    let mut text = style::head(
+        style::good(word),
+        msg!(es: "para todos tus proyectos", en: "for all your projects").get(),
+    );
+    text.push_str(&style::plain(&rules.display().to_string()));
+    text.push_str(&style::plain(&skill.display().to_string()));
+    text.push_str(&style::plain(&tr!(
+        es: "hooks en {} (copia previa: settings.json.jig-backup)",
+        en: "hooks in {} (previous copy: settings.json.jig-backup)",
         settings.display()
-    ))
+    )));
+    Ok(text)
 }
 
 #[cfg(test)]

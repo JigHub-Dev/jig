@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
-use jig_types::{Author, ErrorCode, Hash, JigError, TxId, TxKind, TxRecord};
+use jig_types::{
+    Author, Change, ChangeOp, Dossier, ErrorCode, FolderId, Hash, JigError, RelPath, TxId, TxKind,
+    TxRecord,
+};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::cache::ByteLru;
 
@@ -184,6 +188,168 @@ pub struct TxAbout {
     pub author: Author,
 }
 
+/// A [`TxRecord`] without its changes, which [`TrunkLog::picked`] reads apart.
+#[derive(serde::Deserialize)]
+struct Card {
+    id: TxId,
+    parent: TxId,
+    manifest: Hash,
+    kind: TxKind,
+    motive: String,
+    task: String,
+    author: Author,
+    folder: Option<FolderId>,
+    time_unix_ms: u64,
+    #[serde(default)]
+    dossier: Dossier,
+    #[serde(default)]
+    by_verifier: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum RecordKey {
+    Changes,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum ChangeKey {
+    Path,
+    Op,
+    #[serde(other)]
+    Other,
+}
+
+/// Of the `changes` of a record, the ones whose path `0` accepts: the others are not built.
+struct Picked<'p, F>(&'p mut F);
+struct PickedList<'p, F>(&'p mut F);
+struct PickedChange<'p, F>(&'p mut F);
+/// The path of a change: `None` when it is not wanted, and then nothing is copied.
+struct PickedPath<'p, F>(&'p mut F);
+
+impl<'de, F: FnMut(&str) -> bool> DeserializeSeed<'de> for Picked<'_, F> {
+    type Value = Vec<Change>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> Visitor<'de> for Picked<'_, F> {
+    type Value = Vec<Change>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a record")
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<RecordKey>()? {
+            match key {
+                RecordKey::Changes => {
+                    found = Some(map.next_value_seed(PickedList(&mut *self.0))?);
+                }
+                RecordKey::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        found.ok_or_else(|| de::Error::missing_field("changes"))
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> DeserializeSeed<'de> for PickedList<'_, F> {
+    type Value = Vec<Change>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> Visitor<'de> for PickedList<'_, F> {
+    type Value = Vec<Change>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of changes")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut kept = Vec::new();
+        while let Some(one) = seq.next_element_seed(PickedChange(&mut *self.0))? {
+            kept.extend(one);
+        }
+        Ok(kept)
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> DeserializeSeed<'de> for PickedChange<'_, F> {
+    type Value = Option<Change>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> Visitor<'de> for PickedChange<'_, F> {
+    type Value = Option<Change>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a change")
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut path: Option<Option<RelPath>> = None;
+        let mut op: Option<ChangeOp> = None;
+        while let Some(key) = map.next_key::<ChangeKey>()? {
+            match key {
+                ChangeKey::Path => path = Some(map.next_value_seed(PickedPath(&mut *self.0))?),
+                // Written after the path: not built for a path nobody wants.
+                ChangeKey::Op if !matches!(path, Some(None)) => op = Some(map.next_value()?),
+                ChangeKey::Op | ChangeKey::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        match path.ok_or_else(|| de::Error::missing_field("path"))? {
+            Some(path) => {
+                let op = op.ok_or_else(|| de::Error::missing_field("op"))?;
+                Ok(Some(Change { path, op }))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<'de, F: FnMut(&str) -> bool> DeserializeSeed<'de> for PickedPath<'_, F> {
+    type Value = Option<RelPath>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<F: FnMut(&str) -> bool> Visitor<'_> for PickedPath<'_, F> {
+    type Value = Option<RelPath>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a path")
+    }
+    fn visit_str<E: de::Error>(self, path: &str) -> std::result::Result<Self::Value, E> {
+        if !(self.0)(path) {
+            return Ok(None);
+        }
+        RelPath::new(path)
+            .map(Some)
+            .map_err(|e| E::custom(e.message))
+    }
+}
+
+/// How many records [`TrunkLog::touched_each`] holds at once.
+const TOUCH_BATCH: u64 = 1024;
+/// The most threads that parse one batch.
+const TOUCH_THREADS: usize = 3;
+
 /// Records are kept in runs of this many, which is what enters and leaves the cache.
 const ABOUT_RUN: u64 = 256;
 /// The ceiling of [`ABOUT`].
@@ -252,6 +418,8 @@ pub(crate) struct TrunkLog {
     history: AtomicU64,
     /// How many times a [`TxAbout`] has been read from disk.
     about_reads: AtomicU64,
+    /// How many records [`TrunkLog::touched_each`] has read.
+    touched_reads: AtomicU64,
 }
 
 impl Drop for TrunkLog {
@@ -545,6 +713,7 @@ impl TrunkLog {
             reads: AtomicU64::new(0),
             history: AtomicU64::new(new_history()),
             about_reads: AtomicU64::new(0),
+            touched_reads: AtomicU64::new(0),
         })
     }
 
@@ -641,6 +810,12 @@ impl TrunkLog {
     /// flushes later with [`TrunkLog::sync`].
     pub(crate) fn append_with(&self, record: &TxRecord, durable: bool) -> Result<()> {
         self.write_records(std::slice::from_ref(record), durable)
+    }
+
+    /// [`TrunkLog::append_with`] without a flush for a run of records, written at once: the same
+    /// bytes as one at a time.
+    pub(crate) fn append_run_unsynced(&self, records: &[TxRecord]) -> Result<()> {
+        self.write_records(records, false)
     }
 
     /// Appends all of `records` durably or none of them, also when the process dies midway.
@@ -740,6 +915,31 @@ impl TrunkLog {
         self.reads.load(Ordering::Relaxed)
     }
 
+    /// Record `id` whose `changes` hold only the paths `pick` accepts; it is asked about every one.
+    pub(crate) fn picked(&self, id: TxId, mut pick: impl FnMut(&str) -> bool) -> Result<TxRecord> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let payload = self.payload(id)?;
+        let bad = |e: serde_json::Error| JigError::corrupt(format!("record {id}: {e}"));
+        let card: Card = serde_json::from_slice(&payload).map_err(bad)?;
+        let changes = Picked(&mut pick)
+            .deserialize(&mut serde_json::Deserializer::from_slice(&payload))
+            .map_err(bad)?;
+        Ok(TxRecord {
+            id: card.id,
+            parent: card.parent,
+            manifest: card.manifest,
+            changes,
+            kind: card.kind,
+            motive: card.motive,
+            task: card.task,
+            author: card.author,
+            folder: card.folder,
+            time_unix_ms: card.time_unix_ms,
+            dossier: card.dossier,
+            by_verifier: card.by_verifier,
+        })
+    }
+
     pub(crate) fn head(&self, id: TxId) -> Result<TxHead> {
         let mut kept = self.head.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((of, head)) = *kept
@@ -782,6 +982,12 @@ impl TrunkLog {
 
     /// Record `id`, as much of it as `T` asks for.
     fn parsed<T: serde::de::DeserializeOwned>(&self, id: TxId) -> Result<T> {
+        serde_json::from_slice(&self.payload(id)?)
+            .map_err(|e| JigError::corrupt(format!("record {id}: {e}")))
+    }
+
+    /// The bytes of record `id`, checked against their checksum.
+    fn payload(&self, id: TxId) -> Result<Vec<u8>> {
         // The offset and the file it is of are taken together.
         let (offset, file) = {
             let ix = self.index.read().unwrap_or_else(|e| e.into_inner());
@@ -809,7 +1015,7 @@ impl TrunkLog {
         if crc32fast::hash(&payload) != crc {
             return Err(JigError::corrupt(format!("record {id} fails its checksum")));
         }
-        serde_json::from_slice(&payload).map_err(|e| JigError::corrupt(format!("record {id}: {e}")))
+        Ok(payload)
     }
 
     pub(crate) fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
@@ -818,6 +1024,59 @@ impl TrunkLog {
 
     pub(crate) fn touched(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxTouched>> {
         self.within(range).map(|i| self.parsed(TxId(i))).collect()
+    }
+
+    /// [`TrunkLog::touched`] handed over one at a time, in order: only one batch is held, and a
+    /// few threads parse a long one.
+    pub(crate) fn touched_each(
+        &self,
+        range: impl RangeBounds<u64>,
+        mut each: impl FnMut(TxTouched),
+    ) -> Result<()> {
+        let range = self.within(range);
+        let (mut from, end) = (*range.start(), *range.end());
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(TOUCH_THREADS) as u64;
+        let read = |from: u64, to: u64| -> Result<Vec<TxTouched>> {
+            (from..=to)
+                .map(|i| {
+                    self.touched_reads.fetch_add(1, Ordering::Relaxed);
+                    self.parsed(TxId(i))
+                })
+                .collect()
+        };
+        while from <= end {
+            let to = end.min(from.saturating_add(TOUCH_BATCH - 1));
+            let count = to - from + 1;
+            let parts = if threads < 2 || count < TOUCH_BATCH / 4 {
+                vec![read(from, to)]
+            } else {
+                let share = count.div_ceil(threads);
+                let read = &read;
+                std::thread::scope(|scope| {
+                    let running: Vec<_> = (0..threads)
+                        .map(|n| {
+                            let first = from + n * share;
+                            scope.spawn(move || read(first, to.min(first + share - 1)))
+                        })
+                        .collect();
+                    running
+                        .into_iter()
+                        .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                        .collect::<Vec<_>>()
+                })
+            };
+            for part in parts {
+                part?.into_iter().for_each(&mut each);
+            }
+            from = to + 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn touched_reads(&self) -> u64 {
+        self.touched_reads.load(Ordering::Relaxed)
     }
 
     /// The ids of `range` that exist.
@@ -836,6 +1095,94 @@ impl TrunkLog {
         }
         .min(tip);
         start..=end
+    }
+}
+
+#[cfg(test)]
+mod picked_tests {
+    use super::*;
+
+    fn record(n: u64) -> TxRecord {
+        let e = jig_types::Entry {
+            kind: jig_types::EntryKind::File { executable: false },
+            hash: Hash([1; 32]),
+            size: 3,
+            mode: None,
+        };
+        let path = |p: String| RelPath::new(&p).unwrap();
+        TxRecord {
+            id: TxId(n),
+            parent: TxId(n - 1),
+            manifest: Hash([7; 32]),
+            changes: vec![
+                Change {
+                    path: path(format!("a/{n}")),
+                    op: ChangeOp::Add(e),
+                },
+                Change {
+                    path: path("quote\"d \u{f1}".into()),
+                    op: ChangeOp::Modify { from: e, to: e },
+                },
+                Change {
+                    path: path("z".into()),
+                    op: ChangeOp::Delete(e),
+                },
+            ],
+            kind: TxKind::Land,
+            motive: format!("m{n}"),
+            task: "t".into(),
+            author: Author {
+                agent: "a".into(),
+                model: None,
+                human: Some("h".into()),
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: n,
+            dossier: Default::default(),
+            by_verifier: n.is_multiple_of(2),
+        }
+    }
+
+    #[test]
+    fn a_picked_record_and_the_walk_of_paths_say_what_the_whole_records_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        create(&path).unwrap();
+        let log = TrunkLog::open(&path, |_, _| true).unwrap();
+        // More than one batch, the last one short.
+        let all: Vec<TxRecord> = (1..=TOUCH_BATCH + 300).map(record).collect();
+        log.append_all(&all).unwrap();
+        for wanted in ["quote\"d \u{f1}", "z", "a/2", "nothing"] {
+            let mut asked = Vec::new();
+            let got = log
+                .picked(TxId(2), |p| {
+                    asked.push(p.to_string());
+                    p == wanted
+                })
+                .unwrap();
+            let mut want = all[1].clone();
+            want.changes.retain(|c| c.path.as_str() == wanted);
+            assert_eq!(got, want);
+            assert_eq!(asked, ["a/2", "quote\"d \u{f1}", "z"]);
+        }
+        let mut walked = Vec::new();
+        log.touched_each(2.., |r| {
+            walked.push((
+                r.id,
+                r.changes.into_iter().map(|c| c.path).collect::<Vec<_>>(),
+            ));
+        })
+        .unwrap();
+        let want: Vec<(TxId, Vec<String>)> = all[1..]
+            .iter()
+            .map(|r| {
+                let paths = r.changes.iter().map(|c| c.path.as_str().to_string());
+                (r.id, paths.collect())
+            })
+            .collect();
+        assert_eq!(walked, want);
+        assert_eq!(log.touched_reads(), all.len() as u64 - 1);
     }
 }
 

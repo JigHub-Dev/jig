@@ -71,8 +71,8 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "land",
-        msg!(es: "jig land \"por qué\" [--paths <rutas>] [--notes -] [--follows|--fixes|--relates @N]", en: "jig land \"why\" [--paths <paths>] [--notes -] [--follows|--fixes|--relates @N]"),
-        msg!(es: "tu cambio entra en el tronco como @N.", en: "your change lands on the trunk as @N."),
+        msg!(es: "jig land \"por qué\" [--release] [--paths <rutas>] [--notes -] [--follows|--fixes|--relates @N]", en: "jig land \"why\" [--release] [--paths <paths>] [--notes -] [--follows|--fixes|--relates @N]"),
+        msg!(es: "tu cambio entra en el tronco como @N; --release suelta la carpeta si entró.", en: "your change lands on the trunk as @N; --release frees the folder if it landed."),
         "ficha",
     ),
     (
@@ -89,14 +89,14 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "resolve",
-        msg!(es: "jig resolve <ruta> [--theirs|--mine]", en: "jig resolve <path> [--theirs|--mine]"),
-        msg!(es: "cierra un archivo en conflicto.", en: "closes a file in conflict."),
+        msg!(es: "jig resolve <ruta>... [--theirs|--mine]", en: "jig resolve <path>... [--theirs|--mine]"),
+        msg!(es: "cierra archivos en conflicto.", en: "closes files in conflict."),
         "choques",
     ),
     (
         "undo",
-        msg!(es: "jig undo <foto>", en: "jig undo <snapshot>"),
-        msg!(es: "vuelve tu carpeta a un estado anterior (jig photos).", en: "takes your folder back to an earlier state (jig photos)."),
+        msg!(es: "jig undo <foto> [<ruta>...]", en: "jig undo <snapshot> [<path>...]"),
+        msg!(es: "vuelve tu carpeta, o solo esas rutas, a un estado anterior (jig photos).", en: "takes your folder, or only those paths, back to an earlier state (jig photos)."),
         "ciclo",
     ),
     (
@@ -107,13 +107,13 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "release",
-        same("jig release [--discard]"),
-        msg!(es: "suelta tu carpeta al terminar.", en: "releases your folder when you are done."),
+        msg!(es: "jig release [<carpeta>] [--discard]", en: "jig release [<folder>] [--discard]"),
+        msg!(es: "suelta tu carpeta al terminar; <carpeta> (id o ruta) suelta otra tuya, sin --discard.", en: "releases your folder when you are done; <folder> (id or path) releases another of yours, without --discard."),
         "ciclo",
     ),
     (
         "log",
-        same("jig log [@A..@B] [-n N] [--path P] [--agent A] [--since 2h] [--text T] [--trunk T]"),
+        msg!(es: "jig log [@A..@B] [ruta] [-n N] [--agent A] [--since 2h] [--text T] [--trunk T]", en: "jig log [@A..@B] [path] [-n N] [--agent A] [--since 2h] [--text T] [--trunk T]"),
         msg!(es: "los cambios del tronco; --text busca en motivos y tareas.", en: "the changes of the trunk; --text searches reasons and tasks."),
         "ficha",
     ),
@@ -173,7 +173,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "diff",
-        msg!(es: "jig diff [@N | @A..@B] [ruta] [--stat|--all]", en: "jig diff [@N | @A..@B] [path] [--stat|--all]"),
+        msg!(es: "jig diff [@N | @A..@B] [ruta...] [--stat|--all]", en: "jig diff [@N | @A..@B] [path...] [--stat|--all]"),
         msg!(es: "tu borrador contra su base, o el diff de cambios.", en: "your draft against its base, or the diff of changes."),
         "ficha",
     ),
@@ -235,6 +235,12 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
         "reapply",
         same("jig reapply @N"),
         msg!(es: "trae un cambio revertido como borrador.", en: "brings a reverted change back as a draft."),
+        "revertidos",
+    ),
+    (
+        "remove",
+        same("jig remove @N [@M|@A..@B] [--prepare [--grown]] [--all]"),
+        msg!(es: "quita un cambio viejo sin perder lo posterior. Sin --prepare solo informa; con él, deja una carpeta con lo que se puede quitar solo ya hecho y la lista del resto. Nada entra solo: termina, prueba y haz land. Si la función creció, pregunta a la persona antes de usar --grown.", en: "takes an old change out without losing what came later. Without --prepare it only reports; with it, it leaves a folder with what can go on its own already done and the list of the rest. Nothing lands on its own: finish, test and land. If the feature grew, ask the person before using --grown."),
         "revertidos",
     ),
     (
@@ -433,8 +439,8 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "config",
-        same("jig config lang [en|es]"),
-        msg!(es: "el idioma de jig para ti; sin valor, dice cuál es.", en: "the language of jig for you; with no value, says which it is."),
+        same("jig config lang [en|es] | auto-photos [on|off]"),
+        msg!(es: "tus ajustes: el idioma de jig y las fotos automáticas (en un clon, tras reiniciar el equipo vuelven con tu siguiente orden de jig); sin valor, dice cuál es.", en: "your settings: the language of jig and automatic snapshots (in a clone, after the computer restarts they come back with your next jig command); with no value, says which it is."),
         "operacion",
     ),
     (
@@ -503,20 +509,22 @@ pub fn text(topic: Option<&str>) -> String {
             OVERVIEW.get(),
             TOPICS.join(", ")
         ),
-                Some("ciclo") => msg!(es: "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta; jig release se niega si algo no entró, y --discard lo suelta: el borrador queda en una foto).
+                Some("ciclo") => msg!(es: "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta; jig land \"por qué\" --release entra y la suelta; jig release se niega si algo no entró, y --discard lo suelta: el borrador queda en una foto).
 jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo no guarda foto de la carpeta (para programas que refrescan a menudo). jig sync trae lo nuevo del tronco.
 jig projects lista los proyectos que puedes ver.
 Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
-jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Lo ya
+jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Además, jigd guarda solo una foto cuando tu carpeta deja de cambiar (en jig photos, «automática»; jig config auto-photos off las apaga). En un clon, tras reiniciar el equipo vuelve a guardarlas desde tu siguiente orden de jig. Lo ya
 entrado se deshace con jig revert @N --reason \"motivo\". Nunca edites fuera de tu carpeta.
 Para un cambio que merezca explicación: jig land \"motivo corto\" --notes - --follows @N <<'EOF' … EOF (la nota por la entrada estándar; jig help ficha).
-Siguiente paso: jig start \"tarea\".\n", en: "The cycle: jig start \"task\" → edit in your folder → jig land \"why\" → jig release when done (jig land does not release your folder; jig release refuses if something did not land, and --discard lets it go: the draft stays in a snapshot).
+Un motivo de más de 500 caracteres no se rechaza: lo que no cabe queda entero al principio de las notas.
+Siguiente paso: jig start \"tarea\".\n", en: "The cycle: jig start \"task\" → edit in your folder → jig land \"why\" → jig release when done (jig land does not release your folder; jig land \"why\" --release lands and releases it; jig release refuses if something did not land, and --discard lets it go: the draft stays in a snapshot).
 jig status says what you carry (draft, clashes, distance to the trunk); --no-photo takes no snapshot of the folder (for programs that refresh often). jig sync brings what is new in the trunk.
 jig projects lists the projects you can see.
 Undoing in your folder: jig discard <path>... (or --all) puts files back to your base (like git restore / git checkout -- .) and takes a snapshot first;
-jig photos / jig undo <snapshot> go back to an earlier state (like git reset --hard to a snapshot); jig cat --base <path> shows how it was. What has
+jig photos / jig undo <snapshot> go back to an earlier state (like git reset --hard to a snapshot); jig cat --base <path> shows how it was. jigd also keeps a snapshot by itself when your folder stops changing (“automatic” in jig photos; jig config auto-photos off turns them off). In a clone, after the computer restarts it takes them again from your next jig command. What has
 already landed is undone with jig revert @N --reason \"reason\". Never edit outside your folder.
 For a change that deserves an explanation: jig land \"short reason\" --notes - --follows @N <<'EOF' … EOF (the note on standard input; jig help ficha).
+A reason over 500 characters is not refused: what does not fit stays whole at the start of the notes.
 Next step: jig start \"task\".\n").get()
             .to_string(),
         Some("trust") => msg!(es: "jig trust [--hash <huella> | --always | --revoke]
@@ -569,7 +577,9 @@ reason = \"made-up keys of the tests\"
 The public project notice goes with env or keys on \"warn\" or \"block\"; public_warning = true or false fixes it.
 Turning it on does not take out what already landed: a key that landed stays in the history and has to be changed.\n").get()
             .to_string(),
-        Some("choques" | "conflictos") => msg!(es: "Si jig land dice Conflict (código 3) otro cambió lo mismo:
+        Some("choques" | "conflictos") => msg!(es: "Si jig land dice Conflict (código 3) otro cambió lo mismo.
+Si la primera línea dice «Dejé las marcas en …», tus archivos ya las tienen (el resto de la carpeta no se tocó)
+y empiezas en el paso 2. Antes se guardó una foto. Si no lo dice, empieza en el 1:
   1. jig sync        trae el tronco y separa «llegó del tronco», «tuyo» y «en conflicto». En cada archivo de texto que choca
                      deja lo ya unido y marca solo los tramos que chocan: <<<<<<< mine (lo tuyo) · ||||||| base (como estaba antes) · ======= · >>>>>>> theirs (lo del tronco)
   2. edita cada tramo marcado: deja solo el texto final y borra TODAS las líneas de marca (<<<<<<<, |||||||, =======, >>>>>>>)
@@ -577,7 +587,9 @@ Turning it on does not take out what already landed: a key that landed stays in 
   4. jig land \"por qué\" otra vez
 Último recurso, para borrados, binarios o si no quieres nada de un lado: jig resolve <ruta> --theirs (el archivo entero del tronco; pierdes TODOS tus
 cambios en él) o --mine (el tuyo; pierdes los del tronco). La salida dice cuántas líneas descartó.
-Antes de decidir: jig why <ruta> y jig show @N explican por qué el código del tronco es como es; jig diff @N muestra lo que cambió.\n", en: "If jig land says Conflict (code 3) someone else changed the same thing:
+Antes de decidir: jig why <ruta> y jig show @N explican por qué el código del tronco es como es; jig diff @N muestra lo que cambió.\n", en: "If jig land says Conflict (code 3) someone else changed the same thing.
+If the first line says “I left the marks in …”, your files already have them (the rest of the folder was not touched)
+and you start at step 2. A snapshot was saved first. If it does not say so, start at 1:
   1. jig sync        brings the trunk and separates “came from the trunk”, “yours” and “in conflict”. In each text file that clashes
                      it leaves what is already merged and marks only the stretches that clash: <<<<<<< mine (yours) · ||||||| base (as it was before) · ======= · >>>>>>> theirs (the trunk's)
   2. edit each marked stretch: leave only the final text and delete ALL the mark lines (<<<<<<<, |||||||, =======, >>>>>>>)
@@ -637,13 +649,13 @@ An open review-concern shows in the author's jig status and in jig board. It doe
   (--notes-file nota.md también vale; si nota.md está dentro de la carpeta, jig lo deja fuera del cambio y lo borra)
                      --follows @N --fixes @N --relates @N   (enlaces; el servidor añade reverts, reapplies, batch-with...)
                      --author \"Ana <ana@x.com>\"   (el cambio lo escribió otra persona: exige permiso act_as; la ficha guarda el autor declarado y quién lo unió, comprobado)
-Consultar: jig show @N (jig show @N --diff o jig diff @N [ruta]: el diff por archivo; jig diff @A..@B [ruta]: el neto de un rango; --stat resumen, --all todo el texto), jig log --path <ruta> --agent <a> --since 2h, jig why <ruta>[:línea] (en tu carpeta, o con --folder <carpeta>, habla de tu borrador: las líneas tuyas salen «sin entrar todavía»). Todo acepta --json; jig show @N --diff --json trae la ficha y el diff por tramos en una respuesta.\n", en: "The card of a change (jig show @N): what the agent says (reason, notes, links) apart from what the server checked
+Consultar: jig show @N (jig show @N --diff o jig diff @N [ruta]: el diff por archivo; jig diff @A..@B [ruta]: el neto de un rango; --stat resumen, --all todo el texto), jig log <ruta> --agent <a> --since 2h (una carpeta lista lo de dentro), jig why <ruta>[:línea] (en tu carpeta, o con --folder <carpeta>, habla de tu borrador: las líneas tuyas salen «sin entrar todavía»). Todo acepta --json; jig show @N --diff --json trae la ficha y el diff por tramos en una respuesta.\n", en: "The card of a change (jig show @N): what the agent says (reason, notes, links) apart from what the server checked
 (check, zones, verification, revert, approval). When landing:
   jig land \"reason\" --notes - <<'EOF' … EOF   (the preferred way: the note on standard input, with no file in the folder)
   (--notes-file note.md also works; if note.md is inside the folder, jig leaves it out of the change and deletes it)
                      --follows @N --fixes @N --relates @N   (links; the server adds reverts, reapplies, batch-with...)
                      --author \"Ana <ana@x.com>\"   (someone else wrote the change: needs the act_as permission; the card keeps the declared author and who landed it, checked)
-To look: jig show @N (jig show @N --diff or jig diff @N [path]: the diff per file; jig diff @A..@B [path]: the net of a range; --stat summary, --all the whole text), jig log --path <path> --agent <a> --since 2h, jig why <path>[:line] (in your folder, or with --folder <folder>, it speaks of your draft: your lines show as “not landed yet”). Everything accepts --json; jig show @N --diff --json brings the card and the diff by hunks in one answer.\n").get()
+To look: jig show @N (jig show @N --diff or jig diff @N [path]: the diff per file; jig diff @A..@B [path]: the net of a range; --stat summary, --all the whole text), jig log <path> --agent <a> --since 2h (a folder lists what is inside), jig why <path>[:line] (in your folder, or with --folder <folder>, it speaks of your draft: your lines show as “not landed yet”). Everything accepts --json; jig show @N --diff --json brings the card and the diff by hunks in one answer.\n").get()
             .to_string(),
         Some("pruebas") => msg!(es: "Quién prueba: el servidor, después de entrar («unir primero, probar después»), según el modo del proyecto (en manual, solo con jig verify --now). Solo si el proyecto tiene verificación; sin ella nada se prueba solo.
   Con [verify] agents_test = false los agentes pueden compilar y correr la comprobación o el lint del proyecto,
@@ -655,6 +667,7 @@ To look: jig show @N (jig show @N --diff or jig diff @N [path]: the diff per fil
   Si sale «Sin verde en @N» porque nunca hubo un verde, no se culpa a nadie: arregla las pruebas de la punta con un cambio nuevo (jig land) y pide jig verify --now.
   Con [verify] full_when_idle = true, el servidor corre la batería completa sobre una punta en verde rápido cuando no hay nada más que hacer (una vez por punta; un cambio nuevo la corta).
   jig verify --now --full [--wait]   pide la batería completa aunque la punta ya esté en verde rápido
+  jig verify --forget-receipts [@N]   un verde por comprobante reusa la corrida de ese mismo árbol; con esto vuelve a correr
   jig verify --accept-rules @N --reason \"…\"   solo una persona, en su terminal: dejan de valer las reglas de verde anteriores a @N
     (--wait y export --verify vuelven si no hay runner; --queue-timeout <s> limita la espera a que uno la tome, 600)
   jig verify --cancel   mata la corrida en marcha (también la búsqueda de culpable) sin culpar ni revertir a nadie
@@ -671,6 +684,7 @@ Las zonas delicadas y los cambios revertidos exigen pruebas, pero las corre el s
   If it says “No green at @N” because there has never been a green, nobody is blamed: fix the tip's tests with a new change (jig land) and ask for jig verify --now.
   With [verify] full_when_idle = true, the server runs the full suite on a fast-green tip when there is nothing else to do (once per tip; a new change cuts it off).
   jig verify --now --full [--wait]   asks for the full suite even if the tip is already fast green
+  jig verify --forget-receipts [@N]   a green by receipt reuses the run of that very tree; this makes it run again
   jig verify --accept-rules @N --reason \"…\"   only a person, in their terminal: the green rules older than @N stop applying
     (--wait and export --verify return if there is no runner; --queue-timeout <s> limits the wait for one to take it, 600)
   jig verify --cancel   kills the run in progress (also the culprit search) without blaming or reverting anyone
@@ -693,6 +707,7 @@ Sensitive zones and reverted changes require tests, but the server runs them wit
   jig search --reindex                                   lo reconstruye desde cero (siempre se puede)
 Sin modelo de vectores instalado responde con búsqueda léxica (palabras y trozos de palabra parecidos, no sinónimos) y lo dice en la
 primera línea; con modelo, por significado. Después lee lo hallado con jig cat <ruta> o jig show @N.
+Lo que va tras -- es la pregunta, aunque empiece por --: jig search -- \"--release\".
 Para el modelo (lo hace quien administra la máquina), desde el código fuente de jig:
   cd embed && cargo build --release --features metal      metal usa la GPU de macOS; sin él, CPU
   cp target/release/jig-embed ~/.jig/bin/                 (o la ruta en JIG_EMBED_BIN)
@@ -705,6 +720,7 @@ Para el modelo (lo hace quien administra la máquina), desde el código fuente d
   jig search --reindex                                   rebuilds it from scratch (always possible)
 Without a vector model installed it answers with lexical search (similar words and pieces of words, not synonyms) and says so on the
 first line; with a model, by meaning. Then read what was found with jig cat <path> or jig show @N.
+What follows -- is the question, even when it starts with --: jig search -- \"--release\".
 For the model (whoever administers the machine does it), from jig's source code:
   cd embed && cargo build --release --features metal      metal uses the macOS GPU; without it, CPU
   cp target/release/jig-embed ~/.jig/bin/                 (or the path in JIG_EMBED_BIN)

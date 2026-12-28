@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jig_git::{Header, IDENT_EMAIL_MAX, IDENT_NAME_MAX, MAX_TOKEN_BYTES, Raw};
 use jig_store::Store;
-use jig_types::{Author, ErrorCode, Hash, JigError, RelPath, Spellings, TxId};
+use jig_types::{Author, ChangeOp, ErrorCode, Hash, JigError, RelPath, Spellings, TxId};
 use ring::digest;
 use serde_json::{Value, json};
 
@@ -47,6 +47,14 @@ const ASKED_MAX: usize = 2000;
 const ONLY_LISTED: usize = 100;
 /// The most bytes of the `jig.toml` of a history that are read for its filter.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// Loose manifest records from which a new project's are packed: fewer are not worth a pack.
+const PACK_RECORDS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times an import on this thread wrote its pack again.
+    static REWRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// The mode Git gives a folder inside a tree.
 const DIR: &str = "40000";
@@ -153,9 +161,6 @@ fn in_use(room: &Path, args: &Args<'_>) {
             .insert(caller.id);
     }
 }
-/// The most contents one room holds.
-const ROOM_FILES: usize = 200_000;
-
 fn rooms(home: &Path) -> PathBuf {
     home.join("uploads").join(ROOMS)
 }
@@ -602,12 +607,9 @@ impl Applying {
         }
         let marker = room.join("applying");
         if marker.is_file() {
-            let writer = crate::uploads::writer_of(room);
-            let _one = lock(&writer);
-            staging::forget(room);
-            std::fs::remove_dir_all(room)?;
-            lock(&SIZES).remove(room);
-            crate::upload_events::ended(room, "refused", 0);
+            // With what counts who waits for each file of the room: left behind, the next upload
+            // of the same contents would stay on disk after it is applied.
+            drop_room(room, "refused");
             return Err(refused(
                 ErrorCode::Conflict,
                 "history_apply_crashed",
@@ -987,9 +989,10 @@ impl Server {
         if staged.holds(&part.hash) {
             return Ok(json!({"stored": true}));
         }
-        if files >= ROOM_FILES && !room.join(format!("{file}.part")).exists() {
-            return Err(JigError::invalid(tr!(es: "una subida de historia no pasa de {ROOM_FILES} objetos", en: "a history upload holds at most {ROOM_FILES} objects"))
-            .with_details(json!({"reason": "too_large", "max_files": ROOM_FILES})));
+        let most = self.intake.history_objects_max;
+        if files as u64 >= most && !room.join(format!("{file}.part")).exists() {
+            return Err(JigError::invalid(tr!(es: "una subida de historia no pasa de {most} objetos ([intake] history_objects_max de jigd.toml)", en: "a history upload holds at most {most} objects ([intake] history_objects_max in jigd.toml)"))
+            .with_details(json!({"reason": "too_large", "max_files": most})));
         }
         let admit = |more: u64| {
             if bytes.saturating_add(more) > total {
@@ -1236,7 +1239,7 @@ impl Server {
         named.extend(named_by(&lines));
         let outcome = match &project {
             Some(p) => self.apply_history(args, p, room, &lines),
-            None => self.create_from_history(request_id, args, room, &lines),
+            None => self.create_from_history(request_id, args, room, lines),
         };
         // What the history named has been used.
         if outcome.is_ok() {
@@ -1250,7 +1253,7 @@ impl Server {
         request_id: &str,
         args: &Args<'_>,
         room: &Path,
-        lines: &[Value],
+        lines: Vec<Value>,
     ) -> Result<Value> {
         let name = args.str("project")?;
         self.imports.begin(name)?;
@@ -1265,7 +1268,7 @@ impl Server {
         request_id: &str,
         args: &Args<'_>,
         room: &Path,
-        lines: &[Value],
+        lines: Vec<Value>,
     ) -> Result<Value> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.intake.import_timeout_s);
@@ -1295,15 +1298,21 @@ impl Server {
                 commits[0].parents.clear();
             }
             let branch = declared(args, "branch")?.unwrap_or_else(|| "main".into());
-            if !source.chain(lines, &commits, None)? {
+            if !source.chain(&lines, &commits, None)? {
                 return Err(refused(
                     ErrorCode::Conflict,
                     "non_fast_forward",
                     tr!(es: "lo subido no es una historia de primer padre desde su principio", en: "what you uploaded is not a first-parent history from its start"),
                 ));
             }
-            let config = match commits.last() {
-                Some(head) => source.config(&head.tree)?,
+            // The lists of the file are in `source` now: they are freed before the contents go in.
+            let merged: Vec<Vec<String>> = (lines.into_iter())
+                .map(|line| texts(&line["merged"]).map(str::to_string).collect())
+                .collect();
+            let head_tree = commits.last().map(|c| c.tree.clone());
+            let headers: Vec<Header> = commits.into_iter().map(|c| c.header).collect();
+            let config = match head_tree {
+                Some(tree) => source.config(&tree)?,
                 None => Some(ProjectConfig::default()),
             };
             let settings = config.as_ref().map(|c| c.land.clone()).unwrap_or_default();
@@ -1315,6 +1324,18 @@ impl Server {
                 .map(|c| effective_scan(c.scan.as_ref()));
             screen.listed = usize::MAX;
             screen.versioned = true;
+            // With history, what it adds goes into a pack before anything reads it: it is never a
+            // loose file. What the filter is bound to leave out stays out of the pack.
+            let ahead = match alone {
+                true => None,
+                false => {
+                    let max = self.intake.tree_caps().max_changes();
+                    let never = crate::landfilter::never_lands;
+                    let wanted = added_by(max, &mut source, &headers, never, deadline)?;
+                    let out = |content: &[u8]| screen.leaves_out(content);
+                    Some(Ahead::pack(&staged, room, wanted, &out, deadline)?)
+                }
+            };
             let author = Author {
                 agent: declared(args, "agent")?.unwrap_or_else(|| "agent".into()),
                 model: declared(args, "model")?,
@@ -1322,19 +1343,23 @@ impl Server {
                 responsible: crate::caller::responsible_of(args)?,
             };
             let mut build = Build::new(&staged, screen, self.intake.tree_caps());
-            let total = commits.len() as u64;
-            for (commit, line) in commits.into_iter().zip(lines) {
+            let total = headers.len() as u64;
+            for (header, merged) in headers.into_iter().zip(merged) {
                 check_deadline(Some(deadline))?;
-                let raws = source.changes(&commit.header, self.intake.tree_caps().max_changes())?;
+                let raws = source.changes(&header, self.intake.tree_caps().max_changes())?;
                 let how = How {
                     branch: alone.then_some(branch.as_str()),
                     uploader: Some(&author),
-                    merged: texts(&line["merged"]).map(str::to_string).collect(),
+                    merged,
                 };
-                build.commit(commit.header, raws, how, &mut |oid| source.content(oid))?;
+                build.commit(header, raws, how, &mut |oid| source.content(oid))?;
                 self.imports.step(name, build.commits(), total);
             }
             let mut response = build.finish(&branch, !alone, started)?;
+            if let Some(ahead) = ahead {
+                ahead.settle(&staged, room, deadline)?;
+                response["ms"] = json!(started.elapsed().as_millis() as u64);
+            }
             response["project"] = json!(name);
             Ok((response, slot))
         });
@@ -1425,7 +1450,8 @@ impl Server {
         }
         let headers: Vec<Header> = commits.into_iter().map(|c| c.header).collect();
         // Before the checks read them: `content` then finds each one stored and writes nothing.
-        let wanted = added_by(project, &mut source, &headers, deadline)?;
+        let max = project.tree_caps.max_changes();
+        let wanted = added_by(max, &mut source, &headers, |_| false, deadline)?;
         let mut packed = pack_contents(project, room, &wanted, deadline)?;
         let mut tracked = Tracked::new(&mut source);
         let mut used = HashSet::new();
@@ -1481,12 +1507,12 @@ impl Server {
 /// The contents the commits of a history add, in history order. Blocked paths are left out: they
 /// are never stored. What is wrong with a commit is left for the checks to report.
 fn added_by(
-    project: &Project,
+    max: usize,
     source: &mut Converted<'_>,
     commits: &[Header],
+    never: fn(&RelPath) -> bool,
     deadline: Instant,
 ) -> Result<Vec<Hash>> {
-    let max = project.tree_caps.max_changes();
     let mut seen = HashSet::new();
     let mut added = Vec::new();
     for commit in commits {
@@ -1497,7 +1523,9 @@ fn added_by(
         for raw in raws {
             if raw.status == b'D'
                 || !matches!(raw.new_mode.as_str(), "100644" | "100755" | "120000")
-                || safe_path(&raw.path).map_or(true, |path| jig_scan::is_blocked_path(&path))
+                || safe_path(&raw.path).map_or(true, |path| {
+                    jig_scan::is_blocked_path(&path) || never(&path)
+                })
             {
                 continue;
             }
@@ -1568,19 +1596,44 @@ pub(crate) fn pack_contents<'a>(
         pack: None,
     };
     let _gate = project.ext.gate.enter();
-    project.store.mark_packs_allowed()?;
-    let blobs = project.store.blobs();
+    let all = |_: &[u8]| false;
+    packed.pack = write_pack(
+        &project.store,
+        room,
+        hashes,
+        &all,
+        deadline,
+        &mut packed.written,
+    )?;
+    Ok(packed)
+}
+
+/// Writes into one new pack of `store` the contents `hashes` wait with in `room` and the store does
+/// not have, except those `skip` answers for, each one added to `written` before it goes in. Answers
+/// the name of the pack; `None` when there was nothing or so little that it was left loose.
+fn write_pack(
+    store: &Store,
+    room: &Path,
+    hashes: &[Hash],
+    skip: &dyn Fn(&[u8]) -> bool,
+    deadline: Instant,
+    written: &mut HashSet<Hash>,
+) -> Result<Option<String>> {
+    store.mark_packs_allowed()?;
+    let blobs = store.blobs();
     let mut series = blobs.series()?;
     for hash in hashes {
         check_deadline(Some(deadline))?;
         if blobs.contains(hash) {
             continue;
         }
-        let Some((content, _)) = pack::waiting_content(Some(&project.store), room, hash, u8::MAX)?
-        else {
+        let Some((content, _)) = pack::waiting_content(Some(store), room, hash, u8::MAX)? else {
             continue;
         };
-        packed.written.insert(*hash);
+        if skip(&content) {
+            continue;
+        }
+        written.insert(*hash);
         match pack::record_of(room, hash) {
             Some(record) => series.add_record(*hash, record, content)?,
             None => {
@@ -1588,8 +1641,85 @@ pub(crate) fn pack_contents<'a>(
             }
         }
     }
-    packed.pack = series.publish_named()?;
-    Ok(packed)
+    series.publish_named()
+}
+
+/// What an import with history wrote into a pack of its staged project ahead of the checks. All of
+/// it is in the staging folder, which goes whole if the import does not finish.
+struct Ahead {
+    wanted: Vec<Hash>,
+    written: HashSet<Hash>,
+    pack: Option<String>,
+}
+
+impl Ahead {
+    fn pack(
+        store: &Store,
+        room: &Path,
+        wanted: Vec<Hash>,
+        skip: &dyn Fn(&[u8]) -> bool,
+        deadline: Instant,
+    ) -> Result<Ahead> {
+        let mut written = HashSet::new();
+        let pack = write_pack(store, room, &wanted, skip, deadline, &mut written)?;
+        Ok(Ahead {
+            wanted,
+            written,
+            pack,
+        })
+    }
+
+    /// Call it once the commits are in, before the project is published. What the filters left out
+    /// is taken out: a pack cannot lose one content, so it is removed and written again with what
+    /// the changes name. Then the loose manifest records are packed.
+    fn settle(self, store: &Store, room: &Path, deadline: Instant) -> Result<()> {
+        let mut used = HashSet::new();
+        for n in 1..=store.tip().0 {
+            check_deadline(Some(deadline))?;
+            for change in &store.record(TxId(n))?.changes {
+                if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &change.op {
+                    used.insert(e.hash);
+                }
+            }
+        }
+        let blobs = store.blobs();
+        if !self.written.is_subset(&used) {
+            #[cfg(test)]
+            REWRITTEN.set(REWRITTEN.get() + 1);
+            if let Some(name) = &self.pack {
+                blobs.drop_pack(name)?;
+            }
+            for hash in self.written.difference(&used) {
+                blobs.remove_loose(hash)?;
+            }
+            let kept: Vec<Hash> = (self.wanted.into_iter())
+                .filter(|hash| used.contains(hash))
+                .collect();
+            let all = |_: &[u8]| false;
+            write_pack(store, room, &kept, &all, deadline, &mut HashSet::new())?;
+            if let Some(lost) = kept.iter().find(|hash| !blobs.contains(hash)) {
+                return Err(JigError::corrupt(format!("blob {lost} was not stored")));
+            }
+        }
+        let records: HashSet<Hash> = (blobs.list_records(Duration::ZERO).into_iter())
+            .map(|record| record.0)
+            .collect();
+        if records.len() >= PACK_RECORDS {
+            check_deadline(Some(deadline))?;
+            blobs.repack(&jig_store::RepackOptions {
+                grace: Duration::ZERO,
+                max_depth: jig_store::DEFAULT_MAX_DEPTH,
+                is_live: &|hash| records.contains(hash) || used.contains(hash),
+                keep_loose: &|_| false,
+                hints: &HashMap::new(),
+                dry_run: false,
+                max_loose_bytes: None,
+                keep_old_packs: true,
+                cache_bytes: 16 << 20,
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// A text the request declares, without its spaces.
@@ -1736,6 +1866,46 @@ mod tests {
         let again = apply(&fx, None, &[&one]);
         assert_eq!(again["ok"], true, "{again}");
         assert!(!room.path().join("applying").exists());
+    }
+
+    /// Every file under `dir`.
+    fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.path() {
+                path if path.is_dir() => found.extend(files_under(&path)),
+                path => found.push(path),
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_discarded_upload_does_not_keep_the_next_one_on_disk() {
+        let fx = fixture();
+        fx.ok("project_create", json!({"project": "p"}));
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let rooms = fx.server.home.join("uploads").join(super::ROOMS);
+        // As a client does: it says what it has to send, sends it and applies.
+        let sent = || {
+            let line = line(&fx, &one);
+            let mut hashes = vec![line["commit"].clone()];
+            hashes.extend(line["trees"].as_array().unwrap().clone());
+            hashes.extend(line["blobs"].as_object().unwrap().values().cloned());
+            fx.ok("history_missing", json!({"project": "p", "hashes": hashes}));
+            line
+        };
+        let first = sent();
+        let room = std::fs::read_dir(&rooms).unwrap().next().unwrap().unwrap();
+        std::fs::write(room.path().join("applying"), b"").unwrap();
+        let refused = apply_lines(&fx, None, vec![first]);
+        assert_eq!(
+            refused["error"]["details"]["reason"], "history_apply_crashed",
+            "{refused}"
+        );
+        let again = apply_lines(&fx, None, vec![sent()]);
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(files_under(&rooms), Vec::<std::path::PathBuf>::new());
     }
 
     #[test]
@@ -2437,5 +2607,259 @@ mod tests {
             "{refused}"
         );
         assert_eq!(fx.tip("p"), 1, "not even the commit within its paths");
+    }
+
+    /// Imports `lines` as the new project `p`.
+    fn import(fx: &Fixture, lines: &[Value], args: Value) -> Value {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let mut asked = json!({"project": "p", "new": true, "hash": put(fx, text.as_bytes())});
+        for (key, value) in args.as_object().unwrap() {
+            asked[key] = value.clone();
+        }
+        fx.server
+            .handle_value(json!({"id": "", "op": "history_apply", "args": asked}))
+    }
+
+    /// The lines of the history `oids`, oldest first: as [`line`], with each object asked of Git
+    /// and uploaded once, and of each commit only the files it brings.
+    fn lines_of(fx: &Fixture, oids: &[String]) -> Vec<Value> {
+        let mut sent: BTreeMap<String, String> = BTreeMap::new();
+        let mut send = |kind: &str, oid: &str| {
+            (sent.entry(oid.to_string()))
+                .or_insert_with(|| put(fx, &object(fx, kind, oid)))
+                .clone()
+        };
+        let mut before: Vec<String> = Vec::new();
+        oids.iter()
+            .map(|oid| {
+                let mut trees = vec![fx.git(&["rev-parse", &format!("{oid}^{{tree}}")])];
+                for entry in fx.git(&["ls-tree", "-r", "-d", oid]).lines() {
+                    trees.push(entry.split_whitespace().nth(2).unwrap().to_string());
+                }
+                let trees: Vec<String> = trees.iter().map(|id| send("tree", id)).collect();
+                // The trees of the one before are read too.
+                let all: Vec<String> = trees.iter().chain(&before).cloned().collect();
+                before = trees;
+                let mut blobs = BTreeMap::new();
+                let changed = fx.git(&["diff-tree", "-r", "--root", "--no-commit-id", oid]);
+                for entry in changed.lines() {
+                    let id = entry.split_whitespace().nth(3).unwrap();
+                    blobs.insert(id.to_string(), send("blob", id));
+                }
+                json!({"commit": send("commit", oid), "trees": all, "blobs": blobs})
+            })
+            .collect()
+    }
+
+    /// `len` bytes that no compression shrinks.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut block = Hash::of(b"noise");
+        while out.len() < len {
+            out.extend_from_slice(&block.0);
+            block = Hash::of(&block.0);
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Seventy commits, each one growing a file and adding another.
+    fn long_history(fx: &Fixture) -> Vec<String> {
+        let mut log = String::new();
+        (0..70)
+            .map(|n| {
+                log.push_str(&format!("linea numero {n} del registro que crece\n").repeat(4));
+                std::fs::write(fx.repo.path().join("registro.txt"), &log).unwrap();
+                commit(fx, &format!("f{n}.txt"), &format!("archivo {n}\n"), "paso")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_import_with_history_leaves_nothing_loose_and_reads_as_git() {
+        let fx = fixture();
+        let oids = long_history(&fx);
+        let made = import(&fx, &lines_of(&fx, &oids), json!({}));
+        assert_eq!(made["result"]["tx"], 70, "{made}");
+        let project = fx.server.project("p").unwrap();
+        let blobs = project.store.blobs();
+        let usage = blobs.usage();
+        assert_eq!((usage.loose_count, usage.packs), (0, 2), "{usage:?}");
+        assert!(blobs.list_records(std::time::Duration::ZERO).is_empty());
+        for (n, oid) in oids.iter().enumerate() {
+            let record = project.store.record(TxId(n as u64 + 1)).unwrap();
+            let tree = project.store.read_manifest(&record.manifest).unwrap();
+            assert_eq!(tree.len(), n + 2);
+            for (path, entry) in &tree.entries {
+                let there = object(&fx, "blob", &format!("{oid}:{}", path.as_str()));
+                assert_eq!(
+                    blobs.read(&entry.hash).unwrap(),
+                    there,
+                    "@{} {path:?}",
+                    n + 1
+                );
+            }
+        }
+        assert_eq!(blobs.verify_all().problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_the_filter_is_bound_to_leave_out_does_not_make_the_pack_be_written_twice() {
+        let fx = fixture();
+        let program = format!("\u{7f}ELF{}", "codigo".repeat(40));
+        let heavy = "datos que pesan mas de lo que se admite\n".repeat(100);
+        let left_out = [
+            ("herramienta", program.as_str()),
+            ("datos.csv", heavy.as_str()),
+            (".DS_Store", "indice de carpeta"),
+            ("node_modules/dep/index.js", "module.exports = 1\n"),
+        ];
+        let mut oids = vec![commit(
+            &fx,
+            "jig.toml",
+            "[land]\nmax_file_bytes = 2000\n",
+            "reglas",
+        )];
+        oids.extend(long_history(&fx));
+        for (path, text) in left_out {
+            let file = fx.repo.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+            fx.git(&["add", "-f", path]);
+        }
+        oids.push(commit(&fx, "leeme.txt", "esto si entra\n", "de todo"));
+        let before = super::REWRITTEN.get();
+        let made = import(&fx, &lines_of(&fx, &oids), json!({}));
+        assert_eq!(made["ok"], true, "{made}");
+        assert_eq!(super::REWRITTEN.get(), before);
+        let project = fx.server.project("p").unwrap();
+        let (_, tip) = project.store.tip_manifest_shared().unwrap();
+        let blobs = project.store.blobs();
+        for (path, text) in left_out {
+            let path = jig_types::RelPath::new(path).unwrap();
+            assert!(tip.get(&path).is_none(), "{path:?} entered");
+            assert!(!blobs.contains(&Hash::of(text.as_bytes())), "{path:?}");
+        }
+        assert_eq!((blobs.usage().loose_count, blobs.usage().packs), (0, 2));
+    }
+
+    #[test]
+    fn what_a_filter_leaves_out_of_an_import_is_in_no_file_of_the_project() {
+        let fx = fixture();
+        let mut oids = vec![commit(
+            &fx,
+            "jig.toml",
+            "[scan]\nkeys = \"block\"\n",
+            "reglas",
+        )];
+        oids.extend(long_history(&fx));
+        // A version with a key between two without: each one a delta against the one before.
+        let clean = "notas sin nada que ocultar, repetidas\n".repeat(20);
+        let marker = "-----BEGIN ".to_string() + "PRIVATE KEY-----\nAAAAprueba\n";
+        let keyed = format!("{clean}{marker}");
+        let after = format!("{clean}una mas\n");
+        for text in [&clean, &keyed, &after] {
+            oids.push(commit(&fx, "notas.txt", text, "notas"));
+        }
+        // As the client sends them: records, the later ones against the version before.
+        let mut encoder = jig_store::RecordEncoder::new().unwrap();
+        let mut lot = Vec::new();
+        let mut before: Option<(Hash, &[u8])> = None;
+        for text in [&clean, &keyed, &after] {
+            let hash = Hash::of(text.as_bytes());
+            let record = encoder.encode(text.as_bytes(), before).unwrap();
+            lot.push(u8::from(record.base.is_some()) | (u8::from(record.zstd) << 1));
+            lot.extend_from_slice(&hash.0);
+            if let Some(base) = record.base {
+                lot.extend_from_slice(&base.0);
+            }
+            lot.extend_from_slice(&record.size.to_le_bytes());
+            lot.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
+            lot.extend_from_slice(&record.payload);
+            before = Some((hash, text.as_bytes()));
+        }
+        fx.ok(
+            "history_pack",
+            json!({"project": "p", "new": true, "data": STANDARD.encode(lot)}),
+        );
+        let before = super::REWRITTEN.get();
+        let made = import(&fx, &lines_of(&fx, &oids), json!({"takes_secrets": true}));
+        assert_eq!(made["ok"], true, "{made}");
+        // A key is only known by looking inside: the pack is written again.
+        assert_eq!(super::REWRITTEN.get(), before + 1);
+        let kept = made["result"]["kept_by_filter"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{made}");
+        let project = fx.server.project("p").unwrap();
+        let blobs = project.store.blobs();
+        let secret = Hash::of(keyed.as_bytes());
+        assert!(!blobs.contains(&secret), "the version with the key stayed");
+        for file in files_under(&fx.server.home.join("projects")) {
+            let bytes = std::fs::read(&file).unwrap();
+            assert!(
+                !bytes.windows(10).any(|w| w == b"AAAAprueba"),
+                "the key is in {}",
+                file.display()
+            );
+        }
+        // What was a delta against it reads as it is.
+        assert_eq!(
+            blobs.read(&Hash::of(after.as_bytes())).unwrap(),
+            after.as_bytes()
+        );
+        assert_eq!(blobs.verify_all().problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_import_is_held_to_its_quota_by_what_it_takes_packed() {
+        let fx = fixture();
+        let big = noise(2 << 20);
+        std::fs::write(fx.repo.path().join("ruido.bin"), &big).unwrap();
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let lines = vec![line(&fx, &one)];
+        let left = || files_under(&fx.server.home.join("projects")).len();
+        let refused = import(&fx, &lines, json!({"quota_bytes": 1 << 20}));
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        assert_eq!(left(), 0, "nothing of the refused import stays");
+        // Too little to be a pack, and over the quota all the same.
+        let fx = fixture();
+        let one = commit(&fx, "a.txt", "uno\n", "uno");
+        let lines = vec![line(&fx, &one)];
+        let refused = import(&fx, &lines, json!({"quota_bytes": 10}));
+        assert_eq!(refused["error"]["code"], "QuotaExceeded", "{refused}");
+        // More than the quota as it is, less packed.
+        let fx = fixture();
+        let text = "una linea que se repite mucho\n".repeat(80_000);
+        let one = commit(&fx, "grande.txt", &text, "grande");
+        let lines = vec![line(&fx, &one)];
+        let made = import(&fx, &lines, json!({"quota_bytes": 1 << 20}));
+        assert_eq!(made["ok"], true, "{made}");
+    }
+
+    #[test]
+    fn a_damaged_content_enters_no_pack_and_leaves_no_project() {
+        let fx = fixture();
+        let text = "contenido que se va a estropear\n";
+        let one = commit(&fx, "a.txt", text, "uno");
+        let lines = vec![line(&fx, &one)];
+        let room = std::fs::read_dir(fx.server.home.join("uploads").join(super::ROOMS))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let log = room.path().join("objects");
+        let mut bytes = std::fs::read(&log).unwrap();
+        let at = bytes
+            .windows(text.len())
+            .position(|w| w == text.as_bytes())
+            .unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&log, bytes).unwrap();
+        let refused = import(&fx, &lines, json!({}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            files_under(&fx.server.home.join("projects")),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(fx.server.project("p").is_err());
     }
 }

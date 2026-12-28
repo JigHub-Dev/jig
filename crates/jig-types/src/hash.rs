@@ -25,13 +25,18 @@ impl Hash {
 
     /// The 64-character lowercase hexadecimal form.
     pub fn to_hex(&self) -> String {
+        self.hex_digits().iter().map(|b| *b as char).collect()
+    }
+
+    /// The bytes of [`Hash::to_hex`].
+    pub(crate) fn hex_digits(&self) -> [u8; 64] {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut s = String::with_capacity(64);
-        for b in self.0 {
-            s.push(DIGITS[(b >> 4) as usize] as char);
-            s.push(DIGITS[(b & 15) as usize] as char);
+        let mut out = [0; 64];
+        for (pair, b) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            pair[0] = DIGITS[(b >> 4) as usize];
+            pair[1] = DIGITS[(b & 15) as usize];
         }
-        s
+        out
     }
 
     /// Parses exactly 64 hexadecimal characters (either case).

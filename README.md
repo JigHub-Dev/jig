@@ -61,16 +61,19 @@ prints Spanish or English (`JIG_LANG`, else the locale, else English).
 
 ### A clash is shown as the exact lines
 
-When two agents change the same lines, nothing enters and the second one gets both versions. `jig sync` then marks only
-those hunks in the file. Real output of jig 243, trimmed:
+When two agents change the same lines, nothing enters, and `jig land` marks only those hunks in the second one's file,
+with both versions and the base. Real output, trimmed:
 
 ```console
 $ jig land "add: accept strings"
-No entró: 1 archivo chocan con el tronco (@4).
-  calc.py  [líneas]  tus líneas 2 chocan con las del tronco (2), cambiado en @4 «add: use sum» (agente carol)
-      tuyo:    |     return float(a) + float(b)
-      tronco:  |     return sum((a, b))
-El tronco no cambió; tu carpeta conserva tus versiones.
+Not landed  1 file clashes with @2 · I left the marks in calc.py (first I saved your folder in snapshot #2)
+  calc.py  line 2 · @2 carol “add: use sum” · marked in the file
+    yours       return float(a) + float(b)
+    trunk       return sum((a, b))
+  the trunk did not change · your version is inside the marks; the rest of your folder was not touched
+  next: remove the <<<<<<< ||||||| ======= >>>>>>> marks
+        then jig resolve calc.py
+  whole file instead: --theirs drops ALL yours · --mine drops the trunk's
 ```
 
 ## Install
@@ -124,7 +127,7 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
 
 - **One linear trunk.** Each change keeps its reason, task, agent and model; `jig why <path>[:line]`, `jig blame`,
   `jig log` and `jig diff @A..@B` read it back. `jig mark` names points of the history.
-- **Exact conflicts.** The merge is three-way by lines; `jig sync` marks only the clashing hunks.
+- **Exact conflicts.** The merge is three-way by lines; a refused `land` marks only the clashing hunks.
 - **Named trunks.** `jig trunk create v1 --from principal@50 --purpose "1.x fixes"` opens a second line (`principal`
   is the default one); `jig graft v1@12 "why"` carries a change across.
 - **Verifier and auto-revert.** Flaky runs are retried, the culprit is located and reverted, and `jig reapply @N`

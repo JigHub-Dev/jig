@@ -1,14 +1,16 @@
 //! Manifests kept as records: chains, candidates, old whole ones, torn writes, and the size measure.
 
+use std::collections::HashMap;
 use std::fs;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use jig_types::{Entry, EntryKind, Hash, Manifest, RelPath, TxId};
 
 use crate::manifests::record_path;
 use crate::mlist;
 use crate::tests_support::{record_for, setup};
-use crate::{FULL_EVERY, Store};
+use crate::{FULL_EVERY, RepackOptions, Store};
 
 fn path(text: &str) -> RelPath {
     RelPath::new(text).unwrap()
@@ -161,6 +163,107 @@ fn a_sender_that_comes_back_to_a_tree_goes_on_from_its_own_depth() {
     }
     assert_eq!(sent[3].2, 3);
     assert_eq!(header(&store, &sent[3].0).depth, 1);
+}
+
+fn repack(store: &Store, merge: bool) -> Result<crate::RepackReport, jig_types::JigError> {
+    store.sync_blobs().unwrap();
+    store.blobs().repack(&RepackOptions {
+        grace: Duration::ZERO,
+        max_depth: 50,
+        is_live: &|_| true,
+        hints: &HashMap::new(),
+        dry_run: false,
+        max_loose_bytes: None,
+        keep_loose: &|_| false,
+        keep_old_packs: !merge,
+        cache_bytes: 1 << 20,
+    })
+}
+
+/// A history in one pack where what is kept of `victim` is damaged, with a good loose copy of it.
+fn damaged_pack(store: &Store, victim: &Hash, kept: &[u8], loose: PathBuf) -> PathBuf {
+    let dir = store.root_dir().join("blobs/packs");
+    let pack = (fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()))
+        .find(|f| f.extension().is_some_and(|e| e == "pack"))
+        .unwrap();
+    let mut held = fs::read(&pack).unwrap();
+    let at = held.windows(kept.len()).position(|w| w == kept).unwrap();
+    held[at + kept.len() - 1] ^= 0x55;
+    jig_fs::os::set_mode(&pack, 0o644).unwrap();
+    // In place: the store that has it open reads the damage.
+    fs::write(&pack, held).unwrap();
+    let told = store.blobs().verify_packs();
+    assert!(
+        told.problems.iter().any(|p| p.contains(&victim.to_hex())),
+        "{told:?}"
+    );
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    loose
+}
+
+/// A loose copy goes only after the one in the pack was read: that of a new pack, and that of a pack
+/// that was already there.
+#[test]
+fn a_loose_copy_stays_while_the_pack_does_not_read_right() {
+    for (merge, of_a_file) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (_home, store) = fixture();
+        let mut line = vec![store.put_manifest(&tree(1)).unwrap()];
+        for n in 2..=20 {
+            line.push(
+                store
+                    .put_manifest_after(&line[line.len() - 1], &tree(n))
+                    .unwrap(),
+            );
+        }
+        let content: Vec<u8> = (0..4000u32)
+            .flat_map(|n| blake3::hash(&n.to_le_bytes()).as_bytes()[..4].to_vec())
+            .collect();
+        let file = store.put_bytes(&content).unwrap();
+        let blobs = store.root_dir().join("blobs");
+        let (victim, whole, kept, loose) = if of_a_file {
+            (
+                file,
+                content.clone(),
+                content,
+                store.blobs().get_path(&file),
+            )
+        } else {
+            let record = store.blobs().manifest_record(&line[9]).unwrap().unwrap();
+            let loose = record_path(&blobs, &line[9]);
+            (line[9], record.clone(), record, loose)
+        };
+        repack(&store, true).unwrap();
+        assert!(!loose.exists());
+        let loose = damaged_pack(&store, &victim, &kept, loose);
+        fs::write(&loose, &whole).unwrap();
+
+        // With nothing new to pack, and with something.
+        let first = repack(&store, false).unwrap();
+        assert!(
+            loose.is_file(),
+            "merge {merge}, file {of_a_file}: {first:?}"
+        );
+        store.put_bytes(b"something new").unwrap();
+        let done = repack(&store, merge);
+        assert_eq!(done.is_err(), merge, "file {of_a_file}: {done:?}");
+        assert_eq!(
+            fs::read(&loose).unwrap(),
+            whole,
+            "merge {merge}, file {of_a_file}"
+        );
+        assert_eq!(store.read_manifest(&line[19]).unwrap(), tree(20));
+
+        // Another copy of something the pack does keep right goes, as always.
+        let other = record_path(&blobs, &line[3]);
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(
+            &other,
+            store.blobs().manifest_record(&line[3]).unwrap().unwrap(),
+        )
+        .unwrap();
+        repack(&store, false).unwrap();
+        assert!(!other.exists() && loose.is_file());
+    }
 }
 
 #[test]

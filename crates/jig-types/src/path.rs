@@ -90,6 +90,13 @@ pub fn windows_name_problem(path: &str) -> Option<&'static str> {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
+/// To look one up in a map by its text.
+impl std::borrow::Borrow<str> for RelPath {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl RelPath {
     /// Validates `raw` and normalizes it to NFC.
     ///

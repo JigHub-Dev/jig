@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
+use crate::style;
+
 /// Links are for people: no agent declared, and a terminal to read the output.
 pub fn for_people() -> bool {
     std::env::var_os("JIG_AGENT").is_none_or(|a| a.is_empty()) && std::io::stdout().is_terminal()
@@ -140,12 +142,19 @@ pub fn broken(base: &Path, at: Option<&Path>, beside: Option<&Path>) -> Option<S
             && !r.target.join(".jig").join("folder.json").is_file()
     })?;
     let (parent, name) = (r.link.parent()?, Path::new(r.link.file_name()?));
-    Some(tr!(
-        es: "{}: la carpeta de jig a la que apunta ({}) ya no existe. Para recrearla:\n  cd {} && rm {} && {}", en: "{}: the jig folder it points to ({}) no longer exists. To create it again:\n  cd {} && rm {} && {}",
-        quoted(&r.link),
-        quoted(&r.target),
+    let word = msg!(es: "Enlace roto", en: "Broken link").get();
+    let said = style::head(
+        style::bad(word),
+        &tr!(
+            es: "{}: la carpeta de jig a la que apunta ({}) ya no existe", en: "{}: the jig folder it points to ({}) no longer exists",
+            quoted(&r.link),
+            quoted(&r.target),
+        ),
+    ) + &style::next(&format!(
+        "cd {} && rm {} && {}",
         quoted(parent),
         quoted(name),
         crate::term::line(&r.again),
-    ))
+    ));
+    Some(said.trim_end().to_string())
 }

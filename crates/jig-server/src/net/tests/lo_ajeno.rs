@@ -391,6 +391,10 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
             ],
         ),
         ("undo", vec![f.clone()]),
+        (
+            "restore_paths",
+            vec![json!({"folder": "{F}", "photo": 1, "paths": ["a.txt"]})],
+        ),
         ("discard", vec![f.clone()]),
         ("release", vec![f.clone()]),
         ("test_result", vec![json!({"folder": "{F}", "ok": true})]),

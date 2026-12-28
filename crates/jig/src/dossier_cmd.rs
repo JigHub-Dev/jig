@@ -13,6 +13,7 @@ use std::io::Read;
 use serde_json::Value;
 
 use crate::render::format_time;
+use crate::style;
 
 /// The largest notes `jig land` sends (the server's limit).
 pub const NOTES_MAX: usize = 256 * 1024;
@@ -154,91 +155,108 @@ pub fn show(r: &Value, full: bool) -> String {
     let mut out = crate::render_verify::show(r);
     let says = &r["agent_says"];
     if says.is_object() {
-        out.push_str(msg!(es: "\n== Lo que dice el agente (su palabra, no verificada) ==\n", en: "\n== What the agent says (its word, not verified) ==\n").get());
-        out.push_str(&tr!(es: "Motivo: {}\n", en: "Reason: {}\n", flat(s(says, "motive"))));
+        out.push_str(&style::detail(msg!(es: "Lo que dice el agente (no verificado)", en: "What the agent says (not verified)").get()));
+        out.push_str(&style::plain(
+            &tr!(es: "motivo: {}", en: "reason: {}", flat(s(says, "motive"))),
+        ));
         let notes = &says["notes"];
         if notes.is_object() {
             let text = s(notes, "text");
-            out.push_str(
-                &tr!(es: "Notas ({} bytes):\n", en: "Notes ({} bytes):\n", n(notes, "bytes")),
-            );
+            out.push_str(&style::plain(
+                &tr!(es: "notas ({} bytes):", en: "notes ({} bytes):", n(notes, "bytes")),
+            ));
             let total = text.lines().count();
             let shown = if full { total } else { NOTES_LINES };
             for line in text.lines().take(shown) {
-                out.push_str(&format!("  | {line}\n"));
+                out.push_str(&style::plain(&format!("| {line}")));
             }
             if total > shown {
-                out.push_str(&tr!(
-                    es: "  | … {} líneas más (jig show @{} --full)\n",
-                    en: "  | … {} more lines (jig show @{} --full)\n",
+                out.push_str(&style::plain(&tr!(
+                    es: "| … {} líneas más (jig show @{} --full)",
+                    en: "| … {} more lines (jig show @{} --full)",
                     total - shown,
                     n(r, "tx")
-                ));
+                )));
             }
-        } else {
-            out.push_str(msg!(es: "Sin notas largas.\n", en: "No long notes.\n").get());
         }
     }
     let links = &r["links"];
-    if list(links, "out").next().is_some() || list(links, "in").next().is_some() {
-        out.push_str(msg!(es: "\n== Enlaces ==\n", en: "\n== Links ==\n").get());
+    // Said once: by the line above when the answer carries it, else by what the server checked.
+    let told = r["reverted_by"].as_u64();
+    let reverted_by = told.or_else(|| r["server_saw"]["reverted_by"].as_u64());
+    let incoming: Vec<&Value> = list(links, "in")
+        .filter(|l| s(l, "kind") != "reverts" || l["tx"].as_u64() != reverted_by)
+        .collect();
+    if list(links, "out").next().is_some() || !incoming.is_empty() {
+        out.push_str(&style::detail(msg!(es: "enlaces", en: "links").get()));
         for l in list(links, "out") {
             out.push_str(&link_line(l, true));
         }
-        for l in list(links, "in") {
+        for l in incoming {
             out.push_str(&link_line(l, false));
         }
     }
     let origin = &r["declared_origin"];
     if origin.is_object() {
-        out.push_str(msg!(es: "\n== Declarado por el servidor de origen, no comprobado aquí ==\n", en: "\n== Declared by the source server, not checked here ==\n").get());
-        out.push_str(&tr!(
-            es: "proyecto de origen: {}\n",
-            en: "source project: {}\n",
+        out.push_str(&style::detail(msg!(es: "Declarado por el servidor de origen, no comprobado aquí", en: "Declared by the source server, not checked here").get()));
+        out.push_str(&style::plain(&tr!(
+            es: "proyecto de origen: {}",
+            en: "source project: {}",
             flat(s(origin, "project_id"))
-        ));
+        )));
         if origin["check"].is_object() {
-            out.push_str(&format!(
-                "check: {} ({})\n",
+            out.push_str(&style::plain(&format!(
+                "check: {} ({})",
                 flat(s(&origin["check"], "command")),
                 ms(&origin["check"]["duration_ms"])
-            ));
+            )));
         }
         if let Some(green) = origin["green"].as_str() {
-            out.push_str(&tr!(es: "verde: {}\n", en: "green: {}\n", flat(green)));
+            out.push_str(&style::plain(
+                &tr!(es: "verde: {}", en: "green: {}", flat(green)),
+            ));
         }
     }
     let omitted: Vec<String> = list(r, "omitted")
         .map(|f| flat(f.as_str().unwrap_or_default()))
         .collect();
     if !omitted.is_empty() {
-        out.push_str(&tr!(
-            es: "No publicado por el origen: {}.\n",
-            en: "Not published by the source: {}.\n",
+        out.push_str(&style::plain(&tr!(
+            es: "no publicado por el origen: {}",
+            en: "not published by the source: {}",
             omitted.join(", ")
-        ));
+        )));
     }
     let seen = &r["server_saw"];
+    let checked = msg!(es: "Lo que comprobó el servidor", en: "What the server checked").get();
+    let reverted = |by: u64| {
+        style::plain(&style::bad(
+            &tr!(es: "revertido por @{by}", en: "reverted by @{by}"),
+        ))
+    };
+    let mut bring_back = None;
     if seen.is_object() && r["public_view"] == true {
-        out.push_str(msg!(es: "\n== Lo que comprobó el servidor ==\n", en: "\n== What the server checked ==\n").get());
+        out.push_str(&style::detail(checked));
         for field in [
             "check",
             msg!(es: "aprobado por", en: "approved by").get(),
             msg!(es: "unido por", en: "merged by").get(),
             msg!(es: "verificado", en: "verified").get(),
         ] {
-            out.push_str(&tr!(es: "{field}: «(oculto)»\n", en: "{field}: “(hidden)”\n"));
+            out.push_str(&style::plain(
+                &tr!(es: "{field}: «(oculto)»", en: "{field}: “(hidden)”"),
+            ));
         }
-        if let Some(by) = seen["reverted_by"].as_u64() {
-            out.push_str(&tr!(es: "revertido por @{by}.\n", en: "reverted by @{by}.\n"));
+        if let Some(by) = seen["reverted_by"].as_u64().filter(|_| told.is_none()) {
+            out.push_str(&reverted(by));
         }
     } else if seen.is_object() {
-        out.push_str(msg!(es: "\n== Lo que comprobó el servidor ==\n", en: "\n== What the server checked ==\n").get());
+        out.push_str(&style::detail(checked));
         let check = &seen["check"];
         if check.is_object() {
-            out.push_str(&tr!(
-                es: "check: pasó ({}, {}; el servidor lo corrió sobre el tronco más el cambio{})\n",
-                en: "check: passed ({}, {}; the server ran it on the trunk plus the change{})\n",
+            out.push_str(&style::plain(&tr!(
+                es: "check: pasó ({}, {}; el servidor lo corrió sobre el tronco más el cambio{})",
+                en: "check: passed ({}, {}; the server ran it on the trunk plus the change{})",
                 flat(s(check, "command")),
                 ms(&check["duration_ms"]),
                 if n(seen, "batch_size") > 1 {
@@ -246,73 +264,75 @@ pub fn show(r: &Value, full: bool) -> String {
                 } else {
                     String::new()
                 }
-            ));
+            )));
         } else {
-            out.push_str(msg!(es: "check: el servidor no lo corrió para este cambio.\n", en: "check: the server did not run it for this change.\n").get());
+            out.push_str(&style::plain(msg!(es: "check: el servidor no lo corrió para este cambio", en: "check: the server did not run it for this change").get()));
         }
         for z in list(seen, "zones") {
-            out.push_str(&tr!(
-                es: "zona delicada {}: pasó ({})\n",
-                en: "protected zone {}: passed ({})\n",
+            out.push_str(&style::plain(&tr!(
+                es: "zona delicada {}: pasó ({})",
+                en: "protected zone {}: passed ({})",
                 flat(s(z, "command")),
                 ms(&z["duration_ms"])
-            ));
+            )));
         }
         let t = &seen["agent_test"];
         if t.is_object() {
-            out.push_str(&tr!(
-                es: "jig test del agente: código {} ({}, {}). Lo corrió el cliente: es lo que el agente reporta, no una verificación del servidor.\n",
-                en: "agent’s jig test: exit code {} ({}, {}). The client ran it: it is what the agent reports, not a server verification.\n",
+            out.push_str(&style::plain(&tr!(
+                es: "jig test del agente: código {} ({}, {}). Lo corrió el cliente, no el servidor",
+                en: "agent’s jig test: exit code {} ({}, {}). The client ran it, not the server",
                 t["exit_code"],
                 flat(s(t, "command")),
                 ms(&t["duration_ms"])
-            ));
+            )));
         }
         for w in list(seen, "warnings") {
-            out.push_str(&tr!(
-                es: "aviso: {}\n",
-                en: "warning: {}\n",
+            out.push_str(&style::plain(&tr!(
+                es: "aviso: {}",
+                en: "warning: {}",
                 flat(w.as_str().unwrap_or_default())
-            ));
+            )));
         }
         if let Some(by) = seen["approved_by"].as_str() {
-            out.push_str(&tr!(es: "aprobado por: {}\n", en: "approved by: {}\n", flat(by)));
+            out.push_str(&style::plain(
+                &tr!(es: "aprobado por: {}", en: "approved by: {}", flat(by)),
+            ));
         }
         if let Some(by) = seen["merged_by"].as_str() {
-            out.push_str(&tr!(
-                es: "unido por: {} (identidad que el servidor comprobó; el autor «{}» es lo que ese llamador declaró)\n",
-                en: "merged by: {} (identity checked by the server; the author “{}” is what that caller declared)\n",
+            out.push_str(&style::plain(&tr!(
+                es: "unido por: {} (identidad que el servidor comprobó; el autor «{}» es lo que ese llamador declaró)",
+                en: "merged by: {} (identity checked by the server; the author “{}” is what that caller declared)",
                 flat(by),
                 flat(says["author"].as_str().unwrap_or("-"))
-            ));
+            )));
         }
         let res = &seen["resolver"];
         if res.is_object() {
-            out.push_str(&tr!(
-                es: "resuelto por el resolutor ({}): {}\n",
-                en: "resolved by the resolver ({}): {}\n",
+            out.push_str(&style::plain(&tr!(
+                es: "resuelto por el resolutor ({}): {}",
+                en: "resolved by the resolver ({}): {}",
                 flat(s(res, "resolver")),
                 flat(s(res, "explanation"))
-            ));
+            )));
             if res["clean_copy"] == true {
-                out.push_str(msg!(es: "  el resultado del resolutor se verificó en una copia limpia\n", en: "  the resolver’s result was verified in a clean copy\n").get());
+                out.push_str(&style::plain(msg!(es: "  el resultado del resolutor se verificó en una copia limpia", en: "  the resolver’s result was verified in a clean copy").get()));
             }
         }
         let rep = &seen["repair"];
         if rep.is_object() {
-            out.push_str(&tr!(
-                es: "reparación automática de @{} (revertido en @{}): la hizo el reparador ({}), intento {} de {}; veredicto «{}».\n",
-                en: "automatic repair of @{} (reverted at @{}): made by the repairer ({}), attempt {} of {}; verdict “{}”.\n",
+            out.push_str(&style::plain(&tr!(
+                es: "reparación automática de @{} (revertido en @{}): la hizo el reparador ({}), intento {} de {}; veredicto «{}»",
+                en: "automatic repair of @{} (reverted at @{}): made by the repairer ({}), attempt {} of {}; verdict “{}”",
                 n(rep, "of"),
                 n(rep, "revert_tx"),
                 flat(s(rep, "repairer")),
                 n(rep, "attempt"),
                 n(rep, "max_attempts"),
                 flat(s(rep, "verdict"))
-            ));
-            out.push_str(msg!(es: "  lo que el servidor comprobó él mismo sobre el resultado:\n", en: "  what the server itself checked about the result:\n").get());
+            )));
+            out.push_str(&style::plain(msg!(es: "  lo que el servidor comprobó él mismo sobre el resultado:", en: "  what the server itself checked about the result:").get()));
             if rep["clean_copy"] == true {
-                out.push_str(msg!(es: "  - el resultado del reparador se verificó en una copia limpia\n", en: "  - the repairer’s result was verified in a clean copy\n").get());
+                out.push_str(&style::plain(msg!(es: "  - el resultado del reparador se verificó en una copia limpia", en: "  - the repairer’s result was verified in a clean copy").get()));
             }
             for c in list(rep, "checks") {
                 let how = if c["skipped"] == true {
@@ -322,68 +342,70 @@ pub fn show(r: &Value, full: bool) -> String {
                 } else {
                     tr!(es: "falló ({})", en: "failed ({})", ms(&c["duration_ms"]))
                 };
-                out.push_str(&format!(
-                    "  - {}: {how} · {}\n",
+                out.push_str(&style::plain(&format!(
+                    "  - {}: {how} · {}",
                     s(c, "name"),
                     flat(s(c, "command"))
-                ));
+                )));
             }
-            out.push_str(&tr!(
-                es: "  - repetición de las pruebas que fallaron: {} ({})\n",
-                en: "  - rerun of the tests that failed: {} ({})\n",
+            out.push_str(&style::plain(&tr!(
+                es: "  - repetición de las pruebas que fallaron: {} ({})",
+                en: "  - rerun of the tests that failed: {} ({})",
                 flat(s(&rep["rerun"], "command")),
                 if s(&rep["rerun"], "scope") == "narrow" {
                     msg!(es: "solo esas pruebas", en: "only those tests").get()
                 } else {
                     msg!(es: "la batería completa: no se pudo acotar", en: "the full suite: it could not be narrowed").get()
                 }
-            ));
+            )));
             if rep["allow_test_changes"] == true {
-                out.push_str(msg!(es: "  - el proyecto permite cambiar las pruebas (allow_test_changes = true): no se exigió que siguieran intactas.\n", en: "  - the project allows changing tests (allow_test_changes = true): they were not required to stay untouched.\n").get());
+                out.push_str(&style::plain(msg!(es: "  - el proyecto permite cambiar las pruebas (allow_test_changes = true): no se exigió que siguieran intactas", en: "  - the project allows changing tests (allow_test_changes = true): they were not required to stay untouched").get()));
             } else {
-                out.push_str(msg!(es: "  - no se borró ni se saltó ninguna de las pruebas que fallaron.\n", en: "  - none of the tests that failed was deleted or skipped.\n").get());
+                out.push_str(&style::plain(msg!(es: "  - no se borró ni se saltó ninguna de las pruebas que fallaron", en: "  - none of the tests that failed was deleted or skipped").get()));
             }
             let touched: Vec<&str> = list(rep, "test_files_touched")
                 .filter_map(Value::as_str)
                 .collect();
             if !touched.is_empty() {
-                out.push_str(&tr!(
-                    es: "  - OJO: el reparador editó archivos con las pruebas que fallaron: {} (revísalo).\n",
-                    en: "  - CAREFUL: the repairer edited files with the tests that failed: {} (review it).\n",
+                out.push_str(&style::plain(&tr!(
+                    es: "  - OJO: el reparador editó archivos con las pruebas que fallaron: {} (revísalo)",
+                    en: "  - CAREFUL: the repairer edited files with the tests that failed: {} (review it)",
                     touched.join(", ")
-                ));
+                )));
             }
             let why = s(rep, "explanation");
             if !why.is_empty() {
-                out.push_str(&tr!(
-                    es: "  - lo que dice el reparador (texto de un agente, no verificado): {}\n",
-                    en: "  - what the repairer says (text from an agent, not verified): {}\n",
+                out.push_str(&style::plain(&tr!(
+                    es: "  - lo que dice el reparador (texto de un agente, no verificado): {}",
+                    en: "  - what the repairer says (text from an agent, not verified): {}",
                     flat(why)
-                ));
+                )));
             }
         }
         let v = &seen["verified"];
         if v.is_object() {
-            out.push_str(&tr!(
-                es: "verificado: @verde está en @{} ({}), que lo incluye.\n",
-                en: "verified: @verde is at @{} ({}), which includes it.\n",
+            out.push_str(&style::plain(&tr!(
+                es: "verificado: @verde está en @{} ({}), que lo incluye",
+                en: "verified: green is at @{} ({}), which includes it",
                 n(v, "green_tx"),
                 s(v, "scope")
-            ));
+            )));
         } else {
-            out.push_str(msg!(es: "verificado: todavía no (@verde no llega a este cambio).\n", en: "verified: not yet (@verde does not reach this change).\n").get());
+            out.push_str(&style::plain(msg!(es: "verificado: todavía no (@verde no llega a este cambio)", en: "verified: not yet (green does not reach this change)").get()));
         }
         if let Some(by) = seen["reverted_by"].as_u64() {
-            out.push_str(&tr!(
-                es: "revertido por @{by}: jig reapply @{} lo trae de vuelta.\n",
-                en: "reverted by @{by}: jig reapply @{} brings it back.\n",
-                n(r, "tx")
-            ));
+            if told.is_none() {
+                out.push_str(&reverted(by));
+            }
+            bring_back = Some(n(r, "tx"));
         }
     }
     let post: Vec<&Value> = list(r, "post_notes").collect();
     if !post.is_empty() {
-        out.push_str(msg!(es: "\n== Notas posteriores (después de entrar) ==\n", en: "\n== Later notes (after landing) ==\n").get());
+        out.push_str(&style::detail(
+            msg!(es: "notas posteriores (después de entrar)", en: "later notes (after landing)")
+                .get(),
+        ));
         for p in post {
             let state = match (s(p, "kind"), p["closed_by"].as_str()) {
                 ("review-concern", Some(by)) => {
@@ -392,33 +414,35 @@ pub fn show(r: &Value, full: bool) -> String {
                 ("review-concern", None) => msg!(es: "ABIERTA", en: "OPEN").get().to_string(),
                 _ => String::new(),
             };
-            out.push_str(&format!(
-                "{} [{}] {} · {} {}\n",
+            out.push_str(&style::plain(&format!(
+                "{} [{}] {} · {} {}",
                 s(p, "id"),
                 s(p, "kind"),
                 flat(s(p, "agent")),
                 format_time(n(p, "time_unix_ms")),
                 state
-            ));
+            )));
             if let Some(line) = person_line(s(p, "agent"), &p["person"]) {
-                out.push_str(&format!("  {line}\n"));
+                out.push_str(&style::plain(&format!("  {line}")));
             }
             if let Some(line) = p["closed_by"]
                 .as_str()
                 .and_then(|by| person_line(by, &p["closed_by_person"]))
             {
-                out.push_str(&tr!(es: "  cierre {line}\n", en: "  closing {line}\n"));
+                out.push_str(&style::plain(
+                    &tr!(es: "  cierre {line}", en: "  closing {line}"),
+                ));
             }
             for line in s(p, "text").lines().take(NOTES_LINES) {
-                out.push_str(&format!("  | {line}\n"));
+                out.push_str(&style::plain(&format!("| {line}")));
             }
         }
     }
-    out.push_str(&tr!(
-        es: "\nSiguiente paso posible: jig why <ruta>[:línea] para ver por qué una línea es como es; jig note @{} \"texto\" para dejar una observación.\n",
-        en: "\nPossible next step: jig why <path>[:line] to see why a line is the way it is; jig note @{} \"text\" to leave an observation.\n",
-        n(r, "tx")
-    ));
+    let tx = n(r, "tx");
+    out.push_str(&style::next(&match bring_back {
+        Some(back) => format!("jig reapply @{back} · jig show @{tx} --diff"),
+        None => format!("jig show @{tx} --diff"),
+    }));
     out
 }
 
@@ -453,56 +477,71 @@ pub fn log_marks(t: &Value) -> String {
 
 /// `jig why`.
 pub fn why(r: &Value) -> String {
-    let mut out = tr!(
-        es: "{}: {} cambio{} del tronco (hoy @{}).\n",
-        en: "{}: {} trunk change{} (now @{}).\n",
-        s(r, "path"),
+    let line = &r["line"];
+    let history = tr!(
+        es: "{} cambio{} del tronco (hoy @{})",
+        en: "{} trunk change{} (now @{})",
         n(r, "touched_by"),
         if n(r, "touched_by") == 1 { "" } else { "s" },
         n(r, "tip")
     );
-    let line = &r["line"];
-    if line.is_object() {
+    let mut next = None;
+    let mut out = if line.is_object() {
+        let at = format!("{}:{}", s(r, "path"), n(line, "line"));
         if line["draft"] == true {
-            out.push_str(&tr!(
-                es: "Línea {} («{}»): sin entrar todavía (es de tu borrador).\n",
-                en: "Line {} (“{}”): not landed yet (it is in your draft).\n",
-                n(line, "line"),
-                flat(s(line, "text"))
-            ));
+            style::head(
+                style::good(&at),
+                msg!(es: "sin entrar todavía (es de tu borrador)", en: "not landed yet (it is in your draft)").get(),
+            ) + &style::plain(&flat(s(line, "text")))
         } else if line["tx"].is_null() {
-            out.push_str(&tr!(
-                es: "Línea {}: no se pudo atribuir a un cambio.\n",
-                en: "Line {}: could not be attributed to a change.\n",
-                n(line, "line")
-            ));
+            style::head(
+                style::good(&at),
+                msg!(es: "no se pudo atribuir a un cambio", en: "could not be attributed to a change").get(),
+            )
         } else {
-            out.push_str(&tr!(
-                es: "Línea {} («{}») la introdujo @{} el {}: «{}» (agente {}, tarea «{}»).\n",
-                en: "Line {} (“{}”) was introduced by @{} on {}: “{}” (agent {}, task “{}”).\n",
-                n(line, "line"),
-                flat(s(line, "text")),
-                n(line, "tx"),
-                format_time(n(line, "time_unix_ms")),
-                flat(s(line, "motive")),
-                flat(s(line, "agent")),
-                flat(s(line, "task"))
+            next = Some(format!("jig show @{}", n(line, "tx")));
+            let mut card = style::head(
+                style::good(&at),
+                &tr!(
+                    es: "la introdujo @{} · {} · {}",
+                    en: "introduced by @{} · {} · {}",
+                    n(line, "tx"),
+                    flat(s(line, "agent")),
+                    format_time(n(line, "time_unix_ms"))
+                ),
+            );
+            card.push_str(&style::plain(&flat(s(line, "text"))));
+            card.push_str(&style::plain(
+                &tr!(es: "«{}»", en: "“{}”", flat(s(line, "motive"))),
             ));
+            let task = flat(s(line, "task"));
+            if !task.is_empty() && task != flat(s(line, "motive")) {
+                card.push_str(&style::detail(
+                    &tr!(es: "tarea: {task}", en: "task: {task}"),
+                ));
+            }
             let said = crate::render::according_to_git(line);
             if !said.is_empty() {
-                out.push_str(&format!(" {said}\n"));
+                card.push_str(&style::plain(said.trim()));
             }
-            out.push_str(&links_text(line));
+            card.push_str(&links_text(line));
             if let Some(note) = line["note"].as_str() {
-                out.push_str(&tr!(es: "  nota: {}\n", en: "  note: {}\n", flat(note)));
+                card.push_str(&style::plain(
+                    &tr!(es: "nota: {}", en: "note: {}", flat(note)),
+                ));
             }
+            card
         }
+    } else {
+        style::head(style::good(s(r, "path")), &history)
+    };
+    if line.is_object() {
+        out.push_str(&style::detail(&history));
     }
-    out.push_str(msg!(es: "Cambios que lo tocaron, del más reciente al más antiguo:\n", en: "Changes that touched it, newest first:\n").get());
     for c in list(r, "changes") {
-        out.push_str(&tr!(
-            es: "  @{}  {}  {}  {} «{}»\n",
-            en: "  @{}  {}  {}  {} “{}”\n",
+        out.push_str(&style::plain(&tr!(
+            es: "@{}  {}  {}  {} «{}»",
+            en: "@{}  {}  {}  {} “{}”",
             n(c, "tx"),
             format_time(n(c, "time_unix_ms")),
             flat(s(c, "agent")),
@@ -512,17 +551,22 @@ pub fn why(r: &Value) -> String {
                 _ => msg!(es: "modificó", en: "modified").get(),
             },
             flat(s(c, "motive"))
-        ));
+        )));
         let said = crate::render::according_to_git(c);
         if !said.is_empty() {
-            out.push_str(&format!("     {said}\n"));
+            out.push_str(&format!("     {}\n", said.trim()));
         }
         out.push_str(&links_text(c));
         if let Some(note) = c["note"].as_str() {
             out.push_str(&tr!(es: "      nota: {}\n", en: "      note: {}\n", flat(note)));
         }
     }
-    out.push_str(msg!(es: "Siguiente paso posible: jig show @N abre la ficha completa de un cambio.\n", en: "Possible next step: jig show @N opens the full record of a change.\n").get());
+    if next.is_none() && list(r, "changes").next().is_some() {
+        next = Some("jig show @N".to_string());
+    }
+    if let Some(command) = next {
+        out.push_str(&style::next(&command));
+    }
     out
 }
 
@@ -541,42 +585,48 @@ fn links_text(c: &Value) -> String {
 pub fn note(r: &Value) -> String {
     if let Some(id) = r["resolved"].as_str() {
         return if r["already_closed"] == true {
-            tr!(es: "La nota {id} ya estaba cerrada.\n", en: "Note {id} was already closed.\n")
+            style::head(
+                style::good(msg!(es: "Ya cerrada", en: "Already closed").get()),
+                &tr!(es: "nota {id}", en: "note {id}"),
+            )
         } else {
-            tr!(es: "Nota {id} cerrada (cambio @{}).\n", en: "Note {id} closed (change @{}).\n", n(r, "tx"))
+            style::head(
+                style::good(msg!(es: "Cerrada", en: "Closed").get()),
+                &tr!(es: "nota {id} (cambio @{})", en: "note {id} (change @{})", n(r, "tx")),
+            )
         };
     }
-    tr!(
-        es: "Nota {} añadida a @{} ({}). No cambia el cambio: solo se añade a su ficha (jig show @{}).{}\n",
-        en: "Note {} added to @{} ({}). It does not alter the change: it is only added to its record (jig show @{}).{}\n",
-        s(r, "id"),
-        n(r, "tx"),
-        s(r, "kind"),
-        n(r, "tx"),
-        if s(r, "kind") == "review-concern" {
-            msg!(es: " Aparece en jig status del autor y en el tablero hasta que alguien la cierre con --resolve.", en: " It shows in the author’s jig status and on the board until someone closes it with --resolve.").get()
-        } else {
-            ""
-        }
-    )
+    let mut out = style::head(
+        style::good(&tr!(es: "Anotado @{}", en: "Noted @{}", n(r, "tx"))),
+        &tr!(es: "nota {} ({})", en: "note {} ({})", s(r, "id"), s(r, "kind")),
+    );
+    if s(r, "kind") == "review-concern" {
+        out.push_str(&style::plain(&tr!(
+            es: "sale en jig status del autor y en el tablero hasta cerrarla: jig note @{} --resolve {}",
+            en: "shows in the author’s jig status and on the board until closed: jig note @{} --resolve {}",
+            n(r, "tx"),
+            s(r, "id")
+        )));
+    }
+    out + &style::next(&format!("jig show @{}", n(r, "tx")))
 }
 
 /// The open review notes on the changes of the caller (`jig status`, `jig start`) or on the project (`jig board`).
 pub fn concerns(r: &Value) -> String {
     let mut out = String::new();
     for c in list(r, "concerns") {
-        out.push_str(&tr!(
-            es: "Nota de revisión abierta {} sobre @{} (de {}): «{}». Cuando lo atiendas: jig note @{} --resolve {}\n",
-            en: "Open review note {} on @{} (from {}): “{}”. When you have dealt with it: jig note @{} --resolve {}\n",
+        out.push_str(&style::plain(&tr!(
+            es: "Nota de revisión abierta {} sobre @{} (de {}): «{}» · al atenderla: jig note @{} --resolve {}",
+            en: "Open review note {} on @{} (from {}): “{}” · once dealt with: jig note @{} --resolve {}",
             s(c, "id"),
             n(c, "tx"),
             flat(s(c, "by")),
             flat(s(c, "text")),
             n(c, "tx"),
             s(c, "id")
-        ));
+        )));
         if let Some(line) = person_line(s(c, "by"), &c["person"]) {
-            out.push_str(&format!("  {line}\n"));
+            out.push_str(&style::plain(&format!("  {line}")));
         }
     }
     out
@@ -640,6 +690,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reverted_change_says_it_once_and_ends_with_one_next_step() {
+        let mut c = card();
+        c["reverted_by"] = json!(20);
+        c["links"]["in"] =
+            json!([{"kind": "reverts", "tx": 20, "motive": "revert m", "agent": "jig"}]);
+        let t = show(&c, false);
+        assert_eq!(t.matches("revertido por @20").count(), 1, "{t}");
+        assert_eq!(t.matches("siguiente:").count(), 1, "{t}");
+        let last = t.lines().last().unwrap();
+        assert!(
+            last.contains("jig reapply @12") && last.contains("jig show @12 --diff"),
+            "{t}"
+        );
+    }
+
+    #[test]
     fn long_notes_are_cut_unless_asked_for() {
         let mut c = card();
         c["agent_says"]["notes"]["text"] =
@@ -656,7 +722,7 @@ mod tests {
             "changes": [{"tx": 9, "op": "modify", "motive": "m", "agent": "a", "time_unix_ms": 0, "links": [], "note": null}]});
         let t = why(&r);
         assert!(
-            t.contains("Línea 4")
+            t.contains("a.rs:4")
                 && t.contains("@9")
                 && t.contains("corrige a @3")
                 && t.contains("porque sí")

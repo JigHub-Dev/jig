@@ -2,6 +2,7 @@
 //! `jig watch`: prints every change that enters the server's trunk, for as long as it runs. It is the
 //! only command that keeps a connection open, and only while it is running.
 
+use crate::style;
 use std::path::Path;
 use std::time::Duration;
 
@@ -45,9 +46,12 @@ fn reset_line(project: &str, data: &str) -> String {
         "diary_replaced" => msg!(es: "el servidor ya no tiene el mismo registro de avisos", en: "the server no longer has the same notification log").get(),
         _ => msg!(es: "el servidor no puede continuar desde donde iba", en: "the server cannot continue from where it was").get(),
     };
-    tr!(
-        es: "{}: {why}; puede haber cambios sin mostrar (jig log). Se vuelve a empezar desde ahora.\n", en: "{}: {why}; there may be changes not shown (jig log). Starting again from now.\n",
-        crate::term::line(project)
+    style::head(
+        style::bad(msg!(es: "Se vuelve a empezar", en: "Starting again").get()),
+        &tr!(
+            es: "{}: {why}; puede haber cambios sin mostrar (jig log)", en: "{}: {why}; there may be changes not shown (jig log)",
+            crate::term::line(project)
+        ),
     )
 }
 
@@ -68,8 +72,9 @@ pub fn follow(dir: &Path, url: &str, project: &str, trunk: &str, json: bool) -> 
         path.push_str(&format!("&trunk={}", query_value(trunk)));
     }
     if !json {
-        crate::err(&tr!(
-            es: "Esperando cambios de {project} en {url} (Ctrl-C termina).\n", en: "Waiting for changes of {project} at {url} (Ctrl-C to stop).\n"
+        crate::err(&style::head(
+            style::good(msg!(es: "Esperando", en: "Waiting").get()),
+            &tr!(es: "cambios de {project} en {url} (Ctrl-C termina)", en: "for changes of {project} at {url} (Ctrl-C to stop)"),
         ));
     }
     let mut last: Option<String> = None;
@@ -118,9 +123,12 @@ pub fn follow(dir: &Path, url: &str, project: &str, trunk: &str, json: bool) -> 
                 lost = false;
             }
             Ok(status @ (401 | 403 | 404)) => {
-                crate::err(&tr!(
-                    es: "{url} no deja seguir {project} ({status}): comprueba el nombre y entra con jig login {url}.\n", en: "{url} does not let you follow {project} ({status}): check the name and sign in with jig login {url}.\n"
-                ));
+                let why = tr!(es: "{url} no deja seguir {project} ({status}): comprueba el nombre", en: "{url} does not let you follow {project} ({status}): check the name");
+                let head = style::head(
+                    style::bad(msg!(es: "Sin acceso", en: "No access").get()),
+                    &why,
+                );
+                crate::err(&(head + &style::next(&format!("jig login {url}"))));
                 return 1;
             }
             Ok(status) => {

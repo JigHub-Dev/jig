@@ -180,7 +180,7 @@ pub(crate) fn around(
 }
 // lang:end
 
-/// Adds `trunk`, `notices`, and the reversion links to the answers that carry them.
+/// Adds `trunk`, `notices`, the reversion links and `no_land` to the answers that carry them.
 fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
     let agent = args.0.get("agent").and_then(Value::as_str);
     let project = match op {
@@ -193,7 +193,9 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
                     None => server.project(p),
                 })
         }
-        "status" | "sync" | "land" => args.str("folder").and_then(|f| server.folder_project(f)),
+        "status" | "sync" | "land" | "resolve" | "adopt" => {
+            args.str("folder").and_then(|f| server.folder_project(f))
+        }
         _ => return,
     };
     let Ok(project) = project else {
@@ -203,6 +205,12 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
         && project.cfg_cached().is_ok_and(|c| !c.verify.agents_test())
     {
         result["agents_test"] = json!(false);
+    }
+    // What the next step of these answers is depends on it.
+    if matches!(op, "start" | "status" | "sync" | "resolve" | "adopt")
+        && let Some(no_land) = project.no_land()
+    {
+        result["no_land"] = no_land;
     }
     match op {
         "start" | "status" | "sync" | "land" | "folders" => {

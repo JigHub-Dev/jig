@@ -17,6 +17,7 @@ use jig_store::{ByteLru, Store};
 use jig_types::{ErrorCode, Evidence, Hash, JigError, Manifest, TxId, TxRecord};
 use serde_json::{Value, json};
 
+use crate::read::Hidden;
 use crate::server::Server;
 use crate::util::{Args, Result};
 
@@ -36,25 +37,35 @@ const WAIT: Duration = Duration::from_secs(2);
 /// least used leaving first (a bigger set is not kept). A set nobody asks for leaves with the rest of
 /// the idle memory; it never goes stale, as a manifest does not change under its name. It shows nobody anything new: only the whole tree's set is kept,
 /// used only by a request that was just allowed to see all of it (a reader with hidden paths has
-/// its set built from its own tree every time).
+/// it from its own filter every time, [`visible_among`]).
 static CONTENTS: LazyLock<ByteLru<(PathBuf, Hash), HashSet<Hash>>> =
     LazyLock::new(|| ByteLru::new(CONTENTS_BYTES));
 const CONTENTS_BYTES: u64 = 32 << 20;
+
+/// The bytes of the trees that take more than one page, by project directory and manifest hash, so
+/// that each page of a copy does not serialize the whole tree again. Ceiling: [`TREES_BYTES`] for all
+/// projects, released like [`CONTENTS`]. Only the whole tree is kept, and it is read only for a
+/// request that sees all of it: a reader with hidden paths is served from its own filtered tree.
+static TREES: LazyLock<ByteLru<(PathBuf, Hash), Vec<u8>>> =
+    LazyLock::new(|| ByteLru::new(TREES_BYTES));
+const TREES_BYTES: u64 = 48 << 20;
 
 #[cfg(test)]
 thread_local! {
     /// How many sets of contents this thread has built.
     static BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times this thread has serialized a whole tree.
+    static SERIALIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Lets go of the sets no copy asked for in the last `after`. Whether any left.
+/// Lets go of the sets and trees no copy asked for in the last `after`. Whether any left.
 pub(crate) fn release_unused(after: Duration) -> bool {
-    CONTENTS.release_unused(after)
+    CONTENTS.release_unused(after) | TREES.release_unused(after)
 }
 
-/// Bytes of the sets kept.
+/// Bytes of the sets and trees kept.
 pub(crate) fn cache_held() -> u64 {
-    CONTENTS.held()
+    CONTENTS.held() + TREES.held()
 }
 
 fn contents_of(tree: &Manifest) -> Arc<HashSet<Hash>> {
@@ -76,6 +87,36 @@ fn whole_contents(store: &Store, tx: TxId) -> Result<Arc<HashSet<Hash>>> {
     // A slot of the table is a hash and a control byte.
     CONTENTS.insert(key, Arc::clone(&set), set.capacity() as u64 * 33);
     Ok(set)
+}
+
+/// The canonical bytes of the whole tree named `manifest`, remembered in [`TREES`] when they are
+/// more than one page.
+fn whole_tree(store: &Store, manifest: Hash) -> Result<Arc<Vec<u8>>> {
+    let key = (store.dir().to_path_buf(), manifest);
+    if let Some(kept) = TREES.get(&key) {
+        return Ok(kept);
+    }
+    #[cfg(test)]
+    SERIALIZED.set(SERIALIZED.get() + 1);
+    let mut bytes = store.manifest_shared(&manifest)?.canonical_bytes();
+    if bytes.len() <= PAGE {
+        return Ok(Arc::new(bytes));
+    }
+    // What the growing of the buffer left over would count against the ceiling.
+    bytes.shrink_to_fit();
+    let bytes = Arc::new(bytes);
+    TREES.insert(key, Arc::clone(&bytes), bytes.len() as u64);
+    Ok(bytes)
+}
+
+/// Which of `asked` the tree lists at a path that is not hidden. Only the paths of those are matched
+/// against the rules, and no filtered copy of the tree is made.
+fn visible_among(tree: &Manifest, hidden: &Hidden, asked: &HashSet<Hash>) -> HashSet<Hash> {
+    tree.entries
+        .iter()
+        .filter(|(path, e)| asked.contains(&e.hash) && !hidden.hides(path.as_str()))
+        .map(|(_, e)| e.hash)
+        .collect()
 }
 
 /// Who asks for a turn.
@@ -299,24 +340,24 @@ impl Server {
         let project = self.project(args.str("project")?)?;
         let tip = project.store.tip().0;
         let tx = number(args, "tx").unwrap_or(tip);
-        let record = project.store.record(TxId(tx))?;
+        let record = project.store.record_head(TxId(tx))?;
         let hidden = project.hidden_from(args.flag("public_view"), &[Some(tx)])?;
-        let manifest = hidden.tree_shared(project.store.manifest_shared(&record.manifest)?);
-        // A copy checks its tree against this: it is the one of what it was sent.
-        let hash = if hidden.is_empty() {
-            record.manifest
+        let offset = number(args, "offset").unwrap_or(0);
+        // A copy checks its tree against this hash: it is the one of what it was sent.
+        let (hash, (data, next)) = if hidden.is_empty() {
+            let bytes = whole_tree(&project.store, record.manifest)?;
+            (record.manifest, page(&bytes, offset))
         } else {
-            manifest.hash()
+            let shared = project.store.manifest_shared(&record.manifest)?;
+            let bytes = hidden.tree_shared(shared).canonical_bytes();
+            (Hash::of(&bytes), page(&bytes, offset))
         };
-        let (data, next) = page(
-            &manifest.canonical_bytes(),
-            number(args, "offset").unwrap_or(0),
-        );
-        Ok(
-            json!({"project": project.base_name(), "tx": tx, "tip": tip, "manifest": hash,
-                  "data": data, "next": next,
-                  "receive_only": crate::history::only_receives(&project)}),
-        )
+        let mut reply = json!({"project": project.base_name(), "tx": tx, "tip": tip, "manifest": hash,
+                  "data": null, "next": next,
+                  "receive_only": crate::history::only_receives(&project)});
+        // Moved in: `json!` would copy the page.
+        reply["data"] = Value::String(data);
+        Ok(reply)
     }
 
     /// `trunk_records(project, from, offset?)`: the records from `@from` on, one JSON per line.
@@ -360,7 +401,9 @@ impl Server {
             offset = 0;
             tx += 1;
         }
-        Ok(json!({"tip": tip, "data": STANDARD.encode(&bytes), "next": next}))
+        let mut reply = json!({"tip": tip, "data": null, "next": next});
+        reply["data"] = Value::String(STANDARD.encode(&bytes));
+        Ok(reply)
     }
 
     /// `trunk_blobs(project, tx, hashes, offset?)`: contents of the tree of `@tx`; `offset` is the one
@@ -374,22 +417,18 @@ impl Server {
             JigError::invalid(msg!(es: "falta 'tx'", en: "'tx' is missing").get())
         })?;
         let hidden = project.hidden_from(args.flag("public_view"), &[Some(tx)])?;
+        let texts = || wanted.into_iter().flatten().filter_map(Value::as_str);
         let mine = if hidden.is_empty() {
             whole_contents(&project.store, TxId(tx))?
         } else {
-            contents_of(&hidden.tree_shared(project.store.manifest_at(TxId(tx))?))
+            let asked = texts().filter_map(|t| Hash::from_hex(t).ok()).collect();
+            let tree = project.store.manifest_at(TxId(tx))?;
+            Arc::new(visible_among(&tree, &hidden, &asked))
         };
         let mut offset = usize::try_from(number(args, "offset").unwrap_or(0)).unwrap_or(0);
         let mut room = PAGE;
         let mut blobs = Vec::new();
-        for text in args
-            .0
-            .get("hashes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
+        for text in texts() {
             if room == 0 {
                 break;
             }
@@ -405,15 +444,17 @@ impl Server {
             let to = bytes.len().min(from + room);
             room -= to - from;
             let next = (to < bytes.len()).then_some(to);
-            blobs.push(
-                json!({"hash": text, "data": STANDARD.encode(&bytes[from..to]), "next": next}),
-            );
+            let mut blob = json!({"hash": text, "data": null, "next": next});
+            blob["data"] = Value::String(STANDARD.encode(&bytes[from..to]));
+            blobs.push(blob);
             offset = 0;
             if next.is_some() {
                 break;
             }
         }
-        Ok(json!({"blobs": blobs}))
+        let mut reply = json!({"blobs": null});
+        reply["blobs"] = Value::Array(blobs);
+        Ok(reply)
     }
 }
 
@@ -517,6 +558,121 @@ mod tests {
         let sent = &first_blobs["result"]["blobs"];
         assert_eq!(sent[0]["data"], STANDARD.encode(b"uno\n"));
         assert_eq!(sent[1]["data"], "");
+    }
+
+    fn ok(server: &Server, op: &str, args: Value) -> Value {
+        let line = json!({"id": op, "op": op, "args": args}).to_string();
+        let mut answer = server.handle_line(line.as_bytes());
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["result"].take()
+    }
+
+    fn decoded(data: &Value) -> Vec<u8> {
+        STANDARD.decode(data.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_pages_of_a_big_tree_are_the_tree_serialized_once() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let files = json!([{"path": "a.txt", "content": "uno\n"}]);
+        ok(
+            &server,
+            "project_create",
+            json!({"project": "big", "files": files}),
+        );
+        // Long names that no disk is asked to hold: the tree is written straight to the store.
+        let project = server.project("big").unwrap();
+        let mut record = project.store.record(TxId(1)).unwrap();
+        let mut tree = project.store.manifest(TxId(1)).unwrap();
+        let entry = *tree.entries.values().next().unwrap();
+        for i in 0..12_000 {
+            let path = format!("d/{i:05}-{}", "x".repeat(180));
+            tree.insert(jig_types::RelPath::new(&path).unwrap(), entry);
+        }
+        record.id = TxId(2);
+        record.parent = TxId(1);
+        record.kind = jig_types::TxKind::Land;
+        record.changes.clear();
+        record.manifest = project.store.put_manifest(&tree).unwrap();
+        project.store.append_unsynced(&record).unwrap();
+
+        let direct = tree.canonical_bytes();
+        assert!(direct.len() > PAGE);
+        let before = SERIALIZED.get();
+        let mut args = json!({"project": "big", "tx": 2});
+        let mut bytes = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = ok(&server, "trunk_tree", args.clone());
+            assert_eq!(page["manifest"], json!(record.manifest));
+            bytes.extend(decoded(&page["data"]));
+            pages += 1;
+            let Some(next) = page["next"].as_u64() else {
+                break;
+            };
+            args["offset"] = json!(next);
+        }
+        assert!(pages > 1);
+        assert_eq!(bytes, direct);
+        assert_eq!(SERIALIZED.get(), before + 1);
+    }
+
+    #[test]
+    fn what_was_kept_for_a_member_shows_a_public_reader_no_hidden_path() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let files = json!([
+            {"path": "jig.toml", "content": "[export]\nprivate = [\"secret/**\"]\n"},
+            {"path": "open.txt", "content": "shared\n"},
+            {"path": "secret/copy.txt", "content": "shared\n"},
+            {"path": "secret/only.txt", "content": "hidden\n"}
+        ]);
+        ok(
+            &server,
+            "project_create",
+            json!({"project": "demo", "files": files}),
+        );
+        let shared = Hash::of(b"shared\n").to_hex();
+        let hidden = Hash::of(b"hidden\n").to_hex();
+        // The member first, so that the whole tree and its set are asked for before.
+        let member = ok(&server, "trunk_tree", json!({"project": "demo", "tx": 1}));
+        ok(
+            &server,
+            "trunk_blobs",
+            json!({"project": "demo", "tx": 1, "hashes": [hidden]}),
+        );
+
+        let public = ok(
+            &server,
+            "trunk_tree",
+            json!({"project": "demo", "tx": 1, "public_view": true}),
+        );
+        let mut direct = server
+            .project("demo")
+            .unwrap()
+            .store
+            .manifest(TxId(1))
+            .unwrap();
+        assert_eq!(decoded(&member["data"]), direct.canonical_bytes());
+        direct
+            .entries
+            .retain(|p, _| !p.as_str().starts_with("secret/"));
+        assert_eq!(decoded(&public["data"]), direct.canonical_bytes());
+        assert_eq!(public["manifest"], json!(direct.hash()));
+
+        let seen = ok(
+            &server,
+            "trunk_blobs",
+            json!({"project": "demo", "tx": 1, "hashes": [shared], "public_view": true}),
+        );
+        assert_eq!(decoded(&seen["blobs"][0]["data"]), b"shared\n");
+        let asked = json!({"id": "x", "op": "trunk_blobs", "args":
+            {"project": "demo", "tx": 1, "hashes": [shared, hidden], "public_view": true}});
+        let refused = server.handle_line(asked.to_string().as_bytes());
+        assert_eq!(refused["error"]["code"], "NotFound", "{refused}");
     }
 
     fn read(who: &str, bulk: bool) -> Ask {

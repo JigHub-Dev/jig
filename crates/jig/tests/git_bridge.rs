@@ -461,7 +461,7 @@ fn import_with_history_flattens_merges_and_keeps_content_modes_dates_and_authors
     ]);
     assert_eq!(imported.code, 0, "{}{}", imported.stdout, imported.stderr);
     assert!(
-        imported.stdout.contains("5 cambios (@1..@5)"),
+        imported.stdout.contains("Importado @5") && imported.stdout.contains("5 cambios (@1..@5)"),
         "{}",
         imported.stdout
     );
@@ -580,6 +580,12 @@ fn jig_to_mirror_to_import_gives_the_same_manifests_and_authors() {
     }
     let env = Env::new();
     let src = env.sub("fuente");
+    // A mirror keeps of a mode only whether the file may be run, so the trunk that can come back
+    // whole is one of ordinary files: set here, or a umask of 002 would let the group write them.
+    let write = |root: &Path, rel: &str, content: &[u8]| {
+        write(root, rel, content);
+        jig_fs::os::set_mode(&root.join(rel), 0o644).unwrap();
+    };
     write(&src, "a.txt", b"uno\n");
     write(&src, "bin", &[0, 1, 2, 255]);
     write(&src, "jig.toml", b"[commands]\ncheck = \"true\"\n");
@@ -620,7 +626,11 @@ fn jig_to_mirror_to_import_gives_the_same_manifests_and_authors() {
         "vuelta",
     ]);
     assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
-    assert!(back.stdout.contains("todos coinciden"), "{}", back.stdout);
+    assert!(
+        back.stdout.contains("Jig-Manifest coincide en los "),
+        "{}",
+        back.stdout
+    );
     let (a, b) = (
         env.json(&["--project", "ida", "log", "-n", "10"]),
         env.json(&["--project", "vuelta", "log", "-n", "10"]),
@@ -663,6 +673,49 @@ fn jig_to_mirror_to_import_gives_the_same_manifests_and_authors() {
         env.git_ok(&mirror, &["rev-parse", "main"]),
         env.git_ok(&again, &["rev-parse", "main"])
     );
+}
+
+/// A mode Git does not keep makes the trailer differ, and so does a file changed in the mirror: the
+/// warning must not pass for a check of the content.
+#[test]
+fn a_manifest_that_does_not_match_is_not_said_to_hold_the_same_content() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let src = env.sub("fuente");
+    write(&src, "a.txt", b"uno\n");
+    jig_fs::os::set_mode(&src.join("a.txt"), 0o664).unwrap();
+    let i = env.jig(&["import", src.to_str().unwrap(), "--project", "ida"]);
+    assert_eq!(i.code, 0, "{}{}", i.stdout, i.stderr);
+    let mirror = env.scratch.path().join("m");
+    let dest = mirror.to_str().unwrap();
+    let e = env.jig(&["--project", "ida", "git", "export", dest]);
+    assert_eq!(e.code, 0, "{}{}", e.stdout, e.stderr);
+
+    let brought = |project: &str| {
+        let back = env.jig(&["git", "import", "--history", dest, "--project", project]);
+        assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+        for said in [
+            "no coincide en 1 de 1 cambios: @1",
+            "El contenido no se ha comprobado",
+        ] {
+            assert!(back.stdout.contains(said), "{project}: {}", back.stdout);
+        }
+        assert!(!back.stdout.contains("todos coinciden"), "{}", back.stdout);
+    };
+    brought("modo");
+    let original = env.git_ok(&mirror, &["rev-parse", "HEAD"]);
+    // The message, and with it the trailer, stays as it was.
+    let amend = ["commit", "-q", "--amend", "--no-edit"];
+    write(&mirror, "a.txt", b"otro\n");
+    env.git_ok(&mirror, &["add", "a.txt"]);
+    env.git_ok(&mirror, &amend);
+    brought("contenido");
+    env.git_ok(&mirror, &["reset", "-q", "--hard", &original]);
+    env.git_ok(&mirror, &["update-index", "--chmod=+x", "a.txt"]);
+    env.git_ok(&mirror, &amend);
+    brought("ejecutable");
 }
 
 #[test]
@@ -987,4 +1040,478 @@ fn an_import_takes_what_git_versions_and_names_what_it_leaves() {
     assert!(said.contains("fijo.log"), "{said}");
     let o = env.jig(&["--project", "vacio", "cat", "fijo.log"]);
     assert_eq!(o.stdout, "fijo\n", "{}", o.stderr);
+}
+
+/// Whatever `git diff-tree` got to answer, a git that ends before the last commit, or ends badly,
+/// leaves no project.
+#[cfg(unix)]
+#[test]
+fn an_import_whose_git_fails_halfway_creates_nothing() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = history_repo(&env);
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let real = real.display();
+    // It answers two commits and ends well; or it answers all of them and ends badly.
+    let stops = format!(
+        "n=0; while [ $n -lt 4 ] && IFS= read -r l; do printf '%s\\n' \"$l\"; n=$((n+1)); done | {real} \"$@\"; exit 0"
+    );
+    let fails = format!("{real} \"$@\"; exit 1");
+    for (name, instead) in [("cortado", stops), ("acabamal", fails)] {
+        let fake = env.sub(name);
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" diff-tree \"*) {instead};; esac\nexec {real} \"$@\"\n"
+        );
+        write(&fake, "git", script.as_bytes());
+        jig_fs::os::set_mode(&fake.join("git"), 0o755).unwrap();
+        let path = format!("{}:{}", fake.display(), env.path_env());
+        let o = Command::new(env!("CARGO_BIN_EXE_jig"))
+            .args(["git", "import", "--history", repo.to_str().unwrap()])
+            .args(["--project", name])
+            .current_dir(env.scratch.path())
+            .env("PATH", path)
+            .env("JIG_HOME", env.home.path())
+            .env("JIG_WORK", env.work.path())
+            .env("JIG_JIGD", jigd_path())
+            .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+            .env("JIG_AGENT", "prueba")
+            .output()
+            .unwrap();
+        let o = out_of(o);
+        assert_ne!(o.code, 0, "{name}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("diff-tree"), "{name}: {}", o.stderr);
+        let log = env.jig(&["--project", name, "log"]);
+        assert_ne!(log.code, 0, "{name} exists: {}", log.stdout);
+    }
+}
+
+/// A history that cannot enter is refused before it is converted or sent.
+/// A bare repository holding `stream`: names no disk would hold together fit in it.
+fn streamed(env: &Env, name: &str, stream: &str) -> PathBuf {
+    let repo = env.sub(name);
+    env.git_ok(&repo, &["init", "-q", "--bare"]);
+    // On a disk that folds names, fast-import would otherwise take two spellings for one file.
+    env.git_ok(&repo, &["config", "core.ignorecase", "false"]);
+    env.git_ok(&repo, &["config", "core.precomposeunicode", "false"]);
+    let mut git = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(&repo)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(git.wait().unwrap().success());
+    env.git_ok(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo
+}
+
+/// One commit of a `fast-import` stream, on `main`, after the one before.
+fn streamed_commit(n: u32, changes: &str) -> String {
+    format!("commit refs/heads/main\ncommitter A <a@x> {n} +0000\ndata 1\nm\n{changes}\n")
+}
+
+/// The file `path` with `text`, in a `fast-import` stream.
+fn put(path: &str, text: &str) -> String {
+    format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len())
+}
+
+#[test]
+fn two_names_that_are_one_on_some_disk_are_said_before_anything_is_sent() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let stream = [
+        streamed_commit(1, &(put("a.txt", "a\n") + &put("MIGRATION", "uno\n"))),
+        streamed_commit(2, &put("migration", "dos\n")),
+        // Fixed afterwards: the commit that had both is still in the history.
+        streamed_commit(3, "D migration\n"),
+    ]
+    .concat();
+    let repo = streamed(&env, "choque", &stream);
+    let second = env.git_ok(&repo, &["rev-parse", "main~1"]);
+    let held = env.git_ok(&repo, &["ls-tree", "--name-only", &second]);
+    assert_eq!(held, "MIGRATION\na.txt\nmigration");
+    let path = repo.to_str().unwrap();
+    let import = ["git", "import", "--history", path, "--project", "choque"];
+    let dry = ["--project", "choque", "git", "upload", "--dry-run", path];
+    let upload = ["--project", "choque", "git", "upload", path];
+    for args in [&import[..], &dry, &upload] {
+        let o = env.jig(args);
+        assert_eq!(o.code, 1, "{args:?}: {}{}", o.stdout, o.stderr);
+        for said in [&second[..12], "\"MIGRATION\"", "\"migration\"", "--history"] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
+        let mut json = vec!["--json"];
+        json.extend(args);
+        let o = env.jig(&json);
+        assert_eq!(o.code, 1, "{args:?}: {}{}", o.stdout, o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(v["error"]["code"], "CaseCollision", "{v}");
+        // Only this machine names the commit: the server never got the history.
+        assert_eq!(v["error"]["details"]["commit"], second.as_str(), "{v}");
+        let paths = serde_json::json!(["MIGRATION", "migration"]);
+        assert_eq!(v["error"]["details"]["paths"], paths, "{v}");
+    }
+    assert_ne!(env.jig(&["--project", "choque", "log"]).code, 0);
+    // What it says to do works: the tip no longer has both.
+    env.json(&["git", "import", path, "--project", "choque"]);
+
+    // The tip itself still has both.
+    let stream = [
+        streamed_commit(1, &put("Dir/a", "a\n")),
+        streamed_commit(2, &put("dir/b", "b\n")),
+    ]
+    .concat();
+    let repo = streamed(&env, "puntas", &stream);
+    let path = repo.to_str().unwrap();
+    for args in [&["--history"][..], &[]] {
+        let mut all = vec!["--json", "git", "import", path, "--project", "puntas"];
+        all.extend(args);
+        let o = env.jig(&all);
+        assert_eq!(o.code, 1, "{args:?}: {}{}", o.stdout, o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(v["error"]["code"], "CaseCollision", "{v}");
+        assert!(v["error"]["details"]["commit"].is_string(), "{v}");
+    }
+}
+
+#[test]
+fn a_history_the_server_takes_is_not_refused_for_its_names() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let elf = "\u{7f}ELF\u{2}\u{1}\u{1}\0\0\0\0\0\0\0\0\0";
+    let stream = [
+        // A compiled binary, which the server leaves out, and then its source's name.
+        streamed_commit(1, &(put("Tool", elf) + &put("Readme", "r\n"))),
+        streamed_commit(2, &put("tool", "#!/bin/sh\n")),
+        // What `.jigignore` leaves out at the time, though the rule goes later.
+        streamed_commit(
+            3,
+            &(put(".jigignore", "/notas/\n") + &put("notas/x", "x\n")),
+        ),
+        streamed_commit(4, &put("Notas/y", "y\n")),
+        streamed_commit(5, "D .jigignore\n"),
+        // One name respelled within a commit.
+        streamed_commit(6, &(String::from("D Readme\n") + &put("README", "r\n"))),
+        streamed_commit(7, "M 120000 inline Enlace\ndata 6\nREADME\n"),
+    ]
+    .concat();
+    let repo = streamed(&env, "pasa", &stream);
+    let held = env.git_ok(&repo, &["ls-tree", "-r", "--name-only", "main~5"]);
+    assert_eq!(held, "Readme\nTool\ntool");
+    let path = repo.to_str().unwrap();
+    let done = env.json(&["git", "import", "--history", path, "--project", "pasa"]);
+    assert_eq!(done["commits"], 7, "{done}");
+}
+
+#[test]
+fn a_history_file_over_the_cap_of_the_server_is_said_before_anything_is_sent() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    write(env.home.path(), "jigd.toml", b"[intake]\nland_max_mb = 1\n");
+    // The history file names each content in some 110 bytes: 17,000 are over 1 MiB, 6,000 are not.
+    let files = |n: u32| -> String {
+        (0..n)
+            .map(|n| put(&format!("d{}/f{n}", n / 500), &n.to_string()))
+            .collect()
+    };
+    let repo = streamed(&env, "gordo", &streamed_commit(1, &files(17_000)));
+    let path = repo.to_str().unwrap();
+    for args in [&["--history"][..], &[]] {
+        let mut all = vec!["--json", "git", "import", path, "--project", "gordo"];
+        all.extend(args);
+        let o = env.jig(&all);
+        assert_eq!(o.code, 2, "{args:?}: {}{}", o.stdout, o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(v["error"]["details"]["reason"], "land_too_large", "{v}");
+        assert_eq!(v["error"]["details"]["max"], 1 << 20, "{v}");
+        // Only this machine says how big it is.
+        assert!(
+            v["error"]["details"]["bytes"].as_u64().unwrap() > 1 << 20,
+            "{v}"
+        );
+    }
+    let upload = ["--project", "gordo", "git", "upload", "--dry-run", path];
+    let o = env.jig(&upload);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("1048576"), "{}", o.stderr);
+    assert_ne!(env.jig(&["--project", "gordo", "log"]).code, 0);
+
+    let repo = streamed(&env, "cabe", &streamed_commit(1, &files(6_000)));
+    let path = repo.to_str().unwrap();
+    env.json(&["git", "import", "--history", path, "--project", "cabe"]);
+}
+
+#[test]
+fn an_import_with_more_objects_than_one_upload_holds_says_so_first() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.sub("enorme");
+    env.git_ok(&repo, &["init", "-q", "--bare"]);
+    // One commit with as many files as an upload holds, each one different.
+    let mut stream = String::from("commit refs/heads/main\ncommitter A <a@x> 1 +0000\ndata 0\n");
+    for n in 0..200_000 {
+        let text = n.to_string();
+        let size = text.len();
+        // In directories: git takes a minute to build one tree with all of them.
+        let dir = n / 1000;
+        stream.push_str(&format!(
+            "M 100644 inline d{dir}/f{n}\ndata {size}\n{text}\n"
+        ));
+    }
+    let mut git = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(&repo)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(git.wait().unwrap().success());
+    env.git_ok(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let path = repo.to_str().unwrap();
+    for history in [&["--history"][..], &[]] {
+        let mut args = vec!["git", "import", path, "--project", "enorme"];
+        args.extend(history);
+        let o = env.jig(&args);
+        assert_ne!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        // The commit, its trees (the top one and 200) and its files.
+        assert!(o.stderr.contains("200202"), "{}", o.stderr);
+    }
+    assert_ne!(env.jig(&["--project", "enorme", "log"]).code, 0);
+}
+
+/// Stops the server of `env`: the next command starts one that reads `jigd.toml` again.
+fn stop_server(env: &Env) {
+    let Some(pid) = env.daemon_pid() else { return };
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    while env.daemon_pid().is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn bytes_under(dir: &Path) -> u64 {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => bytes_under(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// A repository with one commit of `n` different files.
+fn files_repo(env: &Env, name: &str, n: u32) -> PathBuf {
+    let files: String = (0..n)
+        .map(|n| put(&format!("d{}/f{n}", n / 500), &n.to_string()))
+        .collect();
+    streamed(env, name, &streamed_commit(1, &files))
+}
+
+#[test]
+fn the_cap_on_objects_is_the_one_the_server_says_and_raising_it_lets_more_in() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    write(
+        env.home.path(),
+        "jigd.toml",
+        b"[intake]\nhistory_objects_max = 1000\n",
+    );
+    let repo = files_repo(&env, "topado", 1_100);
+    let path = repo.to_str().unwrap();
+    for history in [&["--history"][..], &[]] {
+        let mut all = vec!["--json", "git", "import", path, "--project", "topado"];
+        all.extend(history);
+        let o = env.jig(&all);
+        assert_eq!(o.code, 2, "{history:?}: {}{}", o.stdout, o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        // The commit, its trees (the top one and 3) and its files.
+        let details = &v["error"]["details"];
+        assert_eq!(details["objects"], 1105, "{v}");
+        assert_eq!(details["max_files"], 1000, "{v}");
+    }
+    let upload = ["--project", "topado", "git", "upload", "--dry-run", path];
+    let o = env.jig(&upload);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("1000"), "{}", o.stderr);
+    // Nothing was sent and nothing was made.
+    assert!(!env.home.path().join("uploads/.history").exists());
+    assert_ne!(env.jig(&["--project", "topado", "log"]).code, 0);
+
+    stop_server(&env);
+    write(
+        env.home.path(),
+        "jigd.toml",
+        b"[intake]\nhistory_objects_max = 2000\n",
+    );
+    env.json(&["git", "import", "--history", path, "--project", "topado"]);
+}
+
+#[test]
+fn a_history_whose_trees_alone_pass_what_the_server_holds_is_said_before_anything_is_sent() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    write(
+        env.home.path(),
+        "jigd.toml",
+        b"[intake]\nimport_max_mb = 1\n",
+    );
+    // Each commit changes one of 500 files of one directory: its tree, of some 18 KiB, is new.
+    let mut stream = String::new();
+    for n in 1..=80u32 {
+        let files: String = if n == 1 {
+            (0..500)
+                .map(|f| put(&format!("d/file{f:03}"), "x"))
+                .collect()
+        } else {
+            put("d/file000", &n.to_string())
+        };
+        stream.push_str(&streamed_commit(n, &files));
+    }
+    let repo = streamed(&env, "arboles", &stream);
+    let path = repo.to_str().unwrap();
+    let o = env.jig(&[
+        "--json",
+        "git",
+        "import",
+        "--history",
+        path,
+        "--project",
+        "arboles",
+    ]);
+    assert_eq!(o.code, 13, "{}{}", o.stdout, o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "QuotaExceeded", "{v}");
+    assert_eq!(v["error"]["details"]["max"], 1 << 20, "{v}");
+    assert!(
+        v["error"]["details"]["bytes"].as_u64().unwrap() > 1 << 20,
+        "{v}"
+    );
+    assert!(!env.home.path().join("uploads/.history").exists());
+    assert_ne!(env.jig(&["--project", "arboles", "log"]).code, 0);
+}
+
+#[test]
+fn an_import_cut_halfway_leaves_no_project_and_entering_again_repeats_nothing() {
+    if !have_git() {
+        return;
+    }
+    let env = Env::new();
+    // Files that do not compress and enough of them to take many requests.
+    let mut noise = 1u64;
+    let mut stream = String::new();
+    for n in 1..=40u32 {
+        let files: String = (0..100)
+            .map(|f| {
+                let text: String = (0..1_000)
+                    .map(|_| {
+                        noise = noise
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        format!("{noise:016x}")
+                    })
+                    .collect();
+                put(&format!("d{n}/f{f}"), &text)
+            })
+            .collect();
+        stream.push_str(&streamed_commit(n, &files));
+    }
+    let repo = streamed(&env, "largo", &stream);
+    let path = repo.to_str().unwrap();
+    let import = ["git", "import", "--history", path, "--project", "largo"];
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_jig"))
+            .args(import)
+            .current_dir(env.scratch.path())
+            .env("JIG_HOME", env.home.path())
+            .env("JIG_WORK", env.work.path())
+            .env("JIG_JIGD", jigd_path())
+            .env("JIG_DIE_WITH_PID", std::process::id().to_string())
+            .env("JIG_AGENT", "prueba")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let waiting = env.home.path().join("uploads/.history");
+    let projects = env.home.path().join("projects");
+    let staged = || {
+        let entries = std::fs::read_dir(&projects).into_iter().flatten().flatten();
+        entries
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".stage"))
+            .count()
+    };
+    let until = |client: &mut std::process::Child, met: &mut dyn FnMut() -> bool| {
+        while !met() {
+            assert!(client.try_wait().unwrap().is_none(), "it ended first");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    let gone = || assert_ne!(env.jig(&["--project", "largo", "log"]).code, 0);
+    // The client dies with part of it sent.
+    let mut client = start();
+    until(&mut client, &mut || bytes_under(&waiting) > 0);
+    client.kill().unwrap();
+    client.wait().unwrap();
+    gone();
+    // The server dies while the rest is sent, and then while it builds the project.
+    let sent = bytes_under(&waiting);
+    let mut sending = || bytes_under(&waiting) > sent;
+    let mut building = || staged() > 0;
+    for met in [&mut sending as &mut dyn FnMut() -> bool, &mut building] {
+        let mut client = start();
+        until(&mut client, met);
+        let pid = env.daemon_pid().unwrap().to_string();
+        let _ = Command::new("kill").args(["-9", &pid]).status();
+        client.kill().unwrap();
+        client.wait().unwrap();
+        stop_server(&env);
+        gone();
+    }
+
+    // What was being applied when the server died is dropped and said, once: the server does not
+    // try again what may have brought it down. The next time it is sent whole.
+    let mut all = vec!["--json"];
+    all.extend(import);
+    let dropped = env.jig(&all);
+    assert!(
+        dropped.stdout.contains("history_apply_crashed"),
+        "{}{}",
+        dropped.stdout,
+        dropped.stderr
+    );
+    gone();
+    env.json(&import);
+    // One change per commit, each once.
+    let newest = || env.json(&["--project", "largo", "log"])["records"][0]["tx"].clone();
+    assert_eq!(newest(), 40);
+    let again = env.jig(&import);
+    assert_ne!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(newest(), 40);
+    // What the cuts left half built is gone.
+    assert_eq!(staged(), 0);
 }

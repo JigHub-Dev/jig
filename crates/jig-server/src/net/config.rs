@@ -87,6 +87,8 @@ struct FileConfig {
     projects: BTreeMap<String, ProjectSection>,
     #[serde(default)]
     memory: MemorySection,
+    #[serde(default)]
+    auto_photos: crate::autophoto::Tuning,
 }
 
 /// `[memory]`: the ceilings of what the server keeps parsed, for all projects together.
@@ -829,6 +831,14 @@ pub(crate) fn load_memory(home: &Path, explicit: Option<&Path>) -> Result<(u64, 
             crate::search::DEFAULT_INDEX_CACHE_BYTES,
         ),
     ))
+}
+
+/// `[auto_photos]` of `jigd.toml`; the defaults without it.
+pub(crate) fn load_auto_photos(
+    home: &Path,
+    explicit: Option<&Path>,
+) -> Result<crate::autophoto::Tuning> {
+    Ok(load_file(home, explicit)?.auto_photos)
 }
 
 /// `[server] shutdown_grace_s` of `jigd.toml`; 30 s without it.

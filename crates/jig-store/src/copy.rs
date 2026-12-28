@@ -11,8 +11,9 @@
 //! hard link of one stays valid when the other project collects garbage or repacks; the filesystem
 //! counts the references. A pack is shared whole only when the copy takes everything the source has
 //! (the cut is the tip and the notes come too); packs are self-contained (a repack merges them), so
-//! the shared pack needs nothing the copy lacks. Otherwise the contents the cut needs are written
-//! one by one as loose blobs, so nothing past the cut and no withheld notes travel inside a pack.
+//! the shared pack needs nothing the copy lacks. Otherwise each pack gives a new one with the records
+//! of what the copy takes, carried as they are ([`PackSet::take`]), so nothing past the cut and no
+//! withheld notes travel inside a pack, and nothing is decompressed to leave them out.
 //! The trunk log is never shared: it is written record by record.
 
 // lang:file
@@ -20,7 +21,7 @@
 use jig_fs::os::OpenOptionsExt;
 use jig_types::tr;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Store;
 use crate::origin::ShareMode;
-use crate::pack::PackSet;
+use crate::pack::{PackSet, Taken};
 
 type Result<T> = std::result::Result<T, JigError>;
 
@@ -66,7 +67,9 @@ pub struct CopyReport {
     pub blobs_copied: u64,
     /// Pack files shared whole.
     pub packs_shared: u64,
-    /// Packed contents rebuilt as loose blobs (a cut or withheld notes keep the pack out).
+    /// Packs written with only what the copy takes (a cut or withheld notes).
+    pub packs_written: u64,
+    /// Packed contents encoded again, because what they were kept against stays.
     pub packed_rebuilt: u64,
     /// Bytes written as new data (not shared).
     pub bytes_copied: u64,
@@ -126,6 +129,19 @@ fn put(from: &Path, to: &Path, share: ShareMode, sync: &mut Durable) -> Result<(
     }
 }
 
+/// Puts a whole pack in the folder `packs`; returns the bytes written. The pack goes first and its
+/// index after: the index is what makes a pack exist.
+fn put_pack(pack: &Path, packs: &Path, share: ShareMode, sync: &mut Durable) -> Result<u64> {
+    let mut written = 0;
+    for file in [pack, &pack.with_extension("idx")] {
+        let name = file
+            .file_name()
+            .ok_or_else(|| JigError::internal("a pack without a file name"))?;
+        written += put(file, &packs.join(name), share, sync)?.1;
+    }
+    Ok(written)
+}
+
 /// The most threads a copy reads and writes with.
 const THREADS: usize = 3;
 
@@ -183,8 +199,6 @@ enum Job {
     Content(Hash),
     /// A loose manifest record, already checked by the walk.
     Record(Hash),
-    /// A record taken out of a pack.
-    Packed(Hash, Vec<u8>),
 }
 
 /// What a thread of jobs did.
@@ -725,6 +739,9 @@ impl Store {
     ) -> Result<()> {
         let (from, to) = match job {
             Job::Content(hash) => {
+                if !whole_packs && dest.blobs().packed_contains(hash) {
+                    return Ok(());
+                }
                 let loose = self.blobs().get_path(hash);
                 // A damaged loose file that a pack also holds is only a cache: the pack counts.
                 let sound = match fs::symlink_metadata(&loose) {
@@ -752,14 +769,6 @@ impl Store {
                 crate::manifests::record_path(&self.blobs().root, hash),
                 crate::manifests::record_path(&dest.blobs().root, hash),
             ),
-            Job::Packed(hash, record) => {
-                let to = crate::manifests::record_path(&dest.blobs().root, hash);
-                write_new(&to, record, sync)?;
-                report.blobs += 1;
-                report.blobs_copied += 1;
-                report.bytes_copied += record.len() as u64;
-                return Ok(());
-            }
         };
         if let Some(parent) = to.parent() {
             sync.dir(parent)?;
@@ -771,6 +780,37 @@ impl Store {
             report.blobs_shared += 1;
         } else {
             report.blobs_copied += 1;
+        }
+        Ok(())
+    }
+
+    /// Puts in `packs` what `goes` of the pack `pi` of `set`.
+    fn take_pack(
+        &self,
+        set: &PackSet,
+        pi: usize,
+        goes: &(dyn Fn(&Hash) -> bool + Sync),
+        packs: &Path,
+        share: ShareMode,
+        Done { report, sync }: &mut Done,
+    ) -> Result<()> {
+        match set.take(pi, goes, packs)? {
+            Taken::Nothing => {}
+            Taken::Whole => {
+                set.packs[pi].check()?;
+                report.bytes_copied += put_pack(&set.packs[pi].path, packs, share, sync)?;
+                report.packs_shared += 1;
+            }
+            Taken::Part {
+                name,
+                bytes,
+                rebuilt,
+            } => {
+                sync.files.push(packs.join(format!("{name}.idx")));
+                report.packs_written += 1;
+                report.packed_rebuilt += rebuilt;
+                report.bytes_copied += bytes;
+            }
         }
         Ok(())
     }
@@ -822,14 +862,14 @@ impl Store {
         }
         // With each, the manifests it is kept against, the bottom of its chain first: one of them
         // may be named by no record of this trunk.
-        let mut named = HashSet::new();
-        let mut manifests: Vec<Hash> = Vec::new();
+        let mut listed = HashSet::new();
+        let mut manifests: Vec<(Hash, Option<Hash>)> = Vec::new();
         for record in &records {
             let mut chain = Vec::new();
             let mut next = Some(record.manifest);
-            while let Some(hash) = next.filter(|h| named.insert(*h)) {
-                chain.push(hash);
+            while let Some(hash) = next.filter(|h| listed.insert(*h)) {
                 next = self.blobs().manifest_base(&hash)?;
+                chain.push((hash, next));
             }
             manifests.extend(chain.into_iter().rev());
         }
@@ -843,17 +883,7 @@ impl Store {
         }
         if whole_packs {
             in_threads(&set.packs, |packs, _: &mut ()| {
-                for pack in packs {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update_reader(File::open(&pack.path)?)?;
-                    if Hash(*hasher.finalize().as_bytes()) != pack.pack_hash {
-                        return Err(JigError::corrupt(format!(
-                            "pack {} does not match its index",
-                            pack.name
-                        )));
-                    }
-                }
-                Ok(())
+                packs.iter().try_for_each(crate::pack::Pack::check)
             })?;
         }
 
@@ -864,6 +894,16 @@ impl Store {
             .iter()
             .map(|r| r.manifest)
             .filter(|h| opened.insert(*h))
+            .collect();
+        // A manifest no copied record names says paths and hashes the copy does not have: it stays,
+        // and what is kept against it is written again. A copy of everything takes it.
+        if !whole_packs {
+            manifests.retain(|(hash, _)| opened.contains(hash));
+        }
+        let again: HashSet<Hash> = manifests
+            .iter()
+            .filter(|(_, base)| !whole_packs && base.is_some_and(|b| !opened.contains(&b)))
+            .map(|(hash, _)| *hash)
             .collect();
         let walk = !long_way();
         let walked = in_threads(&named_by_records, |hashes, found: &mut Wanted| {
@@ -904,56 +944,72 @@ impl Store {
         if whole_packs && !set.packs.is_empty() {
             let dst_packs = blobs_dst.join("packs");
             sync.dir(&dst_packs)?;
-            // The pack goes first and its index after: the index is what makes a pack exist.
             for pack in &set.packs {
-                let (pack, idx) = (&pack.path, pack.path.with_extension("idx"));
-                for file in [pack, &idx] {
-                    let name = file
-                        .file_name()
-                        .ok_or_else(|| JigError::internal("a pack without a file name"))?;
-                    let (_, bytes) = put(file, &dst_packs.join(name), o.share, &mut sync)?;
-                    report.bytes_copied += bytes;
-                    if file == pack {
-                        report.packs_shared += 1;
-                    }
+                report.bytes_copied += put_pack(&pack.path, &dst_packs, o.share, &mut sync)?;
+                report.packs_shared += 1;
+            }
+            dest.mark_packs_allowed()?;
+            dest.blobs().reload_packs();
+        } else if !set.packs.is_empty() {
+            let dst_packs = blobs_dst.join("packs");
+            sync.dir(&dst_packs)?;
+            let goes = |h: &Hash| seen.contains(h) || (opened.contains(h) && !again.contains(h));
+            let order: Vec<usize> = (0..set.packs.len()).collect();
+            let taken = in_threads(&order, |order, done: &mut Done| {
+                for pi in order {
+                    self.take_pack(&set, *pi, &goes, &dst_packs, o.share, done)?;
                 }
+                Ok(())
+            })?;
+            for Done {
+                report: part,
+                sync: written,
+            } in taken
+            {
+                report.packs_shared += part.packs_shared;
+                report.packs_written += part.packs_written;
+                report.packed_rebuilt += part.packed_rebuilt;
+                report.bytes_copied += part.bytes_copied;
+                sync.files.extend(written.files);
             }
             dest.mark_packs_allowed()?;
             dest.blobs().reload_packs();
         }
 
-        // Manifests. A record goes as it is when what it rests on goes too; the rest, and what a
-        // shared pack does not hold, is written again after the manifest before it.
-        let mut previous = None;
+        // Manifests. A record goes as it is when what it rests on goes too; the rest is written again
+        // after the manifest before it.
+        let mut previous: Option<Hash> = None;
+        // How many links are under each: never more than its record had, so that those on top of one
+        // written again stay within what a chain can have.
+        let mut under: HashMap<Hash, usize> = HashMap::new();
         let mut jobs: Vec<Job> = Vec::new();
-        for hash in &manifests {
+        for (hash, base) in &manifests {
+            let mut rests_on = *base;
             if !dest.blobs().contains(hash) {
                 let carried = crate::manifests::loose_header(&self.blobs().root, hash).is_some();
                 let kept_whole = fs::symlink_metadata(self.blobs().get_path(hash)).is_ok();
-                if kept_whole {
-                    jobs.push(Job::Content(*hash));
-                } else if carried {
-                    dest.mark_packs_allowed()?;
-                    jobs.push(Job::Record(*hash));
-                } else if let Some(record) =
-                    self.blobs().manifest_record(hash)?.filter(|_| !long_way())
-                {
-                    // A packed record goes as it is kept: what it rests on goes too.
-                    dest.mark_packs_allowed()?;
-                    jobs.push(Job::Packed(*hash, record));
-                } else {
+                if again.contains(hash) || !(kept_whole || carried) {
                     // Written from the one before, which has to be there.
                     self.run(dest, o, whole_packs, &jobs, &mut report, &mut sync)?;
                     jobs.clear();
                     let tree = self.blobs().tree_on_disk(hash)?;
-                    match previous {
+                    let depth = usize::from(self.blobs().manifest_depth(hash)?);
+                    rests_on = previous.filter(|p| under.get(p).is_some_and(|n| *n < depth));
+                    match rests_on {
                         Some(previous) => dest.put_manifest_after(&previous, &tree)?,
                         None => dest.put_manifest(&tree)?,
                     };
                     report.blobs_copied += 1;
                     report.blobs += 1;
+                } else if kept_whole {
+                    jobs.push(Job::Content(*hash));
+                } else {
+                    dest.mark_packs_allowed()?;
+                    jobs.push(Job::Record(*hash));
                 }
             }
+            let links = rests_on.map_or(0, |b| under.get(&b).map_or(0, |n| n + 1));
+            under.insert(*hash, links);
             previous = Some(*hash);
         }
         jobs.extend(needed.iter().map(|h| Job::Content(*h)));

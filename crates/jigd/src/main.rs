@@ -12,6 +12,8 @@
 //! table; see `docs/PROTOCOLO.md`, section "Red".
 
 use jig_fs::os::MetadataExt;
+use jig_types::lang::{self, Lang};
+use jig_types::tr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -50,11 +52,90 @@ struct Settings {
     idle_exit: Option<Duration>,
 }
 
+// lang:begin
+fn needs_value(flag: &str) -> String {
+    tr!(es: "{flag} necesita un valor", en: "{flag} needs a value")
+}
+
 fn number(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
     args.next()
-        .ok_or(format!("{flag} necesita un valor"))?
+        .ok_or_else(|| needs_value(flag))?
         .parse()
-        .map_err(|_| format!("{flag} necesita un número"))
+        .map_err(|_| tr!(es: "{flag} necesita un número", en: "{flag} needs a number"))
+}
+
+/// The language of what `jigd` says about its own command line, chosen as `jig` chooses it. Never
+/// that of the process: what the server stores is written in one language.
+fn command_line_lang() -> Lang {
+    let var = |name: &str| std::env::var(name).ok();
+    let home = std::env::args_os()
+        .skip_while(|a| a != "--home")
+        .nth(1)
+        .or_else(|| std::env::var_os("JIG_HOME").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".jig")));
+    let saved = home.and_then(|h| lang::saved_in(&h));
+    let locale = [var("LC_ALL"), var("LC_MESSAGES"), var("LANG")];
+    lang::choose(
+        var("JIG_LANG").as_deref(),
+        saved.as_deref(),
+        [
+            locale[0].as_deref(),
+            locale[1].as_deref(),
+            locale[2].as_deref(),
+        ],
+    )
+}
+
+/// `jigd --help`.
+fn help() -> String {
+    let connections = DEFAULT_MAX_CONNECTIONS;
+    let timeout = DEFAULT_READ_TIMEOUT.as_millis();
+    tr!(
+        es: "jigd: el servidor de jig, en primer plano. Normalmente lo arranca jig o jig service.
+
+Uso: jigd [opciones]
+
+  --home <carpeta>          donde guarda sus datos (JIG_HOME, o ~/.jig)
+  --work <carpeta>          carpetas de trabajo (JIG_WORK, o ~/jig-work)
+  --net-config <archivo>    configuración (por defecto <home>/jigd.toml)
+  --dash <puerto>           enciende el tablero en 127.0.0.1:<puerto> (0: uno libre)
+  --max-connections <n>     conexiones a la vez (por defecto {connections})
+  --read-timeout-ms <n>     cierra las conexiones calladas (por defecto {timeout})
+  --replan-limit <n>        veces que se replanifica un land antes de responder Busy
+  --activity-max-bytes <n>  tamaño máximo del registro de actividad
+  --idle-exit <segundos>    termina tras ese tiempo sin nadie conectado
+  --version [--json]        la versión
+  -h, --help                esta ayuda
+",
+        en: "jigd: the jig server, in the foreground. Normally jig or jig service starts it.
+
+Usage: jigd [options]
+
+  --home <dir>              where it keeps its data (JIG_HOME, or ~/.jig)
+  --work <dir>              working folders (JIG_WORK, or ~/jig-work)
+  --net-config <file>       configuration (default <home>/jigd.toml)
+  --dash <port>             turns the board on at 127.0.0.1:<port> (0: a free one)
+  --max-connections <n>     connections at once (default {connections})
+  --read-timeout-ms <n>     closes silent connections (default {timeout})
+  --replan-limit <n>        times a land is planned again before it answers Busy
+  --activity-max-bytes <n>  largest size of the activity log
+  --idle-exit <seconds>     exits after that long with nobody connected
+  --version [--json]        the version
+  -h, --help                this help
+"
+    )
+}
+
+/// The line of `jigd --version`.
+fn version_line(version: &str, built_from: Option<&str>) -> String {
+    match built_from {
+        Some(tx) => {
+            let tx = tx.trim_start_matches('@');
+            tr!(es: "jigd {version} (tronco @{tx})", en: "jigd {version} (trunk @{tx})")
+        }
+        None => format!("jigd {version}"),
+    }
 }
 
 fn parse_args() -> Result<Settings, String> {
@@ -70,8 +151,8 @@ fn parse_args() -> Result<Settings, String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--home" => home = Some(args.next().ok_or("--home necesita un valor")?.into()),
-            "--work" => work = Some(args.next().ok_or("--work necesita un valor")?.into()),
+            "--home" => home = Some(args.next().ok_or_else(|| needs_value("--home"))?.into()),
+            "--work" => work = Some(args.next().ok_or_else(|| needs_value("--work"))?.into()),
             "--read-timeout-ms" => {
                 read_timeout = Duration::from_millis(number(&mut args, "--read-timeout-ms")?);
             }
@@ -90,15 +171,26 @@ fn parse_args() -> Result<Settings, String> {
                 ));
             }
             "--net-config" => {
-                net_config = Some(args.next().ok_or("--net-config necesita un valor")?.into());
+                net_config = Some(
+                    args.next()
+                        .ok_or_else(|| needs_value("--net-config"))?
+                        .into(),
+                );
             }
             "--dash" => {
                 dash = Some(
                     u16::try_from(number(&mut args, "--dash")?)
-                        .map_err(|_| "--dash necesita un puerto entre 0 y 65535".to_string())?,
+                        .map_err(|_| {
+                            tr!(es: "--dash necesita un puerto entre 0 y 65535", en: "--dash needs a port between 0 and 65535")
+                        })?,
                 );
             }
-            other => return Err(format!("argumento desconocido: {other}")),
+            other => {
+                return Err(tr!(
+                    es: "argumento desconocido: {other} (jigd --help las lista)",
+                    en: "unknown argument: {other} (jigd --help lists them)"
+                ));
+            }
         }
     }
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
@@ -109,7 +201,9 @@ fn parse_args() -> Result<Settings, String> {
                 .map(PathBuf::from)
         })
         .or_else(|| user_home.clone().map(|h| h.join(".jig")))
-        .ok_or("no se pudo determinar JIG_HOME")?;
+        .ok_or_else(
+            || tr!(es: "no se pudo determinar JIG_HOME", en: "could not determine JIG_HOME"),
+        )?;
     let work = work
         .or_else(|| {
             std::env::var_os("JIG_WORK")
@@ -117,7 +211,9 @@ fn parse_args() -> Result<Settings, String> {
                 .map(PathBuf::from)
         })
         .or_else(|| user_home.map(|h| h.join("jig-work")))
-        .ok_or("no se pudo determinar la carpeta de trabajo")?;
+        .ok_or_else(|| {
+            tr!(es: "no se pudo determinar la carpeta de trabajo", en: "could not determine the work folder")
+        })?;
     Ok(Settings {
         home,
         work,
@@ -131,6 +227,8 @@ fn parse_args() -> Result<Settings, String> {
     })
 }
 
+// lang:end
+
 /// `jigd --version --json`. The version and the trunk are of letters, digits and dots.
 fn version_json(version: &str, built_from: Option<&str>) -> String {
     let tx = built_from
@@ -140,22 +238,30 @@ fn version_json(version: &str, built_from: Option<&str>) -> String {
 }
 
 fn main() -> ExitCode {
+    // First of all: a `jigd` started by a client must not hold that client's caller's pipes.
+    jig_fs::close_inherited();
     // Before any thread: the environment is only changed now.
     jig_fs::ensure_home();
     // Before any thread: what the allocator keeps of freed memory is set now or never.
     jig_fs::return_freed_memory();
     jig_fs::limit_heap_arenas();
+    // Only for what the command line says: dropped before the server starts.
+    let speaking = lang::enter(Some(command_line_lang()));
+    if std::env::args().any(|a| a == "--help" || a == "-h") {
+        print!("{}", help());
+        return ExitCode::SUCCESS;
+    }
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
-        let built = option_env!("JIG_BUILD_TX")
-            .map(|tx| format!(" (tronco @{})", tx.trim_start_matches('@')))
-            .unwrap_or_default();
         if std::env::args().any(|a| a == "--json") {
             println!(
                 "{}",
                 version_json(env!("CARGO_PKG_VERSION"), option_env!("JIG_BUILD_TX"))
             );
         } else {
-            println!("jigd {}{built}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "{}",
+                version_line(env!("CARGO_PKG_VERSION"), option_env!("JIG_BUILD_TX"))
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -166,6 +272,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    drop(speaking);
     match jig_server::load_memory(&settings.home, settings.net_config.as_deref()) {
         Ok((manifests, indexes)) => jig_server::set_memory_limits(manifests, indexes),
         Err(e) => {

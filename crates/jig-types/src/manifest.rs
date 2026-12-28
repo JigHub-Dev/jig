@@ -40,6 +40,31 @@ fn serialize_entries<S: serde::Serializer>(
     map.end()
 }
 
+/// `name` as a JSON string.
+fn write_name(out: &mut Vec<u8>, name: &str) {
+    if name.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        serde_json::to_writer(out, name).expect("a string always serializes");
+        return;
+    }
+    out.push(b'"');
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'"');
+}
+
+fn write_number(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
 /// The `Dir` entries that also have something inside them.
 fn redundant_dirs(entries: &BTreeMap<RelPath, Entry>) -> HashSet<&RelPath> {
     let mut out = HashSet::new();
@@ -118,16 +143,14 @@ impl Manifest {
 
     /// Fails with `InvalidArgument` if a path is both a file and a directory.
     pub fn validate(&self) -> Result<(), JigError> {
-        let files: HashSet<&str> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.kind != EntryKind::Dir)
-            .map(|(p, _)| p.as_str())
-            .collect();
+        // In order, a path shares most of its directories with the one before, already looked at.
+        let mut last = "";
         for path in self.entries.keys() {
             let s = path.as_str();
-            for (i, _) in s.match_indices('/') {
-                if files.contains(&s[..i]) {
+            let shared = shared_len(last, s);
+            last = s;
+            for (i, _) in s.match_indices('/').skip_while(|(i, _)| *i < shared) {
+                if (self.entries.get(&s[..i])).is_some_and(|e| e.kind != EntryKind::Dir) {
                     return Err(JigError::invalid(format!(
                         "{} is both a file and a directory",
                         &s[..i]
@@ -139,9 +162,45 @@ impl Manifest {
         Ok(())
     }
 
-    /// The canonical serialization: compact JSON with sorted keys.
+    /// The canonical serialization: compact JSON with sorted keys. Written by hand, byte for byte what
+    /// `serde_json` writes of the manifest: every tree that is stored or named goes through here.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a manifest always serializes")
+        let redundant = redundant_dirs(&self.entries);
+        // What an entry takes besides its path and the digits of its size and mode.
+        let fixed = 160;
+        let paths: usize = self.entries.keys().map(|p| p.as_str().len()).sum();
+        let mut out = Vec::with_capacity(16 + paths + fixed * self.entries.len());
+        out.extend_from_slice(b"{\"entries\":{");
+        let mut first = true;
+        for (path, entry) in &self.entries {
+            if !redundant.is_empty() && redundant.contains(path) {
+                continue;
+            }
+            if !std::mem::take(&mut first) {
+                out.push(b',');
+            }
+            write_name(&mut out, path.as_str());
+            out.extend_from_slice(match entry.kind {
+                EntryKind::File { executable: false } => {
+                    b":{\"kind\":{\"type\":\"file\",\"executable\":false},\"hash\":\""
+                }
+                EntryKind::File { executable: true } => {
+                    b":{\"kind\":{\"type\":\"file\",\"executable\":true},\"hash\":\""
+                }
+                EntryKind::Symlink => b":{\"kind\":{\"type\":\"symlink\"},\"hash\":\"",
+                EntryKind::Dir => b":{\"kind\":{\"type\":\"dir\"},\"hash\":\"",
+            });
+            out.extend_from_slice(&entry.hash.hex_digits());
+            out.extend_from_slice(b"\",\"size\":");
+            write_number(&mut out, entry.size);
+            if let Some(mode) = entry.mode {
+                out.extend_from_slice(b",\"mode\":");
+                write_number(&mut out, mode.into());
+            }
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"}}");
+        out
     }
 
     /// The BLAKE3 hash of [`Manifest::canonical_bytes`]; also the manifest's blob hash.
@@ -164,9 +223,16 @@ pub fn same_key_pairs<'a>(paths: impl IntoIterator<Item = &'a RelPath>) -> Vec<(
     let mut first: Vec<&'a str> = vec![""];
     let mut listed: HashSet<&'a str> = HashSet::new();
     let mut pairs = Vec::new();
+    // The directories of the path before, with their nodes: those this one shares are not keyed again.
+    let mut last = "";
+    let mut open: Vec<(usize, usize)> = Vec::new();
     for path in paths {
-        let (mut parent, mut start) = (0, 0);
-        for prefix in prefixes(path.as_str()) {
+        let path = path.as_str();
+        let shared = shared_len(last, path);
+        last = path;
+        open.retain(|(end, _)| *end < shared);
+        let (mut parent, mut start) = open.last().map_or((0, 0), |(end, node)| (*node, end + 1));
+        for prefix in prefixes(path).skip(open.len()) {
             let key = name_key(&prefix[start..]);
             let node = *nodes.entry((parent, key)).or_insert_with(|| {
                 first.push(prefix);
@@ -174,6 +240,9 @@ pub fn same_key_pairs<'a>(paths: impl IntoIterator<Item = &'a RelPath>) -> Vec<(
             });
             if first[node] != prefix && listed.insert(prefix) {
                 pairs.push((first[node], prefix));
+            }
+            if prefix.len() < path.len() {
+                open.push((prefix.len(), node));
             }
             (parent, start) = (node, prefix.len() + 1);
         }
@@ -209,6 +278,12 @@ pub fn check_path_bounds(path: &str) -> Result<(), JigError> {
         "max_name_bytes": MAX_NAME_BYTES,
         "max_depth": MAX_PATH_DEPTH,
     })))
+}
+
+/// How many bytes `a` and `b` share from their start.
+fn shared_len(a: &str, b: &str) -> usize {
+    let same = |(x, y): &(u8, u8)| x == y;
+    a.bytes().zip(b.bytes()).take_while(same).count()
 }
 
 fn prefixes(path: &str) -> impl Iterator<Item = &str> {
@@ -428,18 +503,21 @@ impl Manifest {
     /// What a change from `before` to this tree may not do: put a second spelling of a name, or a
     /// path too long for a disk. What `before` already held may stay (or lose one of a pair).
     pub fn check_new_names(&self, before: &Manifest) -> Result<(), JigError> {
-        if let Some(long) = self
-            .entries
-            .keys()
-            .find(|p| too_long(p.as_str()) && !before.entries.contains_key(*p))
-        {
+        let mut held = before.entries.keys().peekable();
+        let new: Vec<&RelPath> = (self.entries.keys())
+            .filter(|path| {
+                while held.next_if(|had| had < path).is_some() {}
+                held.peek() != Some(path)
+            })
+            .collect();
+        // Every name was there already, and those above it.
+        if new.is_empty() {
+            return Ok(());
+        }
+        if let Some(long) = new.iter().find(|p| too_long(p.as_str())) {
             check_path_bounds(long.as_str())?;
         }
-        if let Some(temp) = self
-            .entries
-            .keys()
-            .find(|p| p.reaches_rename_temp() && !before.entries.contains_key(*p))
-        {
+        if let Some(temp) = new.iter().find(|p| p.reaches_rename_temp()) {
             return Err(JigError::invalid(
                 tr!(es: "la ruta {:?} usa un nombre que jig reserva para renombrar directorios: cámbialo", en: "path {:?} uses a name that jig reserves for renaming directories: change it",
                     temp.as_str()
@@ -503,6 +581,88 @@ mod tests {
             m.insert(p(s), file(i as u8));
         }
         m
+    }
+
+    /// [`same_key_pairs`], [`Manifest::validate`] and [`Manifest::check_new_names`] against the same
+    /// answers without what they skip.
+    #[test]
+    fn what_the_checks_of_a_tree_skip_changes_no_answer() {
+        fn pairs<'a>(paths: impl IntoIterator<Item = &'a RelPath>) -> Vec<(&'a str, &'a str)> {
+            let mut first: HashMap<String, &str> = HashMap::new();
+            let mut listed = HashSet::new();
+            let mut pairs = Vec::new();
+            for prefix in paths.into_iter().flat_map(|p| prefixes(p.as_str())) {
+                let key: Vec<String> = prefix.split('/').map(name_key).collect();
+                let seen = *first.entry(key.join("/")).or_insert(prefix);
+                if seen != prefix && listed.insert(prefix) {
+                    pairs.push((seen, prefix));
+                }
+            }
+            pairs
+        }
+        fn invalid(tree: &Manifest) -> Option<String> {
+            let is_file = |s: &str| {
+                let found = tree.entries.iter().find(|(p, _)| p.as_str() == s);
+                found.is_some_and(|(_, e)| e.kind != EntryKind::Dir)
+            };
+            let mut above = (tree.entries.keys())
+                .flat_map(|p| prefixes(p.as_str()).filter(move |s| *s != p.as_str()));
+            let clash = above.find(|s| is_file(s));
+            clash.map(|s| format!("{s} is both a file and a directory"))
+        }
+        fn refused(tree: &Manifest, before: &Manifest) -> Option<String> {
+            let had: HashSet<&str> = (before.entries.keys())
+                .flat_map(|p| prefixes(p.as_str()))
+                .collect();
+            (pairs(tree.entries.keys()).into_iter())
+                .find(|(a, b)| !had.contains(a) || !had.contains(b))
+                .map(|(a, b)| collision(a, b).message)
+        }
+        let parts = [
+            "a", "A", "ab", "a-b", "a.b", "b", "B", "\u{e9}", "\u{c9}", "z",
+        ];
+        let mut seed = 11u64;
+        let mut roll = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut clashes, mut bad) = (0, 0);
+        for _ in 0..6000 {
+            let mut before = Manifest::new();
+            let mut next = Manifest::new();
+            for _ in 0..roll(9) {
+                let depth = 1 + roll(4);
+                let path: Vec<&str> = (0..depth).map(|_| parts[roll(parts.len())]).collect();
+                let mut entry = file(1);
+                if roll(4) == 0 {
+                    entry.kind = EntryKind::Dir;
+                }
+                let into = roll(3);
+                if into != 1 {
+                    before.insert(p(&path.join("/")), entry);
+                }
+                if into != 2 {
+                    next.insert(p(&path.join("/")), entry);
+                }
+            }
+            let names: Vec<&RelPath> = next.entries.keys().collect();
+            assert_eq!(
+                same_key_pairs(names.iter().copied()),
+                pairs(names.iter().copied())
+            );
+            // They need not come in order.
+            let back = || names.iter().rev().copied();
+            assert_eq!(same_key_pairs(back()), pairs(back()));
+            let said = next.validate().err().map(|e| e.message);
+            bad += usize::from(said.is_some());
+            assert_eq!(said, invalid(&next), "{next:?}");
+            let said = next.check_new_names(&before).err().map(|e| e.message);
+            clashes += usize::from(said.is_some());
+            assert_eq!(said, refused(&next, &before), "{before:?} -> {next:?}");
+        }
+        assert!(clashes > 500 && bad > 500, "{clashes} {bad}");
     }
 
     #[test]
@@ -592,6 +752,76 @@ mod tests {
             "ab".repeat(32)
         );
         assert_eq!(String::from_utf8(m.canonical_bytes()).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_canonical_bytes_are_those_of_serde_json() {
+        let mut seed = 5u64;
+        let mut roll = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 20) % n
+        };
+        let letters: Vec<char> = "ab.-_ \"\\'<&{}:,\u{1}\u{8}\u{9}\u{a}\u{c}\u{d}\u{1f}\u{7f}\u{80}\u{e9}\u{2028}\u{1f600}"
+            .chars()
+            .collect();
+        let sizes = [
+            0,
+            1,
+            9,
+            10,
+            4096,
+            u64::from(u32::MAX),
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let (mut escaped, mut dirs) = (0, 0);
+        for _ in 0..3000 {
+            let mut tree = Manifest::new();
+            for _ in 0..roll(9) {
+                let part = |roll: &mut dyn FnMut(u64) -> u64| -> String {
+                    (0..1 + roll(4))
+                        .map(|_| letters[roll(letters.len() as u64) as usize])
+                        .collect()
+                };
+                let name = (0..1 + roll(3))
+                    .map(|_| part(&mut roll))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                // Names that no path takes are for another test.
+                let Ok(path) = RelPath::new(&name) else {
+                    continue;
+                };
+                escaped += usize::from(path.as_str().contains(['"', '\\', '\n']));
+                if roll(4) == 0 {
+                    // It may hold others: then it is left out.
+                    if let Some(parent) = path.as_str().rfind('/').map(|i| &path.as_str()[..i]) {
+                        dirs += 1;
+                        tree.insert(p(parent), Entry::empty_dir());
+                    }
+                }
+                let mut hash = [0; 32];
+                hash.iter_mut().for_each(|b| *b = roll(256) as u8);
+                let kind = match roll(4) {
+                    0 => EntryKind::File { executable: true },
+                    1 => EntryKind::Symlink,
+                    2 => EntryKind::Dir,
+                    _ => EntryKind::File { executable: false },
+                };
+                let entry = Entry {
+                    kind,
+                    hash: Hash(hash),
+                    size: sizes[roll(sizes.len() as u64) as usize],
+                    mode: [None, Some(0), Some(0o600), Some(u16::MAX)][roll(4) as usize],
+                };
+                tree.insert(path, entry);
+            }
+            let plain = serde_json::to_vec(&tree).unwrap();
+            assert_eq!(tree.canonical_bytes(), plain, "{tree:?}");
+            assert_eq!(tree.hash(), Hash::of(&plain));
+        }
+        assert!(escaped > 300 && dirs > 300, "{escaped} {dirs}");
     }
 
     #[test]

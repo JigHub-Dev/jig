@@ -235,13 +235,6 @@ impl Project {
         }
         Ok(self.pin(hashes))
     }
-
-    /// [`Project::pin_trees`] of trees stored already under these names.
-    pub(crate) fn pin_stored(&self, trees: &[(Hash, &Manifest)]) -> Pinned {
-        self.pin(trees.iter().flat_map(|(hash, tree)| {
-            std::iter::once(*hash).chain(tree.entries.values().map(|e| e.hash))
-        }))
-    }
 }
 
 /// The longest retention a caller may ask for (about a century): bigger values are clamped.
@@ -666,7 +659,7 @@ impl Project {
     }
 
     /// The other trunks of this project (P1): they make references to the same contents.
-    fn other_trunks(&self) -> Vec<std::sync::Arc<Project>> {
+    pub(crate) fn other_trunks(&self) -> Vec<std::sync::Arc<Project>> {
         self.family
             .names()
             .into_iter()

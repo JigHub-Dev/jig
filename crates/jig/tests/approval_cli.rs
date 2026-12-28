@@ -128,14 +128,19 @@ fn a_pending_land_exits_six_and_a_person_approves_it_from_the_terminal() {
     let landed = env.jig(&folder, &["land", "añade una línea"], Some("agente-uno"));
     assert_eq!(landed.code, 6, "{}{}", landed.stdout, landed.stderr);
     assert!(
-        landed
-            .stdout
-            .contains("Pendiente de aprobación de una persona (A1)"),
+        landed.stdout.contains("Pendiente A1  espera a una persona"),
         "{}",
         landed.stdout
     );
     assert!(landed.stdout.contains("zona «dinero»"));
-    assert!(landed.stdout.contains("sigue con otra cosa"));
+    assert!(
+        landed.stdout.contains("carpeta demo-01 libre")
+            && landed
+                .stdout
+                .contains("siguiente: jig start \"otra tarea\""),
+        "{}",
+        landed.stdout
+    );
 
     // The agent cannot approve it; a person (no JIG_AGENT) can.
     let own = env.jig(&folder, &["approve", "A1"], Some("agente-uno"));
@@ -162,7 +167,7 @@ fn a_pending_land_exits_six_and_a_person_approves_it_from_the_terminal() {
     );
     assert_eq!(approved.code, 0, "{}{}", approved.stdout, approved.stderr);
     assert!(
-        approved.stdout.contains("A1: aprobado y entró como @2"),
+        approved.stdout.contains("Aprobado A1  entró como @2"),
         "{}",
         approved.stdout
     );
@@ -175,7 +180,7 @@ fn a_pending_land_exits_six_and_a_person_approves_it_from_the_terminal() {
         Some("agente-uno"),
     );
     assert!(
-        next.stdout.contains("aprobó tu cambio A1"),
+        next.stdout.contains("tu cambio A1 aprobado: entró como @2"),
         "{}",
         next.stdout
     );
@@ -215,7 +220,7 @@ fn a_rejection_reaches_the_author_with_its_reason_and_reclaim_brings_the_change_
         Some("agente-uno"),
     );
     assert!(
-        next.stdout.contains("rechazó tu cambio A1"),
+        next.stdout.contains("tu cambio A1 rechazado"),
         "{}",
         next.stdout
     );

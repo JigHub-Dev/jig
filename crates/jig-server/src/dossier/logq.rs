@@ -319,7 +319,7 @@ impl Project {
             candidates.reverse();
         }
 
-        let mut records: Vec<TxRecord> = Vec::new();
+        let mut records: Vec<(TxRecord, usize)> = Vec::new();
         let mut more = false;
         let mut truncated = false;
         let mut last_examined = None;
@@ -339,38 +339,32 @@ impl Project {
                 more = true;
                 break;
             }
-            let mut r = self.store.record(TxId(*tx))?;
-            if let Some(privacy) = &mut privacy {
-                privacy.strip(&mut r)?;
-            }
-            if public
-                && let Some(path) = &q.path
-                && !r.changes.iter().any(|c| c.path == *path)
-            {
+            let (r, files) = self.listed_change(*tx, privacy.as_mut(), q.path.as_ref())?;
+            if public && q.path.is_some() && r.changes.is_empty() {
                 continue;
             }
             if records.len() == q.limit {
                 more = true;
                 break;
             }
-            records.push(r);
+            records.push((r, files));
         }
         let cursor = if truncated {
             last_examined
         } else {
-            records.last().map(|r| r.id.0)
+            records.last().map(|(r, _)| r.id.0)
         }
         .filter(|_| more);
         let counts = self.post_notes().counts()?;
-        for record in &records {
+        for (record, _) in &records {
             note_origin(seen, record);
         }
         let mut out = json!({
             "project": self.name,
             "tip": tip,
             "order": if q.desc { "desc" } else { "asc" },
-            "records": records.iter().map(|r| {
-                let mut s = crate::read::summary(r);
+            "records": records.iter().map(|(r, files)| {
+                let mut s = crate::read::summary_of(r, *files);
                 s["post_notes"] = json!(counts.get(&r.id.0).copied().unwrap_or(0));
                 s
             }).collect::<Vec<_>>(),
@@ -395,14 +389,8 @@ impl Project {
     fn candidates(&self, q: &Query) -> Result<Vec<u64>> {
         let tip = self.store.tip().0;
         let mut list = self.with_index(|ix| {
-            let by_path = q
-                .path
-                .as_ref()
-                .map(|p| ix.paths.get(p.as_str()).cloned().unwrap_or_default());
-            let by_agent = q
-                .agent
-                .as_ref()
-                .map(|a| ix.agents.get(a).cloned().unwrap_or_default());
+            let by_path = q.path.as_ref().map(|p| ix.touching(p.as_str()));
+            let by_agent = q.agent.as_ref().map(|a| ix.by_agent(a));
             match (by_path, by_agent) {
                 (Some(p), Some(a)) => {
                     let a: std::collections::BTreeSet<u64> = a.into_iter().collect();
@@ -425,6 +413,11 @@ impl Project {
         mut privacy: Option<&mut crate::read::Privacy<'_>>,
     ) -> Result<Value> {
         let mut total = 0u64;
+        // For a directory, a public reader counts only the changes it can see something of.
+        let directory = match &q.path {
+            Some(path) if q.public => self.changes_of(path.as_str())?.is_empty(),
+            _ => false,
+        };
         for (i, tx) in candidates.iter().enumerate() {
             // A public reader counting along a path gets the scan budget of the records.
             let budget = if q.public && q.path.is_some() {
@@ -439,6 +432,17 @@ impl Project {
                 && privacy.hides(*tx, path.as_str())?
             {
                 continue;
+            }
+            if directory && let (Some(privacy), Some(path)) = (privacy.as_deref_mut(), &q.path) {
+                let mut r = self.store.record(TxId(*tx))?;
+                privacy.strip(&mut r)?;
+                if !r
+                    .changes
+                    .iter()
+                    .any(|c| super::at_or_below(c.path.as_str(), path.as_str()))
+                {
+                    continue;
+                }
             }
             if self.passes(q, *tx)? {
                 total += 1;
@@ -526,11 +530,12 @@ impl Project {
                 let Some((&name, _)) = page.get_key_value(name) else {
                     continue;
                 };
-                let upto = txs.partition_point(|t| *t <= at.0);
+                let txs = txs.as_slice();
+                let upto = txs.partition_point(|t| u64::from(*t) <= at.0);
                 if upto == 0 {
                     continue;
                 }
-                let t = txs[upto - 1];
+                let t = u64::from(txs[upto - 1]);
                 let slot = last.entry(name).or_insert(0u64);
                 *slot = (*slot).max(t);
             }
@@ -596,8 +601,8 @@ impl Project {
         let manifest = hidden.tree_shared(self.store.manifest_at(at)?);
         let entry = manifest.get(&rel).ok_or_else(|| {
             JigError::not_found(tr!(
-                    es: "{rel} no existe en {at}; jig log --path {rel} dice qué cambios la tocaron",
-                    en: "{rel} does not exist at {at}; jig log --path {rel} shows which changes touched it"
+                    es: "{rel} no existe en {at}; jig log {rel} dice qué cambios la tocaron",
+                    en: "{rel} does not exist at {at}; jig log {rel} shows which changes touched it"
             ))
         })?;
         if !matches!(entry.kind, EntryKind::File { .. }) {
@@ -632,61 +637,79 @@ impl Project {
             )
             .with_details(json!({"reason": "binary"})));
         }
-        let mut steps = Vec::new();
         let mut renamed_from: Vec<String> = Vec::new();
-        let (mut walking, mut upto) = (rel.clone(), at.0);
-        'path: loop {
-            let txs: Vec<u64> = self
-                .with_index(|ix| ix.paths.get(walking.as_str()).cloned().unwrap_or_default())?
-                .into_iter()
-                .filter(|t| *t <= upto)
-                .collect();
-            for t in txs.iter().rev() {
-                let r = self.store.record(TxId(*t))?;
-                let Some(change) = r.changes.iter().find(|c| c.path == walking) else {
-                    continue;
-                };
-                if let Some(privacy) = &mut privacy
-                    && privacy.hides(*t, walking.as_str())?
-                {
-                    concealed.insert(*t);
-                }
-                let before = match &change.op {
-                    ChangeOp::Add(_) => {
-                        // Born by a rename: what it had before is the old file, and the walk goes on there.
-                        let source = follow_renames
-                            .then(|| self.rename_source(&r.changes, walking.as_str()))
-                            .flatten()
-                            .filter(|(old, _)| !hidden.hides(old))
-                            .filter(|(old, _)| {
-                                privacy
-                                    .as_mut()
-                                    .is_none_or(|p| !p.hides(t - 1, old).unwrap_or(true))
-                            })
-                            .filter(|_| renamed_from.len() < MAX_RENAME_HOPS);
-                        match source {
-                            Some((old_path, old)) => {
-                                steps.push(blame::Step {
-                                    tx: *t,
-                                    before: Some(self.store.read(&old.hash)?),
-                                });
-                                renamed_from.push(old_path.clone());
-                                walking = RelPath::new(&old_path)?;
-                                upto = t - 1;
-                                continue 'path;
-                            }
-                            None => None,
-                        }
+        let mut walking = rel.clone();
+        let changes_upto = |path: &RelPath, upto: u64| -> Result<Vec<u64>> {
+            let mut txs = self.changes_of(path.as_str())?;
+            txs.retain(|t| *t <= upto);
+            Ok(txs)
+        };
+        let mut pending = changes_upto(&walking, at.0)?;
+        let owner = {
+            // Newest first: each change that touched the file, with the content it started from,
+            // which is read only while some line is still to be placed.
+            let mut next = || -> Result<Option<(u64, Option<jig_types::Hash>)>> {
+                while let Some(t) = pending.pop() {
+                    let r = self
+                        .store
+                        .record_picked(TxId(t), |p| p == walking.as_str())?;
+                    let Some(change) = r.changes.first() else {
+                        continue;
+                    };
+                    if let Some(privacy) = &mut privacy
+                        && privacy.hides(t, walking.as_str())?
+                    {
+                        concealed.insert(t);
                     }
-                    ChangeOp::Modify { from, .. } => Some(self.store.read(&from.hash)?),
-                    // A delete between two lives of the file: the live one starts at the next add.
-                    ChangeOp::Delete(_) => continue,
-                };
-                steps.push(blame::Step { tx: *t, before });
+                    let before = match &change.op {
+                        ChangeOp::Add(_) => {
+                            // Born by a rename: what it had before is the old file, and the walk
+                            // goes on there. Finding it takes the whole change.
+                            let whole = follow_renames
+                                .then(|| self.store.record(TxId(t)))
+                                .transpose()?;
+                            let source = whole
+                                .and_then(|w| self.rename_source(&w.changes, walking.as_str()))
+                                .filter(|(old, _)| !hidden.hides(old))
+                                .filter(|(old, _)| {
+                                    privacy
+                                        .as_mut()
+                                        .is_none_or(|p| !p.hides(t - 1, old).unwrap_or(true))
+                                })
+                                .filter(|_| renamed_from.len() < MAX_RENAME_HOPS);
+                            match source {
+                                Some((old_path, old)) => {
+                                    walking = RelPath::new(&old_path)?;
+                                    renamed_from.push(old_path);
+                                    pending = changes_upto(&walking, t - 1)?;
+                                    Some(old.hash)
+                                }
+                                None => None,
+                            }
+                        }
+                        ChangeOp::Modify { from, .. } => Some(from.hash),
+                        // A delete between two lives of the file: the live one starts at the next add.
+                        ChangeOp::Delete(_) => continue,
+                    };
+                    return Ok(Some((t, before)));
+                }
+                Ok(None)
+            };
+            let mut history = std::iter::from_fn(|| next().transpose());
+            let steps = history.by_ref().map(|step| {
+                let (tx, before) = step?;
+                let before = before.map(|h| self.store.read(&h)).transpose()?;
+                Ok::<_, JigError>(blame::Step { tx, before })
+            });
+            let owner = blame::owners(&current, steps)?;
+            // `renamed_from` says every path the file went through, however soon the lines ran out.
+            if follow_renames {
+                for rest in history {
+                    rest?;
+                }
             }
-            break;
-        }
-        let owner = blame::owners(&current, &steps);
+            owner
+        };
         let mut ranges: Vec<Value> = Vec::new();
         let mut infos: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
         let mut line = 0usize;
@@ -700,7 +723,7 @@ impl Project {
                 Some(t) if concealed.contains(&t) => json!({"tx": null}),
                 Some(t) => {
                     if let std::collections::hash_map::Entry::Vacant(slot) = infos.entry(t) {
-                        let r = self.store.record(TxId(t))?;
+                        let r = self.store.record_picked(TxId(t), |_| false)?;
                         slot.insert(json!({
                             "tx": t,
                             "agent": r.author.agent,
@@ -850,6 +873,44 @@ mod tests {
         project
             .log_query(&Args(&args), &mut Origins::new())
             .unwrap()
+    }
+
+    #[test]
+    fn a_directory_lists_what_touched_below_it_and_tells_the_public_nothing_hidden() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("jig.toml"),
+            "[export]\nprivate = [\"mix/hidden*\"]\n",
+        )
+        .unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        ask(
+            &server,
+            "import",
+            json!({"project": "demo", "dir": src.path()}),
+        );
+        for path in ["mix/hidden.txt", "mix/deep/shown.txt", "mixed.txt"] {
+            ask(
+                &server,
+                "land",
+                json!({"project": "demo", "motive": path, "agent": "a", "files": [{"path": path, "content": "x\n"}]}),
+            );
+        }
+        let project = server.project("demo").unwrap();
+        // @2 is the hidden file, @3 the shown one, @4 a name that only starts alike.
+        for (public, expected) in [(false, vec![3, 2]), (true, vec![3])] {
+            let got = query(
+                &project,
+                json!({"path": "mix", "count": true, "public_view": public}),
+            );
+            let txs: Vec<u64> = (got["records"].as_array().unwrap().iter())
+                .map(|r| r["tx"].as_u64().unwrap())
+                .collect();
+            assert_eq!(txs, expected, "{got}");
+            assert_eq!(got["total_matching"], expected.len(), "{got}");
+        }
     }
 
     /// What a search answers against what reading every record whole says, and what asking again

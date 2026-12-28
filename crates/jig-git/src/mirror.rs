@@ -19,7 +19,7 @@
 use crate::stop::check_stop;
 use jig_types::tr;
 use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use jig_store::Store;
@@ -43,6 +43,30 @@ pub struct MirrorOpts<'a> {
 
 pub fn git_err(what: &str, detail: &str) -> JigError {
     JigError::new(ErrorCode::Io, format!("git {what}: {}", detail.trim()))
+}
+
+/// What is added to what a killed `git` said, which is often nothing: a limit of its own says no
+/// more than the signal.
+fn killed(status: &std::process::ExitStatus) -> String {
+    let signal = jig_fs::os::ExitStatusExt::signal(status);
+    signal.map_or_else(String::new, |n| format!(" (git died of signal {n})"))
+}
+
+/// The packs and indexes `git` had half written in the bare repository `dir`.
+fn half_written(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir.join("objects/pack"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
+            .iter()
+            .any(|start| name.starts_with(start))
+        {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// `e` marked with the paths `cmd` was run on, which git may quote back.
@@ -102,14 +126,13 @@ pub fn run_git(mut cmd: Command, what: &str) -> Result<String> {
         )
     })?;
     if !out.status.success() {
-        let signal = jig_fs::os::ExitStatusExt::signal(&out.status);
         let said = git_err(
             what,
             &format!(
                 "{}{}{}",
                 String::from_utf8_lossy(&out.stderr),
                 String::from_utf8_lossy(&out.stdout),
-                signal.map_or_else(String::new, |n| format!(" (git died of signal {n})"))
+                killed(&out.status)
             ),
         );
         return Err(on_command(said, &cmd));
@@ -417,6 +440,8 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
             ),
         ));
     }
+    // Asked bare, `dest` is the server's own cache.
+    let cache = bare;
     let bare = open_or_init(dest, bare)?;
     if !bare {
         // The checkout at the end would put both into one file.
@@ -484,6 +509,9 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
     let from_tx = done;
     let mut added = 0u64;
     if done < upto {
+        // Only this writes in the server's cache, one at a time (`ONE_AT_A_TIME`, and a home has
+        // one server): what is half written there after it, and was not before, is this run's.
+        let before = cache.then(|| half_written(dest).ok()).flatten();
         let mut cmd = git(Some(dest));
         // Where `core.ignorecase` is set (macOS), `fast-import` takes `D Readme` + `M README` for the
         // same entry and keeps the old name: a rename that only changes case would be lost.
@@ -530,10 +558,20 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
         };
         let status = child.wait()?;
         let stderr_text = reader.join().unwrap_or_default();
+        // A `git` that was killed leaves what it was writing, as big as what stopped it.
+        if !status.success()
+            && let Some(before) = &before
+        {
+            let left = half_written(dest).unwrap_or_default();
+            for file in left.iter().filter(|file| !before.contains(file)) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
         // A stream cut on purpose makes `fast-import` fail: that is not what went wrong.
         check_stop()?;
         if !status.success() {
-            return Err(git_err("fast-import", &stderr_text).server_path(dest));
+            let said = format!("{stderr_text}{}", killed(&status));
+            return Err(git_err("fast-import", &said).server_path(dest));
         }
         streamed?;
         tip_sha = branch_tip(dest);

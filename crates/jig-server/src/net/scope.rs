@@ -104,7 +104,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         }
         "note" => Class::Note,
         "approve" | "reject" => Class::Approve,
-        "start" | "photo" | "sync" | "resolve" | "land" | "revert" | "undo" | "discard" | "release"
+        "start" | "photo" | "sync" | "resolve" | "land" | "revert" | "undo" | "restore_paths" | "discard" | "release"
         | "test_result" | "kit" | "reclaim" | "child" | "adopt" | "split" | "authorship"
         | "cuts_resolve" | "presence" | "notice_claim" | "notice_close" => Class::Land,
         "git_push"

@@ -23,13 +23,14 @@ use jig_types::{ChangeOp, EntryKind, Hash, Manifest, RelPath, TxRecord};
 use serde_json::{Value, json};
 
 use crate::client::Client;
+use crate::git_cmd::upload_dropped;
 use crate::push_content::{ContentRules, Outcome, Stats, shown};
 use crate::push_fichas::Report;
 use crate::push_paths::{Decision, PathRules};
 use crate::push_walk::{self, Ask, Cache, Fate, Origin, Record, Records, Rules, State, Walked};
 use crate::term::{self, err, out};
 use crate::upload_pack::{Base, Item, Progress};
-use crate::{App, EXIT_OTHER};
+use crate::{App, EXIT_OTHER, style};
 use jig_types::{lang::Text, msg, tr};
 
 /// The most changes of one `push_apply`.
@@ -436,7 +437,7 @@ fn said_lines(lines: impl ExactSizeIterator<Item = String>) -> String {
         let _ = writeln!(
             text,
             "{}",
-            tr!(es: "… y {} más", en: "… and {} more", all - SAID)
+            tr!(es: "  … y {} más", en: "  … and {} more", all - SAID)
         );
     }
     text
@@ -444,15 +445,16 @@ fn said_lines(lines: impl ExactSizeIterator<Item = String>) -> String {
 
 pub(crate) fn warnings_said(warnings: &[Value]) -> String {
     said_lines(
-        (warnings.iter())
-            .map(|w| tr!(es: "aviso: {}", en: "warning: {}", w["message"].as_str().unwrap_or(""))),
+        (warnings.iter()).map(
+            |w| tr!(es: "  aviso: {}", en: "  warning: {}", w["message"].as_str().unwrap_or("")),
+        ),
     )
 }
 
 fn held_said(held: &[Value]) -> String {
     said_lines(held.iter().map(|h| {
         let text = |key: &str| h[key].as_str().unwrap_or("").to_string();
-        tr!(es: "retenido: {}: {}; para que vaya: {}", en: "held back: {}: {}; to send it: {}",
+        tr!(es: "  retenido: {}: {}; para que vaya: {}", en: "  held back: {}: {}; to send it: {}",
             text("path"),
             text("rule"),
             text("next")
@@ -492,7 +494,7 @@ fn omitted_said(tip_fates: &[(&String, String)]) -> String {
 
 /// The refusal of a push that would leave the tip incomplete.
 fn tip_refusal(tip_fates: &[(&String, String)], held: &[Value]) -> String {
-    tr!(es: "la punta tiene omisiones (tip_blocked):\n{}{}mira --check-tip", en: "the tip has omissions (tip_blocked):\n{}{}see --check-tip",
+    tr!(es: "la punta tiene omisiones (tip_blocked):\n{}{}  mira: jig push --check-tip", en: "the tip has omissions (tip_blocked):\n{}{}  see: jig push --check-tip",
         omitted_said(tip_fates),
         held_said(held)
     )
@@ -609,10 +611,10 @@ fn private_of(toml: &str) -> Result<Vec<Glob>, String> {
 
 fn counted(map: &BTreeMap<String, u64>) -> String {
     if map.is_empty() {
-        return msg!(es: "  ninguno\n", en: "  none\n").get().into();
+        return msg!(es: "    ninguno\n", en: "    none\n").get().into();
     }
     map.iter()
-        .map(|(class, n)| format!("  {}: {n}\n", shown(class)))
+        .map(|(class, n)| format!("    {}: {n}\n", shown(class)))
         .collect()
 }
 
@@ -643,6 +645,14 @@ fn refusal(op: &str, fail: &crate::Fail) -> String {
     tr!(es: "el destino no admite la subida ({op}): {}", en: "the destination does not take the upload ({op}): {}",
         term::line(said)
     )
+}
+
+/// Where sending a push stopped.
+enum Halt {
+    Said(String),
+    Missing(crate::Fail),
+    Put(crate::Fail),
+    Apply(crate::Fail),
 }
 
 /// What a push is asked to do.
@@ -692,7 +702,9 @@ pub(crate) fn said_public(info: &Value) -> Option<bool> {
 impl App {
     pub(crate) fn run_push(&self, push: &Push<'_>) -> u8 {
         if !self.cli.dry_run && !push.check_tip && push.target.is_none() {
-            err(msg!(es: "jig push: falta a dónde: jig push <url> <destino> (o --dry-run, --check-tip)\n", en: "jig push: where to is missing: jig push <url> <destination> (or --dry-run, --check-tip)\n").get());
+            let why = msg!(es: "falta a dónde", en: "where to is missing").get();
+            let how = msg!(es: "jig push <url> <destino>  (o --dry-run, --check-tip)", en: "jig push <url> <destination>  (or --dry-run, --check-tip)").get();
+            err(&(style::head(not_pushed(), why) + &style::next(how)));
             return EXIT_OTHER;
         }
         let project = match self.push_source() {
@@ -702,7 +714,12 @@ impl App {
         match self.push_project(&project, push) {
             Ok(code) => code,
             Err(e) => {
-                err(&tr!(es: "jig push: {e}\n", en: "jig push: {e}\n"));
+                let mut said = style::head(not_pushed(), e.trim_end());
+                // A failure always names what to run.
+                if !e.contains("jig ") {
+                    said.push_str(&style::next("jig help push"));
+                }
+                err(&said);
                 EXIT_OTHER
             }
         }
@@ -733,11 +750,12 @@ impl App {
             return Ok(project);
         }
         let names: Vec<String> = names.iter().map(|n| term::line(n)).collect();
-        err(
-            &tr!(es: "jig push: esta carpeta no es de ningún proyecto y no elijo uno por ti. Entra en la carpeta del proyecto (la de jig, o aquella donde hiciste jig init), o dilo con --project <nombre>. Proyectos aquí: {}. Si lo que quieres subir es esta carpeta: jig init primero.\n", en: "jig push: this folder does not belong to any project and I will not pick one for you. Go into the project folder (jig’s, or the one where you ran jig init), or say it with --project <name>. Projects here: {}. If what you want to upload is this folder: jig init first.\n",
-                names.join(", ")
-            ),
-        );
+        let why = msg!(es: "esta carpeta no es de ningún proyecto y no elijo uno por ti", en: "this folder does not belong to any project and I will not pick one for you").get();
+        let said = style::head(not_pushed(), why)
+            + &style::plain(msg!(es: "entra en la carpeta del proyecto (la de jig, o aquella donde hiciste jig init), o dilo con --project <nombre>", en: "go into the project folder (jig’s, or the one where you ran jig init), or say it with --project <name>").get())
+            + &style::plain(&tr!(es: "proyectos aquí: {}", en: "projects here: {}", names.join(", ")))
+            + &style::plain(msg!(es: "si lo que quieres subir es esta carpeta: jig init primero", en: "if what you want to upload is this folder: jig init first").get());
+        err(&said);
         Err(crate::EXIT_USAGE)
     }
 
@@ -836,10 +854,11 @@ impl App {
             (None, Some((url, name))) if !sending => match self.destination(url, name, push.new) {
                 Ok(to) => Some((to.takes, to.unsaid, to.public)),
                 Err(e) => {
-                    err(
-                        &tr!(es: "jig push: sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite\n", en: "jig push: no answer from the destination ({e}); the dry run does not count what it does not take\n"
+                    err(&style::head(
+                        warning(),
+                        &tr!(es: "sin respuesta del destino ({e}); el ensayo no cuenta lo que él no admite", en: "no answer from the destination ({e}); the dry run does not count what it does not take"
                         ),
-                    );
+                    ));
                     None
                 }
             },
@@ -857,9 +876,10 @@ impl App {
                 let result = json!({"project": project, "tip": tip, "up_to_date": true});
                 out(&format!("{}\n", json!({"ok": true, "result": result})));
             } else {
-                out(
-                    &tr!(es: "El destino ya está al día (@{tip}).\n", en: "The destination is already up to date (@{tip}).\n"),
-                );
+                out(&style::head(
+                    style::good(msg!(es: "Al día", en: "Up to date").get()),
+                    &tr!(es: "el destino ya está al día (@{tip})", en: "the destination is already up to date (@{tip})"),
+                ));
             }
             return Ok(0);
         }
@@ -942,7 +962,7 @@ impl App {
             self.send_push(to, &here, &rules, &cache, &state, &lines, &project_id, said)?;
             // What was sent stays sent; without this the next push only walks more.
             if let Err(e) = cache.sent(&mut state) {
-                err(&tr!(es: "jig push: {e}\n", en: "jig push: {e}\n"));
+                err(&style::head(warning(), &e.to_string()));
             }
             return Ok(0);
         }
@@ -974,9 +994,10 @@ impl App {
         let public = takes_there.and_then(|(.., public)| public);
         // Without a destination nothing says what it takes: a count of zero would promise it.
         if push.target.is_none() && !state.stats.secret_paths.is_empty() {
-            err(
-                msg!(es: "jig push: ensayo sin destino: no cuenta lo que el destino no admita por su [scan] (.env, claves). Con jig push <url> <destino> --dry-run lo cuenta.\n", en: "jig push: dry run without a destination: it does not count what the destination refuses by its [scan] (.env, keys). jig push <url> <destination> --dry-run counts it.\n").get(),
-            );
+            err(&style::head(
+                warning(),
+                msg!(es: "ensayo sin destino: no cuenta lo que el destino no admita por su [scan] (.env, claves). Con jig push <url> <destino> --dry-run lo cuenta", en: "dry run without a destination: it does not count what the destination refuses by its [scan] (.env, keys). jig push <url> <destination> --dry-run counts it").get(),
+            ));
         }
         let paths = state.stats.secret_paths.iter().map(String::as_str);
         let warnings = scan.warnings(paths, public);
@@ -1044,18 +1065,24 @@ impl App {
         if self.cli.json {
             out(&format!("{}\n", json!({"ok": ok, "result": result})));
         } else {
-            let mut text = tr!(es: "Ensayo de {project} hasta @{tip}: no se ha enviado nada.\nSaldrían {} rutas en la punta ({:.1} MB de contenidos distintos en toda la historia).\nExcluidas: {} · sin clasificar: {} · solo en la historia: {} · con palabras al azar: {}\n", en: "Dry run of {project} up to @{tip}: nothing was sent.\n{} paths would go out at the tip ({:.1} MB of distinct contents across the history).\nExcluded: {} · unclassified: {} · only in the history: {} · with random words: {}\n",
+            let mut text = style::head(
+                style::good(msg!(es: "Ensayo", en: "Dry run").get()),
+                &tr!(es: "{project} hasta @{tip}: no se ha enviado nada", en: "{project} up to @{tip}: nothing was sent"),
+            );
+            text.push_str(&style::plain(&tr!(es: "saldrían {} rutas en la punta ({:.1} MB de contenidos distintos en toda la historia)", en: "{} paths would go out at the tip ({:.1} MB of distinct contents across the history)",
                 published_tip.len(),
-                state.bytes as f64 / 1e6,
+                state.bytes as f64 / 1e6
+            )));
+            text.push_str(&style::plain(&tr!(es: "excluidas: {} · sin clasificar: {} · solo en la historia: {} · con palabras al azar: {}", en: "excluded: {} · unclassified: {} · only in the history: {} · with random words: {}",
                 state.excluded.len(),
                 state.unclassified.len(),
                 only_history.len(),
-                state.stats.entropy_paths.len(),
-            );
+                state.stats.entropy_paths.len()
+            )));
             let _ = write!(
                 text,
                 "{}",
-                tr!(es: "Versiones omitidas, por clase:\n{}Reemplazos:\n{}Excepciones usadas:\n{}", en: "Omitted versions, by class:\n{}Replacements:\n{}Exceptions used:\n{}",
+                tr!(es: "  versiones omitidas, por clase:\n{}  reemplazos:\n{}  excepciones usadas:\n{}", en: "  omitted versions, by class:\n{}  replacements:\n{}  exceptions used:\n{}",
                     counted(&omitted_classes),
                     counted(&state.stats.replaced),
                     counted(&state.stats.excepted),
@@ -1065,7 +1092,7 @@ impl App {
                 let _ = write!(
                     text,
                     "{}",
-                    tr!(es: "Textos no publicados, por campo:\n{}y por clase:\n{}", en: "Unpublished texts, by field:\n{}and by class:\n{}",
+                    tr!(es: "  textos no publicados, por campo:\n{}  y por clase:\n{}", en: "  unpublished texts, by field:\n{}  and by class:\n{}",
                         counted(&state.fields.fields),
                         counted(&state.fields.classes),
                     )
@@ -1084,11 +1111,11 @@ impl App {
             let _ = writeln!(
                 text,
                 "{}",
-                tr!(es: "Punta: {} rutas que revisar.", en: "Tip: {} paths to check.", tip_fates.len())
+                tr!(es: "  punta: {} rutas que revisar", en: "  tip: {} paths to check", tip_fates.len())
             );
             if push.check_tip {
                 for (path, what) in &tip_fates {
-                    let _ = writeln!(text, "  {what}: {}", term::line(path));
+                    let _ = writeln!(text, "    {what}: {}", term::line(path));
                 }
             }
             if blocked && !push.allow_tip_omissions {
@@ -1096,13 +1123,18 @@ impl App {
                 if !push.check_tip {
                     text.push_str(&omitted_said(&tip_fates));
                 }
-                text.push_str(msg!(es: "La punta tiene omisiones: así no se puede subir (tip_blocked). Arregla con una excepción, un reemplazo o un land, o usa --allow-tip-omissions.\n", en: "The tip has omissions: it cannot be uploaded like this (tip_blocked). Fix it with an exception, a replacement or a land, or use --allow-tip-omissions.\n").get());
+                text.push_str(&style::plain(&style::bad(msg!(es: "La punta tiene omisiones: así no se puede subir (tip_blocked). Arregla con una excepción, un reemplazo o un land, o usa --allow-tip-omissions", en: "The tip has omissions: it cannot be uploaded like this (tip_blocked). Fix it with an exception, a replacement or a land, or use --allow-tip-omissions").get())));
             }
             let _ = writeln!(
                 text,
                 "{}",
                 tr!(es: "Informe: {}\nId del ensayo: {id}", en: "Report: {}\nDry run id: {id}", report.display())
             );
+            if ok && let Some((url, name)) = push.target {
+                text.push_str(&style::next(&format!(
+                    "jig push {url} {name} --confirm {id}"
+                )));
+            }
             out(&text);
         }
         Ok(if ok { 0 } else { EXIT_OTHER })
@@ -1231,113 +1263,135 @@ impl App {
         };
         let hashes: BTreeSet<String> = state.wanted.values().map(|(h, _)| h.to_hex()).collect();
         let hashes: Vec<String> = hashes.into_iter().collect();
-        let mut missing = HashSet::new();
-        for asked in hashes.chunks(ASKED) {
-            let args = json!({"project": name, "new": to.new, "hashes": asked});
-            let reply = (there.request("history_missing", args))
-                .map_err(|fail| refusal("history_missing", &fail))?["result"]
-                .take();
-            missing.extend(
-                (reply["missing"].as_array().into_iter().flatten())
-                    .filter_map(Value::as_str)
-                    .filter_map(|h| Hash::from_hex(h).ok()),
-            );
-        }
-        let failed = |fail: crate::Fail| {
-            there.report(fail);
-            msg!(es: "la subida se interrumpió; repite la orden y seguirá donde iba", en: "the upload was interrupted; run the command again and it will continue where it was").get().to_string()
-        };
-        let progress = Progress {
-            json: self.cli.json,
-            of: missing.len(),
-            sent_bytes: AtomicU64::new(0),
-            said: Mutex::new((0, None)),
-        };
-        // To a project that does not exist yet, only where the server says so; the versions of a
-        // path together, oldest first.
-        let lots = to.lot_max > 0 && (!to.new || to.lots_new);
-        let mut lot: Vec<Item> = Vec::new();
-        let mut size = 0;
-        let mut previous: Option<(&str, usize)> = None;
-        let mut sent = HashSet::new();
-        for ((path, n), (hash, from)) in &state.wanted {
-            if !missing.contains(hash) || !sent.insert(*hash) {
-                continue;
-            }
-            // As the walk left it; read and filtered again only if it is not there.
-            let bytes = match cache.blob(state, hash) {
-                Some(bytes) => bytes,
-                None => {
-                    // Here and there, not in the order of the history: one at a time.
-                    let source = here.one(*n, from)?;
-                    let mut stats = Stats::default();
-                    match rules.content.apply(path, &source, &mut stats) {
-                        Outcome::Publish(bytes) if Hash::of(&bytes) == *hash => bytes.into_owned(),
-                        _ => return Err(msg!(es: "un contenido cambió mientras se subía", en: "a content changed while it was being uploaded").get().into()),
-                    }
-                }
-            };
-            if !lots || bytes.len() > OBJECT_MAX {
-                there
-                    .put_parts(name, to.new, &hash.to_hex(), &bytes, max)
-                    .map_err(failed)?;
-                previous = None;
-                continue;
-            }
-            let base = previous
-                .filter(|(p, _)| p == path)
-                .map(|(_, at)| (lot[at].hash, Base::Lot(at)));
-            size += bytes.len();
-            previous = Some((path, lot.len()));
-            lot.push(Item {
-                hash: *hash,
-                bytes,
-                base,
-            });
-            if size >= LOT_RAW || lot.len() >= LOT_OBJECTS {
-                there
-                    .send_lot(name, to.new, &lot, max, &progress)
-                    .map_err(failed)?;
-                lot.clear();
-                size = 0;
-                previous = None;
-            }
-        }
-        if !lot.is_empty() {
-            there
-                .send_lot(name, to.new, &lot, max, &progress)
-                .map_err(failed)?;
-        }
-
         let mut after = to.pushed_up_to;
         let mut new = to.new;
-        let mut last = Value::Null;
         // Said by the batch that links the project, not by the ones after it.
         let mut disabled = false;
-        for batch in batches(lines, after) {
-            let file = batch.iter().map(|l| format!("{l}\n")).collect::<String>();
-            let hash = Hash::of(file.as_bytes()).to_hex();
-            // Compressed where the server takes it: a lot of one.
-            let framed = (!new || to.lots_new)
-                && to.lot_max > 0
-                && file.len() <= OBJECT_MAX
-                && there.put_framed(name, new, file.as_bytes(), max);
-            if !framed {
-                there
-                    .put_parts(name, new, &hash, file.as_bytes(), max)
-                    .map_err(failed)?;
+        // What it sends is what the server lacks now, so it can be run again.
+        let mut attempt = || -> Result<Value, Halt> {
+            let mut missing = HashSet::new();
+            for asked in hashes.chunks(ASKED) {
+                let args = json!({"project": name, "new": new, "hashes": asked});
+                let reply =
+                    (there.request("history_missing", args)).map_err(Halt::Missing)?["result"]
+                        .take();
+                missing.extend(
+                    (reply["missing"].as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .filter_map(|h| Hash::from_hex(h).ok()),
+                );
             }
-            let args = json!({"project": name, "new": new, "hash": hash,
-                "linked_origin": project_id, "expect_pushed_up_to": after,
-                "replace_initial": !new && after == 0, "rules": rules.fingerprint,
-                "agent": self.agent_id(), "model": self.declared_model(),
-                "human": self.declared_human(), "responsible": self.declared_responsible(),
-                "responsible_kind": self.declared_responsible_kind()});
-            last = there.asked("push_apply", args)?;
-            disabled |= last["server_exec_disabled"] == true;
-            after += batch.len() as u64;
-            new = false;
-        }
+            let progress = Progress {
+                json: self.cli.json,
+                of: missing.len(),
+                sent_bytes: AtomicU64::new(0),
+                said: Mutex::new((0, None)),
+            };
+            // To a project that does not exist yet, only where the server says so; the versions of a
+            // path together, oldest first.
+            let lots = to.lot_max > 0 && (!new || to.lots_new);
+            let mut lot: Vec<Item> = Vec::new();
+            let mut size = 0;
+            let mut previous: Option<(&str, usize)> = None;
+            let mut sent = HashSet::new();
+            for ((path, n), (hash, from)) in &state.wanted {
+                if !missing.contains(hash) || !sent.insert(*hash) {
+                    continue;
+                }
+                // As the walk left it; read and filtered again only if it is not there.
+                let bytes = match cache.blob(state, hash) {
+                    Some(bytes) => bytes,
+                    None => {
+                        // Here and there, not in the order of the history: one at a time.
+                        let source = here.one(*n, from).map_err(Halt::Said)?;
+                        let mut stats = Stats::default();
+                        match rules.content.apply(path, &source, &mut stats) {
+                            Outcome::Publish(bytes) if Hash::of(&bytes) == *hash => bytes.into_owned(),
+                            _ => return Err(Halt::Said(msg!(es: "un contenido cambió mientras se subía", en: "a content changed while it was being uploaded").get().into())),
+                        }
+                    }
+                };
+                if !lots || bytes.len() > OBJECT_MAX {
+                    there
+                        .put_parts(name, new, &hash.to_hex(), &bytes, max)
+                        .map_err(Halt::Put)?;
+                    previous = None;
+                    continue;
+                }
+                let base = previous
+                    .filter(|(p, _)| p == path)
+                    .map(|(_, at)| (lot[at].hash, Base::Lot(at)));
+                size += bytes.len();
+                previous = Some((path, lot.len()));
+                lot.push(Item {
+                    hash: *hash,
+                    bytes,
+                    base,
+                });
+                if size >= LOT_RAW || lot.len() >= LOT_OBJECTS {
+                    there
+                        .send_lot(name, new, &lot, max, &progress)
+                        .map_err(Halt::Put)?;
+                    lot.clear();
+                    size = 0;
+                    previous = None;
+                }
+            }
+            if !lot.is_empty() {
+                there
+                    .send_lot(name, new, &lot, max, &progress)
+                    .map_err(Halt::Put)?;
+            }
+
+            let mut last = Value::Null;
+            for batch in batches(lines, after) {
+                let file = batch.iter().map(|l| format!("{l}\n")).collect::<String>();
+                let hash = Hash::of(file.as_bytes()).to_hex();
+                // Compressed where the server takes it: a lot of one.
+                let framed = (!new || to.lots_new)
+                    && to.lot_max > 0
+                    && file.len() <= OBJECT_MAX
+                    && there.put_framed(name, new, file.as_bytes(), max);
+                if !framed {
+                    there
+                        .put_parts(name, new, &hash, file.as_bytes(), max)
+                        .map_err(Halt::Put)?;
+                }
+                let args = json!({"project": name, "new": new, "hash": hash,
+                    "linked_origin": project_id, "expect_pushed_up_to": after,
+                    "replace_initial": !new && after == 0, "rules": rules.fingerprint,
+                    "agent": self.agent_id(), "model": self.declared_model(),
+                    "human": self.declared_human(), "responsible": self.declared_responsible(),
+                    "responsible_kind": self.declared_responsible_kind()});
+                last = there.request("push_apply", args).map_err(Halt::Apply)?["result"].take();
+                disabled |= last["server_exec_disabled"] == true;
+                after += batch.len() as u64;
+                new = false;
+            }
+            Ok(last)
+        };
+        let mut again = true;
+        let mut last = loop {
+            match attempt() {
+                Ok(last) => break last,
+                // A revocation takes away what was under way: once more, from what is still there.
+                Err(Halt::Put(fail) | Halt::Apply(fail)) if again && upload_dropped(&fail) => {
+                    again = false;
+                }
+                Err(Halt::Said(why)) => return Err(why),
+                Err(Halt::Missing(fail)) => return Err(refusal("history_missing", &fail)),
+                Err(Halt::Put(fail)) => {
+                    there.report(fail);
+                    return Err(msg!(es: "la subida se interrumpió; repite la orden y seguirá donde iba", en: "the upload was interrupted; run the command again and it will continue where it was").get().to_string());
+                }
+                Err(Halt::Apply(fail)) => {
+                    there.report(fail);
+                    return Err(
+                        tr!(es: "no se pudo leer el proyecto ({op})", en: "could not read the project ({op})", op = "push_apply"),
+                    );
+                }
+            }
+        };
         let public = there
             .request("project_info", json!({"project": name}))
             .ok()
@@ -1361,21 +1415,32 @@ impl App {
             last["left_out"] = json!(left_out);
             out(&format!("{}\n", json!({"ok": true, "result": last})));
         } else {
-            out(
-                &tr!(es: "Subido a {}: llega a @{after}.\n", en: "Uploaded to {}: it reaches @{after}.\n",
+            out(&style::head(
+                style::good(msg!(es: "Subido", en: "Uploaded").get()),
+                &tr!(es: "a {}: llega a @{after}", en: "to {}: it reaches @{after}",
                     term::line(name)
                 ),
-            );
+            ));
             out(&skipped_links_text(state, to.pushed_up_to));
             for line in left_out_lines(&state.fields, to.pushed_up_to) {
-                out(&tr!(es: "  no salió {}\n", en: "  not sent {}\n", term::line(&line)));
+                out(&style::plain(
+                    &tr!(es: "no salió {}", en: "not sent {}", term::line(&line)),
+                ));
             }
             if disabled {
-                out(msg!(es: "este proyecto solo recibe: aquí no se ejecuta nada\n", en: "this project is receive-only: nothing runs here\n").get());
+                out(&style::plain(msg!(es: "este proyecto solo recibe: aquí no se ejecuta nada", en: "this project is receive-only: nothing runs here").get()));
             }
         }
         Ok(0)
     }
+}
+
+fn not_pushed() -> String {
+    style::bad(msg!(es: "No subido", en: "Not pushed").get())
+}
+
+fn warning() -> String {
+    style::bold(msg!(es: "Aviso", en: "Warning").get())
 }
 
 /// The most skipped symlinks an answer names.
@@ -1395,11 +1460,11 @@ fn skipped_links_text(state: &State, after: u64) -> String {
     if said.is_empty() {
         return String::new();
     }
-    let mut text = tr!(es: "Enlaces simbólicos que no salen: {total}\n", en: "Symlinks that are not sent: {total}\n");
+    let mut text = tr!(es: "  enlaces simbólicos que no salen: {total}\n", en: "  symlinks that are not sent: {total}\n");
     for link in &said {
         let _ = writeln!(
             text,
-            "  @{} {}: {}",
+            "    @{} {}: {}",
             link["tx"],
             term::line(link["path"].as_str().unwrap_or("")),
             term::line(&shown(link["why"].as_str().unwrap_or("")))
@@ -1409,7 +1474,7 @@ fn skipped_links_text(state: &State, after: u64) -> String {
         let _ = writeln!(
             text,
             "{}",
-            tr!(es: "  … y {} más", en: "  … and {} more", total - said.len())
+            tr!(es: "    … y {} más", en: "    … and {} more", total - said.len())
         );
     }
     text

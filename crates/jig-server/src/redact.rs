@@ -103,7 +103,7 @@ mod tests {
             ("escribe a josé.p+x@correo.es.", "escribe a ."),
             ("Co-Authored-By: Bo <bo@x.io>", "Co-Authored-By: Bo <>"),
             ("cortado ana@ejem…", "cortado …"),
-            ("a@b.com,c@d.org", ","),
+            ("ana@x.com,ana@x.org", ","),
         ] {
             assert_eq!(emails(from), to, "{from}");
         }

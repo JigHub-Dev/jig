@@ -24,3 +24,6 @@ pub fn open_files() -> Option<u64> {
     let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
     (ok != 0).then_some(u64::from(count))
 }
+
+/// Nothing is done here: handles are inherited by another route, not by number.
+pub fn close_inherited() {}

@@ -17,7 +17,7 @@ use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::{Client, IDLE_EXIT_S, SERVER_FILE, jigd_path};
-use crate::err;
+use crate::{err, style};
 
 /// The longest wait for the old `jigd` to end.
 const STOP_WAIT: Duration = Duration::from_secs(600);
@@ -135,9 +135,14 @@ pub fn replace_older(client: &Client) {
     };
     let warn = |why: &str| {
         let how = crate::service::restart_hint(&client.home, pid);
-        err(&tr!(
-            es: "Aviso: el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca: para usar la versión nueva, reinícialo así: {how}\n", en: "Warning: the running jigd is {named} and this jig is @{own}; {why}. It is left alone: to use the new version, restart it with: {how}\n"
-        ));
+        let word = msg!(es: "Aviso", en: "Warning").get();
+        let said = style::head(
+            style::bold(word),
+            &tr!(es: "el jigd en marcha es {named} y este jig es @{own}; {why}. No se toca", en: "the running jigd is {named} and this jig is @{own}; {why}. It is left alone"),
+        ) + &style::plain(
+            &tr!(es: "para usar la versión nueva, reinícialo así: {how}", en: "to use the new version, restart it with: {how}"),
+        );
+        err(&said);
     };
     if let Some(why) = why_not(&client.home, pid) {
         return warn(why);
@@ -153,8 +158,10 @@ pub fn replace_older(client: &Client) {
     if std::fs::read_to_string(&marker).is_ok_and(|t| t == tried) {
         return warn(msg!(es: "el jigd que hay para arrancar es igual de viejo", en: "the jigd there is to start is just as old").get());
     }
-    err(&tr!(
-        es: "jig: sustituyo el jigd {named} por el de @{own} (espero a lo que esté haciendo).\n", en: "jig: replacing jigd {named} with the one of @{own} (waiting for what it is doing).\n"
+    let word = msg!(es: "Actualizando", en: "Updating").get();
+    err(&style::head(
+        style::good(word),
+        &tr!(es: "sustituyo el jigd {named} por el de @{own} (espero a lo que esté haciendo)", en: "replacing jigd {named} with the one of @{own} (waiting for what it is doing)"),
     ));
     if !jig_fs::terminate(pid) {
         return warn(

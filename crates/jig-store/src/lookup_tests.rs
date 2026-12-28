@@ -3,10 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, Manifest, RelPath};
+use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, Manifest, RelPath, TxId};
 
 use super::entry_in_json;
-use crate::tests_support::setup;
+use crate::tests_support::{record_for, setup};
 use crate::{RepackOptions, Store, mlist};
 
 fn path(text: &str) -> RelPath {
@@ -165,6 +165,109 @@ fn one_path_answers_as_the_whole_tree_over_chains_of_every_kind_of_change() {
             same_answers(&store, &last, &tree);
         }
     }
+}
+
+#[test]
+fn a_tree_over_one_at_hand_is_kept_as_over_one_that_is_read() {
+    for (start, whole_json) in [(5u64, false), (6, true), (7, false)] {
+        let ((_one, read), (_two, held)) = (setup(), setup());
+        let mut seed = start;
+        let mut tree = Manifest::new();
+        for _ in 0..25 {
+            mutate(&mut tree, &mut seed);
+        }
+        let mut last = tree.hash();
+        for store in [&read, &held] {
+            match whole_json {
+                true => store.put_bytes(&tree.canonical_bytes()).unwrap(),
+                false => store.put_manifest(&tree).unwrap(),
+            };
+        }
+        // More than a chain holds: the ones kept whole in between too.
+        for step in 0..80 {
+            let before = tree.clone();
+            mutate(&mut tree, &mut seed);
+            let expected = read.put_manifest_after(&last, &tree).unwrap();
+            assert_eq!(
+                held.put_manifest_over(&last, &before, &tree).unwrap(),
+                expected
+            );
+            assert_eq!(
+                held.blobs.manifest_record(&expected).unwrap(),
+                read.blobs.manifest_record(&expected).unwrap(),
+                "seed {start}, step {step}"
+            );
+            assert_eq!(held.blobs.tree_on_disk(&expected).unwrap(), tree);
+            last = expected;
+        }
+        // Over a tree this store does not keep, it is kept whole.
+        let lost = tree.clone();
+        mutate(&mut tree, &mut seed);
+        mutate(&mut tree, &mut seed);
+        let mut never = lost;
+        never.insert(
+            path("never-stored"),
+            entry(EntryKind::File { executable: false }, 7),
+        );
+        tree.insert(
+            path("over-it"),
+            entry(EntryKind::File { executable: false }, 8),
+        );
+        let hash = (held.put_manifest_over(&never.hash(), &never, &tree)).unwrap();
+        assert_eq!(held.blobs.manifest_base(&hash).unwrap(), None);
+        assert_eq!(held.blobs.tree_on_disk(&hash).unwrap(), tree);
+    }
+}
+
+#[test]
+fn new_names_are_judged_the_same_with_the_tree_before_at_hand_or_not() {
+    const SPELLINGS: [&str; 9] = [
+        "src/a.txt",
+        "src/A.txt",
+        "SRC/a.txt",
+        "src/b.txt",
+        "Src/c/d",
+        "src/C/d",
+        "é.txt",
+        "e\u{301}.txt",
+        "other",
+    ];
+    let mut seed = 9;
+    let (mut refused, mut taken) = (0, 0);
+    for _ in 0..300 {
+        let (_home, store) = setup();
+        let mut some = |tree: &mut Manifest| {
+            for name in SPELLINGS {
+                if next(&mut seed, 3) == 0 {
+                    let file = entry(EntryKind::File { executable: false }, next(&mut seed, 5));
+                    tree.insert(path(name), file);
+                }
+            }
+        };
+        let mut before = Manifest::new();
+        some(&mut before);
+        let mut record = record_for(&store, 1);
+        record.manifest = store.put_manifest(&before).unwrap();
+        store.append_unsynced(&record).unwrap();
+        let mut after = before.clone();
+        some(&mut after);
+        let verdict = |held: bool| {
+            store.forget_manifest(&record.manifest);
+            if held {
+                store.manifest_at(TxId(1)).unwrap();
+            }
+            let said = store.check_new_names(&after, TxId(1));
+            said.map_err(|e| e.message)
+        };
+        let expected = after.check_new_names(&before).map_err(|e| e.message);
+        assert_eq!(verdict(false), expected);
+        assert_eq!(verdict(true), expected);
+        match expected {
+            Ok(()) => taken += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 20 && taken > 20, "{refused} {taken}");
 }
 
 #[test]

@@ -21,6 +21,7 @@ use jig_store::{Record, RecordEncoder};
 use jig_types::Hash;
 use serde_json::{Value, json};
 
+use crate::git_cmd::Stop;
 use crate::git_history::History;
 use crate::term::err;
 use crate::{App, Fail};
@@ -332,8 +333,9 @@ impl App {
         (file_hash, file): (&str, &[u8]),
         missing: &HashSet<String>,
         max: usize,
-    ) -> Result<(), u8> {
-        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
+    ) -> Result<(), Stop> {
+        let mut cat =
+            crate::git_history::reader(dir).map_err(|e| Stop::Said(self.git_refuse(&e)))?;
         let plan = plan(history, missing);
         let progress = Progress {
             json: self.cli.json,
@@ -447,9 +449,9 @@ impl App {
             Ok::<(), String>(())
         });
         if let Some(fail) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(self.report(fail));
+            return Err(Stop::Failed(fail));
         }
-        read.map_err(|e| self.git_refuse(&e))
+        read.map_err(|e| Stop::Said(self.git_refuse(&e)))
     }
 }
 

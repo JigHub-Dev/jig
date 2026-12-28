@@ -15,15 +15,20 @@
 //! with identical size and times, so the signature cannot prove it unchanged. Such files are read again
 //! on the next scan, and a directory that recent is not remembered at all.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jig_fs::{FileKind, Stat, lstat};
+use jig_fs::{DirStat, FileKind, Stat, lstat};
 use jig_types::{Entry, Hash, Manifest, RelPath};
 
 /// A signature younger than this (nanoseconds) cannot prove a file or directory unchanged.
 pub(crate) const RACY_NS: i64 = 50_000_000;
+
+/// The shortest run of files of one directory for which the check holds it open.
+const HOLD_FROM: usize = 3;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -119,7 +124,7 @@ pub(crate) struct Warm {
     /// `.jig/generated-ignore`, if it existed.
     pub(crate) generated: Option<FileSig>,
     pub(crate) files: Vec<WFile>,
-    pub(crate) manifest: Manifest,
+    pub(crate) manifest: Arc<Manifest>,
     /// Hash of `manifest` once the caller has stored it.
     pub(crate) manifest_hash: Option<Hash>,
 }
@@ -154,9 +159,7 @@ pub(crate) fn par_collect_min<T: Send>(
     min: usize,
     f: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(8);
+    let threads = threads();
     if n < min || threads < 2 {
         return (0..n).map(f).collect();
     }
@@ -174,6 +177,52 @@ pub(crate) fn par_collect_min<T: Send>(
             .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
             .collect()
     })
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+}
+
+/// Runs `f` over blocks that cover `0..n`, shared out among a few threads as each gets free, and
+/// returns what they pushed in the order of the blocks.
+fn par_blocks<T: Send>(n: usize, f: impl Fn(Range<usize>, &mut Vec<T>) + Sync) -> Vec<T> {
+    let threads = threads();
+    if n < 128 || threads < 2 {
+        let mut out = Vec::with_capacity(n);
+        f(0..n, &mut out);
+        return out;
+    }
+    // Several blocks per thread, so that a slow one does not leave the others idle.
+    let block = (n / (threads * 8)).clamp(16, 512);
+    let next = AtomicUsize::new(0);
+    let (f, next) = (&f, &next);
+    let mut done: Vec<(usize, Vec<T>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut mine = Vec::new();
+                    loop {
+                        let start = next.fetch_add(block, Ordering::Relaxed);
+                        if start >= n {
+                            return mine;
+                        }
+                        let end = (start + block).min(n);
+                        let mut out = Vec::with_capacity(end - start);
+                        f(start..end, &mut out);
+                        mine.push((start, out));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    done.sort_unstable_by_key(|(start, _)| *start);
+    done.into_iter().flat_map(|(_, out)| out).collect()
 }
 
 pub(crate) fn join(folder: &Path, rel: &str) -> PathBuf {
@@ -208,6 +257,29 @@ enum Item {
     File(Verdict),
 }
 
+impl WFile {
+    /// What `st`, the `lstat` of the file now (`None` if it failed), says about it.
+    fn verdict(&self, st: Option<Stat>) -> Verdict {
+        let Some(st) = st else {
+            return Verdict::Stale;
+        };
+        let same = FileSig::of(&st) == self.sig;
+        if self.symlink {
+            if st.kind == FileKind::Symlink && same {
+                Verdict::Same
+            } else {
+                Verdict::Stale
+            }
+        } else if st.kind != FileKind::File {
+            Verdict::Stale
+        } else if same && !self.racy {
+            Verdict::Same
+        } else {
+            Verdict::Changed(st)
+        }
+    }
+}
+
 impl Warm {
     /// Whether the state describes this folder and store and no content can have left the store.
     pub(crate) fn applies_to(&self, folder: &Path, store_dir: &Path) -> bool {
@@ -222,45 +294,52 @@ impl Warm {
         }
         let nd = self.dirs.len();
         let nr = self.rules.len();
-        let items = par_collect(nd + nr + self.files.len(), |i| {
-            if i < nd {
-                let d = &self.dirs[i];
-                return Item::Dir(match lstat(&join(folder, &d.rel)) {
-                    Ok(st) if st.kind == FileKind::Dir => {
-                        if d.racy || DirSig::of(&st) != d.sig {
-                            DirVerdict::Changed
-                        } else {
-                            DirVerdict::Same
+        let items = par_blocks(nd + nr + self.files.len(), |block, out| {
+            // The directory of the run of files at hand, held open (one per thread).
+            let mut held: Option<(&str, DirStat)> = None;
+            let end = block.end;
+            for i in block {
+                if i < nd {
+                    let d = &self.dirs[i];
+                    out.push(Item::Dir(match lstat(&join(folder, &d.rel)) {
+                        Ok(st) if st.kind == FileKind::Dir => {
+                            if d.racy || DirSig::of(&st) != d.sig {
+                                DirVerdict::Changed
+                            } else {
+                                DirVerdict::Same
+                            }
                         }
-                    }
-                    _ => DirVerdict::Missing,
-                });
-            }
-            if i < nd + nr {
-                let (rel, sig) = &self.rules[i - nd];
-                return Item::Rule(
-                    lstat(&join(folder, rel))
-                        .is_ok_and(|st| st.kind == FileKind::File && FileSig::of(&st) == *sig),
-                );
-            }
-            let f = &self.files[i - nd - nr];
-            let Ok(st) = lstat(&folder.join(f.rel.as_str())) else {
-                return Item::File(Verdict::Stale);
-            };
-            let same = FileSig::of(&st) == f.sig;
-            Item::File(if f.symlink {
-                if st.kind == FileKind::Symlink && same {
-                    Verdict::Same
-                } else {
-                    Verdict::Stale
+                        _ => DirVerdict::Missing,
+                    }));
+                    continue;
                 }
-            } else if st.kind != FileKind::File {
-                Verdict::Stale
-            } else if same && !f.racy {
-                Verdict::Same
-            } else {
-                Verdict::Changed(st)
-            })
+                if i < nd + nr {
+                    let (rel, sig) = &self.rules[i - nd];
+                    out.push(Item::Rule(lstat(&join(folder, rel)).is_ok_and(|st| {
+                        st.kind == FileKind::File && FileSig::of(&st) == *sig
+                    })));
+                    continue;
+                }
+                let at = i - nd - nr;
+                let f = &self.files[at];
+                let rel = f.rel.as_str();
+                let parent = parent_of(rel);
+                if held.as_ref().is_none_or(|(dir, _)| *dir != parent) {
+                    // Opening and closing costs about two lookups: only for a run that repays it.
+                    let run = i + HOLD_FROM <= end
+                        && self
+                            .files
+                            .get(at + HOLD_FROM - 1)
+                            .is_some_and(|last| parent_of(last.rel.as_str()) == parent);
+                    held = run.then(|| (parent, DirStat::open(join(folder, parent))));
+                }
+                let st = match &held {
+                    Some((_, dir)) if parent.is_empty() => dir.lstat(rel),
+                    Some((_, dir)) => dir.lstat(&rel[parent.len() + 1..]),
+                    None => lstat(&folder.join(rel)),
+                };
+                out.push(Item::File(f.verdict(st.ok())));
+            }
         });
         let mut out = Checked {
             files: Vec::with_capacity(self.files.len()),

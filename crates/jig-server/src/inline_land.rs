@@ -11,6 +11,7 @@
 
 use jig_types::{msg, tr};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
@@ -344,15 +345,16 @@ pub(crate) fn applied(store: &Store, base: &Manifest, files: &[InlineFile]) -> R
 }
 
 /// The trunk with the sent paths as they were where the client's edit started: at `@base`, or what
-/// each file says of itself. Joining from there is the three-way union of a folder left behind.
+/// each file says of itself. Joining from there is the three-way union of a folder left behind. It is
+/// the trunk's own tree, shared, when none of them changed since.
 pub(crate) fn started_from(
     store: &Store,
-    tip: &Manifest,
+    tip: &Arc<Manifest>,
     files: &[InlineFile],
     base: u64,
-) -> Result<Manifest> {
+) -> Result<Arc<Manifest>> {
     let then = store.manifest_at(TxId(base))?;
-    let mut old = tip.clone();
+    let mut old = Arc::clone(tip);
     for f in files {
         match f.base.unwrap_or_else(|| then.get(&f.path).copied()) {
             Some(entry) => {
@@ -362,22 +364,34 @@ pub(crate) fn started_from(
                     ))
                     .with_details(json!({"reason": "unknown_base"})));
                 }
-                old.insert(f.path.clone(), entry);
+                if old.get(&f.path) != Some(&entry) {
+                    Arc::make_mut(&mut old).insert(f.path.clone(), entry);
+                }
             }
             None => {
-                old.entries.remove(&f.path);
+                if old.get(&f.path).is_some() {
+                    Arc::make_mut(&mut old).entries.remove(&f.path);
+                }
             }
         }
     }
-    old.prune_dirs();
-    old.validate()?;
+    if !Arc::ptr_eq(&old, tip) {
+        let changed = Arc::make_mut(&mut old);
+        changed.prune_dirs();
+        changed.validate()?;
+    }
     Ok(old)
 }
 
 /// The name of `tree` when it is the trunk's tree at one of `txs`.
-fn trunk_name_of(store: &Store, tree: &Manifest, txs: [Option<u64>; 2]) -> Result<Option<Hash>> {
+fn trunk_name_of(
+    store: &Store,
+    tree: &Arc<Manifest>,
+    txs: [Option<u64>; 2],
+) -> Result<Option<Hash>> {
     for tx in txs.into_iter().flatten().filter(|n| *n > 0) {
-        if *store.manifest_at(TxId(tx))? == *tree {
+        let there = store.manifest_at(TxId(tx))?;
+        if Arc::ptr_eq(&there, tree) || there == *tree {
             return Ok(Some(store.record_head(TxId(tx))?.manifest));
         }
     }
@@ -398,8 +412,8 @@ pub(crate) struct FolderLand<'a, 'p> {
 
 /// What a three-way union was given, to say which contents clashed.
 pub(crate) struct Sides {
-    pub(crate) old: Manifest,
-    pub(crate) mine: Manifest,
+    pub(crate) old: Arc<Manifest>,
+    pub(crate) mine: Arc<Manifest>,
 }
 
 /// A clash of a `land` with `base`: `reason: "merge"`, and for each path the contents of the three
@@ -568,7 +582,7 @@ fn preview(
     refuse_over_quota(project, files)?;
     let old = match base {
         Some(n) => started_from(store, &tip_manifest, files, n)?,
-        None => (*tip_manifest).clone(),
+        None => Arc::clone(&tip_manifest),
     };
     let next = edited(store, &old, files)?;
     next.check_new_names(&old)?;
@@ -605,7 +619,10 @@ fn preview(
     let merged = merge_files(&old, &next, &tip_manifest, &kit.merger());
     let since = base.unwrap_or(tip.0);
     let records = store.records(since + 1..=tip.0).unwrap_or_default();
-    let sides = Sides { old, mine: next };
+    let sides = Sides {
+        old,
+        mine: Arc::new(next),
+    };
     let listed = project.conflict_list(since, &merged.conflicts);
     let conflicts: Vec<Value> = merged
         .conflicts
@@ -706,11 +723,11 @@ impl Server {
         // In a group, on what the one before leaves.
         let before = group.as_ref().and_then(|g| g.jobs.last());
         let old = match (before, base) {
-            (Some((job, _)), _) => job.photo.clone(),
+            (Some((job, _)), _) => Arc::clone(&job.photo),
             (None, Some(n)) => started_from(store, &tip_manifest, files, n)?,
-            (None, None) => (*tip_manifest).clone(),
+            (None, None) => Arc::clone(&tip_manifest),
         };
-        let next = edited(store, &old, files)?;
+        let next = Arc::new(edited(store, &old, files)?);
         check_sent(project, &next, files)?;
         next.check_new_names(&old)?;
         let mine = diff(&old, &next);
@@ -804,7 +821,8 @@ impl Server {
             Some(hash) => hash,
             None => store.put_manifest(&old)?,
         };
-        let photo_hash = store.put_manifest(&next)?;
+        // `edited` checked it.
+        let photo_hash = store.put_manifest_valid(&next)?;
         store.sync_blobs()?;
         let base_tx = base.unwrap_or(tip.0);
         let reasons = project.hold_reasons(&old, &next, &mine, extras.review.as_deref(), motive)?;
@@ -851,9 +869,16 @@ impl Server {
             return Ok(response);
         }
         // Until the queue answers, only this keeps `gc` off what the change names.
-        let _pinned = (
-            project.pin_stored(&[(base_hash, &old), (photo_hash, &next)]),
-            project.pin(dossier.notes),
+        // What both trees list is held once.
+        let new = mine.iter().filter_map(|c| match &c.op {
+            ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => Some(e.hash),
+            ChangeOp::Delete(_) => None,
+        });
+        let pinned = project.pin(
+            (old.entries.values().map(|e| e.hash))
+                .chain(new)
+                .chain([base_hash, photo_hash])
+                .chain(dossier.notes),
         );
         drop(gate);
         let (reply, inbox) = channel();
@@ -861,8 +886,8 @@ impl Server {
             request_id: request_id.to_string(),
             folder: String::new(),
             photo_hash,
-            base: old.clone(),
-            photo: next.clone(),
+            base: Arc::clone(&old),
+            photo: Arc::clone(&next),
             base_tx,
             mine: mine.iter().map(|c| c.path.clone()).collect(),
             expect,
@@ -879,11 +904,11 @@ impl Server {
             reply,
         };
         if let Some(group) = group.as_mut() {
-            group.pins.extend([_pinned.0, _pinned.1]);
+            group.pins.push(pinned);
             group.jobs.push((job, inbox));
             return Ok(json!({"queued": true}));
         }
-        match project.submit(job, &inbox) {
+        match project.submit_held(job, &inbox, Some(&pinned)) {
             Ok(Outcome::Landed(landed)) => {
                 warnings.extend(crate::land::repeated_names(
                     store,
@@ -997,14 +1022,13 @@ impl Server {
             .any(|f| f.content.is_none() && f.path.reaches_reserved());
         // A tree that already holds two spellings of a name cannot go to a folder on every disk:
         // the change that takes one out is made in the store.
-        let holds_pair =
-            !jig_types::same_key_pairs(project.tip_state()?.1.entries.keys()).is_empty();
-        let through_folder = project
-            .ext
-            .hooks
-            .land
-            .clone()
-            .filter(|_| !(project.ext.policy.lands_in_store || deletes_reserved || holds_pair));
+        let holds_pair = || -> Result<bool> {
+            let tip = project.tip_state()?.1;
+            Ok(!jig_types::same_key_pairs(tip.entries.keys()).is_empty())
+        };
+        // Looked for last: it reads every name of the trunk.
+        let in_store = project.ext.policy.lands_in_store || deletes_reserved || holds_pair()?;
+        let through_folder = project.ext.hooks.land.clone().filter(|_| !in_store);
         let Some(route) = through_folder else {
             return self.land_without_folder(
                 request_id,
@@ -1036,6 +1060,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     struct Fixture {
@@ -1093,6 +1118,165 @@ mod tests {
                 args[k] = v.clone();
             }
             self.call("land", id, args)
+        }
+    }
+
+    fn store_only() -> Fixture {
+        let policy = crate::policy::ServerPolicy {
+            host_only: true,
+            ..Default::default()
+        };
+        fixture_under(None, policy)
+    }
+
+    /// [`started_from`] against the answer of a copy of its own for every request.
+    #[test]
+    fn the_start_of_an_edit_is_the_same_tree_shared_or_not() {
+        fn plain(
+            store: &Store,
+            tip: &Manifest,
+            files: &[InlineFile],
+            base: u64,
+        ) -> Result<Manifest> {
+            let then = store.manifest_at(TxId(base))?;
+            let mut old = tip.clone();
+            for f in files {
+                match f.base.unwrap_or_else(|| then.get(&f.path).copied()) {
+                    Some(e) if !store.has_content(&e.hash, e.size) => {
+                        return Err(JigError::invalid("unknown_base"));
+                    }
+                    Some(entry) => {
+                        old.insert(f.path.clone(), entry);
+                    }
+                    None => {
+                        old.entries.remove(&f.path);
+                    }
+                }
+            }
+            old.prune_dirs();
+            old.validate()?;
+            Ok(old)
+        }
+        let fx = store_only();
+        let paths = ["a.txt", "b.txt", "d/x", "d/y", "d/e/z", "e", "e/w"];
+        let mut seed = 7u64;
+        let mut roll = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for i in 0..24 {
+            // Some are refused (a file that is a directory too, a deletion of nothing): the rest is
+            // the trunk to start from.
+            let content = (roll(4) > 0).then(|| format!("{}\n", roll(3)));
+            let files = json!([{"path": paths[roll(paths.len())], "content": content}]);
+            fx.land(&format!("l{i}"), files, json!({}));
+        }
+        let project = fx.server.project("demo").unwrap();
+        let store = &project.store;
+        let (last, tip) = store.tip_manifest_shared().unwrap();
+        assert!(last.0 > 8, "{last:?}");
+        let mut entries: Vec<Entry> = tip.entries.values().copied().collect();
+        entries.push(Entry {
+            hash: Hash::of(b"nobody sent it"),
+            ..entries[0]
+        });
+        let (mut shared, mut refused) = (0, 0);
+        for _ in 0..4000 {
+            let base = 1 + roll(last.0 as usize) as u64;
+            let files: Vec<InlineFile> = (0..1 + roll(3))
+                .map(|_| InlineFile {
+                    path: RelPath::new(paths[roll(paths.len())]).unwrap(),
+                    content: None,
+                    executable: None,
+                    symlink: false,
+                    base: match roll(8) {
+                        0 => Some(None),
+                        1 => Some(Some(entries[roll(entries.len())])),
+                        _ => None,
+                    },
+                    unchanged_since: None,
+                    versioned: false,
+                })
+                .collect();
+            let before = Manifest::clone(&tip);
+            let got = started_from(store, &tip, &files, base);
+            assert_eq!(*tip, before, "the tree of the trunk is never written");
+            match (got, plain(store, &tip, &files, base)) {
+                (Ok(got), Ok(want)) => {
+                    assert_eq!(*got, want);
+                    shared += usize::from(Arc::ptr_eq(&got, &tip));
+                }
+                (Err(got), Err(want)) => {
+                    refused += 1;
+                    assert_eq!(got.code, want.code);
+                }
+                (got, want) => panic!("{got:?} and not {want:?}"),
+            }
+        }
+        assert!(shared > 300 && refused > 100, "{shared} {refused}");
+    }
+
+    #[test]
+    fn who_reads_while_others_land_never_sees_a_tree_half_changed() {
+        let fx = store_only();
+        let project = fx.server.project("demo").unwrap();
+        let store = &project.store;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let landed = |who: usize| {
+            for i in 0..12 {
+                let files = json!([
+                    {"path": format!("d{who}/one"), "content": format!("{i}\n")},
+                    {"path": format!("d{who}/two"), "content": format!("{i}\n")},
+                ]);
+                // From where all started: the trunk moves meanwhile.
+                let reply = fx.land(
+                    &format!("w{who}-{i}"),
+                    files,
+                    json!({"agent": format!("w{who}")}),
+                );
+                assert_eq!(reply["ok"], true, "{reply}");
+            }
+        };
+        let seen = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut seen: BTreeMap<u64, Arc<Manifest>> = BTreeMap::new();
+                        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                            let (tip, tree) = store.tip_manifest_shared().unwrap();
+                            assert_eq!(tree.hash(), store.record(tip).unwrap().manifest);
+                            for who in 0..4 {
+                                let of = |name: &str| {
+                                    let path = RelPath::new(&format!("d{who}/{name}")).unwrap();
+                                    tree.get(&path).map(|e| e.hash)
+                                };
+                                assert_eq!(of("one"), of("two"), "@{}", tip.0);
+                            }
+                            seen.insert(tip.0, tree);
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            let writers: Vec<_> = (0..4).map(|who| scope.spawn(move || landed(who))).collect();
+            let ended: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(ended.iter().all(|w| w.is_ok()));
+            readers
+                .into_iter()
+                .flat_map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(store.tip().0, 1 + 4 * 12);
+        // What a reader kept is still the tree of its change, after all that came later.
+        for (tx, tree) in seen {
+            assert_eq!(
+                tree.hash(),
+                store.record(TxId(tx)).unwrap().manifest,
+                "@{tx}"
+            );
         }
     }
 

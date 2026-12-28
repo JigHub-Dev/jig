@@ -82,6 +82,15 @@ pub fn token_expired(reply: &Value) -> bool {
     reply["ok"] != true && reply["error"]["details"]["reason"] == "token_expired"
 }
 
+/// Whether the server turned down the token itself, and not for being expired: revoked, or no longer
+/// taken for a reason it does not say. Nothing of the request was applied.
+pub fn token_rejected(status: u16, reply: &Value) -> bool {
+    status == 401
+        && reply["ok"] != true
+        && reply["error"]["code"] == "Unauthenticated"
+        && !token_expired(reply)
+}
+
 /// The most times one request renews an expired token: a server slower than a token lives would
 /// otherwise be asked for ever.
 pub const MAX_RENEWALS: u32 = 3;

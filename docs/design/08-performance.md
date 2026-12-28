@@ -77,6 +77,7 @@ Defaults. Passing one is an error that says which.
 | One source file (`[land] max_file_bytes`) | 10 MiB |
 | New content in one `land` (`[intake] land_max_mb`) | 256 MB |
 | One import (`[intake] import_max_mb`) | 2048 MB |
+| Objects in one history upload (`[intake] history_objects_max`) | 200,000 (`jigd` takes about 1.1 KB of memory for each while it applies them) |
 | One ignore file / all of a tree | 64 KiB / 256 KiB and 5000 patterns |
 | Events kept per project | between 25 000 and 50 000 |
 

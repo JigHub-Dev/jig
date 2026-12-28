@@ -265,6 +265,8 @@ pub fn flatten(value: &mut Value) {
 fn flatten_under(key: &str, value: &mut Value) {
     match value {
         Value::String(s) => {
+            // What another wrote does not carry the marks of jig's own color.
+            s.retain(|c| !crate::style::is_mark(c));
             if !MULTILINE.contains(&key) && s.contains(['\n', '\r']) {
                 *s = s.replace("\r\n", "\n").replace(['\n', '\r'], " ⏎ ");
             }
@@ -307,7 +309,7 @@ fn flatten_under(key: &str, value: &mut Value) {
 fn shown(printed: &str, json: bool) -> String {
     // A line that is not JSON (an error) is prose in either mode.
     if !json || !printed.starts_with('{') {
-        return text(printed);
+        return crate::style::paint(printed, false, text);
     }
     let mut out = String::with_capacity(printed.len());
     for c in printed.chars() {
@@ -338,14 +340,26 @@ pub fn content(bytes: &[u8]) {
 /// Writes `text` to the standard output, escaped.
 pub fn out(printed: &str) {
     let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(shown(printed, JSON.load(Ordering::Relaxed)).as_bytes());
+    let json = JSON.load(Ordering::Relaxed);
+    let written = if !json && crate::style::color_on_stdout() {
+        crate::style::paint(printed, true, text)
+    } else {
+        shown(printed, json)
+    };
+    let _ = stdout.write_all(written.as_bytes());
     let _ = stdout.flush();
 }
 
 /// Writes `text` to the standard error, escaped.
 pub fn err(printed: &str) {
     let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(shown(printed, JSON.load(Ordering::Relaxed)).as_bytes());
+    let json = JSON.load(Ordering::Relaxed);
+    let written = if !json && crate::style::color_on_stderr() {
+        crate::style::paint(printed, true, text)
+    } else {
+        shown(printed, json)
+    };
+    let _ = stderr.write_all(written.as_bytes());
     let _ = stderr.flush();
 }
 

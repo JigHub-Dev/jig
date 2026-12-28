@@ -269,7 +269,8 @@ fn without_a_resolver_land_is_exactly_what_it_was() {
     let e = d.err("land", json!({"folder": b.0, "motive": "pone beta"}));
     assert_eq!(e["code"], "Conflict");
     assert!(e["details"].get("resolver").is_none(), "{e}");
-    assert_eq!(read(&b.1, "app.conf"), "name=app\nmode=beta\nlog=info\n");
+    // With no resolver the folder takes the marks.
+    assert!(read(&b.1, "app.conf").contains("<<<<<<< mine\nmode=beta\n"));
     // Enabled in the file but off in `enabled = false` is the same.
     let off = project("enabled = false", "");
     assert!(read(off.path(), "jig.toml").contains("enabled = false"));

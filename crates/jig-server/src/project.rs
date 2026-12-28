@@ -10,10 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
 use jig_fs::{WriteOptions, write_atomic};
-use jig_scan::{
-    ApplyOptions, ApplyOutcome, StatCache, TreeRules, add_versioned, apply_with, ignored_among,
-    scan,
-};
+use jig_scan::{ApplyOptions, ApplyOutcome, StatCache, TreeRules, apply_with, ignored_among};
 use jig_store::Store;
 use jig_types::{ErrorCode, Hash, JigError, Manifest, PhotoId, RelPath, TxId};
 use serde::{Deserialize, Serialize};
@@ -308,6 +305,8 @@ pub struct Project {
     pub(crate) dossier: crate::dossier::DossierState,
     /// Search by meaning (contract F10).
     pub(crate) search: crate::search::SearchState,
+    /// The tree of the tip new folders are cloned from.
+    pub(crate) trees: crate::tree_cache::TreeCache,
     /// `(tip, bytes of its files)`, for `usage`.
     pub(crate) tip_size: Mutex<Option<(u64, u64)>>,
     /// The configuration of the tip, by the hash of its manifest.
@@ -358,6 +357,27 @@ pub struct Photo {
     pub id: PhotoId,
     /// Contents that were new to the store.
     pub new_blobs: usize,
+}
+
+/// A [`Photo`] whose manifest is shared with the folder's scan cache, not a copy of it: for a
+/// reader that only looks at it.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedPhoto {
+    pub(crate) manifest: Arc<Manifest>,
+    pub(crate) hash: Hash,
+    pub(crate) id: PhotoId,
+    pub(crate) new_blobs: usize,
+}
+
+impl SharedPhoto {
+    fn owned(self) -> Photo {
+        Photo {
+            manifest: Arc::unwrap_or_clone(self.manifest),
+            hash: self.hash,
+            id: self.id,
+            new_blobs: self.new_blobs,
+        }
+    }
 }
 
 impl Project {
@@ -443,6 +463,7 @@ impl Project {
             ext: Default::default(),
             dossier: Default::default(),
             search: Default::default(),
+            trees: Default::default(),
             tip_size: Mutex::new(None),
             land_max: AtomicU64::new(crate::usage::Intake::default().land_max()),
             tree_caps: crate::usage::Intake::default().tree_caps(),
@@ -848,6 +869,22 @@ impl Project {
         }
     }
 
+    /// Lets go of what is remembered of one folder, if nobody is using it.
+    pub(crate) fn release_folder_cache(&self, id: &str) {
+        let slot = self.runtime_slot(id);
+        let Ok(mut rt) = slot.try_lock() else {
+            return;
+        };
+        let path = self.cache_dir().join(format!("{id}.json"));
+        if rt
+            .cache
+            .as_mut()
+            .is_some_and(|c| !worth_writing(c, &path) || c.save_if_changed(&path).is_ok())
+        {
+            rt.cache = None;
+        }
+    }
+
     /// How many folders are remembered (tests).
     pub(crate) fn folder_caches_held(&self) -> usize {
         let slots: Vec<_> = lock(&self.runtimes).values().cloned().collect();
@@ -1034,6 +1071,11 @@ impl FolderCtx<'_> {
 
     /// Scans the folder and stores its manifest, without recording a photo.
     pub fn scan(&mut self) -> Result<Photo> {
+        Ok(self.scan_shared()?.owned())
+    }
+
+    /// [`FolderCtx::scan`] without copying the manifest.
+    pub(crate) fn scan_shared(&mut self) -> Result<SharedPhoto> {
         #[cfg(test)]
         SCANS.with(|n| n.set(n.get() + 1));
         let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
@@ -1057,10 +1099,11 @@ impl FolderCtx<'_> {
         cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
         let held: Vec<&Manifest> = held_base.iter().map(|base| &**base).collect();
         self.p.set_secret_brakes(cache, &held)?;
-        let mut out = scan(&folder, &self.p.store, cache)?;
+        let mut out = cache.scan_shared(&folder, &self.p.store)?;
         let base = self.p.store.manifest_shared(&self.card.base)?;
         // The cache does not remember these: the hash it noted, if any, is not this photo's.
-        let versioned = add_versioned(&folder, &self.p.store, cache, &base, &mut out.manifest)?;
+        let versioned =
+            cache.add_versioned_shared(&folder, &self.p.store, &base, &mut out.manifest)?;
         if versioned {
             out.manifest_hash = None;
         }
@@ -1069,7 +1112,8 @@ impl FolderCtx<'_> {
         let bits_from_base = cfg!(windows) || jig_fs::windows_mount(&folder).is_some();
         if bits_from_base {
             let base = self.p.store.manifest_shared(&self.card.base)?;
-            out.manifest = crate::winmount::keep_base_modes(&base, out.manifest)?;
+            let disk = Arc::unwrap_or_clone(out.manifest);
+            out.manifest = Arc::new(crate::winmount::keep_base_modes(&base, disk)?);
             out.manifest_hash = None;
         }
         // Nothing changed since a scan whose manifest is already stored: no need to store it again.
@@ -1089,7 +1133,7 @@ impl FolderCtx<'_> {
         if worth_writing(cache, &cache_path) {
             cache.save_if_changed(&cache_path)?;
         }
-        Ok(Photo {
+        Ok(SharedPhoto {
             manifest: out.manifest,
             hash,
             id: PhotoId(0),
@@ -1105,36 +1149,54 @@ impl FolderCtx<'_> {
         let base = self.p.store.manifest_shared(&self.card.base)?;
         self.p.set_secret_brakes(&mut cache, &[&base])?;
         let folder = self.path();
-        let mut out = scan(&folder, &self.p.store, &mut cache)?;
-        add_versioned(&folder, &self.p.store, &cache, &base, &mut out.manifest)?;
+        let mut out = cache.scan_shared(&folder, &self.p.store)?;
+        cache.add_versioned_shared(&folder, &self.p.store, &base, &mut out.manifest)?;
+        // Nothing reads this cache again: without its copy the manifest is handed over whole.
+        cache.drop_warm();
+        let mut manifest = Arc::unwrap_or_clone(out.manifest);
         if cfg!(windows) || jig_fs::windows_mount(&folder).is_some() {
-            out.manifest = crate::winmount::keep_base_modes(&base, out.manifest)?;
+            manifest = crate::winmount::keep_base_modes(&base, manifest)?;
         }
-        Ok(out.manifest)
+        Ok(manifest)
     }
 
     /// Scans the folder and records the result as a photo (an unchanged folder reuses the last one).
     pub fn photo(&mut self, reason: &str) -> Result<Photo> {
-        let mut photo = self.scan()?;
-        photo.id = self.card.add_photo(photo.hash, reason);
+        Ok(self.photo_shared(reason)?.owned())
+    }
+
+    /// [`FolderCtx::photo`] without copying the manifest.
+    pub(crate) fn photo_shared(&mut self, reason: &str) -> Result<SharedPhoto> {
+        let mut photo = self.scan_shared()?;
+        photo.id = self.record_photo(photo.hash, reason, photo.manifest.len())?;
+        Ok(photo)
+    }
+
+    fn record_photo(&mut self, manifest: Hash, reason: &str, files: usize) -> Result<PhotoId> {
+        let id = self.card.add_photo(manifest, reason);
         self.save()?;
         self.p.events().emit_photo(
             &self.card.id,
             serde_json::json!({
                 "folder": self.card.id,
                 "agent": self.card.agent,
-                "photo": photo.id.0,
+                "photo": id.0,
                 "reason": reason,
-                "files": photo.manifest.len(),
+                "files": files,
             }),
         );
-        Ok(photo)
+        Ok(id)
     }
 
     /// The folder's per-path base manifest.
     pub fn base(&self) -> Result<Manifest> {
         // A copy of the caller's own; the parsed one is kept once for everybody.
-        Ok((*self.p.store.manifest_shared(&self.card.base)?).clone())
+        Ok((*self.base_shared()?).clone())
+    }
+
+    /// [`FolderCtx::base`] without the copy.
+    pub(crate) fn base_shared(&self) -> Result<Arc<Manifest>> {
+        self.p.store.manifest_shared(&self.card.base)
     }
 
     /// Frees what the server keeps in memory about this folder (the folder was released).
@@ -1144,6 +1206,36 @@ impl FolderCtx<'_> {
             let _ = cache.save_if_changed(&cache_path);
             cache.drop_warm();
         }
+    }
+
+    /// Takes into the folder's stat cache files known to hold what the store already has.
+    pub(crate) fn seed_placed(&mut self, stamps: &[crate::tree_cache::Stamp]) {
+        let path = self.p.cache_dir().join(format!("{}.json", self.card.id));
+        let cache = self
+            .rt
+            .cache
+            .get_or_insert_with(|| StatCache::load(&path).unwrap_or_default());
+        cache.seed_stamps(stamps);
+    }
+
+    /// For a folder just filled with exactly the tree stored as `manifest`: what the disk shows of
+    /// its files goes into the stat cache and the photo is recorded without reading it all back.
+    pub(crate) fn note_placed(
+        &mut self,
+        stamps: &[crate::tree_cache::Stamp],
+        manifest: Hash,
+        files: usize,
+    ) -> Result<()> {
+        self.seed_placed(stamps);
+        let path = self.p.cache_dir().join(format!("{}.json", self.card.id));
+        let cache = self.rt.cache.get_or_insert_default();
+        // The cache names contents by hash: they must be durable before it can be.
+        self.p.store.sync_blobs()?;
+        if worth_writing(cache, &path) {
+            cache.save_if_changed(&path)?;
+        }
+        self.record_photo(manifest, "rebase", files)?;
+        Ok(())
     }
 
     /// Takes into the folder's stat cache what was just written into it.
@@ -1353,7 +1445,7 @@ impl FolderCtx<'_> {
     }
 
     /// Completes a write found half done, from the manifests its intent names.
-    fn finish_pending(&mut self, pending: &PendingApply) -> Result<ApplyOutcome> {
+    pub(crate) fn finish_pending(&mut self, pending: &PendingApply) -> Result<ApplyOutcome> {
         let from = self.p.store.read_manifest(&pending.from)?;
         let to = self.p.store.read_manifest(&pending.to)?;
         let new_base = self.p.store.read_manifest(&pending.base)?;

@@ -9,6 +9,8 @@ mod childcaps;
 mod clone;
 #[cfg(target_os = "linux")]
 mod confine;
+mod cputime;
+mod dirstat;
 mod heap;
 #[cfg_attr(windows, path = "win/limits.rs")]
 mod limits;
@@ -41,8 +43,10 @@ pub use clone::{
 };
 #[cfg(target_os = "linux")]
 pub use confine::{Confine, confine_command, landlock_abi};
+pub use cputime::process_cpu_time;
+pub use dirstat::DirStat;
 pub use heap::{limit_heap_arenas, return_freed_memory, trim_heap};
-pub use limits::{NofileLimit, nofile_soft, open_files, raise_nofile_limit};
+pub use limits::{NofileLimit, close_inherited, nofile_soft, open_files, raise_nofile_limit};
 pub use load::{load_average, load_averages, lower_thread_priority};
 pub use meta::{FileKind, Stat, lstat, set_mtime_ns};
 pub use names::{Names, folds_names, merged_by_disk, verify_names};

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use jig_fs::WriteOptions;
-use jig_types::{EntryKind, Hash, Manifest, Result};
+use jig_types::{EntryKind, Hash, Manifest, RelPath, Result};
 
 use crate::apply::ApplyOutcome;
 use crate::warm::{is_racy, now_ns};
@@ -295,8 +295,14 @@ impl StatCache {
     /// Takes what [`crate::apply_with`] just wrote, so that the next scan does not read it again. A
     /// file whose times are still too recent to prove it unchanged is left to be read.
     pub fn seed(&mut self, done: &ApplyOutcome) {
+        self.seed_stamps(&done.stamps);
+    }
+
+    /// [`StatCache::seed`] for files placed by other means than an apply: each with the hash of its
+    /// content and how the disk shows the file itself, looked at after it was written.
+    pub fn seed_stamps(&mut self, stamps: &[(RelPath, Hash, jig_fs::Stat)]) {
         let now = now_ns();
-        for (path, hash, st) in &done.stamps {
+        for (path, hash, st) in stamps {
             if !is_racy(now, st) {
                 self.put_entry(
                     path.as_str().to_string(),

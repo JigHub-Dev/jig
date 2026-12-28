@@ -21,7 +21,8 @@ use crate::batchdir;
 use crate::card::{FolderCard, FolderState};
 use crate::config::ProjectConfig;
 use crate::hooks::{
-    BatchGate, Executor, Folders, Hooks, LandRoute, NoExecutor, NoGate, Upstream, VerifyHooks,
+    AutoPhotographer, BatchGate, Executor, Folders, Hooks, LandRoute, NoExecutor, NoGate, Upstream,
+    VerifyHooks,
 };
 use crate::inline_land::{
     FolderLand, InlineFile, Sides, check_sent, edited, merge_refusal, started_from,
@@ -472,6 +473,17 @@ impl LandRoute for LocalLand {
 struct LocalFolders;
 
 impl Folders for LocalFolders {
+    fn photograph(
+        &self,
+        server: &Arc<Server>,
+        net_config: Option<&Path>,
+    ) -> Option<Box<dyn AutoPhotographer>> {
+        let tuning = crate::net::load_auto_photos(&server.home, net_config);
+        Some(Box::new(crate::autophoto::AutoPhotos::start(
+            server, tuning,
+        )))
+    }
+
     fn recover(&self, p: &Project) -> Result<(usize, usize, usize)> {
         // Leftover commands first: their pid files live in the folders the recovery may remove.
         let killed = p.reap_leftover_commands()?;
@@ -589,17 +601,17 @@ fn write_files(
     undo: &mut Option<(Manifest, Manifest, u64)>,
 ) -> Result<Sides> {
     project.with_folder(folder, |ctx| {
-        let current = ctx.base()?;
+        let current = Arc::new(ctx.base()?);
         let old = match base {
             Some(n) => started_from(&ctx.p.store, &current, files, n)?,
-            None => current.clone(),
+            None => Arc::clone(&current),
         };
         let next = edited(&ctx.p.store, &old, files)?;
         // Before anything is written: a blocked file left in the folder would make every scan of it
         // fail, and with it every `start` that reuses it.
         check_sent(project, &next, files)?;
         let tx = base.unwrap_or(ctx.card.base_tx);
-        *undo = Some((current.clone(), next.clone(), ctx.card.base_tx));
+        *undo = Some((Manifest::clone(&current), next.clone(), ctx.card.base_tx));
         ctx.scratch = true;
         ctx.rebase_apply(&current, &next, &old, TxId(tx))?;
         let written = ctx.photo("land")?.manifest;
@@ -612,7 +624,10 @@ fn write_files(
             .map(|f| f.path.as_str())
             .collect();
         if lost.is_empty() {
-            return Ok(Sides { old, mine: next });
+            return Ok(Sides {
+                old,
+                mine: Arc::new(next),
+            });
         }
         Err(JigError::invalid(tr!(
                 es: "{} no puede entrar: el proyecto ignora esa ruta",

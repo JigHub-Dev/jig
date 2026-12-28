@@ -18,3 +18,4 @@ path = "src/main.rs"
 jig-fs.workspace = true
 jig-resolver.workspace = true
 jig-server = { workspace = true, features = ["person"] }
+jig-types.workspace = true

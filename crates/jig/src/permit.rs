@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use jig_types::{msg, tr};
 use serde_json::Value;
 
+use crate::style;
+
 /// Those that write, on the folder they run in: the only ones proposed. Never `start` (it runs the
 /// project's setup, and is rare), `test` (it runs any command), `trust` or `revert`. Never one that
 /// reads either: `agent_reads` does not hold outside a folder, so such a rule would let any agent
@@ -133,10 +135,15 @@ fn suggestion(bins: &[String], folders: &Path, home: Option<&Path>) -> String {
         .collect();
     let mut claude = vec![format!("Edit({claude_dir}/**)")];
     claude.extend(commands.iter().map(|c| format!("Bash({c} *)")));
-    let mut text = tr!(
-        es: "Reglas propuestas. jig no las escribe: revísalas y añade a mano las que quieras.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n", en: "Proposed rules. jig does not write them: review them and add by hand the ones you want.\n\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n",
-        quoted_list(&claude)
+    let word = msg!(es: "Reglas propuestas", en: "Proposed rules").get();
+    let mut text = style::head(
+        style::good(word),
+        msg!(es: "jig no las escribe: revísalas y añade a mano las que quieras", en: "jig does not write them: review them and add by hand the ones you want").get(),
     );
+    text.push_str(&tr!(
+        es: "\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n", en: "\nClaude Code, ~/.claude/settings.json:\n  \"permissions\": {{ \"allow\": [\n{}\n  ] }}\n",
+        quoted_list(&claude)
+    ));
     if !commands.is_empty() {
         text.push_str(&tr!(
             es: "\nCursor (editor), ~/.cursor/permissions.json. Ojo: esta clave sustituye a la lista que tengas en los ajustes del editor:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n", en: "\nCursor (editor), ~/.cursor/permissions.json. Note: this key replaces the list you have in the editor settings:\n  {{ \"terminalAllowlist\": [\n{}\n  ] }}\n",

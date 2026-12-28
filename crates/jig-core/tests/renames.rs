@@ -268,7 +268,7 @@ fn a_batch_gives_what_landing_one_by_one_gives() {
     let inputs = [&rename, &edit, &other].map(|photo| BatchInput { base: &base, photo });
     let plan = plan_batch::<()>(&base, &inputs, &trunk, &mut |_, _, _| Ok(()));
     assert_eq!(plan.members.len(), 2);
-    assert_eq!(plan.members[1].after, m(&[("b", f(2, 1))]));
+    assert_eq!(*plan.members[1].after, m(&[("b", f(2, 1))]));
     assert_eq!(plan.rejected.len(), 1);
     assert_eq!(plan.rejected[0].0, 2);
 }

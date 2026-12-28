@@ -270,7 +270,6 @@ fn land_merges_onto_moved_tip() {
     let Ok(LandPlan::Changes {
         new_trunk,
         changes_vs_tip,
-        new_base,
         ..
     }) = land_plan(&base, &photo, &tip, &NoContentMerge)
     else {
@@ -279,7 +278,6 @@ fn land_merges_onto_moved_tip() {
     assert_eq!(new_trunk, m(&[("a", file(2)), ("b", file(3))]));
     assert_eq!(changes_vs_tip.len(), 1);
     assert_eq!(changes_vs_tip[0].path.as_str(), "a");
-    assert_eq!(new_base, new_trunk);
 }
 
 #[test]

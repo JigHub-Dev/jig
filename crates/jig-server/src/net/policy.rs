@@ -83,6 +83,7 @@ fn acts_as_caller(op: &str) -> bool {
             | "resolve"
             | "land"
             | "undo"
+            | "restore_paths"
             | "discard"
             | "release"
             | "test_result"
@@ -651,9 +652,9 @@ pub(crate) fn needs_server_files(op: &str, args: &Value) -> bool {
     }
     match op {
         // A working folder.
-        "start" | "photo" | "sync" | "resolve" | "release" | "undo" | "discard" | "photos"
-        | "status" | "split" | "adopt" | "child" | "kit" | "test_result" | "reclaim"
-        | "authorship" | "reapply" | "repair" => true,
+        "start" | "photo" | "sync" | "resolve" | "release" | "undo" | "restore_paths"
+        | "discard" | "photos" | "status" | "split" | "adopt" | "child" | "kit" | "test_result"
+        | "reclaim" | "authorship" | "reapply" | "repair" => true,
         // Without the files in the request, `land` takes them from a folder.
         "land" => !has("files"),
         // A directory or a repository of the server's disk.

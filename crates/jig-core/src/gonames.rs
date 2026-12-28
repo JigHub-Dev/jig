@@ -151,10 +151,10 @@ fn tokens(src: &str) -> Vec<(Tok<'_>, u32)> {
 
 /// What a Go file declares at package level.
 #[derive(Debug, Default)]
-struct GoFile {
-    package: String,
+pub(crate) struct GoFile {
+    pub(crate) package: String,
     /// Name (with the receiver for a method) and line.
-    names: Vec<(String, u32)>,
+    pub(crate) names: Vec<(String, u32)>,
 }
 
 fn opens(t: &Tok<'_>) -> bool {
@@ -274,7 +274,7 @@ fn parse(src: &str) -> GoFile {
 
 /// A build constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Cond {
+pub(crate) enum Cond {
     Always,
     Tag(String),
     Not(Box<Cond>),
@@ -425,7 +425,7 @@ fn holds(c: &Cond, set: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// Whether two files certainly meet in one build.
-fn meet(a: &Cond, b: &Cond) -> bool {
+pub(crate) fn meet(a: &Cond, b: &Cond) -> bool {
     if *a == Cond::Always && *b == Cond::Always {
         return true;
     }
@@ -484,7 +484,7 @@ fn meet(a: &Cond, b: &Cond) -> bool {
 }
 
 /// The directory (with its final `/`, empty at the root) and the name of a Go file the build reads.
-fn go_path(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn go_path(path: &str) -> Option<(&str, &str)> {
     let at = path.rfind('/').map_or(0, |i| i + 1);
     let (dir, name) = path.split_at(at);
     let skipped = |p: &str| p.starts_with(['_', '.']) || p == "testdata" || p == "vendor";
@@ -495,17 +495,31 @@ fn go_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// What the content of a Go file says, whatever its name.
-struct Parsed {
+pub(crate) struct Parsed {
     header: Option<Cond>,
-    file: GoFile,
+    pub(crate) file: GoFile,
+    /// The head of the file says a program wrote it.
+    pub(crate) generated: bool,
 }
 
 impl Parsed {
-    fn of(bytes: &[u8]) -> Parsed {
+    fn of(bytes: &[u8], syntax: Syntax) -> Parsed {
         let src = String::from_utf8_lossy(bytes);
+        let (header, file) = match syntax {
+            Syntax::Go => (header(&src), parse(&src)),
+            Syntax::Rust => {
+                let names = crate::rsnames::declarations(&src);
+                let file = GoFile {
+                    package: String::new(),
+                    names,
+                };
+                (Some(Cond::Always), file)
+            }
+        };
         Parsed {
-            header: header(&src),
-            file: parse(&src),
+            header,
+            file,
+            generated: crate::looks_generated(bytes),
         }
     }
 
@@ -520,7 +534,17 @@ impl Parsed {
 /// what is new. Never over its cap: reaching it empties it.
 #[derive(Default)]
 pub struct NameCache {
-    held: Mutex<(HashMap<Hash, Arc<Parsed>>, usize)>,
+    held: Mutex<Held>,
+}
+
+/// What was parsed, and the bytes it takes.
+type Held = (HashMap<(Hash, Syntax), Arc<Parsed>>, usize);
+
+/// The parser a file is read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Syntax {
+    Go,
+    Rust,
 }
 
 /// The most a [`NameCache`] holds, in bytes (about four thousand files take one).
@@ -537,25 +561,27 @@ impl NameCache {
         self.held.lock().unwrap_or_else(PoisonError::into_inner).1
     }
 
-    fn get(
+    pub(crate) fn get(
         &self,
         hash: &Hash,
+        syntax: Syntax,
         read: &mut dyn FnMut(&Hash) -> Option<Vec<u8>>,
     ) -> Option<Arc<Parsed>> {
+        let key = (*hash, syntax);
         let held = |c: &Self| {
             let c = c.held.lock().unwrap_or_else(PoisonError::into_inner);
-            c.0.get(hash).cloned()
+            c.0.get(&key).cloned()
         };
         if let Some(found) = held(self) {
             return Some(found);
         }
-        let parsed = Arc::new(Parsed::of(&read(hash)?));
+        let parsed = Arc::new(Parsed::of(&read(hash)?, syntax));
         let mut c = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let weight = parsed.weight();
         if c.1 + weight > CACHE_BYTES {
             *c = Default::default();
         }
-        if c.0.insert(*hash, parsed.clone()).is_none() {
+        if c.0.insert(key, parsed.clone()).is_none() {
             c.1 += weight;
         }
         Some(parsed)
@@ -576,12 +602,62 @@ impl<'a> Seen<'a> {
     }
 }
 
-fn readable(e: &Entry) -> bool {
+pub(crate) fn readable(e: &Entry) -> bool {
     matches!(e.kind, EntryKind::File { .. }) && e.size <= MAX_BYTES
 }
 
 /// (package, name) by the changed file that brings it, by directory.
 type Brought<'a> = BTreeMap<&'a str, BTreeMap<&'a str, BTreeSet<(String, String)>>>;
+
+/// What one change to a Go file declares that the file did not.
+pub(crate) struct BroughtBy<'a> {
+    pub(crate) dir: &'a str,
+    /// (package, name).
+    pub(crate) names: BTreeSet<(String, String)>,
+    /// The condition on the file as it is now; `None` when it cannot be told.
+    pub(crate) cond: Option<Cond>,
+    pub(crate) now: Arc<Parsed>,
+}
+
+/// `None` when the change brings no name, or is not of a Go file the build reads.
+pub(crate) fn brought<'a>(
+    change: &'a Change,
+    cache: &NameCache,
+    read: &mut dyn FnMut(&Hash) -> Option<Vec<u8>>,
+) -> Option<BroughtBy<'a>> {
+    let (from, to) = match &change.op {
+        ChangeOp::Add(e) => (None, e),
+        ChangeOp::Modify { from, to } => (Some(from), to),
+        ChangeOp::Delete(_) => return None,
+    };
+    let (dir, name) = go_path(change.path.as_str())?;
+    if !readable(to) || from.is_some_and(|f| f.hash == to.hash) {
+        return None;
+    }
+    let path = change.path.as_str();
+    let now = Seen::new(path, name, cache.get(&to.hash, Syntax::Go, read)?);
+    let before = from
+        .filter(|e| readable(e))
+        .and_then(|e| cache.get(&e.hash, Syntax::Go, read))
+        .map(|b| Seen::new(path, name, b));
+    // A file that changed package or condition brings all its names anew.
+    let before =
+        before.filter(|b| b.parsed.file.package == now.parsed.file.package && b.cond == now.cond);
+    let had: BTreeSet<&str> = before
+        .iter()
+        .flat_map(|b| b.parsed.file.names.iter().map(|(n, _)| n.as_str()))
+        .collect();
+    let names: BTreeSet<(String, String)> = (now.parsed.file.names.iter())
+        .filter(|(n, _)| !had.contains(n.as_str()))
+        .map(|(n, _)| (now.parsed.file.package.clone(), n.clone()))
+        .collect();
+    (!names.is_empty()).then(|| BroughtBy {
+        dir,
+        names,
+        cond: now.cond.clone(),
+        now: now.parsed.clone(),
+    })
+}
 
 /// The names `changes` declare that `after`, the tree they end in, declares again in the same
 /// package. `read` gives the content of a file; the other files of a directory are only asked for
@@ -595,42 +671,12 @@ pub fn repeated_go_names(
 ) -> Vec<Repeated> {
     let mut new = Brought::new();
     for change in changes {
-        let (from, to) = match &change.op {
-            ChangeOp::Add(e) => (None, e),
-            ChangeOp::Modify { from, to } => (Some(from), to),
-            ChangeOp::Delete(_) => continue,
-        };
-        let Some((dir, name)) = go_path(change.path.as_str()) else {
+        let Some(found) = brought(change, cache, read) else {
             continue;
         };
-        if !readable(to) || from.is_some_and(|f| f.hash == to.hash) {
-            continue;
-        }
-        let path = change.path.as_str();
-        let Some(now) = cache.get(&to.hash, read) else {
-            continue;
-        };
-        let now = Seen::new(path, name, now);
-        let before = from
-            .filter(|e| readable(e))
-            .and_then(|e| cache.get(&e.hash, read))
-            .map(|b| Seen::new(path, name, b));
-        // A file that changed package or condition brings all its names anew.
-        let before = before
-            .filter(|b| b.parsed.file.package == now.parsed.file.package && b.cond == now.cond);
-        let had: BTreeSet<&str> = before
-            .iter()
-            .flat_map(|b| b.parsed.file.names.iter().map(|(n, _)| n.as_str()))
-            .collect();
-        let got: BTreeSet<(String, String)> = (now.parsed.file.names.iter())
-            .filter(|(n, _)| !had.contains(n.as_str()))
-            .map(|(n, _)| (now.parsed.file.package.clone(), n.clone()))
-            .collect();
-        if !got.is_empty() {
-            new.entry(dir)
-                .or_default()
-                .insert(change.path.as_str(), got);
-        }
+        new.entry(found.dir)
+            .or_default()
+            .insert(change.path.as_str(), found.names);
     }
     let mut out = Vec::new();
     for (dir, by_path) in new {
@@ -652,7 +698,7 @@ pub fn repeated_go_names(
             if d != dir || !readable(entry) {
                 continue;
             }
-            if let Some(parsed) = cache.get(&entry.hash, read) {
+            if let Some(parsed) = cache.get(&entry.hash, Syntax::Go, read) {
                 seen.push(Seen::new(path, name, parsed));
             }
         }

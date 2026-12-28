@@ -56,6 +56,7 @@ pub const MOTIVES: &[Pair] = &[
 /// The tasks jig names and the words of the markers it moves by a rule.
 pub const NAMES: &[Pair] = &[
     // Tasks jig names.
+    ("primer cambio", "first change"),
     ("revertir", "revert"),
     ("injerto", "graft"),
     ("subida desde git", "upload from git"),
@@ -737,7 +738,7 @@ pub fn read_answer(answer: &mut Value, to: Lang, messages: &[&'static [Pair]]) {
                             // A code, a person's words, or what a rule writes of a marker.
                             "reason" | "by" => &[NAMES],
                             "summary" | "why" | "what" | "detail" | "note" | "message"
-                            | "report" | "kind" | "verdict" | "op" => messages,
+                            | "report" | "kind" | "green_kind" | "verdict" | "op" => messages,
                             // Output of tests, with what the verifier adds at its end.
                             "output" | "output_tail" => &[FIXED],
                             _ => continue,

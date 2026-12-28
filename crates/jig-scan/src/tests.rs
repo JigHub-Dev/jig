@@ -1825,3 +1825,112 @@ fn a_write_too_recent_or_written_over_is_read_again() {
         Hash::of(b"from the agent")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_big_remembered_folder_is_checked_in_blocks_and_sees_what_a_cold_scan_sees() {
+    let fx = fx();
+    let d = fx.dir("a");
+    // Runs of files longer than a block, runs of one, and subdirectories in between.
+    for i in 0..700 {
+        put(&d, &format!("wide/f{i:03}"), "w");
+    }
+    for i in 0..60 {
+        for name in ["a", "a1", "a2", "a3"] {
+            put(&d, &format!("tree/m{i:02}/{name}"), name);
+        }
+        put(&d, &format!("tree/m{i:02}/sub/b"), "b");
+        put(&d, &format!("tree/m{i:02}/z"), "z");
+    }
+    let mut cache = warmed(&fx, &d);
+    let out = assert_matches_cold(&fx, &d, &mut cache, "nothing");
+    assert_eq!(out.stats.cached, 1060);
+
+    put(&d, "wide/f000", "first");
+    put(&d, "wide/f699", "last");
+    put(&d, "tree/m31/sub/b", "deep");
+    std::fs::set_permissions(d.join("tree/m59/z"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = assert_matches_cold(&fx, &d, &mut cache, "edits");
+    assert_eq!(out.stats.reread, 4);
+    settle();
+    assert_matches_cold(&fx, &d, &mut cache, "settled");
+    settle();
+
+    // A directory moved away and a link to it left in its place: its files are the same files.
+    std::fs::rename(d.join("tree/m07"), d.join("moved")).unwrap();
+    jig_fs::os::symlink("../moved", d.join("tree/m07")).unwrap();
+    let out = assert_matches_cold(&fx, &d, &mut cache, "directory replaced by a link");
+    assert!(out.manifest.get(&rel("tree/m07/a")).is_none());
+    assert!(out.manifest.get(&rel("moved/a")).is_some());
+}
+
+#[test]
+fn a_walk_of_more_files_than_a_batch_takes_every_one_of_them() {
+    let fx = fx();
+    let d = fx.dir("a");
+    const FILES: usize = 4300;
+    for i in 0..FILES {
+        put(&d, &format!("d{}/f{i}", i % 7), ["x", "yy", "zzz"][i % 3]);
+    }
+    let mut cache = StatCache::new();
+    let first = scan(&d, &fx.store, &mut cache).unwrap();
+    assert_eq!(first.stats.files, FILES);
+    for i in 0..FILES {
+        let entry = first.manifest.get(&rel(&format!("d{}/f{i}", i % 7)));
+        let content = ["x", "yy", "zzz"][i % 3];
+        assert_eq!(
+            entry.map(|e| e.hash),
+            Some(Hash::of(content.as_bytes())),
+            "{i}"
+        );
+    }
+    // As after a restart: the cache on disk names every content, and nothing is read again.
+    settle();
+    scan(&d, &fx.store, &mut cache).unwrap();
+    let saved = fx.work.path().join("cache.json");
+    cache.save(&saved).unwrap();
+    let again = scan(&d, &fx.store, &mut StatCache::load(&saved).unwrap()).unwrap();
+    assert_eq!((again.stats.cached, again.stats.reread), (FILES, 0));
+    assert_eq!(again.manifest, first.manifest);
+}
+
+#[test]
+fn the_shared_scan_answers_what_the_copying_one_does() {
+    let fx = fx();
+    let d = fx.dir("a");
+    put(&d, "a.txt", "a");
+    put(&d, "kept.log", "versioned");
+    put(&d, "b/c.txt", "c");
+    let base = fx.scan(&d);
+    put(&d, ".gitignore", "*.log\n");
+
+    let mut cache = warmed(&fx, &d);
+    let mut plain = scan(&d, &fx.store, &mut cache).unwrap();
+    let mut shared = cache.scan_shared(&d, &fx.store).unwrap();
+    assert_eq!(*shared.manifest, plain.manifest);
+    assert_eq!(shared.manifest_hash, plain.manifest_hash);
+
+    let remembered = shared.manifest.clone();
+    let added = crate::add_versioned(&d, &fx.store, &cache, &base, &mut plain.manifest).unwrap();
+    let added_shared = cache
+        .add_versioned_shared(&d, &fx.store, &base, &mut shared.manifest)
+        .unwrap();
+    assert!(added && added_shared);
+    assert_eq!(*shared.manifest, plain.manifest);
+    assert!(shared.manifest.get(&rel("kept.log")).is_some());
+    // What the cache remembers is the disk, not what was added to it.
+    assert!(remembered.get(&rel("kept.log")).is_none());
+    assert_eq!(
+        cache.scan_shared(&d, &fx.store).unwrap().manifest,
+        remembered
+    );
+
+    // An edit does not reach a manifest already handed out.
+    put(&d, "a.txt", "edited");
+    let after = cache.scan_shared(&d, &fx.store).unwrap();
+    assert_eq!(remembered.get(&rel("a.txt")).unwrap().hash, Hash::of(b"a"));
+    assert_eq!(
+        after.manifest.get(&rel("a.txt")).unwrap().hash,
+        Hash::of(b"edited")
+    );
+}

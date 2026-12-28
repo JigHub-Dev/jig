@@ -11,10 +11,14 @@ use serde_json::{Value, json};
 
 use crate::git_cmd::git;
 use crate::term::{self, err};
-use crate::{App, EXIT_OTHER, EXIT_RETRY, Fail, render, render_verify};
+use crate::{App, EXIT_OTHER, EXIT_RETRY, Fail, render, render_verify, style};
 use jig_types::{msg, tr};
 
 const MAIN: &str = "refs/heads/main";
+
+fn not_exported() -> String {
+    style::bad(msg!(es: "No exportado", en: "Not exported").get())
+}
 
 /// Why the export stopped.
 enum Stop {
@@ -123,9 +127,7 @@ impl App {
                 render_verify::git_export,
             ),
             Err(Stop::Here(message, code)) => {
-                err(
-                    &tr!(es: "jig git export: {}\n", en: "jig git export: {}\n", term::line(&message)),
-                );
+                err(&style::head(not_exported(), &term::line(&message)));
                 code
             }
             Err(Stop::Server(Fail::Server { error, response })) => {
@@ -142,13 +144,14 @@ impl App {
                 if self.cli.json {
                     term::out(&format!("{response}\n"));
                 } else {
-                    err(
-                        &tr!(es: "jig git export: rechazado ({why}): {}\n", en: "jig git export: rejected ({why}): {}\n",
+                    err(&style::head(
+                        not_exported(),
+                        &tr!(es: "rechazado ({why}): {}", en: "rejected ({why}): {}",
                             term::line(error["message"].as_str().unwrap_or(""))
                         ),
-                    );
+                    ));
                     for path in error["details"]["paths"].as_array().into_iter().flatten() {
-                        err(&format!("  {}\n", term::line(path.as_str().unwrap_or(""))));
+                        err(&style::plain(&term::line(path.as_str().unwrap_or(""))));
                     }
                 }
                 code
@@ -181,7 +184,8 @@ impl App {
             let reply = patient(
                 || self.request("git_bundle", args.clone()),
                 |why, wait| {
-                    err(&tr!(es: "jig git export: {}\n", en: "jig git export: {}\n", term::line(why)));
+                    let word = msg!(es: "Esperando", en: "Waiting").get();
+                    err(&style::head(style::good(word), &term::line(why)));
                     std::thread::sleep(wait);
                 },
             )

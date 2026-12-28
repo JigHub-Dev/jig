@@ -26,7 +26,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 
 use crate::discover::default_home;
-use crate::{App, EXIT_OTHER, EXIT_USAGE, err, newcomer, out, service, stale, term};
+use crate::{App, EXIT_OTHER, EXIT_USAGE, err, newcomer, out, service, stale, style, term};
 
 /// The public key of the releases, when whoever built this binary compiled one in (base64).
 const BUILT_IN_KEY: Option<&str> = option_env!("JIG_UPDATE_PUBKEY");
@@ -112,6 +112,10 @@ struct File {
     target: PathBuf,
     file: String,
     sha256: String,
+}
+
+fn not_updated() -> String {
+    style::bad(msg!(es: "No actualizado", en: "Not updated").get())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -339,13 +343,13 @@ impl Settled {
     fn text(&self, home: &Path, want: u64) -> String {
         let mut text = String::new();
         match &self.service {
-            Some(Ok(label)) => text.push_str(
-                &tr!(es: "Servicio {label} reiniciado.\n", en: "Service {label} restarted.\n"),
-            ),
-            Some(Err(message)) => text.push_str(&tr!(
-                es: "No se pudo reiniciar el servicio: {}\n", en: "Could not restart the service: {}\n",
-                term::line(message)
+            Some(Ok(label)) => text.push_str(&style::plain(
+                &tr!(es: "servicio {label} reiniciado", en: "service {label} restarted"),
             )),
+            Some(Err(message)) => text.push_str(&style::plain(&tr!(
+                es: "no se pudo reiniciar el servicio: {}", en: "could not restart the service: {}",
+                term::line(message)
+            ))),
             None => {}
         }
         if let Some((old, pid)) = self.older {
@@ -355,16 +359,19 @@ impl Settled {
                     .to_string(),
                 n => format!("@{n}"),
             };
-            text.push_str(&tr!(
-                es: "El jigd que responde sigue siendo {named}, no el de @{want}. Reinícialo así: {}\n", en: "The jigd that answers is still {named}, not the one of @{want}. Restart it with: {}\n",
-                service::restart_hint(home, pid)
-            ));
+            text.push_str(&style::plain(&tr!(
+                es: "el jigd que responde sigue siendo {named}, no el de @{want}", en: "the jigd that answers is still {named}, not the one of @{want}"
+            )));
+            text.push_str(&style::next(&service::restart_hint(home, pid)));
         } else if let Some(release) = self.current {
-            text.push_str(&tr!(es: "El jigd en marcha es el de @{release}.\n", en: "The running jigd is the one of @{release}.\n"));
+            text.push_str(&style::detail(&tr!(es: "el jigd en marcha es el de @{release}", en: "the running jigd is the one of @{release}")));
         } else if matches!(self.service, Some(Ok(_))) {
-            text.push_str(msg!(es: "jigd todavía no responde: mira jig service status.\n", en: "jigd does not answer yet: see jig service status.\n").get());
+            text.push_str(&style::plain(
+                msg!(es: "jigd todavía no responde", en: "jigd does not answer yet").get(),
+            ));
+            text.push_str(&style::next("jig service status"));
         } else {
-            text.push_str(msg!(es: "No hay ningún jigd en marcha: el siguiente comando arranca el nuevo.\n", en: "No jigd is running: the next command starts the new one.\n").get());
+            text.push_str(&style::detail(msg!(es: "no hay ningún jigd en marcha: el siguiente comando arranca el nuevo", en: "no jigd is running: the next command starts the new one").get()));
         }
         text
     }
@@ -423,7 +430,9 @@ impl App {
     pub(crate) fn update(&self, check: bool) -> u8 {
         // Of the user, not of the folder the command happens to run in.
         let Some(home) = default_home(self.cli.home.as_deref()) else {
-            err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not work out JIG_HOME (set JIG_HOME).\n").get());
+            let word = msg!(es: "Falta JIG_HOME", en: "No JIG_HOME").get();
+            let why = msg!(es: "no se pudo determinar; define JIG_HOME", en: "could not work it out; set JIG_HOME").get();
+            err(&style::head(style::bad(word), why));
             return EXIT_USAGE;
         };
         let from = source(&home);
@@ -436,9 +445,12 @@ impl App {
                     json!({"status": "unconfigured", "current": current})
                 ));
             } else {
-                err(&tr!(
-                    es: "La actualización no está configurada: pon update_url = https://... en {} o JIG_UPDATE_URL. jig no trae ninguna dirección.\n", en: "Updates are not configured: set update_url = https://... in {} or JIG_UPDATE_URL. jig ships with no address.\n",
-                    term::line(&home.join("config").to_string_lossy())
+                err(&style::head(
+                    not_updated(),
+                    &tr!(
+                        es: "la actualización no está configurada: pon update_url = https://... en {} o JIG_UPDATE_URL (jig no trae ninguna dirección)", en: "updates are not configured: set update_url = https://... in {} or JIG_UPDATE_URL (jig ships with no address)",
+                        term::line(&home.join("config").to_string_lossy())
+                    ),
                 ));
             }
             return EXIT_USAGE;
@@ -463,7 +475,7 @@ impl App {
                         json!({"status": "error", "current": current, "message": message})
                     ));
                 } else {
-                    err(&format!("jig update: {}\n", term::line(&message)));
+                    err(&style::head(not_updated(), &term::line(&message)));
                 }
                 return EXIT_OTHER;
             }
@@ -501,21 +513,25 @@ impl App {
                 json!({"status": status, "current": current, "published": {"version": published.version, "built_from": published.built_from}, "replaced": replaced, "service": restart, "jigd": running})
             ));
         } else {
+            let available = outcome == Outcome::Available;
             let mut text = match outcome {
-                Outcome::Current => tr!(
-                    es: "Ya está al día: tienes {}; lo publicado es {}.\n", en: "Already up to date: you have {}; the release is {}.\n",
-                    own.shown(),
-                    published.shown()
+                Outcome::Current => style::head(
+                    style::good(msg!(es: "Al día", en: "Up to date").get()),
+                    &tr!(
+                        es: "tienes {}; lo publicado es {}", en: "you have {}; the release is {}",
+                        own.shown(),
+                        published.shown()
+                    ),
                 ),
-                Outcome::Available => tr!(
-                    es: "Hay una versión nueva: {} (tienes {}). Para instalarla: jig update\n", en: "There is a new version: {} (you have {}). To install it: jig update\n",
-                    published.shown(),
-                    own.shown()
+                Outcome::Available => style::head(
+                    style::good(msg!(es: "Hay versión nueva", en: "New version").get()),
+                    &tr!(es: "{} (tienes {})", en: "{} (you have {})", published.shown(), own.shown()),
                 ),
-                Outcome::Installed(_) => tr!(
-                    es: "Instalado {} (tenías {}). Lo anterior quedó al lado, con .old.\n", en: "Installed {} (you had {}). The previous one is next to it, with .old.\n",
-                    published.shown(),
-                    own.shown()
+                Outcome::Installed(_) => style::head(
+                    style::good(msg!(es: "Instalado", en: "Installed").get()),
+                    &tr!(es: "{} (tenías {})", en: "{} (you had {})", published.shown(), own.shown()),
+                ) + &style::plain(
+                    msg!(es: "lo anterior quedó al lado, con .old", en: "the previous one is next to it, with .old").get(),
                 ),
             };
             // Nothing to say of a `jigd` nobody had to touch.
@@ -523,6 +539,9 @@ impl App {
                 && (new_jigd || s.service.is_some() || s.older.is_some())
             {
                 text.push_str(&s.text(&home, *want));
+            }
+            if available {
+                text.push_str(&style::next("jig update"));
             }
             out(&text);
         }

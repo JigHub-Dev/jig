@@ -153,8 +153,8 @@ fn board_start_sync_and_status_tell_the_facts_about_other_folders() {
     let empty = env.jig(p.path(), "dueno", &["board", "--project", "demo"]);
     assert_eq!(empty.code, 0, "{}", empty.stderr);
     assert!(
-        empty.stdout.contains("0 carpetas ocupadas")
-            && empty.stdout.contains("Zonas calientes: ninguna"),
+        empty.stdout.contains("carpetas en uso: 0")
+            && !empty.stdout.contains("zonas con dos o más carpetas"),
         "{}",
         empty.stdout
     );
@@ -169,9 +169,9 @@ fn board_start_sync_and_status_tell_the_facts_about_other_folders() {
     let status = env.jig(&beto, "beto", &["status"]);
     assert_eq!(status.code, 0, "{}", status.stderr);
     assert!(
-        status.stdout.contains(
-            "El agente ana también está cambiando crates/a/x.rs (misma ruta; según su última foto"
-        ),
+        status
+            .stdout
+            .contains("ojo: ana también cambia crates/a/x.rs (misma ruta, "),
         "{}",
         status.stdout
     );
@@ -181,12 +181,12 @@ fn board_start_sync_and_status_tell_the_facts_about_other_folders() {
     let board = env.jig(p.path(), "dueno", &["board", "--project", "demo"]);
     assert_eq!(board.code, 0, "{}", board.stderr);
     for needle in [
-        "Tablero de demo (tronco @1): 2 carpetas ocupadas.",
+        "demo @1  carpetas en uso: 2",
         "demo-01  agente ana  «tarea de ana»  base @1  lleva 2 archivos en crates/a (1), docs (1)",
         "demo-02  agente beto",
-        "Zonas calientes (dos o más carpetas a la vez):",
+        "zonas con dos o más carpetas a la vez:",
         "crates/a: demo-01 (ana, 1 archivo), demo-02 (beto, 1 archivo); el mismo archivo: crates/a/x.rs",
-        "Cambios recientes del tronco por zona:",
+        "cambios recientes del tronco por zona:",
     ] {
         assert!(
             board.stdout.contains(needle),
@@ -199,7 +199,7 @@ fn board_start_sync_and_status_tell_the_facts_about_other_folders() {
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["result"]["hot_zones"][0]["zone"], "crates/a");
 
-    // A third task is told about the occupied zones, and nothing is held back.
+    // A third task is told there are folders with unlanded changes, and nothing is held back.
     let out = env.jig(
         p.path(),
         "carla",
@@ -207,23 +207,26 @@ fn board_start_sync_and_status_tell_the_facts_about_other_folders() {
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(
-        out.stdout.contains("Zonas ocupadas por otros:"),
+        out.stdout
+            .contains("2 carpetas con cambios sin entrar · jig folders las lista"),
         "{}",
         out.stdout
     );
-    assert!(
-        out.stdout.contains(
-            "crates/a — el agente ana (tarea «tarea de ana») está cambiando 1 archivo allí"
-        ),
-        "{}",
-        out.stdout
-    );
+    // Their names, tasks and files are what `jig folders` says.
+    let folders = env.jig(p.path(), "carla", &["folders", "--project", "demo"]);
+    for needle in ["demo-01", "tarea de ana", "crates/a/x.rs", "demo-02"] {
+        assert!(
+            folders.stdout.contains(needle),
+            "missing {needle:?}:\n{}",
+            folders.stdout
+        );
+    }
     // `jig test` shows the same notice for the draft that touches what another folder changes.
     let test = env.jig_full(&beto, &["test", "--", "true"], true, Some("beto"), &[]);
     assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
     assert!(
         test.stdout
-            .contains("El agente ana también está cambiando crates/a/x.rs"),
+            .contains("ojo: ana también cambia crates/a/x.rs"),
         "{}",
         test.stdout
     );
@@ -274,14 +277,14 @@ fn land_says_who_resolved_the_conflict_and_what_became_of_it() {
     assert_eq!(landed.code, 0, "{}{}", landed.stdout, landed.stderr);
     assert!(landed.stdout.starts_with("Entró @3 "), "{}", landed.stdout);
     assert!(
-        landed.stdout.contains("El choque en app.conf lo resolvió el resolutor (intento 1 de 1): conservé las líneas del tronco y las del autor."),
+        landed.stdout.contains("el resolutor arregló el choque en app.conf (intento 1 de 1): conservé las líneas del tronco y las del autor"),
         "{}",
         landed.stdout
     );
     assert!(
         landed
             .stdout
-            .contains("Chocaba con @2 «pone alpha» (agente ana)"),
+            .contains("chocaba con @2 «pone alpha» (agente ana)"),
         "{}",
         landed.stdout
     );
@@ -295,7 +298,7 @@ fn land_says_who_resolved_the_conflict_and_what_became_of_it() {
         "{}",
         shown.stdout
     );
-    assert!(shown.stdout.contains("Autor: beto"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("beto · demo-02"), "{}", shown.stdout);
 }
 
 #[test]
@@ -321,14 +324,16 @@ fn a_resolver_that_fails_comes_back_with_the_normal_report_and_what_it_tried() {
     let failed = env.jig(&fb, "beto", &["land", "pone", "beta"]);
     assert_eq!(failed.code, 3, "{}{}", failed.stdout, failed.stderr);
     let text = failed.stderr;
+    assert!(text.contains("No entró  1 archivo choca con @2"), "{text}");
     assert!(
-        text.contains("No entró: 1 archivo chocan con el tronco"),
+        text.contains("app.conf  línea 2 · @2 ana «pone alpha»")
+            && text.contains("tuyo    mode=beta")
+            && text.contains("tronco  mode=alpha"),
         "{text}"
     );
-    assert!(text.contains("app.conf  [líneas]  tus líneas 2 chocan con las del tronco (2), cambiado en @2 «pone alpha» (agente ana)"), "{text}");
-    assert!(text.contains("El resolutor lo intentó (1 intento) y no pudo: intento 1: dejó marcas de choque («listo (pero dejé las marcas)»)."), "{text}");
+    assert!(text.contains("el resolutor lo intentó (1 intento) y no pudo: intento 1: dejó marcas de choque («listo (pero dejé las marcas)»)"), "{text}");
     assert!(
-        text.contains("El tronco no cambió; tu carpeta conserva tus versiones."),
+        text.contains("el tronco no cambió · tu carpeta conserva tus versiones"),
         "{text}"
     );
     assert_eq!(read(&fb, "app.conf"), "name=app\nmode=beta\nlog=info\n");

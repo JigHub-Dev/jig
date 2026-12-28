@@ -285,16 +285,13 @@ fn a_batch_with_the_real_merger_joins_like_one_at_a_time_and_keeps_every_edit() 
         }
         let members: Vec<usize> = plan.members.iter().map(|m| m.index).collect();
         assert_eq!(members, entered);
-        let last = plan
-            .members
-            .last()
-            .map_or(base.clone(), |m| m.after.clone());
-        assert_eq!(last, acc);
+        let last = plan.members.last().map_or(&base, |m| &*m.after);
+        assert_eq!(*last, acc);
         rejected_total += plan.rejected.len();
-        let mut prev = base.clone();
+        let mut prev = &base;
         for m in &plan.members {
-            assert_eq!(m.changes, diff(&prev, &m.after));
-            prev = m.after.clone();
+            assert_eq!(m.changes, diff(prev, &m.after));
+            prev = &m.after;
             joined_content += m.joined.len();
             renumbered += m.renumbered.len();
             regenerated += m.regenerate.len();
@@ -302,13 +299,13 @@ fn a_batch_with_the_real_merger_joins_like_one_at_a_time_and_keeps_every_edit() 
 
         // Independent expectations on the final tree.
         // 1. The source: no member's own edit is lost or duplicated.
-        let src = mem.text(&last, "src/a.txt").unwrap();
+        let src = mem.text(last, "src/a.txt").unwrap();
         for id in &members {
             let own_new = |tag: &str| src.lines().filter(|l| *l == format!("{tag}{id}")).count();
             assert!(own_new("edit") <= 1 && own_new("new") <= 1, "{src}");
         }
         // 2. Messages: every key a member added is there once, the original keys keep their values.
-        let msg = mem.text(&last, "msg/en.json").unwrap();
+        let msg = mem.text(last, "msg/en.json").unwrap();
         assert!(msg.contains("\"a\": \"A\"") && msg.contains("\"b\": \"B\""));
         for id in &members {
             let added = photos[*id]
@@ -325,7 +322,7 @@ fn a_batch_with_the_real_merger_joins_like_one_at_a_time_and_keeps_every_edit() 
             );
         }
         // 3. The registry (rule `union`): the members' entries come in the order they entered.
-        let registry = mem.text(&last, "registry.ts").unwrap();
+        let registry = mem.text(last, "registry.ts").unwrap();
         let order: Vec<usize> = registry
             .lines()
             .filter_map(|l| {

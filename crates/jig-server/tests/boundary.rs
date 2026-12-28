@@ -9,6 +9,8 @@ use std::path::Path;
 const OUTSIDE: &[&str] = &[
     "auth",
     "authorship",
+    // The automatic photos of a person's work folders.
+    "autophoto",
     "batchdir",
     "brake",
     "feed",
@@ -21,6 +23,8 @@ const OUTSIDE: &[&str] = &[
     "repair_run",
     "replica",
     "resolve",
+    // Single paths of a snapshot back into a person's work folder.
+    "restore",
     "runner_access",
     "runners",
     "subagent",

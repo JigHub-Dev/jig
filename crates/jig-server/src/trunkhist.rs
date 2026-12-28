@@ -114,7 +114,7 @@ pub(crate) fn note(path: &RelPath, clash: &RenameClash, who: &str) -> String {
         Clash::BothRenamed { old, theirs } => {
             let (a, c) = (old.as_str(), theirs.as_str());
             tr!(
-                es: "{a}: tú lo renombraste a {path} y {who} a {c}.\njig resolve {path} --theirs se queda con {c}; --mine con {path}",
+                es: "{a}: tú lo renombraste a {path} y {who} a {c}.\njig resolve {path} --theirs se queda con {c}; --mine se queda con {path}",
                 en: "{a}: you renamed it to {path} and {who} to {c}.\njig resolve {path} --theirs keeps {c}; --mine keeps {path}"
             )
         }
@@ -140,7 +140,7 @@ pub(crate) fn note(path: &RelPath, clash: &RenameClash, who: &str) -> String {
             )
         }
         Clash::SameName => tr!(
-            es: "{path}: tú y {who} pusisteis ahí archivos distintos.\njig resolve {path} --theirs se queda con el del tronco; --mine con el tuyo",
+            es: "{path}: tú y {who} pusisteis ahí archivos distintos.\njig resolve {path} --theirs se queda con el del tronco; --mine se queda con el tuyo",
             en: "{path}: you and {who} put different files there.\njig resolve {path} --theirs keeps the trunk’s; --mine keeps yours"
         ),
     }

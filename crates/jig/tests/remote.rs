@@ -57,15 +57,36 @@ const CUT_LATE: u64 = 2;
 /// Let `until` more connections through and drop the rest.
 const LIMIT: u64 = 3;
 
+/// What [`Proxy::once_up`] runs.
+type Then = Box<dyn FnOnce() + Send>;
+
 struct Proxy {
     mode: AtomicU64,
     /// With `CUT_LATE`, the `@N` the server must reach before the answer is thrown away.
     until: AtomicU64,
     /// The connections that are open, to be cut by [`Proxy::cut`].
     open: Mutex<Vec<TcpStream>>,
+    /// Bytes that went up, and what to do once they pass a mark: see [`Proxy::once_up`].
+    up: AtomicU64,
+    mark: Mutex<Option<(u64, Then)>>,
 }
 
 impl Proxy {
+    /// Runs `then` once, after `more` bytes from now have gone up and before the next go on.
+    fn once_up(&self, more: u64, then: impl FnOnce() + Send + 'static) {
+        let at = self.up.load(Ordering::SeqCst) + more;
+        *self.mark.lock().unwrap() = Some((at, Box::new(then)));
+    }
+
+    /// Counts what goes up.
+    fn goes_up(&self, bytes: u64) {
+        let total = self.up.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let mut mark = self.mark.lock().unwrap();
+        if mark.as_ref().is_some_and(|(at, _)| total >= *at) {
+            (mark.take().unwrap().1)();
+        }
+    }
+
     /// Closes every connection there is now, whatever it waits for.
     fn cut(&self) {
         for client in self.open.lock().unwrap().drain(..) {
@@ -106,8 +127,11 @@ fn forward(front: TcpListener, back: String, proxy: Arc<Proxy>, server: Arc<Serv
                     if mode.mode.load(Ordering::SeqCst) == CUT_EARLY && total > BIG {
                         break;
                     }
+                    mode.goes_up(n as u64);
                     if !pass(&buf[..n]) {
-                        break;
+                        // The server closed: what it answered is still on its way back, and the
+                        // other thread closes both once it has passed it.
+                        return;
                     }
                 }
                 let _ = from.shutdown(Shutdown::Both);
@@ -636,6 +660,15 @@ fn cloud_with(host_only: bool) -> Cloud {
 
 /// Like [`cloud_with`], with more sections in `jigd.toml`.
 fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
+    cloud_holding(host_only, extra, None)
+}
+
+/// A [`cloud`] whose files came with exactly this mode, whatever the umask here.
+fn cloud_of_mode(mode: u32) -> Cloud {
+    cloud_holding(true, "", Some(mode))
+}
+
+fn cloud_holding(host_only: bool, extra: &str, mode: Option<u32>) -> Cloud {
     let (home, work, cfg) = (temp("h"), temp("w"), temp("c"));
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     std::fs::write(cfg.path().join("cert.pem"), certified.cert.pem()).unwrap();
@@ -669,6 +702,8 @@ fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
         host_only,
         ..Default::default()
     };
+    // The servers of every test live in this one process: 256 open files, what macOS gives, are few.
+    jig_fs::raise_nofile_limit();
     let server = Arc::new(Server::open_with(home.path(), work.path(), policy).unwrap());
     let listener = server.bind().unwrap();
     let serving = Arc::clone(&server);
@@ -678,6 +713,8 @@ fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
         mode: AtomicU64::new(OPEN),
         until: AtomicU64::new(0),
         open: Mutex::default(),
+        up: AtomicU64::new(0),
+        mark: Mutex::default(),
     });
     let back = handle.listen.unwrap().to_string();
     match ZIP.with(|z| z.borrow().clone()) {
@@ -687,6 +724,16 @@ fn cloud_configured(host_only: bool, extra: &str) -> Cloud {
     let src = temp("s");
     std::fs::write(src.path().join("texto.txt"), "uno\ndos\ntres\n").unwrap();
     std::fs::write(src.path().join("otro.txt"), "nada\n").unwrap();
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["texto.txt", "otro.txt"] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(src.path().join(name), mode).unwrap();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     let reply = server.handle_value(
         json!({"id": "i", "op": "import", "args": {"project": "demo", "dir": src.path()}}),
     );
@@ -908,6 +955,13 @@ impl Machine {
         let reply: Value = serde_json::from_str(&text).unwrap();
         PathBuf::from(reply["result"]["path"].as_str().unwrap())
     }
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn read(folder: &Path, path: &str) -> String {
@@ -1864,6 +1918,74 @@ impl Cloud {
     }
 }
 
+/// The `@N` a folder of a clone is on.
+fn base_of(machine: &Machine, cloud: &Cloud, folder: &Path) -> u64 {
+    let text = machine.must(cloud, folder, &["--json", "status"]);
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    reply["result"]["base_tx"].as_u64().unwrap()
+}
+
+#[test]
+fn a_land_from_a_clone_takes_its_change_from_the_answer_and_asks_when_it_cannot() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
+    // Lands and says whether the trunk could not be brought after it.
+    let land = |machine: &Machine, folder: &Path, why: &str| {
+        let text = machine.must(&cloud, folder, &["--json", "land", why]);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["result"]["landed"], true, "{text}");
+        !reply["result"]["sync_failed"].is_null()
+    };
+
+    // The trunk cannot be asked: the answer of the `land` is enough when nobody came before.
+    let busy = json!({"ok": false, "error": {"code": "NotFound", "message": "not now"}});
+    cloud.server.rig("trunk_records", Some(busy));
+    write(&a, "de-ana.txt", "uno\n");
+    assert!(!land(&ana, &a, "primero"));
+    assert_eq!((tip(&cloud.server), base_of(&ana, &cloud, &a)), (2, 2));
+    write(&a, "de-ana.txt", "dos\n");
+    assert!(!land(&ana, &a, "segundo"));
+    assert_eq!((tip(&cloud.server), base_of(&ana, &cloud, &a)), (3, 3));
+
+    // Another one entered before, and the copy does not know: it is not guessed.
+    write(&e, "de-eva.txt", "eva\n");
+    assert!(land(&eva, &e, "de eva"));
+    assert_eq!(tip(&cloud.server), 4);
+    cloud.server.rig("trunk_records", None);
+    eva.must(&cloud, &e, &["sync"]);
+    assert_eq!(read(&e, "de-ana.txt"), "dos\n");
+    assert_eq!(base_of(&eva, &cloud, &e), 4);
+
+    // It enters between what was asked ahead and the `land`: what came ahead does not say it.
+    let nothing = json!({"ok": true, "result": {"tip": 3, "from": 4, "data": "", "next": null}});
+    cloud.server.rig("trunk_records", Some(nothing));
+    write(&a, "de-ana.txt", "tres\n");
+    ana.must(&cloud, &a, &["land", "tercero"]);
+    assert_eq!(tip(&cloud.server), 5);
+    assert!(!a.join("de-eva.txt").exists());
+    cloud.server.rig("trunk_records", None);
+    ana.must(&cloud, &a, &["sync"]);
+    assert_eq!(read(&a, "de-eva.txt"), "eva\n");
+    assert_eq!(read(&a, "de-ana.txt"), "tres\n");
+    assert_eq!(base_of(&ana, &cloud, &a), 5);
+
+    // The server joins it with what another one wrote in the same file: the tree is not the one made
+    // here, so it is asked, and both have the same.
+    eva.must(&cloud, &e, &["sync"]);
+    write(&e, "texto.txt", "UNO\ndos\ntres\n");
+    eva.must(&cloud, &e, &["land", "la primera línea"]);
+    write(&a, "texto.txt", "uno\ndos\nTRES\n");
+    assert!(!land(&ana, &a, "la última línea"));
+    assert_eq!(read(&a, "texto.txt"), "UNO\ndos\nTRES\n");
+    eva.must(&cloud, &e, &["sync"]);
+    assert_eq!(read(&e, "texto.txt"), "UNO\ndos\nTRES\n");
+    let status = ana.must(&cloud, &a, &["status"]);
+    assert_eq!(base_of(&ana, &cloud, &a), 7, "{status}");
+}
+
 #[test]
 fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     let cloud = cloud();
@@ -1913,7 +2035,7 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     assert!(e.join(".jig/pending.json").is_file());
     cloud.mend();
     let status = eva.must(&cloud, &e, &["status"]);
-    assert!(status.contains("Repite jig land"), "{status}");
+    assert!(status.contains("repite jig land"), "{status}");
     eva.must(&cloud, &e, &["land", "grande"]);
     assert_eq!(tip(&cloud.server), 3, "once");
     assert_eq!(read(&e, "grande.txt"), big);
@@ -1929,20 +2051,16 @@ fn stagings(home: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn a_local_jigd_killed_in_the_middle_of_a_clone_leaves_nothing_half_done() {
-    let cloud = cloud();
-    let ana = Machine::new(&cloud, "ana");
-    let replica = ana.replica_dir(&cloud);
-    std::fs::write(replica.join("server.url"), &cloud.url).unwrap();
-    // The `jigd` of the clone, told to die once it has copied everything and published nothing.
-    let mut dying = Command::new(jigd_path())
+/// The `jigd` of the clones of `machine`, told to die at the point `fault`.
+fn dying_jigd(cloud: &Cloud, machine: &Machine, fault: &str) -> std::process::Child {
+    let replica = machine.replica_dir(cloud);
+    let dying = Command::new(jigd_path())
         .arg("--home")
         .arg(&replica)
         .arg("--work")
         .arg(replica.join("work"))
-        .env("JIG_FAULT", "clone_copied")
-        .env("JIG_TOKEN_FILE", &ana.token)
+        .env("JIG_FAULT", fault)
+        .env("JIG_TOKEN_FILE", &machine.token)
         .env("JIG_CA_FILE", cloud.cfg.path().join("cert.pem"))
         .env("JIG_DIE_WITH_PID", std::process::id().to_string())
         .spawn()
@@ -1955,13 +2073,38 @@ fn a_local_jigd_killed_in_the_middle_of_a_clone_leaves_nothing_half_done() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    dying
+}
+
+/// Whether `dying` fell at its point. Asked once the order that goes through it was answered: one that
+/// did not fall by then will not, so it is waited for a while and never for good.
+fn fell(dying: &mut std::process::Child) -> bool {
+    let asked = Instant::now();
+    while asked.elapsed() < Duration::from_secs(5) {
+        if let Some(status) = dying.try_wait().unwrap() {
+            assert!(!status.success(), "{status}");
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn a_local_jigd_killed_in_the_middle_of_a_clone_leaves_nothing_half_done() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    let replica = ana.replica_dir(&cloud);
+    std::fs::write(replica.join("server.url"), &cloud.url).unwrap();
+    // The `jigd` of the clone, told to die once it has copied everything and published nothing.
+    let mut dying = dying_jigd(&cloud, &ana, "clone_copied");
 
     // The request is sent again to a new `jigd`, which clears the half copy and makes it.
     ana.clone_demo(&cloud);
-    assert!(
-        !dying.wait().unwrap().success(),
-        "the fault was not reached"
-    );
+    if !fell(&mut dying) {
+        dying.kill().unwrap();
+        panic!("the fault was not reached");
+    }
     assert_eq!(stagings(&replica), Vec::<String>::new());
     let folder = ana.start(&cloud, "a");
     assert_eq!(read(&folder, "texto.txt"), "uno\ndos\ntres\n");
@@ -2164,9 +2307,21 @@ fn a_logged_in_machine_clones_a_public_project_it_has_no_scope_on_and_cannot_wri
         write(&folder, "otro.txt", "intruso\n");
         let refused = machine.jig(&cloud, &folder, &["land", "sin permiso"]);
         assert!(!refused.ok, "{}", refused.text);
-        for part in ["no deja a esta máquina entrar cambios", "project:demo:land"] {
+        for part in [
+            "no deja a esta máquina entrar cambios",
+            "project:demo:land",
+            "Puedes proponer tu cambio",
+        ] {
             assert!(refused.text.contains(part), "{part}: {}", refused.text);
         }
+        // Refused once, `status` no longer asks for a `land`.
+        let said = machine.must(&cloud, &folder, &["status"]);
+        let step = format!(
+            "siguiente: propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con una cuenta que tenga permiso de escritura: jig login {}",
+            cloud.url
+        );
+        assert!(said.contains(&step), "{said}");
+        assert!(!said.contains("jig land"), "{said}");
         assert_eq!(tip(&cloud.server), before);
         assert_eq!(read(&folder, "otro.txt"), "intruso\n");
     }
@@ -2389,8 +2544,12 @@ fn assert_waits(o: &std::process::Output, hash: &str) {
     let said = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(14), "{said}");
     assert_eq!(said.trim_end().lines().count(), 1, "{said}");
+    // `trust` says it was not approved; a command refused for it is reported like any error.
+    let rest = said
+        .strip_prefix("Sin aprobar  ")
+        .or_else(|| said.strip_prefix("jig: "));
     assert!(
-        said.starts_with("jig: esperando aprobación humana: pide a tu persona"),
+        rest.is_some_and(|r| r.starts_with("esperando aprobación humana: pide a tu persona")),
         "{said}"
     );
     for part in [&format!("trust --hash {hash}"), "no reintentes"] {
@@ -2425,6 +2584,9 @@ fn at_terminal(m: &Machine, cloud: &Cloud, cwd: &Path, args: &[&str], answer: &s
             None => script.env_remove(name),
         };
     }
+    // No colour of jig's own, whatever `TERM` the tests run under: an escape in what is read here
+    // came from what was shown.
+    script.env("NO_COLOR", "1");
     let mut child = script.spawn().unwrap();
     // Held open until `jig` ends: the terminal keeps the line until it is read.
     let mut stdin = child.stdin.take().unwrap();
@@ -3007,6 +3169,84 @@ fn a_land_from_a_clone_without_a_session_says_to_log_in_and_after_it_enters() {
 }
 
 #[test]
+fn a_clone_without_a_session_asks_to_propose_the_change_and_not_to_land_it() {
+    let cloud = cloud();
+    set_public(&cloud, true);
+    let eve = Machine::anonymous("eve");
+    let target = format!("{}/demo", cloud.url);
+    let step = format!(
+        "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con permiso de escritura: jig login {}",
+        cloud.url
+    );
+    let proposes = |said: &str| {
+        assert!(said.contains(&step), "{said}");
+        assert!(!said.contains("jig land"), "{said}");
+    };
+    let cloned = eve.must(&cloud, eve.scratch.path(), &["clone", &target, "copia"]);
+    proposes(&cloned);
+    assert!(cloned.contains("cd copia, edita y propón"), "{cloned}");
+    assert_eq!(cloned.matches("jig login").count(), 1, "{cloned}");
+
+    let started = eve.must(
+        &cloud,
+        eve.scratch.path(),
+        &[
+            "--server",
+            &cloud.url,
+            "--project",
+            "demo",
+            "start",
+            "cambiar",
+        ],
+    );
+    proposes(&started);
+    let e = eve.start(&cloud, "cambiar");
+    write(&e, "texto.txt", "mío\ndos\ntres\n");
+    proposes(&eve.must(&cloud, &e, &["status"]));
+    assert!(eve.must(&cloud, &e, &["diff"]).contains("+mío"));
+    proposes(&eve.must(&cloud, &e, &["test"]));
+    proposes(&eve.must(&cloud, &e, &["test", "--", "true"]));
+
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    write(&a, "texto.txt", "UNO\ndos\ntres\n");
+    ana.must(&cloud, &a, &["land", "de ana"]);
+    let synced = eve.jig(&cloud, &e, &["sync"]);
+    assert_eq!(synced.code, Some(3), "{}", synced.text);
+    write(&e, "texto.txt", "UNO y mío\ndos\ntres\n");
+    proposes(&eve.must(&cloud, &e, &["resolve", "texto.txt"]));
+
+    eve.log_in(&cloud);
+    let said = eve.must(&cloud, &e, &["status"]);
+    assert!(said.contains("siguiente: jig land"), "{said}");
+}
+
+#[test]
+fn a_session_refused_a_land_asks_to_propose_until_one_enters() {
+    let cloud = cloud();
+    let leo = Machine::new(&cloud, "leo");
+    let key = Key::load_or_create(&leo.replica_dir(&cloud).join("dpop.key")).unwrap();
+    leo.allow(&cloud, &key, "project:demo:read");
+    leo.clone_demo(&cloud);
+    let folder = leo.start(&cloud, "cambiar");
+    write(&folder, "otro.txt", "de leo\n");
+    let said = leo.must(&cloud, &folder, &["status"]);
+    assert!(said.contains("siguiente: jig land"), "{said}");
+
+    let refused = leo.jig(&cloud, &folder, &["land", "sin permiso"]);
+    assert!(!refused.ok, "{}", refused.text);
+    let said = leo.must(&cloud, &folder, &["status"]);
+    assert!(said.contains("siguiente: propón tu cambio"), "{said}");
+
+    leo.allow(&cloud, &key, "project:demo:read project:demo:land");
+    leo.must(&cloud, &folder, &["land", "con permiso"]);
+    write(&folder, "otro.txt", "otra vez\n");
+    let said = leo.must(&cloud, &folder, &["status"]);
+    assert!(said.contains("siguiente: jig land"), "{said}");
+}
+
+#[test]
 fn a_private_project_is_never_read_without_a_session() {
     let cloud = cloud();
     let eve = Machine::anonymous("eve");
@@ -3143,7 +3383,7 @@ fn git_export_from_a_remote_server_writes_the_history_here_and_keeps_its_refusal
 
     land_in_store(&cloud, json!([{"path": "nuevo.txt", "content": "n\n"}]));
     let text = ana.must(&cloud, ana.scratch.path(), &export);
-    assert!(text.contains("1 confirmaciones nuevas"), "{text}");
+    assert!(text.contains("confirmaciones nuevas: 1"), "{text}");
     assert_eq!(git_in(&out, &["rev-parse", "HEAD"]), head());
     assert_eq!(read(&out, "nuevo.txt"), "n\n");
     ana.must(&cloud, ana.scratch.path(), &export);
@@ -3216,9 +3456,8 @@ fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
     let clone = format!("jig clone {}/demo", cloud.url);
     let text = typed(&ana, work, &clone);
     assert!(text.ok, "{}", text.text);
-    for needle in ["cd demo\n", "jig land \"mensaje\""] {
-        assert!(text.text.contains(needle), "{needle}: {}", text.text);
-    }
+    let next = "cd demo, edita y: jig land \"mensaje\"";
+    assert!(text.text.contains(next), "{}", text.text);
     let link = work.join("demo");
     assert!(link.symlink_metadata().unwrap().is_symlink());
 
@@ -3240,7 +3479,7 @@ fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
     assert!(released.ok, "{}", released.text);
     assert!(link.symlink_metadata().is_err(), "{}", released.text);
 
-    // An agent gets the same single line as ever, and no link.
+    // An agent gets what was cloned and the command to start with, and no link.
     let bot = Machine::logged_in(&cloud, "bot", scope);
     let said = bot.must(
         &cloud,
@@ -3248,7 +3487,9 @@ fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
         &["clone", &format!("{}/demo", cloud.url)],
     );
     assert!(
-        said.lines().count() == 1 && said.contains(" Para trabajar: jig --server "),
+        said.lines().count() == 2
+            && said.starts_with("demo  clonado de ")
+            && said.contains("\n  siguiente: jig --server "),
         "{said}"
     );
     assert!(bot.scratch.path().join("demo").symlink_metadata().is_err());
@@ -3381,7 +3622,7 @@ fn a_clone_by_a_url_in_another_casing_takes_the_stored_name() {
         ana.scratch.path(),
         &["clone", &format!("{}/DeMo", cloud.url)],
     );
-    assert!(text.starts_with("demo de "), "{text}");
+    assert!(text.starts_with("demo  clonado de "), "{text}");
     ana.must(
         &cloud,
         ana.scratch.path(),
@@ -3822,8 +4063,20 @@ fn renews_to(cloud: &Cloud, machine: &Machine, scope: &str) -> Arc<AtomicU64> {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let dir = machine.replica_dir(cloud);
     let key = Key::load_or_create(&dir.join("dpop.key")).unwrap();
-    let reply = json!({"access_token": machine.grant(cloud, &key, scope), "refresh_token": "r2"})
-        .to_string();
+    // Signed when asked for, as an issuer does: one asked after a revocation is good.
+    let signer = Key::load_or_create(&cloud.cfg.path().join("issuer.key")).unwrap();
+    let (cloud_url, name, jkt) = (cloud.url.clone(), machine.name.clone(), key.thumbprint());
+    let scope = scope.to_string();
+    let grant = move |jti: u64| {
+        let now = now_s();
+        let token = signer.jws(
+            &json!({"alg": "Ed25519", "typ": "at+jwt", "kid": "k1"}),
+            &json!({"iss": ISS, "aud": cloud_url, "sub": name, "scope": scope, "client_id": "jig",
+                "human": name, "jti": format!("renewed-{jti}"), "iat": now, "exp": now + 3600,
+                "cnf": {"jkt": jkt}}),
+        );
+        json!({"access_token": token, "refresh_token": "r2"}).to_string()
+    };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -3862,7 +4115,8 @@ fn renews_to(cloud: &Cloud, machine: &Machine, scope: &str) -> Arc<AtomicU64> {
                 };
                 request.extend_from_slice(&buf[..n]);
             }
-            count.fetch_add(1, Ordering::SeqCst);
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let reply = grant(n);
             let _ = write!(
                 io,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -3896,6 +4150,223 @@ fn a_real_refusal_renews_once_and_not_again_at_once() {
         assert!(!refused.ok, "{}", refused.text);
         assert!(refused.text.contains("jig login"), "{}", refused.text);
     }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Every token of `sub` issued before this second stops counting. Whoever logged in had theirs
+/// issued at least a second earlier.
+fn revoke(server: &Server, sub: &str) {
+    let reply = server.handle_value(json!({"id": "", "op": "token_revoke",
+        "args": {"sub": sub, "before": now_s()}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+/// So that a token issued until now is older than a revocation made from now on.
+fn a_second_passes() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+#[test]
+fn a_revocation_in_the_middle_of_a_large_upload_is_not_noticed() {
+    let cloud = cloud();
+    let made = cloud
+        .server
+        .handle_value(json!({"id": "p", "op": "project_create", "args": {"project": "grande"}}));
+    assert_eq!(made["ok"], true, "{made}");
+    let ana = Machine::logged_in(&cloud, "ana", "all:admin");
+    let asked = renews_to(&cloud, &ana, "all:admin");
+    // Six contents that do not compress: the upload takes several requests.
+    let repo = temp("k");
+    git_in(repo.path(), &["init", "-q", "-b", "main"]);
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    for n in 0..6 {
+        let noise: Vec<u8> = (0..900_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        std::fs::write(repo.path().join(format!("blob{n}.bin")), noise).unwrap();
+    }
+    git_in(repo.path(), &["add", "-A"]);
+    git_in(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Ana",
+            "-c",
+            "user.email=ana@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "grande",
+        ],
+    );
+    a_second_passes();
+    let server = Arc::clone(&cloud.server);
+    let before = cloud.proxy.up.load(Ordering::SeqCst);
+    cloud
+        .proxy
+        .once_up(3_000_000, move || revoke(&server, "ana"));
+    let source = repo.path().to_str().unwrap();
+    let ask = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "grande",
+        "git",
+        "upload",
+        source,
+    ];
+    ana.must(&cloud, ana.scratch.path(), &ask);
+    assert!(cloud.proxy.mark.lock().unwrap().is_none(), "never revoked");
+    // The six go up as some 7 MB: more than that is what the server threw away, sent again.
+    let sent = cloud.proxy.up.load(Ordering::SeqCst) - before;
+    println!("sent {sent} bytes");
+    assert!(sent > 9_000_000, "nothing was sent again: {sent}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let log = cloud
+        .server
+        .handle_value(json!({"id": "", "op": "log", "args": {"project": "grande"}}));
+    // @1 is the project being made.
+    assert_eq!(log["result"]["tip"], 2, "once: {log}");
+}
+
+#[test]
+fn a_land_in_the_second_of_a_revocation_enters_once() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    let asked = renews_to(&cloud, &ana, "project:demo:read project:demo:land");
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "a");
+    write(&folder, "texto.txt", "UNO\ndos\ntres\n");
+    let before = tip(&cloud.server);
+    a_second_passes();
+    revoke(&cloud.server, "ana");
+    let said = ana.must(&cloud, &folder, &["land", "en el corte"]);
+    assert!(!said.contains("jig login"), "{said}");
+    assert_eq!(tip(&cloud.server), before + 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // Revoked while the request is on its way.
+    write(&folder, "texto.txt", "UNO\nDOS\ntres\n");
+    a_second_passes();
+    let server = Arc::clone(&cloud.server);
+    cloud.proxy.once_up(1, move || revoke(&server, "ana"));
+    ana.must(&cloud, &folder, &["land", "cortado en camino"]);
+    assert_eq!(tip(&cloud.server), before + 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_followed_stream_connects_again_after_a_revocation() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    let asked = renews_to(&cloud, &ana, "project:demo:read project:demo:land");
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let folder = beto.start(&cloud, "b");
+    let ask = [
+        "--server",
+        &cloud.url,
+        "--project",
+        "demo",
+        "--json",
+        "watch",
+    ];
+    let mut child = ana
+        .command(&cloud, ana.scratch.path(), &ask)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(out)) {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    // The line of the change that entered last.
+    let seen = || {
+        let line = lines.recv_timeout(Duration::from_secs(30)).unwrap();
+        let tx = format!("\"tx\":{}", tip(&cloud.server));
+        assert!(line.contains(&tx), "{tx}: {line}");
+    };
+    let land = |text: &str, motive: &str| {
+        write(&folder, "texto.txt", text);
+        beto.must(&cloud, &folder, &["land", motive]);
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    land("uno\n", "antes del corte");
+    seen();
+    a_second_passes();
+    revoke(&cloud.server, "ana");
+    land("dos\n", "después del corte");
+    seen();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(child.try_wait().unwrap().is_none(), "watch ended");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn an_agent_in_three_projects_does_not_notice_a_revocation() {
+    let cloud = cloud();
+    let projects = ["demo", "dos", "tres"];
+    for name in &projects[1..] {
+        let src = temp("s");
+        std::fs::write(src.path().join("texto.txt"), "uno\n").unwrap();
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": format!("i-{name}"), "op": "import",
+            "args": {"project": name, "dir": src.path()}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let scope = projects
+        .map(|p| format!("project:{p}:read project:{p}:land"))
+        .join(" ");
+    let ana = Machine::logged_in(&cloud, "ana", &scope);
+    let asked = renews_to(&cloud, &ana, &scope);
+    let folders = projects.map(|p| {
+        let target = format!("{}/{p}", cloud.url);
+        ana.must(&cloud, ana.scratch.path(), &["clone", &target]);
+        let args = [
+            "--server",
+            &cloud.url,
+            "--project",
+            p,
+            "--json",
+            "start",
+            "t",
+        ];
+        let reply: Value =
+            serde_json::from_str(&ana.must(&cloud, ana.scratch.path(), &args)).unwrap();
+        let folder = PathBuf::from(reply["result"]["path"].as_str().unwrap());
+        write(&folder, "nuevo.txt", p);
+        folder
+    });
+    let tip_of = |p: &str| {
+        let log = cloud
+            .server
+            .handle_value(json!({"id": "", "op": "log", "args": {"project": p}}));
+        log["result"]["tip"].as_u64().unwrap()
+    };
+    let before = projects.map(tip_of);
+    a_second_passes();
+    revoke(&cloud.server, "ana");
+    let (ana, cloud_ref) = (&ana, &cloud);
+    std::thread::scope(|scope| {
+        for folder in &folders {
+            scope.spawn(move || {
+                let said = ana.must(cloud_ref, folder, &["land", "a la vez"]);
+                assert!(!said.contains("jig login"), "{said}");
+            });
+        }
+    });
+    assert_eq!(projects.map(tip_of), before.map(|n| n + 1));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
@@ -5589,7 +6060,7 @@ fn an_open_folder_follows_the_server_by_itself_and_keeps_its_edits() {
     write(&a, "tercero.txt", "3\n");
     ana.must(&cloud, &a, &["land", "dos"]);
     let said = eva.must(&cloud, &e, &["status"]);
-    assert!(said.contains("Conflictos con el tronco"), "{said}");
+    assert!(said.contains("Choque  1 archivo por arreglar"), "{said}");
     assert!(!said.contains("se puso al día"), "{said}");
     assert_eq!(read(&e, "texto.txt"), "UNO\ndos de eva\ntres\n");
     assert!(!e.join("tercero.txt").exists());
@@ -5625,6 +6096,42 @@ fn without_a_connection_a_folder_is_worked_on_and_a_land_enters_once_later() {
     assert!(!a.join(".jig/pending.json").exists());
 }
 
+/// A trunk brought from a machine with a umask of 002 says of each file that the group may write it.
+#[cfg(unix)]
+#[test]
+fn a_land_over_a_file_the_group_may_write_needs_only_its_answer() {
+    use std::os::unix::fs::PermissionsExt;
+    let cloud = cloud_of_mode(0o664);
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let busy = json!({"ok": false, "error": {"code": "NotFound", "message": "not now"}});
+    cloud.server.rig("trunk_records", Some(busy));
+    for (n, text) in [(2, "uno\n"), (3, "dos\n")] {
+        write(&a, "otro.txt", text);
+        write(&a, "nuevo.txt", text);
+        let said = ana.must(&cloud, &a, &["--json", "land", text]);
+        let reply: Value = serde_json::from_str(&said).unwrap();
+        assert!(reply["result"]["sync_failed"].is_null(), "{said}");
+        assert_eq!((tip(&cloud.server), base_of(&ana, &cloud, &a)), (n, n));
+    }
+    cloud.server.rig("trunk_records", None);
+    ana.must(&cloud, &a, &["release"]);
+
+    // Another copy, which takes it from the records, holds the same.
+    eva.clone_demo(&cloud);
+    let e = eva.start(&cloud, "e");
+    for (folder, name, mode) in [
+        (&a, "otro.txt", 0o664),
+        (&e, "otro.txt", 0o664),
+        (&e, "nuevo.txt", 0o644),
+    ] {
+        let meta = std::fs::metadata(folder.join(name)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, mode, "{name} {folder:?}");
+        assert_eq!(read(folder, name), "dos\n");
+    }
+}
+
 /// A umask of 002, the default of many Linux, writes files the server would not record.
 #[cfg(unix)]
 #[test]
@@ -5652,6 +6159,100 @@ fn land_both(cloud: &Cloud, one: (&Machine, &Path), two: (&Machine, &Path)) -> (
         let first = land(one);
         (first, other.join().unwrap())
     })
+}
+
+#[test]
+fn a_land_that_clashes_in_a_clone_marks_that_file_and_touches_nothing_else() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
+    let old = read(&e, "otro.txt");
+    write(&a, "texto.txt", "uno\nDOS de ana\ntres\n");
+    write(&a, "otro.txt", "otro de ana\n");
+    write(&a, "nuevo.txt", "nuevo de ana\n");
+    ana.must(&cloud, &a, &["land", "de ana"]);
+
+    write(&e, "texto.txt", "uno\nDOS de eva\ntres\n");
+    write(&e, "mio.txt", "de eva\n");
+    let clash = eva.jig(&cloud, &e, &["land", "de eva"]);
+    assert_eq!(clash.code, Some(3), "{}", clash.text);
+    for said in [
+        "Dejé las marcas en texto.txt",
+        "la foto #",
+        "no se tocó",
+        "DOS de ana",
+    ] {
+        assert!(clash.text.contains(said), "{said}: {}", clash.text);
+    }
+    assert_eq!(tip(&cloud.server), 2);
+    assert_eq!(
+        read(&e, "texto.txt"),
+        "uno\n<<<<<<< mine\nDOS de eva\n||||||| base\ndos\n=======\nDOS de ana\n>>>>>>> theirs\ntres\n"
+    );
+    assert_eq!(read(&e, "otro.txt"), old);
+    assert!(!e.join("nuevo.txt").exists());
+    assert_eq!(read(&e, "mio.txt"), "de eva\n");
+    assert_eq!(base_of(&eva, &cloud, &e), 1);
+
+    // Closed from there it enters, and only then does the rest of the trunk arrive.
+    write(&e, "texto.txt", "uno\nDOS de las dos\ntres\n");
+    eva.must(&cloud, &e, &["resolve", "texto.txt"]);
+    eva.must(&cloud, &e, &["land", "las dos"]);
+    assert_eq!(tip(&cloud.server), 3);
+    ana.must(&cloud, &a, &["sync"]);
+    for folder in [&a, &e] {
+        assert_eq!(read(folder, "texto.txt"), "uno\nDOS de las dos\ntres\n");
+        assert_eq!(read(folder, "otro.txt"), "otro de ana\n");
+        assert_eq!(read(folder, "nuevo.txt"), "nuevo de ana\n");
+        assert_eq!(read(folder, "mio.txt"), "de eva\n");
+    }
+}
+
+/// A clone's `jigd` that dies while it writes down its own change, before and after the record.
+#[test]
+fn a_clone_killed_while_it_keeps_what_it_landed_ends_with_the_trunk_of_the_server() {
+    // Over a file with the mode of a umask of 002 too, which the trunk keeps.
+    for (point, mode) in [("copy_tree_kept", 0o664), ("copy_change_kept", 0o644)] {
+        let cloud = cloud_of_mode(mode);
+        let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+        ana.clone_demo(&cloud);
+        eva.clone_demo(&cloud);
+        let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
+        let killed = Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(ana.home.path().file_name().unwrap())
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let mut dying = dying_jigd(&cloud, &ana, point);
+
+        // Nothing else may bring the change: what is asked ahead of the answer would, when it comes
+        // late, and the point would not be reached.
+        let busy = json!({"ok": false, "error": {"code": "NotFound", "message": "not now"}});
+        cloud.server.rig("trunk_records", Some(busy));
+        write(&a, "otro.txt", "de ana\n");
+        let out = ana.jig(&cloud, &a, &["land", "de ana"]);
+        cloud.server.rig("trunk_records", None);
+        if !fell(&mut dying) {
+            dying.kill().unwrap();
+            panic!("{point}: not reached: {}", out.text);
+        }
+        // Asked again to a new `jigd`, or told to: either way it is in the trunk once.
+        assert_eq!(tip(&cloud.server), 2, "{point}: {}", out.text);
+
+        write(&e, "de-eva.txt", "de eva\n");
+        eva.must(&cloud, &e, &["land", "de eva"]);
+        ana.must(&cloud, &a, &["sync"]);
+        assert_eq!(base_of(&ana, &cloud, &a), 3, "{point}");
+        assert_eq!(read(&a, "otro.txt"), "de ana\n");
+        assert_eq!(read(&a, "de-eva.txt"), "de eva\n");
+        write(&a, "otro.txt", "de ana otra vez\n");
+        ana.must(&cloud, &a, &["land", "otra vez"]);
+        assert_eq!(tip(&cloud.server), 4, "{point}: once each");
+        assert_eq!(base_of(&ana, &cloud, &a), 4, "{point}");
+    }
 }
 
 #[test]
@@ -6009,6 +6610,77 @@ fn a_copy_tells_the_server_who_works_on_what_until_it_releases() {
 }
 
 #[test]
+fn an_order_says_only_the_row_of_its_own_agent() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "una");
+    let server = ["--server", &cloud.url, "--project", "demo", "--json"];
+    let start = [&server[..], &["start", "otra"]].concat();
+    let mut command = ana.command(&cloud, ana.scratch.path(), &start);
+    let out = command.env("JIG_AGENT", "robot").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(presence(&cloud, |r| r.len() == 2).len(), 2);
+    // What `start` says apart is all said.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let before = requests(&cloud, "presence");
+    write(&a, "otro.txt", "de ana\n");
+    ana.must(&cloud, &a, &["status"]);
+    let said = |r: &Value| r["agent"] == "ana" && r["paths"] == json!(["otro.txt"]);
+    let rows = presence(&cloud, |r| r.iter().any(said));
+    assert!(rows.iter().any(said), "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(requests(&cloud, "presence") - before, 1);
+}
+
+#[test]
+fn a_sync_asks_for_the_health_of_the_trunk_once_and_says_that_of_the_tip_it_brought() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
+    write(&e, "otro.txt", "de eva\n");
+    eva.must(&cloud, &e, &["land", "de eva"]);
+    let sync = || -> (u64, usize) {
+        let before = requests(&cloud, "verify_status");
+        let text = ana.must(&cloud, &a, &["--json", "sync"]);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        let tip = reply["result"]["trunk"]["tip"].as_u64().unwrap();
+        (tip, requests(&cloud, "verify_status") - before)
+    };
+    assert_eq!(sync(), (2, 1));
+
+    // One that is of another tip is not what this `sync` says: it is asked again.
+    let panel = json!({"ok": true, "result": {"project": "demo", "mode": "manual", "tip": 1}});
+    cloud.server.rig("verify_status", Some(panel));
+    assert_eq!(sync().1, 2);
+}
+
+#[test]
+fn a_content_a_copy_lost_comes_back_when_a_sync_needs_it() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let (a, late) = (ana.start(&cloud, "a"), ana.start(&cloud, "atrasada"));
+    assert_ne!(a, late);
+    let text = "contenido que se va a perder\n";
+    write(&a, "texto.txt", text);
+    ana.must(&cloud, &a, &["land", "uno"]);
+    let hex = jig_types::Hash::of(text.as_bytes()).to_hex();
+    let blob =
+        (ana.replica_dir(&cloud)).join(format!("projects/demo/blobs/{}/{}", &hex[..2], &hex[2..]));
+    std::fs::remove_file(&blob).unwrap();
+
+    ana.must(&cloud, &late, &["sync"]);
+
+    assert_eq!(read(&late, "texto.txt"), text);
+    assert_eq!(std::fs::read(&blob).unwrap(), text.as_bytes());
+}
+
+#[test]
 fn the_agent_of_a_persons_session_is_told_of_its_revert_and_its_release_closes_its_row() {
     let cloud = cloud();
     // Its token names the same identity and person: a person's own session.
@@ -6134,9 +6806,9 @@ fn a_copy_asks_its_server_what_is_green_and_says_when_it_cannot() {
         "tip": 1, "unverified": 0, "green": {"tx": 1, "scope": "full", "kind": "", "time_ms": 1}}});
     cloud.server.rig("verify_status", Some(panel));
     let said = ana.must(&cloud, &a, &["verify"]);
-    assert!(said.contains("@verde: @1"), "{said}");
+    assert!(said.contains("Verde @1"), "{said}");
     let said = ana.must(&cloud, &a, &["status"]);
-    assert!(said.contains("@verde @1"), "{said}");
+    assert!(said.contains("tronco @1 · verde"), "{said}");
     cloud.server.rig("verify_status", None);
 
     cloud.cut_after(0);
@@ -6149,7 +6821,7 @@ fn a_copy_asks_its_server_what_is_green_and_says_when_it_cannot() {
     );
     let said = ana.must(&cloud, &a, &["status"]);
     assert!(said.contains("no puedo preguntar al servidor"), "{said}");
-    assert!(!said.contains("sin @verde"), "{said}");
+    assert!(!said.contains("sin verde"), "{said}");
 }
 
 #[test]
@@ -6458,4 +7130,250 @@ fn a_clone_shows_the_log_of_a_red_trunk_of_the_server() {
     let folder = ana.start(&cloud, "a");
     let out = ana.must(&cloud, &folder, &["verify"]);
     assert!(out.contains("│ FIN-DEL-REGISTRO"), "{out}");
+}
+
+/// What two runs of a command may differ in: numbers (ids, times, folders, ports).
+fn steady(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c.is_ascii_digit() {
+            true if out.ends_with('#') => {}
+            true => out.push('#'),
+            false => out.push(c),
+        }
+    }
+    out
+}
+
+#[test]
+fn in_a_folder_of_a_clone_naming_its_server_finds_the_same_session() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    ana.clone_demo(&cloud);
+    let spare = temp("e");
+    // Every command that takes `--server` and ends by itself. `{n}` tells apart the two runs.
+    const READS: &[&str] = &[
+        "status",
+        "projects",
+        "photos",
+        "config lang",
+        "log",
+        "events",
+        "blame texto.txt",
+        "queue",
+        "tests",
+        "runs",
+        "zones",
+        "git mirror",
+        "git mirror status",
+        "git index",
+        "diff",
+        "show",
+        "show @1 --diff",
+        "show @1 --diff --json",
+        "why texto.txt",
+        "search dos",
+        "search --status",
+        "trust",
+        "agent-kit show",
+        "cat texto.txt",
+        "cat texto.txt --inline",
+        "cat --base texto.txt",
+        "tree",
+        "folders",
+        "board",
+        "leftovers",
+        "verify",
+        "approvals",
+        "derivatives",
+        "project show",
+        "health",
+        "trunk list",
+        "stats",
+        "cuts",
+        "mark list",
+        "version",
+        "help",
+    ];
+    const WRITES: &[&str] = &[
+        "start otra{n}",
+        "land nada",
+        "sync",
+        "resolve texto.txt --theirs",
+        "resolve texto.txt otro.txt --mine",
+        "undo 1",
+        "discard --all",
+        "release",
+        "split --paths texto.txt --reason x",
+        "adopt demo-99",
+        "test -- true",
+        "mark create v{n} @1 porque",
+        "note @1 hola",
+        "export {spare}/e{n}",
+        "git export {spare}/g{n}",
+        "git upload {spare} --dry-run",
+        "git pull origin --dry-run",
+        "git mirror off",
+        "git mirror run",
+        "verify --now",
+        "verify --cancel",
+        "verify --forget",
+        "verify --dismiss 1 no",
+        "revert @1",
+        "reapply @1",
+        "repair @1",
+        "gc --dry-run",
+        "search --reindex",
+        "approve A1",
+        "reject A1 no",
+        "reclaim A1",
+        "runner allow https://iss.test r1",
+        "runner revoke https://iss.test r1",
+        "trunk create t{n}",
+        "graft t9 porque",
+        "import {spare} --project imp{n}",
+        "init {spare}/i{n}",
+        "hook Stop",
+    ];
+    // These are the server's to answer: named, it is asked; otherwise this machine's `jigd` answers
+    // (and says the order is the server's, or makes the new project here).
+    const ASKS_THE_SERVER: &[&str] = &[
+        "health",
+        "git mirror",
+        "verify --now",
+        "repair @1",
+        "approve A1",
+        "reject A1 no",
+        "graft t9 porque",
+        "import {spare} --project imp{n}",
+        "init {spare}/i{n}",
+        "git export {spare}/g{n}",
+        "git upload {spare} --dry-run",
+        "runner allow https://iss.test r1",
+        "runner revoke https://iss.test r1",
+    ];
+    let mut wrong = Vec::new();
+    let reader = ana.start(&cloud, "leer");
+    let commands = READS
+        .iter()
+        .map(|c| (c, false))
+        .chain(WRITES.iter().map(|c| (c, true)));
+    for (at, (command, writes)) in commands.enumerate() {
+        let run = |n: usize, named: bool| {
+            let folder = match writes {
+                true => ana.start(&cloud, &format!("t{at}-{n}")),
+                false => reader.clone(),
+            };
+            let words: Vec<String> = command
+                .split(' ')
+                .map(|w| {
+                    w.replace("{n}", &n.to_string())
+                        .replace("{spare}", &spare.path().display().to_string())
+                })
+                .collect();
+            let mut args: Vec<&str> = Vec::new();
+            if named {
+                args.extend(["--server", &cloud.url]);
+            }
+            args.extend(words.iter().map(String::as_str));
+            ana.jig(&cloud, &folder, &args)
+        };
+        let (plain, named) = (run(1, false), run(2, true));
+        let lost = ["no ha entrado", "has not signed in"]
+            .iter()
+            .any(|words| named.text.contains(words));
+        let differs = !ASKS_THE_SERVER.contains(command) && plain.code != named.code;
+        if lost || differs {
+            wrong.push(format!(
+                "jig {command}: {:?} {}\n  with --server: {:?} {}",
+                plain.code,
+                steady(&plain.text),
+                named.code,
+                steady(&named.text)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(!ana.replica_dir(&cloud).join("remotes").exists());
+
+    // Another server is still refused to the working commands of the folder.
+    let other = ana.jig(&cloud, &reader, &["log", "--server", "https://other.test"]);
+    assert!(
+        other.text.contains("no se admite --server")
+            || other
+                .text
+                .contains("--server https://other.test is not accepted"),
+        "{}",
+        other.text
+    );
+}
+
+/// The same in the copy of a server: the report is read from the server and the folder is made in
+/// the copy.
+#[test]
+fn a_clone_removes_an_old_change_of_its_server() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let folder = ana.start(&cloud, "nota");
+    write(&folder, "nota.txt", "de ana\n");
+    ana.must(&cloud, &folder, &["land", "una nota"]);
+    let at = format!("@{}", tip(&cloud.server));
+    ana.must(&cloud, &folder, &["release"]);
+    let demo = ["--server", &cloud.url, "--project", "demo", "remove", &at];
+    let report = ana.must(&cloud, ana.scratch.path(), &demo);
+    assert!(
+        report.starts_with(&format!("Quitar {at}  «una nota»")),
+        "{report}"
+    );
+    let next = format!(
+        "siguiente: jig --server {} --project demo remove {at} --prepare",
+        cloud.url
+    );
+    assert!(report.contains(&next), "{report}");
+    let mut prepare = demo.to_vec();
+    prepare.push("--prepare");
+    let prepared = ana.must(&cloud, ana.scratch.path(), &prepare);
+    let folder = PathBuf::from(prepared.lines().nth(1).unwrap().trim());
+    assert!(
+        folder.is_dir() && !folder.join("nota.txt").exists(),
+        "{prepared}"
+    );
+    ana.must(
+        &cloud,
+        &folder,
+        &["land", "quita la nota", "--relates", &at],
+    );
+    let done = ana.must(&cloud, ana.scratch.path(), &demo);
+    assert!(
+        done.starts_with(&format!("Ya quitado {at}  en @")),
+        "{done}"
+    );
+}
+
+/// The folders that matter here are copies of a server: what one has and has not photographed is
+/// seen by the copy's own `jigd`, and the server never hears of the names.
+#[test]
+fn two_folders_of_a_clone_that_add_one_name_are_told() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let first = ana.start(&cloud, "first");
+    let second = ana.start(&cloud, "second");
+    assert_ne!(first, second);
+    let go = "package a\n\nfunc Adelantar() {}\n";
+    // The first one runs no command after writing: only its automatic photo can know.
+    write(&first, "uno.go", go);
+    write(&second, "dos.go", go);
+    let asked = Instant::now();
+    let status = loop {
+        let status = ana.must(&cloud, &second, &["status"]);
+        if status.contains("Adelantar (") || asked.elapsed() > Duration::from_secs(40) {
+            break status;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    assert!(status.contains("Adelantar ("), "{status}");
+    let landed = ana.must(&cloud, &second, &["land", "second"]);
+    assert!(landed.contains("repeated_name_draft"), "{landed}");
 }

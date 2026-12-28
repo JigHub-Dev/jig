@@ -113,7 +113,7 @@ pub fn verdict(g: &GitUse) -> Verdict {
         ),
         "status" => deny("En jig: jig status (borrador, conflictos, distancia al tronco)."),
         "log" | "shortlog" | "reflog" | "describe" => deny(
-            "En jig: jig log [--path ruta] [--agent a] [--since 2h] lista los cambios; jig show @N abre uno.",
+            "En jig: jig log [ruta] [--agent a] [--since 2h] lista los cambios; jig show @N abre uno.",
         ),
         "show" | "cat-file" => deny(
             "En jig: jig show @N (ficha del cambio) o jig cat @N <ruta> (contenido en ese cambio).",

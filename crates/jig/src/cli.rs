@@ -18,7 +18,7 @@ pub enum Command {
     Projects,
     /// `jig test [--full] [-- command...]`.
     Test { command: Vec<String>, full: bool },
-    /// `jig land "motive" [--allow-mass-delete] [--retry-resolver] [--notes-file F] [--follows @N]...`.
+    /// `jig land "motive" [--release] [--allow-mass-delete] [--retry-resolver] [--notes-file F] [--follows @N]...`.
     Land {
         motive: String,
         allow_mass_delete: bool,
@@ -27,25 +27,32 @@ pub enum Command {
         notes_file: Option<String>,
         /// `--follows`, `--fixes`, `--relates`: `(kind, @N)`.
         links: Vec<(String, u64)>,
+        /// `--release`: once the change has entered, the folder is released.
+        release: bool,
     },
     /// `jig sync`.
     Sync,
     /// `jig watch`: each change that enters, for as long as it runs.
     Watch,
-    /// `jig resolve <path>` (`edited`), `--mine` or `--theirs`.
-    Resolve { path: String, take: &'static str },
-    /// `jig undo <photo>`.
-    Undo { photo: u64 },
+    /// `jig resolve <path>...` (`edited`), `--mine` or `--theirs`.
+    Resolve {
+        paths: Vec<String>,
+        take: &'static str,
+    },
+    /// `jig undo <photo> [<path>...]`: the whole folder, or only those paths.
+    Undo { photo: u64, paths: Vec<String> },
     /// `jig discard <path>...` or `jig discard --all`: files of the folder back to its base.
     Discard { paths: Vec<String>, all: bool },
     /// `jig cat --base <path>`: a file as the folder's base holds it.
     CatBase { path: String },
     /// `jig photos`.
     Photos,
-    /// `jig release`.
-    Release,
+    /// `jig release [<folder>]`: the folder the command runs in, or one of yours named by id or path.
+    Release { folder: Option<String> },
     /// `jig config lang [en|es]`: the language of this person's `jig`; `None` asks which it is.
     Config { lang: Option<jig_types::lang::Lang> },
+    /// `jig config auto-photos [on|off]`: the automatic photos of the work folders; `None` asks.
+    AutoPhotos { on: Option<bool> },
     /// `jig split --paths P… [--task T] --motive M [--then …] [--dry-run]` (P14): a mixed draft enters as
     /// several changes.
     Split {
@@ -54,7 +61,7 @@ pub enum Command {
     },
     /// `jig adopt <folder>` (P14): take the draft of a child folder as your own.
     Adopt { child: String },
-    /// `jig log [-n N] [--path P] [--agent A] [--since S] [--before N] [--after N] ...` (P4.4).
+    /// `jig log [@A..@B] [path] [-n N] [--agent A] [--since S] [--before N] [--after N] ...` (P4.4).
     Log {
         limit: u64,
         path: Option<String>,
@@ -95,20 +102,20 @@ pub enum Command {
         from: Option<String>,
         to: Option<String>,
     },
-    /// `jig diff [@N | @A..@B | @A..] [path] [--stat|--all]` and `jig show @N --diff [path]`: unified
-    /// diffs of a change, of a range of the trunk, or of the draft.
+    /// `jig diff [@N | @A..@B | @A..] [path...] [--stat|--all]` and `jig show @N --diff [path...]`:
+    /// unified diffs of a change, of a range of the trunk, or of the draft.
     Diff {
         tx: Option<String>,
-        path: Option<String>,
+        paths: Vec<String>,
         stat: bool,
         all: bool,
     },
     /// `jig show [@N] [--full]`.
     Show { tx: Option<String>, full: bool },
-    /// `jig show @N --diff [path] --json`: the card of the change and its diff as hunks, in one answer.
+    /// `jig show @N --diff [path...] --json`: the card of the change and its diff as hunks, in one answer.
     ShowDiff {
         tx: String,
-        path: Option<String>,
+        paths: Vec<String>,
         stat: bool,
         all: bool,
     },
@@ -240,6 +247,13 @@ pub enum Command {
     VerifyAccept { tx: u64, reason: String },
     /// `jig reapply @N`.
     Reapply { tx: String },
+    /// `jig remove @N [@M | @A..@B]... [--prepare [--grown]] [--all]`: takes an old change out.
+    Remove {
+        changes: Vec<String>,
+        prepare: bool,
+        grown: bool,
+        all: bool,
+    },
     /// `jig revert @N --reason "..." [--dry-run]`.
     Revert {
         tx: String,
@@ -409,7 +423,7 @@ macro_rules! usage {
     ($head:literal, $tail:literal) => {
         concat!(
             $head,
-            "<init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|config|version|update|help>",
+            "<init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|config|version|update|remove|help>",
             $tail
         )
     };
@@ -425,6 +439,100 @@ const SPLIT_USAGE: Text = msg!(es: "uso: jig split --paths <ruta>... [--task T] 
 pub(crate) fn approval_token(s: &str) -> bool {
     s.strip_prefix('A')
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `args` (without `jig`) as a command line to copy, quoted where the shell needs it.
+pub fn command_line<S: AsRef<str>>(args: &[S]) -> String {
+    let mut line = String::from("jig");
+    for arg in args {
+        let arg = arg.as_ref();
+        let plain = |c: char| c.is_alphanumeric() || "@%_+=:,./-".contains(c);
+        line.push(' ');
+        // zsh reads a leading `=` as the path of a command.
+        if !arg.is_empty() && !arg.starts_with('=') && arg.chars().all(plain) {
+            line.push_str(arg);
+        } else {
+            line.push('\'');
+            line.push_str(&arg.replace('\'', "'\\''"));
+            line.push('\'');
+        }
+    }
+    line
+}
+
+/// Several options that reached jig as one argument (zsh does not split `$VAR`). They are not
+/// split here: the answer is the command written as it should have been typed.
+fn glued_options(args: &[String], flag: &str) -> Option<String> {
+    const TAKE_A_VALUE: [&str; 7] = [
+        "--server",
+        "--project",
+        "--home",
+        "--agent",
+        "--model",
+        "--trunk",
+        "--folder",
+    ];
+    let glued = |a: &str| {
+        let mut words = a.split_whitespace();
+        a.starts_with("--")
+            && words.next().is_some_and(|w| TAKE_A_VALUE.contains(&w))
+            && words.next().is_some()
+    };
+    if !glued(flag) {
+        return None;
+    }
+    let fixed: Vec<&str> = args
+        .iter()
+        .flat_map(|a| match glued(a) {
+            true => a.split_whitespace().collect(),
+            false => vec![a.as_str()],
+        })
+        .collect();
+    let line = command_line(&fixed);
+    Some(tr!(
+        es: "«{flag}» llegó como un solo argumento (zsh no parte $VAR): van separados. Escribe:\n{line}",
+        en: "“{flag}” arrived as a single argument (zsh does not split $VAR): they go apart. Type:\n{line}"
+    ))
+}
+
+/// The file and the version of `path` written as `file@N` or `@N:file`; jig says it `@N file`.
+pub fn glued_version(path: &str) -> Option<(String, String)> {
+    if path.starts_with('@') {
+        let (tx, file) = path.split_once(':')?;
+        return (tx_token(tx) && !file.is_empty()).then(|| (tx.to_string(), file.to_string()));
+    }
+    let (file, n) = path.rsplit_once('@')?;
+    let number = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    (number && !file.is_empty() && !file.ends_with('/'))
+        .then(|| (format!("@{n}"), file.to_string()))
+}
+
+/// A `land` reason over the limit: what fits, cut at the end of a sentence (else of a word), and
+/// the rest whole, for the notes.
+pub fn split_reason(reason: &str) -> (&str, Option<&str>) {
+    let reason = reason.trim();
+    let max = jig_types::limits::REASON_MAX;
+    let Some((limit, _)) = reason.char_indices().nth(max) else {
+        return (reason, None);
+    };
+    let (mut sentence, mut word) = (None, None);
+    let mut last = ' ';
+    for (at, c) in reason.char_indices().take_while(|(at, _)| *at <= limit) {
+        if c.is_whitespace() {
+            word = Some(at);
+            if c == '\n' || matches!(last, '.' | '!' | '?' | ';') {
+                sentence = Some(at);
+            }
+        }
+        last = c;
+    }
+    // A sentence that ends too early would leave a reason that says little.
+    let cut = sentence
+        .filter(|at| *at >= limit / 2)
+        .or(word.filter(|at| *at > 0))
+        .unwrap_or(limit);
+    let (head, rest) = reason.split_at(cut);
+    (head.trim_end(), Some(rest.trim_start()))
 }
 
 fn tx_token(s: &str) -> bool {
@@ -450,9 +558,14 @@ fn range_token(s: &str) -> bool {
         .is_some_and(|(a, b)| tx_token(a) && (b.is_empty() || tx_token(b)))
 }
 
-use crate::newcomer::git_hint;
+use crate::newcomer::{git_hint, git_short};
 
-/// The arguments of `jig diff`: `[@N | @A..@B | @A..] [path]`.
+/// Whether `s` among the paths of a diff is a change or a range put in the wrong place.
+fn misplaced_tx(s: &str) -> bool {
+    s.starts_with('@') && !s.contains('/') && (tx_token(s) || range_token(s))
+}
+
+/// The arguments of `jig diff`: `[@N | @A..@B | @A..] [path...]`.
 fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<Command, String> {
     if stat && all {
         return Err(
@@ -467,18 +580,18 @@ fn diff_command(rest: &[String], stat: bool, all: bool, usage: &str) -> Result<C
             es: "rango inválido: {bad} (usa @A..@B o @A..)",
             en: "invalid range: {bad} (use @A..@B or @A..)"));
     }
-    let (tx, path) = match rest {
-        [] => (None, None),
-        [t] if tx_token(t) || range_token(t) || approval_token(t) => (Some(t.clone()), None),
-        [t, p] if tx_token(t) || range_token(t) || approval_token(t) => {
-            (Some(t.clone()), Some(p.clone()))
+    let (tx, paths) = match rest {
+        [t, paths @ ..] if tx_token(t) || range_token(t) || approval_token(t) => {
+            (Some(t.clone()), paths)
         }
-        [p] => (None, Some(p.clone())),
-        _ => return Err(usage.into()),
+        paths => (None, paths),
     };
+    if paths.iter().any(|p| misplaced_tx(p)) {
+        return Err(usage.into());
+    }
     Ok(Command::Diff {
         tx,
-        path,
+        paths: paths.to_vec(),
         stat,
         all,
     })
@@ -489,6 +602,34 @@ const UNKNOWN_COMMAND: Text = msg!(es: "comando desconocido: ", en: "unknown com
 /// Whether `message`, what [`parse`] said of `args`, is that there is no such command.
 pub fn is_unknown_command(args: &[String], message: &str) -> bool {
     message.starts_with(UNKNOWN_COMMAND.get()) || args.iter().any(|a| git_hint(a) == Some(message))
+}
+
+/// `message` of [`parse`] as it is shown to whoever reads text. What is no command says so in the
+/// shape of every answer; `--json` keeps the message of [`parse`].
+pub fn shown(args: &[String], message: &str) -> String {
+    let hinted = |a: &&String| git_hint(a) == Some(message);
+    if let Some(short) = args.iter().find(hinted).and_then(|a| git_short(a)) {
+        return short.to_string();
+    }
+    // A refusal that ends with the command to copy: that command is the next step.
+    let next = msg!(es: "siguiente:", en: "next:").get();
+    let typed = message
+        .split_once(". Escribe:\n")
+        .or_else(|| message.split_once(". Type:\n"));
+    if let Some((said, line)) = typed {
+        let word = msg!(es: "Argumento inválido", en: "Invalid argument").get();
+        return format!("{word}  {said}\n  {next} {line}");
+    }
+    let unknown = message
+        .strip_prefix(UNKNOWN_COMMAND.get())
+        .and_then(|rest| rest.strip_suffix("; jig help"));
+    match unknown {
+        Some(name) => {
+            let word = UNKNOWN_COMMAND.get().trim_end_matches(": ");
+            format!("{word}  {name}\n  {next} jig help")
+        }
+        None => message.to_string(),
+    }
 }
 
 /// Parses `args` (without the program name); the error is a one-line message.
@@ -544,6 +685,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut base_flag = false;
     let mut no_photo = false;
     let mut discard_flag = false;
+    let mut release_flag = false;
     let mut stat_flag = false;
     let mut dry_run = false;
     let mut mark_flags = crate::mark_cmd::Flags::default();
@@ -565,6 +707,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut history_flag = false;
     let mut include_secrets = false;
     let [mut push_new, mut check_tip, mut allow_tip_omissions] = [false; 3];
+    let (mut prepare_flag, mut grown_flag) = (false, false);
     let mut confirm = None;
     let mut confirm_given = false;
     let mut report = None;
@@ -574,7 +717,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut links: Vec<(String, u64)> = Vec::new();
     let mut kind: Option<String> = None;
     let mut resolve_note: Option<String> = None;
-    let mut path_filter: Option<String> = None;
     let mut since: Option<String> = None;
     let mut dismiss: Option<String> = None;
     let mut accept_rules: Option<String> = None;
@@ -779,7 +921,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--kind" => kind = Some(value(&mut iter, "--kind")?),
             "--resolve" => resolve_note = Some(value(&mut iter, "--resolve")?),
-            "--path" => path_filter = Some(value(&mut iter, "--path")?),
+            "--path" => {
+                return Err(msg!(es: "--path ya no existe: jig log <ruta>", en: "--path is gone: jig log <path>").get().into());
+            }
             "--since" => since = Some(value(&mut iter, "--since")?),
             "--dismiss" => dismiss = Some(value(&mut iter, "--dismiss")?),
             "--accept-rules" => accept_rules = Some(value(&mut iter, "--accept-rules")?),
@@ -795,12 +939,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--base" => base_flag = true,
             "--no-photo" => no_photo = true,
             "--discard" => discard_flag = true,
+            "--release" => release_flag = true,
             "--stat" => stat_flag = true,
             "--now" => now = true,
             "--verify" => verify = true,
             "--global" => global = true,
             "--cursor" => cursor_flag = true,
             "--print-permissions" => print_permissions = true,
+            "--prepare" => prepare_flag = true,
+            "--grown" => grown_flag = true,
             "--once" => once = true,
             "--recheck" => recheck = true,
             "--wait" => wait = true,
@@ -811,6 +958,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             flag if disco_flags.accept(flag, &mut iter)? => {}
             flag if metrics_flags.accept(flag, &mut iter)? => {}
             flag if flag.starts_with("--") => {
+                if let Some(refused) = glued_options(args, flag) {
+                    return Err(refused);
+                }
                 return Err(tr!(
                 es: "opción desconocida: {flag}",
                 en: "unknown option: {flag}"));
@@ -834,8 +984,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some(_) if version_flag => return Err(msg!(es: "uso: jig --version (va solo)", en: "usage: jig --version (on its own)").get().into()),
         Some("version") => no_args(&rest, Command::Version, "version")?,
         Some("config") => {
-            let usage = msg!(es: "uso: jig config lang [en|es]", en: "usage: jig config lang [en|es]").get();
+            let usage = msg!(es: "uso: jig config lang [en|es] | jig config auto-photos [on|off]", en: "usage: jig config lang [en|es] | jig config auto-photos [on|off]").get();
             match rest.as_slice() {
+                [key] if key == "auto-photos" => Command::AutoPhotos { on: None },
+                [key, value] if key == "auto-photos" && matches!(value.as_str(), "on" | "off") => {
+                    Command::AutoPhotos {
+                        on: Some(value == "on"),
+                    }
+                }
                 [key] if key == "lang" => Command::Config { lang: None },
                 [key, value] if key == "lang" => Command::Config {
                     lang: Some(jig_types::lang::Lang::parse(value).ok_or(usage)?),
@@ -921,7 +1077,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err(msg!(es: "uso: jig adopt <carpeta-hija>  (jig status lista las hijas)", en: "usage: jig adopt <child-folder>  (jig status lists the children)").get().into()),
         },
         Some("photos") => no_args(&rest, Command::Photos, "photos")?,
-        Some("release") => no_args(&rest, Command::Release, "release")?,
+        Some("release") => match rest.as_slice() {
+            [] => Command::Release { folder: None },
+            [folder] if folder_flag.is_none() => Command::Release {
+                folder: Some(folder.clone()),
+            },
+            _ => return Err(msg!(es: "uso: jig release [<carpeta>]  (una: su identificador o su ruta)", en: "usage: jig release [<folder>]  (one: its id or its path)").get().into()),
+        },
         Some("runner") => match rest.as_slice() {
             [verb, issuer, id] if verb == "revoke" && !issuer.is_empty() => Command::RunnerRevoke {
                 issuer: issuer.clone(),
@@ -966,30 +1128,38 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 retry_resolver,
                 notes_file,
                 links,
+                release: release_flag,
             }
         }
-        Some("resolve") => match (rest.as_slice(), mine, theirs) {
-            ([path], true, false) => Command::Resolve {
-                path: path.clone(),
-                take: "mine",
-            },
-            ([path], false, true) => Command::Resolve {
-                path: path.clone(),
-                take: "theirs",
-            },
-            ([path], false, false) => Command::Resolve {
-                path: path.clone(),
-                take: "edited",
-            },
-            _ => return Err(msg!(es: "uso: jig resolve <ruta>  (cierra el archivo ya editado)  ·  jig resolve <ruta> --theirs|--mine (descarta una de las dos versiones)", en: "usage: jig resolve <path>  (closes the file you edited)  ·  jig resolve <path> --theirs|--mine (discards one of the two versions)").get().into()),
-        },
+        Some("resolve") if !rest.is_empty() && !(mine && theirs) => {
+            let mut paths: Vec<String> = Vec::new();
+            for path in &rest {
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+            }
+            Command::Resolve {
+                paths,
+                take: if mine {
+                    "mine"
+                } else if theirs {
+                    "theirs"
+                } else {
+                    "edited"
+                },
+            }
+        }
+        Some("resolve") => {
+            return Err(msg!(es: "uso: jig resolve <ruta>...  (cierra el archivo ya editado)  ·  jig resolve <ruta>... --theirs|--mine (descarta una de las dos versiones)", en: "usage: jig resolve <path>...  (closes the file you edited)  ·  jig resolve <path>... --theirs|--mine (discards one of the two versions)").get().into());
+        }
         Some("undo") => match rest.as_slice() {
-            [photo] => Command::Undo {
+            [photo, paths @ ..] => Command::Undo {
+                paths: paths.iter().map(|p| p.to_string()).collect(),
                 photo: photo.trim_start_matches('#').parse().map_err(|_| {
-                    msg!(es: "uso: jig undo <número de foto> (jig photos las lista)", en: "usage: jig undo <snapshot number> (jig photos lists them)").get().to_string()
+                    msg!(es: "uso: jig undo <número de foto> [<ruta>...] (jig photos las lista)", en: "usage: jig undo <snapshot number> [<path>...] (jig photos lists them)").get().to_string()
                 })?,
             },
-            _ => return Err(msg!(es: "uso: jig undo <número de foto> (jig photos las lista)", en: "usage: jig undo <snapshot number> (jig photos lists them)").get().into()),
+            _ => return Err(msg!(es: "uso: jig undo <número de foto> [<ruta>...] (jig photos las lista)", en: "usage: jig undo <snapshot number> [<path>...] (jig photos lists them)").get().into()),
         },
         Some("discard") => {
             let all = approval_flags.all();
@@ -1007,26 +1177,38 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             extra.responsible = responsible_flag.clone();
             extra.kind = kind.clone();
             // `jig log @v1.4..@v1.5`, `@v1.4..` or `..@v1.5`: a range of the trunk, markers included.
-            match rest.as_slice() {
-                [] => {}
-                [range] if range.contains("..") => {
-                    let (a, b) = range.split_once("..").unwrap_or_default();
-                    let end = |t: &str| t.is_empty() || tx_token(t);
-                    if !end(a) || !end(b) || (a.is_empty() && b.is_empty()) {
-                        return Err(msg!(es: "uso: jig log [@A..@B | @A.. | ..@B] [filtros] (@A y @B son @N o marcadores)", en: "usage: jig log [@A..@B | @A.. | ..@B] [filters] (@A and @B are @N or markers)").get().into());
-                    }
-                    if !a.is_empty() {
-                        extra.from = Some(a.to_string());
-                    }
-                    if !b.is_empty() {
-                        extra.to = Some(b.to_string());
-                    }
+            // What is not a range is the path.
+            const LOG_USAGE: Text = msg!(es: "uso: jig log [@A..@B | @A.. | ..@B] [ruta] [filtros] (@A y @B son @N o marcadores)", en: "usage: jig log [@A..@B | @A.. | ..@B] [path] [filters] (@A and @B are @N or markers)");
+            let mut args = rest.as_slice();
+            let end = |t: &str| t.is_empty() || tx_token(t);
+            // A path may hold `..` too; a trunk before the `@` may hold `/`.
+            if let [range, others @ ..] = args
+                && let Some((a, b)) = range.split_once("..")
+                && (!range.contains('/') || (end(a) && end(b)))
+            {
+                if !end(a) || !end(b) || (a.is_empty() && b.is_empty()) {
+                    return Err(LOG_USAGE.get().into());
                 }
-                _ => return Err(msg!(es: "uso: jig log [@A..@B | @A.. | ..@B] [filtros]", en: "usage: jig log [@A..@B | @A.. | ..@B] [filters]").get().into()),
+                if !a.is_empty() {
+                    extra.from = Some(a.to_string());
+                }
+                if !b.is_empty() {
+                    extra.to = Some(b.to_string());
+                }
+                args = others;
             }
+            let path = match args {
+                [] => None,
+                // `dir/` is how a shell completes a folder: the trailing slash says nothing more.
+                [path] if !path.starts_with('@') && !tx_token(path) => {
+                    let dir = path.trim_end_matches('/');
+                    Some(if dir.is_empty() { path } else { dir }.to_string())
+                }
+                _ => return Err(LOG_USAGE.get().into()),
+            };
             Command::Log {
                 limit,
-                path: path_filter,
+                path,
                 agent: agent.take(),
                 since,
                 extra,
@@ -1087,15 +1269,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             &rest,
             stat_flag,
             approval_flags.all(),
-            msg!(es: "uso: jig diff [@N | @A..@B | @A..] [ruta] [--stat | --all]  (sin @N: tu borrador contra su base)", en: "usage: jig diff [@N | @A..@B | @A..] [path] [--stat | --all]  (without @N: your draft against its base)").get(),
+            msg!(es: "uso: jig diff [@N | @A..@B | @A..] [ruta...] [--stat | --all]  (sin @N: tu borrador contra su base)", en: "usage: jig diff [@N | @A..@B | @A..] [path...] [--stat | --all]  (without @N: your draft against its base)").get(),
         )?,
-        Some("show") if diff_flag && json && rest.len() <= 2 && rest.first().is_some_and(|t| tx_token(t)) => {
+        Some("show") if diff_flag && json && rest.first().is_some_and(|t| tx_token(t)) && !rest.iter().skip(1).any(|p| misplaced_tx(p)) => {
             if stat_flag && approval_flags.all() {
                 return Err(msg!(es: "--stat y --all se excluyen: --stat es solo el resumen, --all todo el texto", en: "--stat and --all exclude each other: --stat is only the summary, --all the whole text").get().into());
             }
             Command::ShowDiff {
                 tx: rest[0].clone(),
-                path: rest.get(1).cloned(),
+                paths: rest[1..].to_vec(),
                 stat: stat_flag,
                 all: approval_flags.all(),
             }
@@ -1104,7 +1286,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             &rest,
             stat_flag,
             approval_flags.all(),
-            msg!(es: "uso: jig show @N --diff [ruta]", en: "usage: jig show @N --diff [path]").get(),
+            msg!(es: "uso: jig show @N --diff [ruta...]", en: "usage: jig show @N --diff [path...]").get(),
         )?,
         Some("show") => match rest.as_slice() {
             [] => Command::Show { tx: None, full },
@@ -1141,7 +1323,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err(msg!(es: "uso: jig why <ruta>[:línea]", en: "usage: jig why <path>[:line]").get().into()),
         },
         Some("search") => {
-            let query = rest.join(" ");
+            // What follows `--` is the question, even when it looks like an option.
+            let query = [rest, passthrough].concat().join(" ");
             if only_changes && only_code {
                 return Err(msg!(es: "uso: jig search \"pregunta\" [--changes|--code]: elige una de las dos", en: "usage: jig search \"question\" [--changes|--code]: pick one of the two").get().into());
             }
@@ -1381,6 +1564,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             [tx] if tx_token(tx) => Command::Reapply { tx: tx.clone() },
             _ => return Err(msg!(es: "uso: jig reapply @N (un cambio que fue revertido)", en: "usage: jig reapply @N (a change that was reverted)").get().into()),
         },
+        Some("remove") => {
+            if rest.is_empty() || !rest.iter().all(|t| tx_token(t) || range_token(t)) {
+                return Err(msg!(es: "uso: jig remove @N [@M | @A..@B]... [--prepare [--grown]] [--all]", en: "usage: jig remove @N [@M | @A..@B]... [--prepare [--grown]] [--all]").get().into());
+            }
+            Command::Remove {
+                changes: rest.clone(),
+                prepare: prepare_flag,
+                grown: grown_flag,
+                all: approval_flags.all(),
+            }
+        }
         Some("revert") => match rest.as_slice() {
             [tx] if tx_token(tx) => Command::Revert {
                 tx: tx.clone(),
@@ -1468,8 +1662,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ));
         }
     };
-    if discard_flag && command != Command::Release {
+    if (prepare_flag || grown_flag)
+        && !matches!(command, Command::Remove { .. } | Command::Help { .. })
+    {
+        return Err(msg!(es: "--prepare y --grown son de jig remove", en: "--prepare and --grown belong to jig remove").get().into());
+    }
+    if discard_flag && matches!(command, Command::Release { folder: Some(_) }) {
+        return Err(msg!(es: "jig release <carpeta> nunca descarta un borrador: --discard solo va desde dentro de la carpeta", en: "jig release <folder> never discards a draft: --discard only goes from inside the folder").get().into());
+    }
+    if discard_flag && command != (Command::Release { folder: None }) {
         return Err(msg!(es: "--discard solo va con jig release", en: "--discard only goes with jig release").get().into());
+    }
+    if release_flag && !matches!(command, Command::Land { .. }) {
+        return Err(
+            msg!(es: "--release solo va con jig land", en: "--release only goes with jig land")
+                .get()
+                .into(),
+        );
     }
     if no_photo && command != Command::Status {
         return Err(msg!(es: "--no-photo solo va con jig status", en: "--no-photo only goes with jig status").get().into());
@@ -1589,6 +1798,39 @@ mod tests {
     }
 
     #[test]
+    fn what_is_shown_for_no_command_has_the_shape_of_every_answer() {
+        let shown_for = |args: &[&str]| {
+            let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            shown(&v, &parse(&v).unwrap_err())
+        };
+        assert_eq!(
+            shown_for(&["frobnicate"]),
+            "comando desconocido  frobnicate\n  siguiente: jig help"
+        );
+        for (args, want) in [
+            (&["add", "."][..], "jig land"),
+            (&["commit", "-m", "x"], "jig land"),
+            (&["checkout", "-b", "rama"], "jig start"),
+            (&["switch", "main"], "jig start"),
+            (&["pull", "--rebase"], "jig sync"),
+            (&["fetch"], "jig sync"),
+            (&["push", "--force"], "jig land"),
+            (&["stash", "pop"], "jig undo"),
+            (&["reset", "--hard"], "jig discard"),
+            (&["branch", "-a"], "jig trunk list"),
+            (&["merge", "main"], "jig sync"),
+            (&["rebase", "-i"], "jig sync"),
+            (&["tag", "v1"], "jig mark"),
+            (&["--json", "clone"], "jig clone"),
+        ] {
+            let e = shown_for(args);
+            assert!(e.starts_with("comando desconocido  "), "{args:?}: {e}");
+            assert!(e.contains(want) && e.contains("\n  siguiente: "), "{e}");
+            assert!(!e.contains("uso: jig <") && e.lines().count() <= 4, "{e}");
+        }
+    }
+
+    #[test]
     fn help_is_accepted_by_every_command() {
         for args in [
             &["land", "--help"][..],
@@ -1694,6 +1936,20 @@ mod tests {
     }
 
     #[test]
+    fn remove_takes_changes_and_ranges() {
+        let got = p(&["remove", "@3", "@5..@7", "--prepare", "--grown"])
+            .unwrap()
+            .command;
+        assert!(
+            matches!(&got, Command::Remove { changes, prepare: true, grown: true, all: false } if changes == &["@3", "@5..@7"]),
+            "{got:?}"
+        );
+        assert!(p(&["remove"]).is_err());
+        assert!(p(&["remove", "src/a.rs"]).is_err());
+        assert!(p(&["log", "--prepare"]).is_err());
+    }
+
+    #[test]
     fn revert_takes_one_change_and_an_optional_reason() {
         let got = p(&["revert", "@3", "--reason", "rompe"]).unwrap().command;
         assert!(
@@ -1773,10 +2029,67 @@ mod tests {
     }
 
     #[test]
+    fn log_takes_the_path_as_an_argument() {
+        for (args, want_from) in [
+            (&["log", "src/a.rs"][..], None),
+            (&["log", "@1..@3", "src/a.rs"], Some("@1")),
+        ] {
+            let Command::Log { path, extra, .. } = p(args).unwrap().command else {
+                panic!("not log")
+            };
+            assert_eq!(path.as_deref(), Some("src/a.rs"));
+            assert_eq!(extra.from.as_deref(), want_from);
+        }
+        for wrong in [&["log", "@3"][..], &["log", "a", "b"], &["log", "@1..x"]] {
+            assert!(p(wrong).is_err(), "{wrong:?}");
+        }
+        let old = p(&["log", "--path", "src/a.rs"]).unwrap_err();
+        assert!(old.contains("jig log <"), "{old}");
+    }
+
+    #[test]
+    fn diff_and_resolve_take_several_paths() {
+        for args in [&["diff", "a", "b/c"][..], &["diff", "@3", "a", "b/c"]] {
+            let Command::Diff { paths, .. } = p(args).unwrap().command else {
+                panic!("not diff")
+            };
+            assert_eq!(paths, ["a", "b/c"]);
+        }
+        assert!(p(&["diff", "a", "@3"]).is_err());
+        let show = p(&["show", "@3", "--diff", "--json", "a", "b"]).unwrap();
+        assert!(matches!(show.command, Command::ShowDiff { paths, .. } if paths == ["a", "b"]));
+        assert_eq!(
+            p(&["resolve", "a", "b", "a", "--mine"]).unwrap().command,
+            Command::Resolve {
+                paths: vec!["a".into(), "b".into()],
+                take: "mine"
+            }
+        );
+        assert!(p(&["resolve"]).is_err());
+    }
+
+    #[test]
+    fn release_takes_a_folder_and_land_takes_release() {
+        assert_eq!(
+            p(&["release", "demo-02"]).unwrap().command,
+            Command::Release {
+                folder: Some("demo-02".into())
+            }
+        );
+        assert!(p(&["release", "demo-02", "--discard"]).is_err());
+        assert!(p(&["release", "a", "b"]).is_err());
+        assert!(matches!(
+            p(&["land", "x", "--release"]).unwrap().command,
+            Command::Land { release: true, .. }
+        ));
+        assert!(p(&["release", "--release"]).is_err());
+    }
+
+    #[test]
     fn diff_takes_a_held_change() {
         assert!(matches!(
             p(&["diff", "A3", "src"]).unwrap().command,
-            Command::Diff { tx: Some(id), path: Some(path), .. } if id == "A3" && path == "src"
+            Command::Diff { tx: Some(id), paths, .. } if id == "A3" && paths == ["src"]
         ));
         assert!(matches!(
             p(&["diff", "Abc"]).unwrap().command,
@@ -1979,6 +2292,50 @@ mod tests {
     }
 
     #[test]
+    fn a_long_reason_is_cut_at_a_sentence_else_a_word_else_the_limit_and_loses_nothing() {
+        let short = "a".repeat(500);
+        assert_eq!(split_reason(&short), (short.as_str(), None));
+        let (one, two) = ("a".repeat(400), "b ".repeat(100));
+        let text = format!("{one}. {two}");
+        assert_eq!(
+            split_reason(&text),
+            (format!("{one}.").as_str(), Some(two.trim_end()))
+        );
+        let words = "palabra ".repeat(80);
+        let (head, rest) = split_reason(&words);
+        let rest = rest.unwrap();
+        assert!(head.chars().count() <= 500 && head.ends_with("palabra"));
+        assert_eq!(format!("{head} {rest}"), words.trim_end());
+        let solid = "ñ".repeat(600);
+        let (head, rest) = split_reason(&solid);
+        assert_eq!(head.chars().count(), 500);
+        assert_eq!(format!("{head}{}", rest.unwrap()), solid);
+    }
+
+    #[test]
+    fn a_command_line_to_copy_is_quoted_for_the_shell() {
+        let line = command_line(&["land", "it's two words", "--paths", "a.txt", "=x", ""]);
+        assert_eq!(line, "jig land 'it'\\''s two words' --paths a.txt '=x' ''");
+    }
+
+    #[test]
+    fn a_glued_version_is_told_apart_from_a_path() {
+        let apart = |tx: &str, file: &str| Some((tx.to_string(), file.to_string()));
+        assert_eq!(glued_version("src/a.rs@12"), apart("@12", "src/a.rs"));
+        assert_eq!(glued_version("@12:src/a.rs"), apart("@12", "src/a.rs"));
+        assert_eq!(glued_version("@verde:a"), apart("@verde", "a"));
+        for plain in [
+            "a.rs",
+            "@types/node",
+            "node_modules/@12",
+            "ana@x.com",
+            "@12:",
+        ] {
+            assert_eq!(glued_version(plain), None, "{plain}");
+        }
+    }
+
+    #[test]
     fn parses_core_commands() {
         assert_eq!(
             p(&["start", "arreglar", "el", "bug"]).unwrap().command,
@@ -1997,7 +2354,7 @@ mod tests {
         assert_eq!(
             p(&["resolve", "a.rs", "--theirs"]).unwrap().command,
             Command::Resolve {
-                path: "a.rs".into(),
+                paths: vec!["a.rs".into()],
                 take: "theirs"
             }
         );
@@ -2035,6 +2392,7 @@ mod tests {
                     ("fixes".into(), 79),
                     ("relates".into(), 3)
                 ],
+                release: false,
             }
         );
         assert!(p(&["land", "x", "--follows", "abc"]).is_err());
@@ -2056,7 +2414,8 @@ mod tests {
                 allow_mass_delete: true,
                 retry_resolver: false,
                 notes_file: None,
-                links: vec![]
+                links: vec![],
+                release: false,
             }
         );
         assert_eq!(
@@ -2066,7 +2425,8 @@ mod tests {
                 allow_mass_delete: false,
                 retry_resolver: false,
                 notes_file: None,
-                links: vec![]
+                links: vec![],
+                release: false,
             }
         );
         assert_eq!(
@@ -2078,7 +2438,8 @@ mod tests {
                 allow_mass_delete: false,
                 retry_resolver: true,
                 notes_file: None,
-                links: vec![]
+                links: vec![],
+                release: false,
             }
         );
         assert!(p(&["resolve", "a", "--mine", "--theirs"]).is_err());

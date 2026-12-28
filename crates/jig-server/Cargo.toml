@@ -33,6 +33,7 @@ jig-agentkit.workspace = true
 jig-resolver.workspace = true
 jig-runner.workspace = true
 jig-search.workspace = true
+notify.workspace = true
 crc32fast.workspace = true
 tempfile.workspace = true
 serde.workspace = true

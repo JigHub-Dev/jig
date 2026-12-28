@@ -18,7 +18,7 @@ use jig_types::Hash;
 use serde_json::json;
 
 use crate::ops_cmd::human_bytes;
-use crate::{EXIT_OTHER, EXIT_USAGE, discover, err, out};
+use crate::{EXIT_OTHER, EXIT_USAGE, discover, err, out, style};
 use jig_types::{lang::Text, msg, tr};
 
 // lang:begin
@@ -134,7 +134,7 @@ pub fn hint(home: &Path, clone_mode: Option<&str>, linux: bool) -> Option<&'stat
     // Only whoever creates the file says it, so it is said once.
     File::create_new(home.join(HINTED)).ok()?;
     Some(
-        msg!(es: "Sugerencia (solo esta vez): con un volumen copy-on-write en un archivo de disco, cada carpeta sale al instante y casi no ocupa. `jig disco` lo explica y `jig disco crear --gb N` lo crea; nada se hace solo.\n", en: "Tip (only this once): with a copy-on-write volume in a disk file, each folder appears instantly and takes almost no space. `jig disco` explains it and `jig disco crear --gb N` creates it; nothing happens by itself.\n").get(),
+        msg!(es: "  sugerencia (solo esta vez): con `jig disco crear --gb N` cada carpeta sale al instante y casi no ocupa (`jig disco` lo explica)\n", en: "  tip (only this once): with `jig disco crear --gb N` each folder appears instantly and takes almost no space (`jig disco` explains it)\n").get(),
     )
 }
 
@@ -570,20 +570,28 @@ fn plain_folder(path: &Path) -> Result<(), String> {
 /// Runs `jig disco`.
 pub fn run_cmd(cmd: &DiscoCmd, home_flag: Option<&str>, json_out: bool) -> u8 {
     let Some(home) = discover::default_home(home_flag) else {
-        err(msg!(es: "No se pudo determinar JIG_HOME (define JIG_HOME).\n", en: "Could not determine JIG_HOME (set JIG_HOME).\n").get());
+        let word = msg!(es: "Falta JIG_HOME", en: "No JIG_HOME").get();
+        let why = msg!(es: "no se pudo determinar (define JIG_HOME)", en: "could not determine it (set JIG_HOME)").get();
+        err(&style::head(style::bad(word), why));
         return EXIT_USAGE;
     };
     if *cmd == DiscoCmd::Status {
         return status(&home, json_out);
     }
     if !cfg!(target_os = "linux") {
-        err(
-            msg!(es: "jig disco es para Linux con un disco sin reflink (ext4). En macOS el disco (APFS) ya clona: no hace falta.\n", en: "jig disco is for Linux on a disk without reflink (ext4). On macOS the disk (APFS) already clones: it is not needed.\n").get(),
-        );
+        let word = msg!(es: "Solo Linux", en: "Linux only").get();
+        err(&style::head(
+            style::bad(word),
+            msg!(es: "jig disco es para discos sin reflink (ext4); en macOS (APFS) no hace falta", en: "jig disco is for disks without reflink (ext4); on macOS (APFS) it is not needed").get(),
+        ));
         return EXIT_USAGE;
     }
     if is_root() && std::env::var_os("SUDO_USER").is_some() {
-        err(msg!(es: "Ejecuta jig disco sin sudo: él lo pide solo para montar y para /etc/fstab.\n", en: "Run jig disco without sudo: it asks for it only to mount and for /etc/fstab.\n").get());
+        let word = msg!(es: "Sin sudo", en: "No sudo").get();
+        err(&style::head(
+            style::bad(word),
+            msg!(es: "ejecuta jig disco sin sudo: él lo pide solo para montar y para /etc/fstab", en: "run jig disco without sudo: it asks for it only to mount and for /etc/fstab").get(),
+        ));
         return EXIT_USAGE;
     }
     let done = match cmd {
@@ -595,10 +603,14 @@ pub fn run_cmd(cmd: &DiscoCmd, home_flag: Option<&str>, json_out: bool) -> u8 {
     match done {
         Ok(()) => 0,
         Err(message) => {
-            err(&tr!(es: "Error: {message}\n", en: "Error: {message}\n"));
+            err(&style::head(failed(), &message));
             EXIT_OTHER
         }
     }
+}
+
+fn failed() -> String {
+    style::bad(msg!(es: "Falló", en: "Failed").get())
 }
 
 fn work_of(flag: Option<&str>) -> Option<PathBuf> {
@@ -707,12 +719,14 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
             ),
         );
     }
-    out(
-        &tr!(es: "Volumen {fs_kind} de {} GiB en {} ({}). Se mueven {} y {} ({} en {} archivos); las rutas no cambian.\n\
-             Pedirá sudo para: montar ({}), dar la raíz del volumen a tu usuario, y añadir 3 líneas a /etc/fstab (copia en /etc/fstab.jig-antes).\n\
-             Lo de ahora queda en {} y {} hasta que lo borres.\n", en: "{fs_kind} volume of {} GiB at {} ({}). {} and {} move ({} in {} files); the paths do not change.\n\
-             It will ask for sudo to: mount ({}), give the volume root to your user, and add 3 lines to /etc/fstab (copy in /etc/fstab.jig-antes).\n\
-             What is there now stays in {} and {} until you delete it.\n",
+    let word = msg!(es: "Volumen", en: "Volume").get();
+    out(&style::head(
+        style::good(word),
+        &tr!(es: "{fs_kind} de {} GiB en {} ({})\n  se mueven {} y {} ({} en {} archivos); las rutas no cambian\n  \
+             pedirá sudo para: montar ({}), dar la raíz del volumen a tu usuario, y añadir 3 líneas a /etc/fstab (copia en /etc/fstab.jig-antes)\n  \
+             lo de ahora queda en {} y {} hasta que lo borres", en: "{fs_kind} of {} GiB at {} ({})\n  {} and {} move ({} in {} files); the paths do not change\n  \
+             it will ask for sudo to: mount ({}), give the volume root to your user, and add 3 lines to /etc/fstab (copy in /etc/fstab.jig-antes)\n  \
+             what is there now stays in {} and {} until you delete it",
             options.gb,
             v.image.display(),
             if options.reserve {
@@ -728,19 +742,21 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
             aside.0.display(),
             aside.1.display(),
         ),
-    );
+    ));
     if !options.reserve && size > free {
-        out(
-            &tr!(es: "Aviso: el volumen puede crecer más que lo libre del disco ({}). Si ese disco se llena, el volumen falla al escribir; vigílalo con `jig disco` o usa --reservar.\n", en: "Warning: the volume can grow beyond what is free on the disk ({}). If that disk fills up, the volume fails on write; watch it with `jig disco` or use --reservar.\n",
+        out(&style::plain(
+            &tr!(es: "aviso: el volumen puede crecer más que lo libre del disco ({}). Si ese disco se llena, el volumen falla al escribir; vigílalo con `jig disco` o usa --reservar", en: "warning: the volume can grow beyond what is free on the disk ({}). If that disk fills up, the volume fails on write; watch it with `jig disco` or use --reservar",
                 human_bytes(free)
             ),
-        );
+        ));
     }
     if on_wsl() {
-        out(WSL_UNTESTED.get());
+        out(&style::plain(WSL_UNTESTED.get().trim_end()));
     }
     if options.plan {
-        out(msg!(es: "--plan: no se cambió nada.\n", en: "--plan: nothing changed.\n").get());
+        out(&style::plain(
+            msg!(es: "--plan: no se cambió nada", en: "--plan: nothing changed").get(),
+        ));
         return Ok(());
     }
     plain_folder(&home)?;
@@ -767,20 +783,24 @@ fn create(home: &Path, options: &Create) -> Result<(), String> {
     let files = done.map_err(
         |e| tr!(es: "{e}\nTodo sigue como estaba.", en: "{e}\nEverything is as it was."),
     )?;
-    out(&tr!(es: "Listo: {files}. {} y {} están en el volumen.\n\
-         Lo anterior sigue en {} y {}; cuando compruebes que todo va bien: rm -rf '{}' '{}'\n\
-         Ver estado: jig disco · ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n", en: "Done: {files}. {} and {} are on the volume.\n\
-         The old data is still in {} and {}; once you check all is well: rm -rf '{}' '{}'\n\
-         See the state: jig disco · grow: jig disco ampliar --gb N · go back: jig disco deshacer\n",
-        home.display(),
-        work.display(),
-        aside.0.display(),
-        aside.1.display(),
-        aside.0.display(),
-        aside.1.display(),
+    let word = msg!(es: "Listo", en: "Done").get();
+    out(&style::head(
+        style::good(word),
+        &tr!(es: "{files}. {} y {} están en el volumen\n  \
+             lo anterior sigue en {} y {}; cuando compruebes que todo va bien: rm -rf '{}' '{}'\n  \
+             estado: jig disco · ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer", en: "{files}. {} and {} are on the volume\n  \
+             the old data is still in {} and {}; once you check all is well: rm -rf '{}' '{}'\n  \
+             state: jig disco · grow: jig disco ampliar --gb N · go back: jig disco deshacer",
+            home.display(),
+            work.display(),
+            aside.0.display(),
+            aside.1.display(),
+            aside.0.display(),
+            aside.1.display(),
+        ),
     ));
     if on_wsl() {
-        out(WSL_UNTESTED.get());
+        out(&style::plain(WSL_UNTESTED.get().trim_end()));
     }
     Ok(())
 }
@@ -911,12 +931,14 @@ fn grow(home: &Path, gb: u64, plan: bool) -> Result<(), String> {
     if reserve && free_at(&v.image).is_some_and(|free| free < size - now) {
         return Err(msg!(es: "no hay sitio en el disco para reservar la ampliación", en: "there is no room on the disk to reserve the growth").get().into());
     }
-    out(
-        &tr!(es: "Ampliar {} de {} a {gb} GiB, sin desmontar. Pedirá sudo para avisar al disco y crecer el sistema de archivos.\n", en: "Grow {} from {} to {gb} GiB, without unmounting. It will ask for sudo to tell the disk and grow the file system.\n",
+    let word = msg!(es: "Ampliar", en: "Grow").get();
+    out(&style::head(
+        style::good(word),
+        &tr!(es: "{} de {} a {gb} GiB, sin desmontar\n  pedirá sudo para avisar al disco y crecer el sistema de archivos", en: "{} from {} to {gb} GiB, without unmounting\n  it will ask for sudo to tell the disk and grow the file system",
             v.image.display(),
             human_bytes(now)
         ),
-    );
+    ));
     if plan {
         return Ok(());
     }
@@ -944,7 +966,10 @@ fn grow(home: &Path, gb: u64, plan: bool) -> Result<(), String> {
     } else {
         root_on(&["btrfs", "filesystem", "resize", "max"], &[&v.mountpoint])?;
     }
-    out(msg!(es: "Ampliado.\n", en: "Grown.\n").get());
+    out(&style::head(
+        style::good(msg!(es: "Ampliado", en: "Grown").get()),
+        "",
+    ));
     Ok(())
 }
 
@@ -982,30 +1007,36 @@ fn undo(home: &Path, plan: bool) -> Result<(), String> {
             ),
         );
     }
-    out(
-        &tr!(es: "Se copian {} y {} ({}) de vuelta al disco normal, se comparan y se quitan los montajes y las líneas de /etc/fstab (pide sudo). El archivo {} se conserva.\n", en: "{} and {} ({}) are copied back to the normal disk, compared, and the mounts and the /etc/fstab lines are removed (asks for sudo). The file {} is kept.\n",
+    let word = msg!(es: "Deshacer", en: "Undo").get();
+    out(&style::head(
+        style::good(word),
+        &tr!(es: "se copian {} y {} ({}) de vuelta al disco normal, se comparan y se quitan los montajes y las líneas de /etc/fstab (pide sudo). El archivo {} se conserva", en: "{} and {} ({}) are copied back to the normal disk, compared, and the mounts and the /etc/fstab lines are removed (asks for sudo). The file {} is kept",
             v.home.display(),
             v.work.display(),
             human_bytes(tally.bytes),
             v.image.display()
         ),
-    );
+    ));
     if plan {
-        out(msg!(es: "--plan: no se cambió nada.\n", en: "--plan: nothing changed.\n").get());
+        out(&style::plain(
+            msg!(es: "--plan: no se cambió nada", en: "--plan: nothing changed").get(),
+        ));
         return Ok(());
     }
     let mut stopped = Stopped::take(&v.home)?;
     let done = leave(&v, &copies, &mut stopped);
     stopped.resume();
     done?;
-    out(
-        &tr!(es: "Listo: {} y {} vuelven a estar en el disco normal.\nCuando lo compruebes puedes borrar: rm '{}'; rmdir '{}'\n", en: "Done: {} and {} are back on the normal disk.\nOnce you check it you can delete: rm '{}'; rmdir '{}'\n",
+    let word = msg!(es: "Listo", en: "Done").get();
+    out(&style::head(
+        style::good(word),
+        &tr!(es: "{} y {} vuelven a estar en el disco normal\n  cuando lo compruebes puedes borrar: rm '{}'; rmdir '{}'", en: "{} and {} are back on the normal disk\n  once you check it you can delete: rm '{}'; rmdir '{}'",
             v.home.display(),
             v.work.display(),
             v.image.display(),
             v.mountpoint.display()
         ),
-    );
+    ));
     Ok(())
 }
 
@@ -1073,7 +1104,7 @@ fn status(home: &Path, json_out: bool) -> u8 {
     let v = match Volume::of(&home) {
         Ok(v) => v,
         Err(e) => {
-            err(&tr!(es: "Error: {e}\n", en: "Error: {e}\n"));
+            err(&style::head(failed(), &e.to_string()));
             return EXIT_OTHER;
         }
     };
@@ -1085,16 +1116,16 @@ fn status(home: &Path, json_out: bool) -> u8 {
                 "{}\n",
                 json!({"ok": true, "result": {"volume": null, "reflink": shares}})
             ));
-        } else if !cfg!(target_os = "linux") {
-            out(
-                msg!(es: "Sin volumen propio. jig disco es para Linux con un disco sin reflink; en macOS (APFS) no hace falta.\n", en: "No volume of its own. jig disco is for Linux on a disk without reflink; on macOS (APFS) it is not needed.\n").get(),
-            );
-        } else if shares {
-            out(msg!(es: "Sin volumen propio: este disco ya comparte bloques (reflink), no hace falta.\n", en: "No volume of its own: this disk already shares blocks (reflink), it is not needed.\n").get());
         } else {
-            out(
-                msg!(es: "Sin volumen propio y el disco no comparte bloques: cada carpeta de trabajo es una copia entera.\nPara crear uno (nada se hace solo): jig disco crear --gb N   (--plan enseña qué haría)\n", en: "No volume of its own and the disk does not share blocks: each work folder is a full copy.\nTo create one (nothing happens by itself): jig disco crear --gb N   (--plan shows what it would do)\n").get(),
-            );
+            let word = style::good(msg!(es: "Sin volumen", en: "No volume").get());
+            out(&if !cfg!(target_os = "linux") {
+                style::head(word, msg!(es: "jig disco es para Linux con un disco sin reflink; en macOS (APFS) no hace falta", en: "jig disco is for Linux on a disk without reflink; on macOS (APFS) it is not needed").get())
+            } else if shares {
+                style::head(word, msg!(es: "este disco ya comparte bloques (reflink), no hace falta", en: "this disk already shares blocks (reflink), it is not needed").get())
+            } else {
+                style::head(word, msg!(es: "el disco no comparte bloques: cada carpeta de trabajo es una copia entera", en: "the disk does not share blocks: each work folder is a full copy").get())
+                    + &style::next(msg!(es: "jig disco crear --gb N   (--plan enseña qué haría)", en: "jig disco crear --gb N   (--plan shows what it would do)").get())
+            });
         }
         return 0;
     };
@@ -1123,37 +1154,46 @@ fn status(home: &Path, json_out: bool) -> u8 {
         ));
         return 0;
     }
-    let mut text = tr!(es: "Volumen {} en {}: {}.\nTamaño {}; ocupa {} en el disco; libre en el disco de debajo {}.\n", en: "Volume {} at {}: {}.\nSize {}; takes {} on disk; free on the underlying disk {}.\n",
-        v.fs,
-        v.image.display(),
-        if mounted { msg!(es: "montado", en: "mounted").get() } else { msg!(es: "SIN MONTAR", en: "NOT MOUNTED").get() },
+    let word = if mounted {
+        style::good(msg!(es: "Volumen montado", en: "Volume mounted").get())
+    } else {
+        style::bad(msg!(es: "Volumen SIN MONTAR", en: "Volume NOT MOUNTED").get())
+    };
+    let mut text = style::head(
+        word,
+        &tr!(es: "{} en {}", en: "{} at {}", v.fs, v.image.display()),
+    );
+    text.push_str(&style::plain(&tr!(
+        es: "tamaño {}; ocupa {} en el disco; libre en el disco de debajo {}",
+        en: "size {}; takes {} on disk; free on the underlying disk {}",
         human_bytes(size),
         human_bytes(used_on_disk),
         free_below.map_or("?".into(), human_bytes),
-    );
+    )));
     if let Some(free) = free_inside {
-        text.push_str(
-            &tr!(es: "Libre dentro del volumen: {}.\n", en: "Free inside the volume: {}.\n",
+        text.push_str(&style::plain(
+            &tr!(es: "libre dentro del volumen: {}", en: "free inside the volume: {}",
                 human_bytes(free)
             ),
-        );
+        ));
         if !reserved(&v.image) && free_below.is_some_and(|below| below < free) {
-            text.push_str(msg!(es: "Aviso: el disco de debajo se llenará antes que el volumen; libera sitio en él (si se llena, el volumen falla al escribir).\n", en: "Warning: the underlying disk will fill up before the volume; free space on it (if it fills up, the volume fails on write).\n").get());
+            text.push_str(&style::plain(msg!(es: "aviso: el disco de debajo se llenará antes que el volumen; libera sitio en él (si se llena, el volumen falla al escribir)", en: "warning: the underlying disk will fill up before the volume; free space on it (if it fills up, the volume fails on write)").get()));
         }
     }
+    if !old.is_empty() {
+        text.push_str(&style::plain(&tr!(es: "la copia de antes del volumen sigue en {} (bórrala con rm -rf cuando no la quieras)", en: "the copy from before the volume is still in {} (delete it with rm -rf when you no longer want it)",
+            old.join(msg!(es: " y ", en: " and ").get())
+        )));
+    }
+    text.push_str(&style::detail(msg!(es: "ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer", en: "grow: jig disco ampliar --gb N · go back: jig disco deshacer").get()));
     if !mounted {
-        text.push_str(&tr!(es: "Móntalo: sudo mount '{}' && sudo mount '{}' && sudo mount '{}'\n", en: "Mount it: sudo mount '{}' && sudo mount '{}' && sudo mount '{}'\n",
+        text.push_str(&style::next(&format!(
+            "sudo mount '{}' && sudo mount '{}' && sudo mount '{}'",
             v.mountpoint.display(),
             v.home.display(),
             v.work.display()
-        ));
+        )));
     }
-    if !old.is_empty() {
-        text.push_str(&tr!(es: "La copia de antes del volumen sigue en {} (bórrala con rm -rf cuando no la quieras).\n", en: "The copy from before the volume is still in {} (delete it with rm -rf when you no longer want it).\n",
-            old.join(msg!(es: " y ", en: " and ").get())
-        ));
-    }
-    text.push_str(msg!(es: "Ampliar: jig disco ampliar --gb N · volver atrás: jig disco deshacer\n", en: "Grow: jig disco ampliar --gb N · go back: jig disco deshacer\n").get());
     out(&text);
     0
 }

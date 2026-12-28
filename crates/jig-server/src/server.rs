@@ -58,13 +58,17 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// How often the request ledger is pruned while the server runs.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
+/// The most times an order that did not fit is asked again after dropping automatic photos.
+const ROOM_ROUNDS: usize = 8;
+
 /// Operations whose result the server remembers by request id (the generic path of `execute`).
-const REMEMBERED_OPS: [&str; 10] = [
+const REMEMBERED_OPS: [&str; 11] = [
     "start",
     "photo",
     "sync",
     "test_result",
     "undo",
+    "restore_paths",
     "discard",
     "release",
     "project_delete",
@@ -92,7 +96,7 @@ const REMEMBERED_OPS: [&str; 10] = [
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `push_links`: `push_apply` takes symlinks that stay inside the project.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 22] = [
+pub const CAPABILITIES: [&str; 23] = [
     "history_push",
     "push_links",
     "land_files_base",
@@ -117,6 +121,8 @@ pub const CAPABILITIES: [&str; 22] = [
     "history_pack_new",
     // A merge follows renamed files; a copy only does when its server does.
     "follow_renames",
+    // `jig undo <photo> <path>...` asks before it sends the operation.
+    "restore_paths",
 ];
 
 const SELF_RECORDING_OPS: [&str; 10] = [
@@ -186,6 +192,7 @@ const PERSON_OPERATIONS: &[&str] = &[
     "repair",
     "resolve",
     "resolver_status",
+    "restore_paths",
     "split",
     "start",
     "status",
@@ -249,6 +256,7 @@ pub const OPERATIONS: &[&str] = &[
     "resolve",
     "land",
     "undo",
+    "restore_paths",
     "discard",
     "release",
     "test_result",
@@ -417,6 +425,11 @@ impl Drop for Working<'_> {
     }
 }
 
+/// The free bytes of the disk that holds `path`, when the system says.
+pub(crate) fn disk_free(path: &Path) -> Option<u64> {
+    health::disk(path)["free_bytes"].as_u64()
+}
+
 /// The id the client sent, out of a scoped request id.
 pub(crate) fn client_request_id(scoped: &str) -> &str {
     scoped.split(SCOPE_MARK).next().unwrap_or(scoped)
@@ -474,6 +487,8 @@ pub struct Server {
     delegates: Vec<String>,
     /// `--net-config`: the file read instead of `<home>/jigd.toml`.
     net_config: Option<PathBuf>,
+    /// The automatic photos of the open folders, once the server serves.
+    auto_photos: OnceLock<Box<dyn crate::hooks::AutoPhotographer>>,
     /// The collector `serve` starts (`[gc]` of `jigd.toml`).
     auto_gc: crate::autogc::AutoGc,
     pub(crate) delete_backups: crate::lifecycle::DeleteBackups,
@@ -647,6 +662,7 @@ impl Server {
             last_sweep: Mutex::new(Instant::now()),
             delegates: policy.delegates,
             net_config: None,
+            auto_photos: OnceLock::new(),
             auto_gc: Default::default(),
             host_only: policy.host_only,
             hosting: false,
@@ -1074,6 +1090,7 @@ impl Server {
         self.start_markers_tick();
         self.start_idle_release();
         self.start_auto_gc(self.auto_gc.clone());
+        self.start_auto_photos();
         for project in self.all_instances() {
             crate::search::start_if_serving(&project);
         }
@@ -1085,11 +1102,22 @@ impl Server {
             });
     }
 
+    /// Watches the open folders, on a server where agents work.
+    fn start_auto_photos(self: &Arc<Self>) {
+        let config = self.net_config.as_deref();
+        if let Some(photos) = self.hooks.folders.photograph(self, config) {
+            let _ = self.auto_photos.set(photos);
+        }
+    }
+
     /// Ends [`Server::serve`] and the periodic work. Requests being answered finish; verifier
     /// threads end with the process.
     pub fn shutdown(&self) {
         self.flush_activity();
         self.stopping.store(true, Ordering::SeqCst);
+        if let Some(auto) = self.auto_photos.get() {
+            auto.stop();
+        }
         // Wakes the `accept` that is waiting.
         let _ = UnixStream::connect(self.socket_path());
     }
@@ -1206,7 +1234,9 @@ impl Server {
 
     /// How long the server has had nobody connected.
     pub fn idle_for(&self) -> Duration {
-        if self.connections.load(Ordering::SeqCst) > 0 {
+        // An open folder being watched keeps the server: nobody else would photograph it.
+        let watching = self.auto_photos.get().is_some_and(|a| a.watching() > 0);
+        if watching || self.connections.load(Ordering::SeqCst) > 0 {
             return Duration::ZERO;
         }
         Duration::from_millis(now_ms().saturating_sub(self.quiet_since.load(Ordering::SeqCst)))
@@ -1420,6 +1450,12 @@ impl Server {
             .unwrap_or_else(|_| Err(JigError::internal(msg!(es: "error interno al atender la petición", en: "internal error while serving the request").get())));
         let outcome = outcome.map_err(|e| self.whose_disk(&request, e));
         self.log_request(&request, &outcome, started.elapsed().as_millis() as u64);
+        // Any request may have opened or released a folder.
+        if !matches!(op, "ping" | "health" | "events")
+            && let Some(auto) = self.auto_photos.get()
+        {
+            auto.resync();
+        }
         // Those who only ask whether the server is there do not keep it busy.
         if !matches!(op, "ping" | "health" | "events") {
             self.last_request
@@ -1600,7 +1636,55 @@ impl Server {
             refuse_person_operation(op, args)?;
         }
         // Before anything looks the project up, so that nothing is done for another one.
-        self.with_expected_project(op, args.0, || self.dispatch_checked(request_id, op, args))
+        let run = || {
+            self.with_expected_project(op, args.0, || self.dispatch_checked(request_id, op, args))
+        };
+        // A limit on bytes never refuses an order because of the automatic photos: the oldest of
+        // them make room, as many as it takes, and the order is asked again.
+        crate::usage::take_draft_left();
+        let mut out = run();
+        for _ in 0..ROOM_ROUNDS {
+            match &out {
+                Err(e) if self.make_room_for(args, e) => {
+                    crate::usage::take_draft_left();
+                    out = run();
+                }
+                _ => break,
+            }
+        }
+        // Still refused: the draft of the `land` goes, as it does without automatic photos.
+        if let Some(folder) = crate::usage::take_draft_left()
+            && matches!(&out, Err(e) if e.code == jig_types::ErrorCode::QuotaExceeded)
+            && let Ok(project) = self.folder_project(&folder)
+        {
+            project.forget_draft(&folder);
+        }
+        out
+    }
+
+    /// Whether `refused` was for a limit on bytes and automatic photos of the project the order
+    /// names were dropped to make room.
+    fn make_room_for(&self, args: &Args<'_>, refused: &JigError) -> bool {
+        let Some(photos) = self.auto_photos.get() else {
+            return false;
+        };
+        let said = |key: &str| refused.details[key].as_u64();
+        let (jig_types::ErrorCode::QuotaExceeded, Some(quota), Some(used)) =
+            (refused.code, said("quota_bytes"), said("used_bytes"))
+        else {
+            return false;
+        };
+        let more = said("incoming_bytes").unwrap_or(0);
+        let short = used.saturating_add(more).saturating_sub(quota).max(1);
+        let named = |key: &str| args.0.get(key).and_then(Value::as_str);
+        let of_folder = || named("folder").and_then(|f| Some(f.rsplit_once('-')?.0));
+        let Some(Ok(project)) = named("project").or_else(of_folder).map(|n| self.project(n)) else {
+            return false;
+        };
+        let trunks: Vec<_> = (self.all_instances().into_iter())
+            .filter(|p| p.base_name() == project.base_name())
+            .collect();
+        photos.make_room(&trunks, short)
     }
 
     fn dispatch_checked(&self, request_id: &str, op: &str, args: &Args<'_>) -> Result<Value> {
@@ -1669,7 +1753,15 @@ impl Server {
         let answered = match self.replica_gate(op, &args) {
             Ok(Some(answer)) => Ok(answer),
             Ok(None) => crate::verify::around(self, op, &args, |args| {
-                self.dispatch_core(request_id, op, args, &mut seen)
+                let done = self.dispatch_core(request_id, op, args, &mut seen);
+                match (&done, &project) {
+                    (Err(e), Some(project))
+                        if matches!(op, "start" | "status" | "sync") && project.brought_back(e) =>
+                    {
+                        self.dispatch_core(request_id, op, args, &mut seen)
+                    }
+                    _ => done,
+                }
             }),
             Err(e) => Err(e),
         };
@@ -1747,8 +1839,15 @@ impl Server {
             && project.replica().is_some()
         {
             let project = Arc::clone(project);
+            // The folder this order left photographed; the others say more than one folder's work.
+            let folder = match op {
+                "status" if args.flag("no_photo") => None,
+                "status" | "sync" | "land" => args.opt_str("folder").ok().flatten(),
+                _ => None,
+            }
+            .map(str::to_string);
             // Apart: the order does not wait for the server to hear it.
-            std::thread::spawn(move || project.announce());
+            std::thread::spawn(move || project.announce(folder.as_deref()));
         }
         Ok(result)
     }
@@ -2103,6 +2202,19 @@ impl Server {
                 args.opt_str("agent")?,
                 args.u64("photo")?,
             ),
+            "restore_paths" => {
+                let paths: Vec<String> = match args.0.get("paths").filter(|p| !p.is_null()) {
+                    Some(p) => serde_json::from_value(p.clone())
+                        .map_err(|_| JigError::invalid(msg!(es: "'paths' es una lista de rutas", en: "'paths' is a list of paths").get()))?,
+                    None => Vec::new(),
+                };
+                self.folder_project(args.str("folder")?)?.restore_paths(
+                    args.str("folder")?,
+                    args.opt_str("agent")?,
+                    args.u64("photo")?,
+                    &paths,
+                )
+            }
             "discard" => {
                 let paths: Vec<String> = match args.0.get("paths").filter(|p| !p.is_null()) {
                     Some(p) => serde_json::from_value(p.clone())
@@ -2133,6 +2245,13 @@ impl Server {
                     } else {
                         project.status(folder, agent, args.flag("no_photo"))
                     };
+                let status = status.map(|mut answer| {
+                    let said = self.auto_photos.get().and_then(|a| a.notice());
+                    if let (Some(said), Some(notices)) = (said, answer["notices"].as_array_mut()) {
+                        notices.push(json!(said));
+                    }
+                    answer
+                });
                 // Said once to someone who asks, not to the hooks and dashboards that only look.
                 match status {
                     Ok(answer) if !args.flag("no_photo") => Ok(project.say_move(folder, answer)),
@@ -2399,6 +2518,7 @@ impl Server {
                 | "release"
                 | "resolve"
                 | "undo"
+                | "restore_paths"
                 | "discard"
                 | "split"
                 | "adopt"
@@ -2615,7 +2735,22 @@ impl Server {
             args.flag("retry_resolver"),
         );
         project.dossier.clear_extras(folder);
-        landed
+        // A clash leaves its marks in the folder. A copy marks its own, and where the resolver
+        // tried, the folder keeps its versions, as that contract says.
+        landed.map_err(|mut e| {
+            if e.code == ErrorCode::Conflict
+                && e.details["reason"] == "file_conflict"
+                && e.details["resolver"].is_null()
+                && project.replica().is_none()
+            {
+                // A folder that cannot be marked keeps the plain refusal.
+                let _ = project.with_folder(folder, |ctx| {
+                    ctx.check_owner(args.opt_str("agent")?)?;
+                    ctx.mark_land_clash(&mut e)
+                });
+            }
+            e
+        })
     }
 
     /// `git_import(project, repo, branch, history)`: creates the project with one `@N` per commit of

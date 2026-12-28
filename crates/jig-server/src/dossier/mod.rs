@@ -9,9 +9,10 @@ pub mod post;
 
 use jig_types::{msg, tr};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use jig_store::TxTouched;
 use jig_types::{
     AgentTest, ChangeOp, Dossier, ErrorCode, Evidence, Hash, JigError, Link, LinkKind, Manifest,
     TxId, TxKind, TxRecord,
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use crate::caller::Person;
 use crate::gitindex::{Origins, note_origin};
 use crate::project::Project;
+use crate::read::{Hidden, Privacy};
 use crate::util::{Result, lock, now_ms, op_name};
 use post::PostNotes;
 
@@ -101,9 +103,108 @@ struct Index {
     /// Target -> (source, kind name).
     links_in: HashMap<u64, Vec<(u64, &'static str)>>,
     /// Path -> changes that touched it, oldest first.
-    paths: HashMap<String, Vec<u64>>,
+    paths: HashMap<Box<str>, Touches>,
     /// Agent -> its changes, oldest first.
-    agents: HashMap<String, Vec<u64>>,
+    agents: HashMap<String, Vec<u32>>,
+}
+
+/// The changes that touched one path, oldest first. Most files of a big tree are touched once:
+/// that one takes no allocation.
+#[derive(Debug)]
+enum Touches {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Touches {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Touches::One(tx) => std::slice::from_ref(tx),
+            Touches::Many(all) => all,
+        }
+    }
+
+    /// The bytes it took.
+    fn push(&mut self, tx: u32) -> u64 {
+        match self {
+            Touches::One(first) => {
+                *self = Touches::Many(vec![*first, tx]);
+                // The smallest block of the allocator.
+                16
+            }
+            Touches::Many(all) => {
+                let before = all.capacity();
+                all.push(tx);
+                ((all.capacity() - before) * size_of::<u32>()) as u64
+            }
+        }
+    }
+}
+
+/// What a path takes in the map besides its name and later changes: its slot, with the room a map
+/// keeps free.
+const PATH_SLOT: u64 = ((size_of::<(Box<str>, Touches)>() + 1) * 3 / 2) as u64;
+
+fn widen(txs: &[u32]) -> Vec<u64> {
+    txs.iter().map(|t| u64::from(*t)).collect()
+}
+
+impl Index {
+    fn add(&mut self, r: TxTouched) {
+        let id = r.id.0;
+        // Four thousand million changes are more than a trunk holds.
+        let short = u32::try_from(id).unwrap_or(u32::MAX);
+        for c in r.changes {
+            match self.paths.get_mut(c.path.as_str()) {
+                Some(txs) => self.weight += txs.push(short),
+                None => {
+                    self.weight += (c.path.len() as u64).next_multiple_of(16) + PATH_SLOT;
+                    self.paths
+                        .insert(c.path.into_boxed_str(), Touches::One(short));
+                }
+            }
+        }
+        for l in &r.dossier.links {
+            self.links_in
+                .entry(l.to.0)
+                .or_default()
+                .push((id, kind_name(l.kind)));
+            self.weight += 48;
+        }
+        if let TxKind::Revert { of } = r.kind {
+            self.links_in.entry(of.0).or_default().push((id, "reverts"));
+            self.weight += 48;
+        }
+        self.agents.entry(r.author.agent).or_default().push(short);
+        self.weight += size_of::<u32>() as u64;
+    }
+
+    /// The changes that touched `path`, oldest first.
+    fn touched(&self, path: &str) -> Vec<u64> {
+        self.paths
+            .get(path)
+            .map_or_else(Vec::new, |t| widen(t.as_slice()))
+    }
+
+    /// The changes that touched the file `path`. A name no change carries is taken for a
+    /// directory: the changes of what is below it, to be sorted and deduplicated.
+    fn touching(&self, path: &str) -> Vec<u64> {
+        if let Some(txs) = self.paths.get(path) {
+            return widen(txs.as_slice());
+        }
+        let under = self.paths.iter().filter(|(p, _)| at_or_below(p, path));
+        under.flat_map(|(_, txs)| widen(txs.as_slice())).collect()
+    }
+
+    fn by_agent(&self, agent: &str) -> Vec<u64> {
+        self.agents.get(agent).map_or_else(Vec::new, |t| widen(t))
+    }
+}
+
+/// Whether `path` is `asked` or is inside it.
+fn at_or_below(path: &str, asked: &str) -> bool {
+    path.strip_prefix(asked)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl DossierState {
@@ -172,11 +273,26 @@ pub(crate) fn clip_notes(text: &str) -> String {
 }
 
 /// The path indexes in memory, by project instance: rebuilt from the log when one was dropped.
+/// The one in use stays even over the ceiling, or each question would read the whole history, but
+/// never over [`PATHS_IN_USE_MOST`].
 static PATHS: std::sync::LazyLock<jig_store::ByteLru<u64, Mutex<Index>>> =
-    std::sync::LazyLock::new(|| jig_store::ByteLru::new(PATHS_MOST));
+    std::sync::LazyLock::new(|| jig_store::ByteLru::keeping(PATHS_MOST, 1));
 
-/// The most the path indexes take, however big the search indexes are allowed to be.
+/// The most the path indexes take, however big the search indexes are allowed to be, but for the
+/// one in use.
 const PATHS_MOST: u64 = 16 << 20;
+
+/// The most the index in use takes, so that what stays in memory does not grow with the project: a
+/// bigger one is built for its question and dropped.
+const PATHS_IN_USE_MOST: u64 = 64 << 20;
+
+fn keep_paths(key: u64, index: Arc<Mutex<Index>>, weight: u64) {
+    if weight > PATHS_IN_USE_MOST {
+        PATHS.remove(&key);
+    } else {
+        PATHS.insert(key, index, weight);
+    }
+}
 
 /// Lets go of the path indexes nobody asked for in the last `after`. Whether any left.
 pub(crate) fn release_unused_paths(after: Duration) -> bool {
@@ -201,7 +317,7 @@ impl Project {
 
     /// The changes that touched `path`, oldest first.
     pub(crate) fn changes_of(&self, path: &str) -> Result<Vec<u64>> {
-        self.with_index(|ix| ix.paths.get(path).cloned().unwrap_or_default())
+        self.with_index(|ix| ix.touched(path))
     }
 
     fn with_index<T>(&self, f: impl FnOnce(&Index) -> T) -> Result<T> {
@@ -210,28 +326,22 @@ impl Project {
         let mut ix = lock(&slot);
         let tip = self.store.tip().0;
         if ix.upto < tip {
-            for r in self.store.records_touched(ix.upto + 1..=tip)? {
-                let id = r.id.0;
-                for c in r.changes {
-                    ix.weight += c.path.len() as u64 + 96;
-                    ix.paths.entry(c.path).or_default().push(id);
-                }
-                for l in &r.dossier.links {
-                    ix.links_in
-                        .entry(l.to.0)
-                        .or_default()
-                        .push((id, kind_name(l.kind)));
-                }
-                if let TxKind::Revert { of } = r.kind {
-                    ix.links_in.entry(of.0).or_default().push((id, "reverts"));
-                }
-                ix.agents.entry(r.author.agent).or_default().push(id);
+            let from = ix.upto + 1;
+            let index: &mut Index = &mut ix;
+            if let Err(e) = self
+                .store
+                .records_touched_each(from..=tip, |r| index.add(r))
+            {
+                // Half a batch of it may be in: the next question starts over.
+                *ix = Index::default();
+                PATHS.remove(&key);
+                return Err(e);
             }
             ix.upto = tip;
         }
         let (out, weight) = (f(&ix), ix.weight);
         drop(ix);
-        PATHS.insert(key, slot, weight);
+        keep_paths(key, slot, weight);
         Ok(out)
     }
 
@@ -523,7 +633,37 @@ impl Project {
         }))
     }
 
-    /// `log` with `--path`, `--agent` or `--since`: newest first.
+    /// Change `tx` as a listing needs it, without building its changes: `changes` holds only those of
+    /// `of`, a file or a directory, and the number is how many files the reader is shown.
+    pub(crate) fn listed_change(
+        &self,
+        tx: u64,
+        privacy: Option<&mut Privacy<'_>>,
+        of: Option<&jig_types::RelPath>,
+    ) -> Result<(TxRecord, usize)> {
+        let mut files = 0usize;
+        let mut pick = |path: &str, hidden: Option<&Hidden>| {
+            if hidden.is_some_and(|h| h.hides(path)) {
+                return false;
+            }
+            files += 1;
+            of.is_some_and(|of| at_or_below(path, of.as_str()))
+        };
+        let record = match privacy {
+            Some(privacy) => {
+                let hidden = privacy.at(TxId(tx))?;
+                let mut r = self
+                    .store
+                    .record_picked(TxId(tx), |p| pick(p, Some(hidden)))?;
+                privacy.strip(&mut r)?;
+                r
+            }
+            None => self.store.record_picked(TxId(tx), |p| pick(p, None))?,
+        };
+        Ok((record, files))
+    }
+
+    /// `log` with a path, `--agent` or `--since`: newest first.
     pub(crate) fn log_filtered(
         &self,
         path: Option<&str>,
@@ -543,10 +683,8 @@ impl Project {
             .map(|p| jig_types::RelPath::new(p.trim_start_matches("./")))
             .transpose()?;
         let mut candidates: Vec<u64> = self.with_index(|ix| {
-            let by_path = rel
-                .as_ref()
-                .map(|p| ix.paths.get(p.as_str()).cloned().unwrap_or_default());
-            let by_agent = agent.map(|a| ix.agents.get(a).cloned().unwrap_or_default());
+            let by_path = rel.as_ref().map(|p| ix.touching(p.as_str()));
+            let by_agent = agent.map(|a| ix.by_agent(a));
             match (by_path, by_agent) {
                 (Some(p), Some(a)) => {
                     let a: BTreeSet<u64> = a.into_iter().collect();
@@ -584,15 +722,9 @@ impl Project {
                 truncated = true;
                 break;
             }
-            let mut r = self.store.record(TxId(tx))?;
-            if let Some(privacy) = &mut privacy {
-                privacy.strip(&mut r)?;
-            }
+            let (r, files) = self.listed_change(tx, privacy.as_mut(), rel.as_ref())?;
             // A hidden path is a path nobody touched.
-            if public
-                && let Some(rel) = &rel
-                && !r.changes.iter().any(|c| c.path == *rel)
-            {
+            if public && rel.is_some() && r.changes.is_empty() {
                 continue;
             }
             if r.time_unix_ms < floor_ms {
@@ -601,13 +733,13 @@ impl Project {
                 }
                 continue;
             }
-            records.push(r);
+            records.push((r, files));
             if records.len() >= limit {
                 break;
             }
         }
         let counts = self.post_notes().counts()?;
-        for record in &records {
+        for (record, _) in &records {
             note_origin(seen, record);
         }
         Ok(json!({
@@ -615,8 +747,8 @@ impl Project {
             "tip": tip,
             "filter": {"path": path, "agent": agent, "since": since},
             "truncated": truncated,
-            "records": records.iter().map(|r| {
-                let mut s = crate::read::summary(r);
+            "records": records.iter().map(|(r, files)| {
+                let mut s = crate::read::summary_of(r, *files);
                 s["post_notes"] = json!(counts.get(&r.id.0).copied().unwrap_or(0));
                 s
             }).collect::<Vec<_>>(),
@@ -662,17 +794,16 @@ impl Project {
         }
         if txs.is_empty() {
             return Err(JigError::not_found(tr!(
-                    es: "ningún cambio del tronco tocó {rel}; jig log --path <ruta> busca por ruta",
-                    en: "no change on trunk touched {rel}; jig log --path <path> searches by path"
+                    es: "ningún cambio del tronco tocó {rel}; jig log <ruta> busca por ruta",
+                    en: "no change on trunk touched {rel}; jig log <path> searches by path"
             )));
         }
         let mut changes = Vec::new();
         for tx in txs.iter().rev().take(LIST_CAP) {
-            let r = self.store.record(TxId(*tx))?;
+            let r = self.store.record_picked(TxId(*tx), |p| p == rel.as_str())?;
             let op = r
                 .changes
-                .iter()
-                .find(|c| c.path == rel)
+                .first()
                 .map(|c| op_name(&c.op))
                 .unwrap_or("modify");
             changes.push(self.why_entry(&r, op));
@@ -802,21 +933,21 @@ impl Project {
         hash: &Hash,
         prefer: u64,
     ) -> Result<Option<TxId>> {
-        let holds = |tx: TxId| -> Result<bool> {
-            Ok(self
-                .store
-                .manifest(tx)?
-                .get(rel)
-                .is_some_and(|e| e.hash == *hash))
-        };
-        if holds(TxId(prefer))? {
-            return Ok(Some(TxId(prefer)));
+        // One path of one old tree, then what each record says it left there: no tree is built.
+        if prefer > 0 {
+            let head = self.store.record_head(TxId(prefer))?;
+            let held = self.store.manifest_lookup(&head.manifest, rel)?;
+            if held.is_some_and(|e| e.hash == *hash) {
+                return Ok(Some(TxId(prefer)));
+            }
         }
-        let txs: Vec<u64> =
-            self.with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())?;
-        for tx in txs.iter().rev() {
-            if holds(TxId(*tx))? {
-                return Ok(Some(TxId(*tx)));
+        for tx in self.changes_of(rel.as_str())?.into_iter().rev() {
+            let r = self.store.record_picked(TxId(tx), |p| p == rel.as_str())?;
+            if let Some(ChangeOp::Add(left) | ChangeOp::Modify { to: left, .. }) =
+                r.changes.first().map(|c| &c.op)
+                && left.hash == *hash
+            {
+                return Ok(Some(TxId(tx)));
             }
         }
         Ok(None)
@@ -852,7 +983,7 @@ impl Project {
     /// `at` holds it; `None` when it cannot be told (file gone, too big, no history).
     pub(crate) fn line_origin(&self, rel: &jig_types::RelPath, at: TxId, line: u32) -> Option<u64> {
         let txs: Vec<u64> = self
-            .with_index(|ix| ix.paths.get(rel.as_str()).cloned().unwrap_or_default())
+            .changes_of(rel.as_str())
             .ok()?
             .into_iter()
             .filter(|t| *t <= at.0)
@@ -865,20 +996,30 @@ impl Project {
             return None;
         }
         let current = self.store.read(&entry.hash).ok()?;
-        let mut steps = Vec::new();
-        for tx in txs.iter().rev() {
-            let r = self.store.record(TxId(*tx)).ok()?;
-            let Some(change) = r.changes.iter().find(|c| c.path == *rel) else {
-                continue;
-            };
-            let before = match &change.op {
-                ChangeOp::Add(_) => None,
-                ChangeOp::Modify { from, .. } => Some(self.store.read(&from.hash).ok()?),
-                ChangeOp::Delete(_) => continue,
-            };
-            steps.push(blame::Step { tx: *tx, before });
-        }
-        blame::origin_of_line(&current, &steps, line as usize - 1)
+        blame::origin_of_line(&current, self.line_steps(rel, &txs), line as usize - 1).ok()?
+    }
+
+    /// The history of `rel` over `txs`, newest first: each version is read when the walk gets there.
+    fn line_steps<'a>(
+        &'a self,
+        rel: &'a jig_types::RelPath,
+        txs: &'a [u64],
+    ) -> impl Iterator<Item = Result<blame::Step>> + 'a {
+        txs.iter()
+            .rev()
+            .filter_map(move |tx| self.line_step(rel, *tx).transpose())
+    }
+
+    /// What change `tx` started from, if it added or modified `rel`.
+    fn line_step(&self, rel: &jig_types::RelPath, tx: u64) -> Result<Option<blame::Step>> {
+        let r = self.store.record_picked(TxId(tx), |p| p == rel.as_str())?;
+        let before = match r.changes.first().map(|c| &c.op) {
+            Some(ChangeOp::Add(_)) => None,
+            Some(ChangeOp::Modify { from, .. }) => Some(self.store.read(&from.hash)?),
+            // A delete between two lives of the file: the live one starts at the next add.
+            Some(ChangeOp::Delete(_)) | None => return Ok(None),
+        };
+        Ok(Some(blame::Step { tx, before }))
     }
 
     fn why_line(
@@ -915,26 +1056,11 @@ impl Project {
                 lines.len()
             )));
         }
-        // Newest first: each change that touched the file, with the content it started from.
-        let mut steps = Vec::new();
-        for tx in txs.iter().rev() {
-            let r = self.store.record(TxId(*tx))?;
-            let Some(change) = r.changes.iter().find(|c| c.path == *rel) else {
-                continue;
-            };
-            let before = match &change.op {
-                ChangeOp::Add(_) => None,
-                ChangeOp::Modify { from, .. } => Some(self.store.read(&from.hash)?),
-                // A delete between two lives of the file: the live one starts at the next add.
-                ChangeOp::Delete(_) => continue,
-            };
-            steps.push(blame::Step { tx: *tx, before });
-        }
-        let origin = blame::origin_of_line(&current, &steps, line as usize - 1);
+        let origin = blame::origin_of_line(&current, self.line_steps(rel, txs), line as usize - 1)?;
         let text = shown_line(lines[line as usize - 1]);
         Ok(match origin {
             Some(tx) => {
-                let r = self.store.record(TxId(tx))?;
+                let r = self.store.record_picked(TxId(tx), |_| false)?;
                 // A line that arrived with the birth of this trunk was written in the trunk it was born
                 // from (P1): the answer names that change, not `@1` of this trunk.
                 let through = (r.kind == TxKind::Origin)
@@ -964,7 +1090,7 @@ impl Project {
     ) -> Option<Value> {
         let origin = self.family.get(&b.trunk)?;
         let tx = origin.line_origin(rel, TxId(b.tx), u32::try_from(line).ok()?)?;
-        let r = origin.store.record(TxId(tx)).ok()?;
+        let r = origin.store.record_picked(TxId(tx), |_| false).ok()?;
         if r.kind == TxKind::Origin
             && let Some(bb) = r.dossier.born_from.clone()
             && let Some(found) = origin.line_before_birth(&bb, rel, line)
@@ -1161,6 +1287,109 @@ mod tests {
         assert_eq!(brief("a\u{1b}[2Jb"), "a[2Jb");
         assert!(brief(&"x".repeat(500)).chars().count() <= BRIEF_CHARS + 1);
         assert_eq!(brief(""), "");
+    }
+
+    #[test]
+    fn under_a_tiny_ceiling_history_answers_the_same_and_is_read_once() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let server = crate::server::Server::open(home.path(), work.path()).unwrap();
+        let ask = |op: &str, args: Value| {
+            let answer = server.handle_value(json!({"id": op, "op": op, "args": args}));
+            assert_eq!(answer["ok"], true, "{answer}");
+            answer["result"].clone()
+        };
+        ask("import", json!({"project": "demo", "dir": src.path()}));
+        let renamed = "ONE\ntwo\nthree\n";
+        for files in [
+            json!([{"path": "a.txt", "content": "one\ntwo\nthree\n"}]),
+            json!([{"path": "b.txt", "content": "x\n"}]),
+            json!([{"path": "a.txt", "content": renamed}]),
+            json!([{"path": "a.txt", "delete": true}, {"path": "c.txt", "content": renamed}]),
+            json!([{"path": "c.txt", "content": "ONE\ntwo\nthree\nfour\n"}]),
+        ] {
+            ask(
+                "land",
+                json!({"project": "demo", "motive": "m", "agent": "a", "files": files}),
+            );
+        }
+        let project = server.project("demo").unwrap();
+        let whole = project.store.records(..).unwrap();
+        let tx_of = |answer: &Value, list: &str| -> Vec<u64> {
+            let rows = answer[list].as_array().unwrap();
+            rows.iter().map(|r| r["tx"].as_u64().unwrap()).collect()
+        };
+        let questions = || {
+            for path in ["a.txt", "b.txt", "c.txt"] {
+                let want: Vec<u64> = whole
+                    .iter()
+                    .rev()
+                    .filter(|r| r.changes.iter().any(|c| c.path.as_str() == path))
+                    .map(|r| r.id.0)
+                    .collect();
+                let log = ask("log", json!({"project": "demo", "path": path}));
+                assert_eq!(tx_of(&log, "records"), want, "{path}");
+                for row in log["records"].as_array().unwrap() {
+                    let r = &whole[row["tx"].as_u64().unwrap() as usize - 1];
+                    assert_eq!(row["files"], r.changes.len(), "{path}");
+                }
+                let why = ask("why", json!({"project": "demo", "path": path}));
+                assert_eq!(tx_of(&why, "changes"), want, "{path}");
+            }
+            for (line, tx) in [(1, 5), (3, 5), (4, 6)] {
+                let why = ask(
+                    "why",
+                    json!({"project": "demo", "path": "c.txt", "line": line}),
+                );
+                assert_eq!(why["line"]["tx"], tx, "line {line}");
+            }
+            for (follow, want, from) in [
+                (false, vec![5, 6], json!([])),
+                (true, vec![4, 1, 2, 6], json!(["a.txt"])),
+            ] {
+                // Another change asked about each time would be remembered: the tip is asked.
+                lock(&project.dossier.blame_cache).clear();
+                let blame = ask(
+                    "blame",
+                    json!({"project": "demo", "path": "c.txt", "follow_renames": follow}),
+                );
+                assert_eq!(tx_of(&blame, "ranges"), want);
+                assert_eq!(blame["renamed_from"], from);
+            }
+        };
+        set_path_cache_bytes(1);
+        questions();
+        // Other tests share the cache and may push this index out between two questions.
+        let kept = (0..200).any(|_| {
+            set_path_cache_bytes(1);
+            project.changes_of("a.txt").unwrap();
+            let read = project.store.record_touched_reads();
+            for path in ["a.txt", "b.txt", "c.txt"] {
+                project.changes_of(path).unwrap();
+            }
+            project.store.record_touched_reads() == read
+        });
+        set_path_cache_bytes(PATHS_MOST);
+        assert!(
+            kept,
+            "the index of the project in use was read again every time"
+        );
+    }
+
+    #[test]
+    fn a_path_index_over_the_fixed_ceiling_is_not_kept() {
+        // A key no project has: other tests share the cache.
+        let key = u64::MAX;
+        // Another test may push it out between the two lines.
+        let kept = (0..200).any(|_| {
+            keep_paths(key, Arc::default(), PATHS_IN_USE_MOST);
+            PATHS.get(&key).is_some()
+        });
+        assert!(kept);
+        keep_paths(key, Arc::default(), PATHS_IN_USE_MOST + 1);
+        assert!(PATHS.get(&key).is_none());
     }
 
     #[test]

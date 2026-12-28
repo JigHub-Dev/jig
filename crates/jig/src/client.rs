@@ -229,11 +229,13 @@ impl Client {
                 }
             };
             if restarting && let Some(budget) = wait.restarting(grace) {
-                crate::err(
-                    &tr!(es: "jigd se está reiniciando: se repite la petición hasta {} s (JIG_RETRY_S).\n", en: "jigd is restarting: the request is repeated for up to {} s (JIG_RETRY_S).\n",
+                let word = msg!(es: "Esperando", en: "Waiting").get();
+                crate::err(&crate::style::head(
+                    crate::style::good(word),
+                    &tr!(es: "jigd se está reiniciando: se repite la petición hasta {} s (JIG_RETRY_S)", en: "jigd is restarting: the request is repeated for up to {} s (JIG_RETRY_S)",
                         budget.as_secs()
                     ),
-                );
+                ));
             }
             let (pause, more) = match wait.until() {
                 Some(until) => {

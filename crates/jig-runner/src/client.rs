@@ -10,8 +10,10 @@ use jig_types::{msg, tr};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -29,7 +31,9 @@ use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 
 use crate::login::Session;
+use crate::retry;
 use crate::tips::{self, SseEvent, SseParser};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -293,6 +297,53 @@ mod tls_tests {
     }
 }
 
+/// The socket under a connection. A server that turns a request down before reading its body answers
+/// and closes, so writing the rest fails with the answer still to be read, and hyper would give up
+/// on both. What can no longer be written is dropped: the reading says how it ended.
+struct Heard {
+    tcp: TcpStream,
+    closed: bool,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Heard {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        if !self.closed {
+            match Pin::new(&mut self.tcp).poll_write(cx, buf) {
+                Poll::Ready(Err(e))
+                    if matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted) =>
+                {
+                    self.closed = true;
+                }
+                other => return other,
+            }
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 /// Opens a connection to the server: the sender, and a second handle of its socket to ask whether it
 /// is still open.
 async fn connect(
@@ -309,7 +360,10 @@ async fn connect(
     let _ = tcp.set_nodelay(true);
     let tcp = tcp.into_std()?;
     let probe = tcp.try_clone()?;
-    let tcp = TcpStream::from_std(tcp)?;
+    let tcp = Heard {
+        tcp: TcpStream::from_std(tcp)?,
+        closed: false,
+    };
     let stream = tls
         .connect(name, tcp)
         .await
@@ -893,8 +947,13 @@ impl Client {
         if let Some(etag) = etag {
             extra.push(("if-none-match", etag));
         }
-        let request = self.get_request(path, &extra)?;
-        let answer = over_kept(&self.tls, &self.route, &|| Ok(request.clone()), limit)?;
+        let (answer, _) = self.renewing(
+            || {
+                let build = || self.get_request(path, &extra);
+                over_kept(&self.tls, &self.route, &build, limit)
+            },
+            |answer| answer.status == 401,
+        )?;
         self.note_tip(answer.tip.as_deref());
         Ok((answer.status, answer.body))
     }
@@ -913,7 +972,21 @@ impl Client {
         if let Some(id) = last_event_id {
             extra.push(("last-event-id", id));
         }
-        let request = self.get_request(path, &extra)?;
+        self.renewing(
+            || self.stream_once(path, &extra, idle, on_event),
+            |status| *status == 401,
+        )
+        .map(|(status, _)| status)
+    }
+
+    fn stream_once(
+        &self,
+        path: &str,
+        extra: &[(&str, &str)],
+        idle: Duration,
+        on_event: &mut dyn FnMut(SseEvent) -> bool,
+    ) -> Result<u16> {
+        let request = self.get_request(path, extra)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -966,6 +1039,37 @@ impl Client {
         Ok(true)
     }
 
+    /// Sends, and when the server turns down a token that had not expired, asks for another and sends
+    /// again: once. A token another process had already replaced is tried first, so then one asked for
+    /// here may still follow. `true` with the answer: a new token was turned down too.
+    fn renewing<T>(
+        &self,
+        mut send: impl FnMut() -> Result<T>,
+        refused: impl Fn(&T) -> bool,
+    ) -> Result<(T, bool)> {
+        let (mut asked, mut adopted) = (false, false);
+        loop {
+            let session = self.session.as_ref().filter(|_| !self.anonymous);
+            let sent = session.and_then(|_| self.token().ok());
+            let answer = send()?;
+            if !refused(&answer) {
+                return Ok((answer, false));
+            }
+            let (Some(session), Some(sent), false) = (session, sent, asked) else {
+                return Ok((answer, asked));
+            };
+            match session.renew_rejected(&self.key, &sent) {
+                Ok(true) => asked = true,
+                Ok(false) if !adopted => adopted = true,
+                Ok(false) => return Ok((answer, true)),
+                // The issuer no longer takes this machine: that is what to say.
+                Err(e) if e.details["reason"] == "login_revoked" => return Err(e),
+                // It could not be asked: the server's refusal stands.
+                Err(_) => return Ok((answer, adopted)),
+            }
+        }
+    }
+
     pub(crate) fn token(&self) -> Result<String> {
         if let Some(session) = &self.session {
             session.renew(&self.key)?;
@@ -1005,21 +1109,42 @@ impl Client {
     /// `GET <url><path>` with the token and its proof, as they are sent to `/v1`: the HTTP status and the
     /// body. The address is always this server's; redirects are not followed.
     pub fn get(&self, path: &str) -> Result<(u16, Vec<u8>)> {
-        let request = Request::get(path)
-            .header(header::HOST, self.authority.as_str())
-            .header(header::ACCEPT, "application/json")
-            .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
-            .header(header::USER_AGENT, "jig");
-        let request = self
-            .signed(request, "GET", &format!("{}{path}", self.endpoint.url))?
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| fail(format!("petición inválida: {e}")))?;
-        exchange(&self.tls, &self.route, request, SLACK)
+        let build = || {
+            let request = Request::get(path)
+                .header(header::HOST, self.authority.as_str())
+                .header(header::ACCEPT, "application/json")
+                .header(header::ACCEPT_LANGUAGE, jig_types::lang::current().code())
+                .header(header::USER_AGENT, "jig");
+            self.signed(request, "GET", &format!("{}{path}", self.endpoint.url))?
+                .body(Full::new(Bytes::new()))
+                .map_err(|e| fail(format!("petición inválida: {e}")))
+        };
+        let (answer, _) = self.renewing(
+            || over_kept(&self.tls, &self.route, &build, SLACK),
+            |answer| answer.status == 401,
+        )?;
+        Ok((answer.status, answer.body))
     }
 
     /// Sends one request with the id `id` and returns the HTTP status and the whole answer, the same
     /// object the local socket answers. `Err` means there is no answer: repeat with the same `id`.
+    /// A token the server turns down before it expires is renewed and the request sent again with
+    /// the same `id`, once.
     pub fn request(&self, id: &str, op: &str, args: Value) -> Result<(u16, Value)> {
+        let ((status, mut reply), again) = self.renewing(
+            || self.request_once(id, op, args.clone()),
+            |(status, reply)| retry::token_rejected(*status, reply),
+        )?;
+        if again && retry::token_rejected(status, &reply) {
+            let (authority, url) = (&self.authority, &self.endpoint.url);
+            reply["error"]["message"] = json!(tr!(
+                es: "{authority} rechazó el token y también uno recién renovado: no se insiste. Entra de nuevo con jig login {url}",
+                en: "{authority} turned down the token and also a newly renewed one: not trying again. Sign in again with jig login {url}"));
+        }
+        Ok((status, reply))
+    }
+
+    fn request_once(&self, id: &str, op: &str, args: Value) -> Result<(u16, Value)> {
         let path = format!("/v1/{op}");
         let limit = patience(op, &args);
         let mut body = json!({"id": id, "op": op, "args": args});
@@ -1231,15 +1356,22 @@ mod reuse_tests {
         OneInSilence,
         /// Reads the second request of a connection and closes without answering it.
         LosesTheSecond,
+        /// Turns down the token of its first requests: so many of them.
+        RefusesTokens(usize),
+        /// Turns a request down from its headers and closes, its body unread.
+        RefusesUnread,
     }
 
     #[derive(Default)]
     struct Seen {
         connections: AtomicUsize,
         requests: AtomicUsize,
+        bodies: Mutex<Vec<String>>,
     }
 
     fn answer(tcp: Socket, config: Arc<rustls::ServerConfig>, serves: Serves, seen: &Seen) {
+        // An answer held back to be sent with more would be thrown away by closing.
+        tcp.set_nodelay(true).unwrap();
         let session = rustls::ServerConnection::new(config).unwrap();
         let mut stream = rustls::StreamOwned::new(session, tcp);
         for turn in 1.. {
@@ -1256,24 +1388,38 @@ mod reuse_tests {
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length:"))
                 .map_or(0, |n| n.trim().parse().unwrap());
-            stream.read_exact(&mut vec![0u8; length]).unwrap();
-            seen.requests.fetch_add(1, Ordering::SeqCst);
+            let unread = serves == Serves::RefusesUnread;
+            let mut body = vec![0u8; if unread { 0 } else { length }];
+            stream.read_exact(&mut body).unwrap();
+            let request = seen.requests.fetch_add(1, Ordering::SeqCst);
+            let body = String::from_utf8(body).unwrap();
+            seen.bodies.lock().unwrap().push(body);
             if serves == Serves::LosesTheSecond && turn == 2 {
                 return;
             }
-            let body = r#"{"ok":true,"result":{}}"#;
+            let refused = match serves {
+                Serves::RefusesTokens(n) => request < n,
+                _ => unread,
+            };
+            let (status, body) = match refused {
+                true => (
+                    "401 Unauthorized",
+                    r#"{"ok":false,"error":{"code":"Unauthenticated","message":"no autenticado","details":{"reason":"unauthenticated"}}}"#,
+                ),
+                false => ("200 OK", r#"{"ok":true,"result":{}}"#),
+            };
             let close = if serves == Serves::OneAndSays {
                 "connection: close\r\n"
             } else {
                 ""
             };
             let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n{close}\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\n{close}\r\n{body}",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).unwrap();
             stream.flush().unwrap();
-            if matches!(serves, Serves::OneAndSays | Serves::OneInSilence) {
+            if unread || matches!(serves, Serves::OneAndSays | Serves::OneInSilence) {
                 return;
             }
         }
@@ -1378,6 +1524,95 @@ mod reuse_tests {
         assert_eq!(land(&client).unwrap().0, 200);
         assert!(land(&client).is_err());
         assert_eq!(counts(&seen), (1, 2));
+    }
+
+    /// An issuer that counts how often it is asked.
+    struct Issuer(Arc<AtomicUsize>);
+
+    impl crate::login::Http for Issuer {
+        fn send(&self, _: &str, _: Option<(&str, &str)>) -> Result<(u16, Vec<u8>)> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let reply = json!({"access_token": token(n + 1), "refresh_token": "r"});
+            Ok((200, reply.to_string().into_bytes()))
+        }
+    }
+
+    /// A token far from expiring, the `n`th one.
+    fn token(n: usize) -> String {
+        format!("h.{}.{n}", b64(br#"{"exp":99999999999}"#))
+    }
+
+    /// `client` with a session in `dir`, and how often its issuer is asked.
+    fn signed_in(client: Client, dir: &Path) -> (Client, Arc<AtomicUsize>) {
+        let session = json!({"server": "https://s.test", "issuer": "https://i.test",
+            "token_endpoint": "https://i.test/token", "ca_file": null, "client_id": "jig"});
+        std::fs::write(dir.join("session.json"), session.to_string()).unwrap();
+        std::fs::write(dir.join("refresh"), "r").unwrap();
+        std::fs::write(Session::token_file(dir), token(0)).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let session = Session::with_http(dir, Box::new(Issuer(Arc::clone(&asked))))
+            .unwrap()
+            .unwrap();
+        let mut client = client.with_session(session);
+        client.anonymous = false;
+        (client, asked)
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "BSD throws away the unread answer when the reset arrives: it is asked again then"
+    )]
+    fn a_refusal_sent_while_the_body_goes_up_is_read_and_not_told_as_a_cut() {
+        let _alone = alone();
+        let (client, seen, _dir) = server(Serves::RefusesUnread);
+        let client = client();
+        let args = json!({"data": "x".repeat(8 << 20)});
+        for n in 1..=20 {
+            let answer = client.request(&format!("x-{n}"), "blob_put", args.clone());
+            assert_eq!(answer.map(|a| a.0).map_err(|e| e.message), Ok(401), "{n}");
+        }
+        assert_eq!(counts(&seen), (20, 20));
+    }
+
+    #[test]
+    fn a_token_turned_down_is_renewed_and_the_same_request_goes_again_once() {
+        let (client, seen, dir) = server(Serves::RefusesTokens(1));
+        let (client, asked) = signed_in(client(), dir.path());
+        let (status, reply) = client.request("x-1", "land", json!({})).unwrap();
+        assert_eq!((status, reply["ok"] == true), (200, true), "{reply}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let bodies = seen.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same id and arguments");
+    }
+
+    #[test]
+    fn a_new_token_turned_down_too_is_not_asked_for_again() {
+        for (lang, said) in [
+            (jig_types::lang::Lang::Es, "uno recién renovado"),
+            (jig_types::lang::Lang::En, "a newly renewed one"),
+        ] {
+            let _lang = jig_types::lang::enter(Some(lang));
+            let (client, seen, dir) = server(Serves::RefusesTokens(9));
+            let (client, asked) = signed_in(client(), dir.path());
+            let (status, reply) = client.request("x-2", "land", json!({})).unwrap();
+            assert_eq!(status, 401);
+            assert!(
+                reply["error"]["message"].as_str().unwrap().contains(said),
+                "{reply}"
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert_eq!(counts(&seen).1, 2);
+        }
+    }
+
+    #[test]
+    fn a_read_renews_a_token_turned_down_too() {
+        let (client, seen, dir) = server(Serves::RefusesTokens(1));
+        let (client, asked) = signed_in(client(), dir.path());
+        assert_eq!(client.get("/v1/tip").unwrap().0, 200);
+        assert_eq!((asked.load(Ordering::SeqCst), counts(&seen).1), (1, 2));
     }
 
     #[test]

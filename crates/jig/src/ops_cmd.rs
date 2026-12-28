@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
 use crate::service::ServiceOpts;
-use crate::{App, EXIT_OTHER, EXIT_RETRY, EXIT_USAGE, err, out};
+use crate::{App, EXIT_OTHER, EXIT_RETRY, EXIT_USAGE, err, out, style};
 
 /// `jig health` exit codes, as monitors expect them: 0 healthy, 1 degraded, 2 down or critical.
 pub const HEALTH_WARN: u8 = 1;
@@ -290,6 +290,10 @@ fn ms_text(ms: u64) -> String {
     }
 }
 
+fn failed() -> String {
+    style::bad(msg!(es: "Falló", en: "Failed").get())
+}
+
 fn default_backups_dir() -> Option<PathBuf> {
     std::env::var_os("JIG_BACKUPS")
         .filter(|d| !d.is_empty())
@@ -355,7 +359,7 @@ impl App {
                 json!({"ok": false, "error": {"code": e.code, "message": e.message, "details": e.details}})
             ));
         } else {
-            err(&format!("Error: {}\n", crate::term::line(&e.message)));
+            err(&style::head(failed(), &crate::term::line(&e.message)));
         }
         match e.code {
             jig_types::ErrorCode::Busy | jig_types::ErrorCode::Unavailable => EXIT_RETRY,
@@ -375,7 +379,9 @@ impl App {
         let dest = match dest.map(PathBuf::from).or_else(default_backups_dir) {
             Some(d) => d,
             None => {
-                err(msg!(es: "No sé dónde guardar: pasa <destino> o define JIG_BACKUPS.\n", en: "I do not know where to save: pass <destination> or set JIG_BACKUPS.\n").get());
+                let word = msg!(es: "Sin destino", en: "No destination").get();
+                let why = msg!(es: "no sé dónde guardar: pasa <destino> o define JIG_BACKUPS", en: "I do not know where to save: pass <destination> or set JIG_BACKUPS").get();
+                err(&style::head(style::bad(word), why));
                 return EXIT_USAGE;
             }
         };
@@ -412,20 +418,20 @@ impl App {
             ));
             return 0;
         }
-        let mut text =
-            tr!(es: "Respaldo listo: {}\n", en: "Backup ready: {}\n", report.dir.display());
+        let word = msg!(es: "Respaldo listo", en: "Backup ready").get();
+        let mut text = style::head(style::good(word), &report.dir.display().to_string());
         for p in &report.manifest.projects {
-            text.push_str(&format!(
-                "  {} @{}: {} blobs, {}\n",
+            text.push_str(&style::plain(&format!(
+                "{} @{}: {} blobs, {}",
                 p.name,
                 p.tip,
                 p.blobs,
                 human_bytes(p.blob_bytes)
-            ));
+            )));
         }
-        text.push_str(&tr!(
-            es: "Copia: {} ({} archivos clonados, {} copiados). Verificación: {} ({}).\n",
-            en: "Copy: {} ({} files cloned, {} copied). Verification: {} ({}).\n",
+        text.push_str(&style::detail(&tr!(
+            es: "copia {} ({} archivos clonados, {} copiados) · verificación {} ({})",
+            en: "copy {} ({} files cloned, {} copied) · verification {} ({})",
             ms_text(report.copy_ms),
             report.cloned,
             report.copied,
@@ -445,11 +451,11 @@ impl App {
                     report.hashed
                 )
             }
-        ));
+        )));
         for name in &report.removed {
-            text.push_str(
-                &tr!(es: "Retención: borrado {name}\n", en: "Retention: deleted {name}\n"),
-            );
+            text.push_str(&style::plain(
+                &tr!(es: "retención: borrado {name}", en: "retention: deleted {name}"),
+            ));
         }
         out(&text);
         0
@@ -471,29 +477,33 @@ impl App {
             return 0;
         }
         if list.is_empty() {
-            out(&tr!(
-                es: "No hay respaldos completos en {}.\n",
-                en: "No complete backups in {}.\n",
-                dest.display()
+            let word = msg!(es: "Sin respaldos", en: "No backups").get();
+            out(&style::head(
+                style::good(word),
+                &tr!(es: "completos en {}", en: "complete ones in {}", dest.display()),
             ));
             return 0;
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let mut text = tr!(es: "Respaldos en {}:\n", en: "Backups in {}:\n", dest.display());
+        let word = msg!(es: "Respaldos", en: "Backups").get();
+        let mut text = style::head(
+            style::good(word),
+            &tr!(es: "en {}", en: "in {}", dest.display()),
+        );
         for (name, m) in &list {
             let tips: Vec<String> = m
                 .projects
                 .iter()
                 .map(|p| format!("{} @{}", p.name, p.tip))
                 .collect();
-            text.push_str(&tr!(
-                es: "  {name}  hace {}  {}\n",
-                en: "  {name}  {} ago  {}\n",
+            text.push_str(&style::plain(&tr!(
+                es: "{name}  hace {}  {}",
+                en: "{name}  {} ago  {}",
                 human_age(now.saturating_sub(m.created_unix_ms) / 1000),
                 tips.join(", ")
-            ));
+            )));
         }
         out(&text);
         0
@@ -509,7 +519,7 @@ impl App {
         let dir = match resolve_backup(Path::new(backup)) {
             Ok(d) => d,
             Err(m) => {
-                err(&format!("Error: {m}\n"));
+                err(&style::head(failed(), &m));
                 return EXIT_OTHER;
             }
         };
@@ -528,23 +538,31 @@ impl App {
                         "problem_count": report.problem_count, "hashed": report.hashed, "ms": ms})
                 ));
             } else if report.ok() {
-                out(&tr!(
-                    es: "Respaldo íntegro: {} ({} blobs, {} comprobados por hash en {}).\n",
-                    en: "Backup intact: {} ({} blobs, {} checked by hash in {}).\n",
-                    dir.display(),
-                    report.hashed,
-                    human_bytes(report.hashed_bytes),
-                    ms_text(ms)
+                let word = msg!(es: "Respaldo íntegro", en: "Backup intact").get();
+                out(&style::head(
+                    style::good(word),
+                    &tr!(
+                        es: "{} ({} blobs, {} comprobados por hash en {})",
+                        en: "{} ({} blobs, {} checked by hash in {})",
+                        dir.display(),
+                        report.hashed,
+                        human_bytes(report.hashed_bytes),
+                        ms_text(ms)
+                    ),
                 ));
             } else {
-                err(&tr!(
-                    es: "Respaldo DAÑADO: {} ({} problema(s)):\n",
-                    en: "Backup DAMAGED: {} ({} problem(s)):\n",
-                    dir.display(),
-                    report.problem_count
+                let word = msg!(es: "Respaldo DAÑADO", en: "Backup DAMAGED").get();
+                err(&style::head(
+                    style::bad(word),
+                    &tr!(
+                        es: "{} ({} problema(s))",
+                        en: "{} ({} problem(s))",
+                        dir.display(),
+                        report.problem_count
+                    ),
                 ));
                 for p in &report.problems {
-                    err(&format!("  - {p}\n"));
+                    err(&style::plain(&format!("- {p}")));
                 }
             }
             return if report.ok() { 0 } else { EXIT_OTHER };
@@ -571,46 +589,45 @@ impl App {
             ));
             return 0;
         }
-        let mut text = tr!(
-            es: "Restaurado en {} desde {}\n",
-            en: "Restored to {} from {}\n",
-            report.home.display(),
-            dir.display()
+        let word = msg!(es: "Restaurado", en: "Restored").get();
+        let mut text = style::head(
+            style::good(word),
+            &tr!(es: "en {} desde {}", en: "to {} from {}", report.home.display(), dir.display()),
         );
         for p in &report.projects {
-            text.push_str(&format!(
-                "  {} @{} ({} blobs, {})\n",
+            text.push_str(&style::plain(&format!(
+                "{} @{} ({} blobs, {})",
                 p.name,
                 p.tip,
                 p.blobs,
                 human_bytes(p.blob_bytes)
-            ));
+            )));
         }
-        text.push_str(&tr!(
-            es: "Verificado antes de escribir: {} ({} blobs por hash). Copia: {} ({} clonados, {} copiados).\n",
-            en: "Verified before writing: {} ({} blobs by hash). Copy: {} ({} cloned, {} copied).\n",
+        text.push_str(&style::detail(&tr!(
+            es: "verificado antes de escribir: {} ({} blobs por hash) · copia {} ({} clonados, {} copiados)",
+            en: "verified before writing: {} ({} blobs by hash) · copy {} ({} cloned, {} copied)",
             ms_text(report.verify_ms),
             report.hashed,
             ms_text(report.copy_ms),
             report.cloned,
             report.copied
-        ));
+        )));
         if !report.resumed.is_empty() {
             let left: Vec<String> = report
                 .resumed
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            text.push_str(&tr!(
-                es: "Había una restauración sin terminar: se aplicaron sus revocaciones y se quitó lo apartado ({}).\n",
-                en: "There was an unfinished restore: its revocations were applied and what it had set aside was removed ({}).\n",
+            text.push_str(&style::plain(&tr!(
+                es: "había una restauración sin terminar: se aplicaron sus revocaciones y se quitó lo apartado ({})",
+                en: "there was an unfinished restore: its revocations were applied and what it had set aside was removed ({})",
                 left.join(", ")
-            ));
+            )));
         }
         let revoked = &report.revocations;
-        text.push_str(&tr!(
-            es: "Runners revocados: {} en total. Lista de {}: {}.\n",
-            en: "Revoked runners: {} in total. List from {}: {}.\n",
+        text.push_str(&style::plain(&tr!(
+            es: "runners revocados: {} en total. Lista de {}: {}",
+            en: "revoked runners: {} in total. List from {}: {}",
             revoked.merged,
             revoked.source.display(),
             if revoked.found {
@@ -618,24 +635,24 @@ impl App {
             } else {
                 msg!(es: "NO encontrada; si ese hogar está en otra ruta, repite con --revoked-from", en: "NOT found; if that home is at another path, run again with --revoked-from").get().into()
             }
-        ));
+        )));
         if let Some(unread) = &revoked.unread {
-            text.push_str(&tr!(
-                es: "Aviso: no se pudo leer la lista de {}.\n",
-                en: "Note: could not read the list from {}.\n",
+            text.push_str(&style::plain(&tr!(
+                es: "aviso: no se pudo leer la lista de {}",
+                en: "note: could not read the list from {}",
                 unread.display()
-            ));
+            )));
         }
-        text.push_str(msg!(
-            es: "Revisa los grupos de los proyectos (jig project group) y repite las revocaciones que falten.\n",
-            en: "Check the project groups (jig project group) and repeat any missing revocations.\n"
+        text.push_str(&style::plain(msg!(
+            es: "revisa los grupos de los proyectos (jig project group) y repite las revocaciones que falten",
+            en: "check the project groups (jig project group) and repeat any missing revocations"
         )
-        .get());
-        text.push_str(&tr!(
-            es: "Para usarlo: jigd --home {} --work <carpeta de trabajo>\n",
-            en: "To use it: jigd --home {} --work <work folder>\n",
+        .get()));
+        text.push_str(&style::next(&tr!(
+            es: "jigd --home {} --work <carpeta de trabajo>",
+            en: "jigd --home {} --work <work folder>",
             report.home.display()
-        ));
+        )));
         out(&text);
         0
     }
@@ -706,16 +723,24 @@ impl App {
                 .collect();
             out(&format!("{v}\n"));
         } else {
+            let mut text = health_text(&health);
             if let Some(url) = &asked {
-                out(&tr!(es: "Servidor consultado: {url}\n", en: "Server asked: {url}\n"));
+                // Under the first line, which stays the verdict.
+                let at = text.find('\n').map_or(text.len(), |i| i + 1);
+                text.insert_str(
+                    at,
+                    &style::plain(
+                        &tr!(es: "servidor consultado: {url}", en: "server asked: {url}"),
+                    ),
+                );
             }
-            out(&health_text(&health));
+            out(&text);
             for (server, project) in &grants {
                 let (server, project) = (crate::term::line(server), crate::term::line(project));
-                out(&tr!(
-                    es: "Permiso permanente: las órdenes de {project} de {server} corren sin preguntar (se quita con jig --server {server} --project {project} trust --revoke).\n",
-                    en: "Standing permission: the commands of {project} from {server} run without asking (remove it with jig --server {server} --project {project} trust --revoke).\n"
-                ));
+                out(&style::plain(&tr!(
+                    es: "Permiso permanente: las órdenes de {project} de {server} corren sin preguntar (se quita con jig --server {server} --project {project} trust --revoke)",
+                    en: "Standing permission: the commands of {project} from {server} run without asking (remove it with jig --server {server} --project {project} trust --revoke)"
+                )));
             }
             if asked.is_none()
                 && let Some(hint) = crate::permit::hint()
@@ -738,46 +763,45 @@ fn absolute(p: &str) -> PathBuf {
 
 /// The text of `jig health`.
 pub fn health_text(h: &Value) -> String {
-    let status = h["status"].as_str().unwrap_or("crit");
-    let mut text = format!(
-        "jig health: {}\n",
-        match status {
-            "ok" => "OK",
-            "warn" => msg!(es: "ATENCIÓN", en: "WARNING").get(),
-            _ => msg!(es: "CRÍTICO", en: "CRITICAL").get(),
-        }
-    );
+    let word = match h["status"].as_str().unwrap_or("crit") {
+        "ok" => style::good(msg!(es: "Salud OK", en: "Health OK").get()),
+        "warn" => style::bold(msg!(es: "Salud ATENCIÓN", en: "Health WARNING").get()),
+        _ => style::bad(msg!(es: "Salud CRÍTICO", en: "Health CRITICAL").get()),
+    };
+    let mut text = style::head(word, "");
     let u = |v: &Value| v.as_u64();
     if h["server"].is_object() {
         let s = &h["server"];
-        text.push_str(&tr!(
-            es: "Servidor: en marcha desde hace {} (pid {}, versión {}, build {}), hogar {}\n",
-            en: "Server: running for {} (pid {}, version {}, build {}), home {}\n",
+        text.push_str(&style::plain(&tr!(
+            es: "servidor en marcha desde hace {} (pid {}, versión {}, build {}), hogar {}",
+            en: "server running for {} (pid {}, version {}, build {}), home {}",
             human_age(u(&s["uptime_s"]).unwrap_or(0)),
             u(&s["pid"]).unwrap_or(0),
             s["version"].as_str().unwrap_or("?"),
             s["build"].as_str().unwrap_or("?"),
             s["home"].as_str().unwrap_or("?"),
-        ));
+        )));
         if let (Some(open), Some(soft)) = (u(&s["open_files"]), u(&s["nofile_soft"])) {
-            text.push_str(&tr!(
-                es: "Descriptores: {open} abiertos de {soft}; conexiones {} (tope {}).\n",
-                en: "Descriptors: {open} open of {soft}; connections {} (limit {}).\n",
+            text.push_str(&style::detail(&tr!(
+                es: "descriptores: {open} abiertos de {soft}; conexiones {} (tope {})",
+                en: "descriptors: {open} open of {soft}; connections {} (limit {})",
                 u(&s["connections"]).unwrap_or(0),
                 u(&s["max_connections"]).unwrap_or(0)
-            ));
+            )));
         }
         if let Some(why) = s["host_only_why"].as_str() {
-            text.push_str(&format!("host_only: {why}\n"));
+            text.push_str(&style::plain(&format!("host_only: {why}")));
         }
         if let Some(cuts) = u(&s["open_cuts"]).filter(|c| *c > 0) {
-            text.push_str(&tr!(
-                es: "Tropiezos de agentes abiertos: {cuts} (jig cuts los lista).\n",
-                en: "Open agent stumbles: {cuts} (jig cuts lists them).\n"
-            ));
+            text.push_str(&style::plain(&tr!(
+                es: "tropiezos de agentes abiertos: {cuts} (jig cuts los lista)",
+                en: "open agent stumbles: {cuts} (jig cuts lists them)"
+            )));
         }
     } else {
-        text.push_str(msg!(es: "Servidor: no responde\n", en: "Server: does not answer\n").get());
+        text.push_str(&style::plain(
+            msg!(es: "Servidor: no responde", en: "Server: does not answer").get(),
+        ));
     }
     if h["server"].is_object() {
         let d = &h["disk"];
@@ -787,12 +811,12 @@ pub fn health_text(h: &Value) -> String {
             }
             _ => msg!(es: "sin dato", en: "no data").get().into(),
         };
-        text.push_str(&tr!(
-            es: "Disco: {disk}. Almacén: {}\n",
-            en: "Disk: {disk}. Store: {}\n",
+        text.push_str(&style::plain(&tr!(
+            es: "disco: {disk}. Almacén: {}",
+            en: "disk: {disk}. Store: {}",
             u(&h["store_bytes"]).map_or(msg!(es: "sin dato", en: "no data").get().into(), human_bytes)
-        ));
-        text.push_str(msg!(es: "Proyectos:\n", en: "Projects:\n").get());
+        )));
+        text.push_str(&style::detail(msg!(es: "proyectos", en: "projects").get()));
         for p in h["projects"].as_array().into_iter().flatten() {
             let v = &p["verify"];
             let marker = |m: &Value, name: &str| match (u(&m["tx"]), u(&m["age_s"])) {
@@ -806,9 +830,9 @@ pub fn health_text(h: &Value) -> String {
                 _ => tr!(es: "{name} ninguno", en: "{name} none"),
             };
             let q = &p["queue"];
-            text.push_str(&tr!(
-                es: "  {:<14} @{}  último cambio hace {}  cola {}{}  {}  {}  sin verificar {} (completo {})  verificador {}{}\n",
-                en: "  {:<14} @{}  last change {} ago  queue {}{}  {}  {}  unverified {} (full {})  verifier {}{}\n",
+            text.push_str(&style::plain(&tr!(
+                es: "{:<14} @{}  último cambio hace {}  cola {}{}  {}  {}  sin verificar {} (completo {})  verificador {}{}",
+                en: "{:<14} @{}  last change {} ago  queue {}{}  {}  {}  unverified {} (full {})  verifier {}{}",
                 p["name"].as_str().unwrap_or("?"),
                 u(&p["tip"]).unwrap_or(0),
                 u(&p["tip_age_s"]).map_or("?".into(), human_age),
@@ -820,25 +844,25 @@ pub fn health_text(h: &Value) -> String {
                 u(&v["unfull"]).unwrap_or(0),
                 v["mode"].as_str().unwrap_or("?"),
                 v["running"].as_str().map_or(String::new(), |ph| tr!(es: ", corriendo ({ph})", en: ", running ({ph})")),
-            ));
+            )));
             if v["incident"].is_object() {
-                text.push_str(&tr!(
-                    es: "    incidente abierto hace {}: {}\n",
-                    en: "    incident open for {}: {}\n",
+                text.push_str(&style::plain(&tr!(
+                    es: "  incidente abierto hace {}: {}",
+                    en: "  incident open for {}: {}",
                     human_age(u(&v["incident"]["age_s"]).unwrap_or(0)),
                     crate::stored::shown_message(
                         v["incident"]["summary"].as_str().unwrap_or("")
                     )
-                ));
+                )));
             }
         }
         for b in h["broken"].as_array().into_iter().flatten() {
-            text.push_str(&tr!(
-                es: "  {:<14} NO ABRIÓ ({})\n",
-                en: "  {:<14} DID NOT OPEN ({})\n",
+            text.push_str(&style::plain(&style::bad(&tr!(
+                es: "{:<14} NO ABRIÓ ({})",
+                en: "{:<14} DID NOT OPEN ({})",
                 b["name"].as_str().unwrap_or("?"),
                 b["code"].as_str().unwrap_or("?")
-            ));
+            ))));
         }
         if h["backups"].is_object() {
             let b = &h["backups"];
@@ -854,37 +878,33 @@ pub fn health_text(h: &Value) -> String {
                     )
                 })
                 .collect();
-            text.push_str(&match u(&b["latest"]["age_s"]) {
+            text.push_str(&style::plain(&match u(&b["latest"]["age_s"]) {
                 Some(age) => tr!(
-                    es: "Respaldos en {}: {}, el último hace {} ({})\n",
-                    en: "Backups in {}: {}, latest {} ago ({})\n",
+                    es: "respaldos en {}: {}, el último hace {} ({})",
+                    en: "backups in {}: {}, latest {} ago ({})",
                     b["dir"].as_str().unwrap_or("?"),
                     u(&b["count"]).unwrap_or(0),
                     human_age(age),
                     tips.join(", ")
                 ),
                 None => tr!(
-                    es: "Respaldos en {}: ninguno\n",
-                    en: "Backups in {}: none\n",
+                    es: "respaldos en {}: ninguno",
+                    en: "backups in {}: none",
                     b["dir"].as_str().unwrap_or("?")
                 ),
-            });
+            }));
         }
     }
-    let problems = h["problems"].as_array().cloned().unwrap_or_default();
-    if !problems.is_empty() {
-        text.push_str(msg!(es: "Problemas:\n", en: "Problems:\n").get());
-        for p in &problems {
-            text.push_str(&format!(
-                "  [{}] {}\n",
-                if p["level"] == "crit" {
-                    msg!(es: "crítico", en: "critical").get()
-                } else {
-                    msg!(es: "atención", en: "warning").get()
-                },
-                p["text"].as_str().unwrap_or("")
-            ));
-        }
+    for p in h["problems"].as_array().into_iter().flatten() {
+        text.push_str(&style::plain(&format!(
+            "[{}] {}",
+            if p["level"] == "crit" {
+                msg!(es: "crítico", en: "critical").get()
+            } else {
+                msg!(es: "atención", en: "warning").get()
+            },
+            p["text"].as_str().unwrap_or("")
+        )));
     }
     text
 }
@@ -921,7 +941,8 @@ mod tests {
             "backups": null,
         });
         let t = health_text(&h);
-        assert!(t.starts_with("jig health: ATENCIÓN"), "{t}");
+        let plain = crate::style::paint(&t, false, str::to_string);
+        assert!(plain.starts_with("Salud ATENCIÓN"), "{t}");
         assert!(
             t.contains("@verde @60 (hace 1 h)") && t.contains("@verde-completo ninguno"),
             "{t}"

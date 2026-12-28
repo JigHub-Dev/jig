@@ -28,7 +28,7 @@ pub struct PlannedMember {
     /// Position of the change in the input list.
     pub index: usize,
     /// The trunk after this change and every member before it (before any regeneration).
-    pub after: Manifest,
+    pub after: Arc<Manifest>,
     /// What this change added to the previous member's tree (or to the tip).
     pub changes: Vec<Change>,
     /// Paths a rule combined from both sides.
@@ -145,7 +145,7 @@ pub fn plan_batch<E>(
     merger: &dyn ContentMerger,
     veto: &mut dyn FnMut(usize, &Manifest, &Manifest) -> Result<(), E>,
 ) -> BatchPlan<E> {
-    let mut acc = tip.clone();
+    let mut last: Option<Arc<Manifest>> = None;
     let mut touched: BTreeMap<RelPath, usize> = BTreeMap::new();
     let mut members = Vec::new();
     let mut rejected = Vec::new();
@@ -160,7 +160,8 @@ pub fn plan_batch<E>(
             Some(ahead) => ahead,
             None => merger,
         };
-        match land_plan(input.base, input.photo, &acc, merger_now) {
+        let acc = last.as_deref().unwrap_or(tip);
+        match land_plan(input.base, input.photo, acc, merger_now) {
             Err(conflicts) => {
                 let blocking = conflicts
                     .0
@@ -191,16 +192,17 @@ pub fn plan_batch<E>(
                 moved,
                 ..
             }) => {
-                if let Err(e) = veto(index, &acc, &new_trunk) {
+                if let Err(e) = veto(index, acc, &new_trunk) {
                     rejected.push((index, Rejection::Vetoed(e)));
                     continue;
                 }
                 for change in &changes_vs_tip {
                     touched.insert(change.path.clone(), index);
                 }
+                let after = Arc::new(new_trunk);
                 members.push(PlannedMember {
                     index,
-                    after: new_trunk.clone(),
+                    after: Arc::clone(&after),
                     changes: changes_vs_tip,
                     joined,
                     regenerate,
@@ -215,7 +217,7 @@ pub fn plan_batch<E>(
                             .map_or_else(Vec::new, |m: &PlannedMember| m.changes.clone()),
                     ),
                 });
-                acc = new_trunk;
+                last = Some(after);
             }
         }
     }

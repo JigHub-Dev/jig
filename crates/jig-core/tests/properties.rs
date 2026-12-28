@@ -166,12 +166,10 @@ fn land_never_loses_trunk_work_and_conflicts_leave_no_plan() {
                     LandPlan::Changes {
                         new_trunk,
                         changes_vs_tip,
-                        new_base,
                         ..
                     } => {
                         assert_eq!(apply(&tip, &changes_vs_tip), new_trunk);
                         assert!(!changes_vs_tip.is_empty());
-                        assert_eq!(new_base, new_trunk);
                         new_trunk
                     }
                 };

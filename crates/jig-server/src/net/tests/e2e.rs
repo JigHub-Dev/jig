@@ -186,6 +186,8 @@ jwks = "file://{dir}/jwks.json"
             ..Default::default()
         };
         IMPORT_ROOT.with(|r| policy.intake.import_roots.extend(r.borrow().clone()));
+        // The servers of every test live in this one process: 256 open files, what macOS gives, are few.
+        jig_fs::raise_nofile_limit();
         let server = Arc::new(Server::open_with(home.path(), work.path(), policy).unwrap());
         let (net, serving) = server.start_net_stoppable(cfg).unwrap();
         let src = tempfile::Builder::new().prefix("s").tempdir().unwrap();
@@ -2249,4 +2251,26 @@ fn what_leaves_by_the_network_says_no_path_of_the_server() {
             }
         }
     });
+}
+
+/// The folders of a server on the network are of many people: none is compared with another.
+#[test]
+fn a_server_on_the_network_compares_no_drafts() {
+    let fx = Fixture::start("", "");
+    let folders = [
+        ("one", "fn a() {}\nfn shared() {}\n"),
+        ("two", "fn shared() {}\nfn a() {}\n"),
+    ]
+    .map(|(task, text)| {
+        let r = fx.local(
+            "start",
+            json!({"project": "demo", "task": task, "agent": task}),
+        );
+        let path = PathBuf::from(r["path"].as_str().unwrap());
+        std::fs::write(path.join("src/a.rs"), text).unwrap();
+        r["folder"].clone()
+    });
+    fx.local("status", json!({"folder": folders[1]}));
+    let told = fx.local("status", json!({"folder": folders[0]}))["notices"].to_string();
+    assert!(!told.contains("shared ("), "{told}");
 }

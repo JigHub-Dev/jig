@@ -605,7 +605,19 @@ impl Store {
     /// enters the trunk together with it.
     pub fn put_manifest_after(&self, previous: &Hash, manifest: &Manifest) -> Result<Hash> {
         manifest.validate()?;
-        self.keep_manifest(manifest, Some(*previous), false)
+        self.keep_manifest(manifest, Some((*previous, None)), false)
+    }
+
+    /// Like [`Store::put_manifest_after`] for who holds the tree of `previous`: it is not read again.
+    pub fn put_manifest_over(
+        &self,
+        previous: &Hash,
+        tree: &Manifest,
+        manifest: &Manifest,
+    ) -> Result<Hash> {
+        debug_assert_eq!(*previous, tree.hash());
+        manifest.validate()?;
+        self.keep_manifest(manifest, Some((*previous, Some(tree))), false)
     }
 
     /// Starts the manifests of a history that follows `previous`, whose tree is `tree`.
@@ -654,7 +666,7 @@ impl Store {
     fn keep_manifest(
         &self,
         manifest: &Manifest,
-        previous: Option<Hash>,
+        previous: Option<(Hash, Option<&Manifest>)>,
         charged: bool,
     ) -> Result<Hash> {
         // A `jigd` that does not know manifest records must refuse the project from now on.
@@ -662,11 +674,11 @@ impl Store {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.mark_packs_allowed()?;
         let base = match previous {
-            Some(hash) => Some(hash),
-            None if self.tip().0 > 0 => Some(self.record_head(self.tip())?.manifest),
+            Some(base) => Some(base),
+            None if self.tip().0 > 0 => Some((self.record_head(self.tip())?.manifest, None)),
             None => None,
         };
-        self.blobs.put_manifest(manifest, base.as_ref(), charged)
+        self.blobs.put_manifest(manifest, base, charged)
     }
 
     /// How many whole trees have been handed over to be stored: each one is validated, serialised
@@ -1063,6 +1075,13 @@ impl Store {
     /// Refuses a tree to enter after `before` that adds a second spelling of a name, or a path too
     /// long for a disk.
     pub fn check_new_names(&self, next: &Manifest, before: TxId) -> Result<()> {
+        // With the tree before at hand only the names it did not hold are looked at.
+        if before.0 > 0
+            && let Ok(head) = self.record_head(before)
+            && let Some(held) = MANIFESTS.get(&(self.root.clone(), head.manifest))
+        {
+            return next.check_new_names(&held);
+        }
         if !next.has_questionable_names() {
             return Ok(());
         }
@@ -1082,6 +1101,39 @@ impl Store {
         let entries = self.entries_after(record, &[])?;
         self.log.append_with(record, false)?;
         self.blobs.set_trunk_entries(&self.trunk, entries);
+        Ok(())
+    }
+
+    /// [`Store::append_unsynced`] for a run of records, written in one go: the same bytes on disk.
+    /// Nothing is written if one of them is refused. [`Store::sync_log`] flushes them.
+    pub fn append_run_unsynced(&self, records: &[TxRecord]) -> Result<()> {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let appended = self
+            .admit_run(records)
+            .and_then(|()| self.log.append_run_unsynced(records));
+        if appended.is_err() {
+            self.blobs.set_trunk_entries(&self.trunk, held);
+        }
+        appended
+    }
+
+    /// The checks of [`Store::append_unsynced`] for each record of a run.
+    fn admit_run(&self, records: &[TxRecord]) -> Result<()> {
+        let mut found = None;
+        for (at, record) in records.iter().enumerate() {
+            // A run that names one manifest has it looked for once.
+            if found != Some(record.manifest) {
+                if !self.blobs.contains(&record.manifest) {
+                    return Err(JigError::not_found(format!(
+                        "manifest blob {} does not exist",
+                        record.manifest
+                    )));
+                }
+                found = Some(record.manifest);
+            }
+            let entries = self.entries_after(record, &records[..at])?;
+            self.blobs.set_trunk_entries(&self.trunk, entries);
+        }
         Ok(())
     }
 
@@ -1115,6 +1167,12 @@ impl Store {
         self.log.record_reads()
     }
 
+    /// Record `id` whose `changes` hold only the paths `pick` accepts, which is asked about every
+    /// one: what a listing reads, so that a change of a whole tree is not built to say one path.
+    pub fn record_picked(&self, id: TxId, pick: impl FnMut(&str) -> bool) -> Result<TxRecord> {
+        self.log.picked(id, pick)
+    }
+
     /// Records whose ids fall in `range`, clamped to `1..=tip`, in order.
     pub fn records(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxRecord>> {
         self.log.records(range)
@@ -1124,6 +1182,20 @@ impl Store {
     /// order as [`Store::records`].
     pub fn records_touched(&self, range: impl RangeBounds<u64>) -> Result<Vec<TxTouched>> {
         self.log.touched(range)
+    }
+
+    /// [`Store::records_touched`] handed over one at a time, without holding the whole range.
+    pub fn records_touched_each(
+        &self,
+        range: impl RangeBounds<u64>,
+        each: impl FnMut(TxTouched),
+    ) -> Result<()> {
+        self.log.touched_each(range, each)
+    }
+
+    /// How many records [`Store::records_touched_each`] has read (tests).
+    pub fn record_touched_reads(&self) -> u64 {
+        self.log.touched_reads()
     }
 
     /// The manifest after transaction `id`; the empty manifest for `@0`.

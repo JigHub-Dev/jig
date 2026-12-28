@@ -3,7 +3,9 @@
 
 // lang:begin
 
+use crate::card::AUTO_REASON;
 use jig_types::{msg, tr};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -66,6 +68,9 @@ pub struct Intake {
     pub refused_upload_s: u64,
     /// Seconds what a history upload left waiting is kept without being used.
     pub history_upload_ttl_s: u64,
+    /// Contents one upload of history may hold: Git objects and the history file. The memory of
+    /// `jigd` grows with them while they are applied, about 1.1 KB each.
+    pub history_objects_max: u64,
     /// While this file exists no upload is taken: whoever watches the disk makes it.
     pub disk_full_file: Option<std::path::PathBuf>,
     /// Megabytes a history on its way in may take over the quota of its project, at least.
@@ -170,6 +175,7 @@ impl Default for Intake {
             apply_max: 1,
             refused_upload_s: 3600,
             history_upload_ttl_s: 86_400,
+            history_objects_max: 200_000,
             disk_full_file: None,
             staging_slack_mb: 512,
             history_pending_per_identity_mb: None,
@@ -189,6 +195,8 @@ impl crate::server::Server {
             "max_file_bytes": crate::landfilter::DEFAULT_MAX_FILE_BYTES,
             "push_commits": self.intake.push_commits,
             "files_per_project": self.intake.quota.files_per_project,
+            "history_objects_max": self.intake.history_objects_max,
+            "import_max_bytes": self.intake.import_max(),
         })
     }
 }
@@ -227,6 +235,10 @@ impl Intake {
     }
 }
 
+/// What `history_objects_max` may say. Under a thousand no history of any use fits. Over ten
+/// million, `jigd` would ask for some 11 GB of memory to apply one: a slip of the hand.
+const HISTORY_OBJECTS: std::ops::RangeInclusive<u64> = 1_000..=10_000_000;
+
 /// `[intake]` of `<home>/jigd.toml` (or `explicit`); the defaults when there is no file or table.
 pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
     let path = explicit.map_or_else(
@@ -259,6 +271,13 @@ pub fn load_intake(home: &Path, explicit: Option<&Path>) -> Result<Intake> {
     let mut intake = file.intake;
     intake.import_allow_private = file.net.import_allow_private;
     intake.quota = file.quota;
+    let objects = intake.history_objects_max;
+    if !HISTORY_OBJECTS.contains(&objects) {
+        let (least, most) = (HISTORY_OBJECTS.start(), HISTORY_OBJECTS.end());
+        return Err(JigError::invalid(
+            tr!(es: "jigd.toml: [intake] history_objects_max = {objects} no vale: va de {least} a {most} (sin él, 200000)", en: "jigd.toml: [intake] history_objects_max = {objects} is not valid: it goes from {least} to {most} (without it, 200000)"),
+        ));
+    }
     Ok(intake)
 }
 
@@ -303,6 +322,15 @@ impl crate::server::Server {
     }
 }
 
+thread_local! {
+    static DRAFT_LEFT: Cell<Option<String>> = const { Cell::new(None) };
+}
+
+/// The folder whose refused draft this thread left in place since the last call.
+pub(crate) fn take_draft_left() -> Option<String> {
+    DRAFT_LEFT.take()
+}
+
 /// Whether `e` says the content was not stored for lack of room.
 pub(crate) fn refused_for_room(e: &JigError) -> bool {
     e.code == ErrorCode::QuotaExceeded || e.details["reason"] == "land_too_large"
@@ -333,7 +361,32 @@ impl Project {
     /// Takes back what a refused operation on `folder` stored: the photos that name it, the stat
     /// cache and the contents. With `draft` (a refused `land`) the whole draft of the last photo goes
     /// too; its files stay in the folder. Never fails the operation: what is left is for `gc`.
+    /// Automatic photos stay: they go only by age and, the oldest first, to make room. While the
+    /// project has some, the draft waits for the order to be asked again with room
+    /// ([`take_draft_left`]).
     pub(crate) fn forget_refused(&self, folder: &str, stored: Vec<Hash>, draft: bool) {
+        let mut draft = draft;
+        if draft && self.has_automatic_photos() {
+            DRAFT_LEFT.set(Some(folder.to_string()));
+            draft = false;
+        }
+        self.forget_stored(folder, stored, draft);
+    }
+
+    /// The draft of a refused `land` that no dropped photo could make room for.
+    pub(crate) fn forget_draft(&self, folder: &str) {
+        self.forget_stored(folder, Vec::new(), true);
+    }
+
+    fn has_automatic_photos(&self) -> bool {
+        let automatic = |p: &Project| {
+            (p.list_cards().unwrap_or_default().iter())
+                .any(|c| c.photos.iter().any(|p| p.reason == AUTO_REASON))
+        };
+        automatic(self) || self.other_trunks().iter().any(|p| automatic(p))
+    }
+
+    fn forget_stored(&self, folder: &str, stored: Vec<Hash>, draft: bool) {
         let done = (|| -> Result<()> {
             self.store.sync_blobs()?;
             let mut gone: HashSet<Hash> = stored.into_iter().collect();
@@ -348,6 +401,9 @@ impl Project {
                 }
                 let mut photos = Vec::new();
                 ctx.card.photos.retain(|p| {
+                    if p.reason == AUTO_REASON {
+                        return true;
+                    }
                     let names = gone.contains(&p.manifest)
                         || self
                             .store
@@ -1309,7 +1365,7 @@ mod limits_tests {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("jigd.toml"),
-            "[intake]\nland_max_mb = 128\npush_commits = 7\n\n[quota]\nfiles_per_project = 9\n",
+            "[intake]\nland_max_mb = 128\npush_commits = 7\nimport_max_mb = 3\nhistory_objects_max = 5000\n\n[quota]\nfiles_per_project = 9\n",
         )
         .unwrap();
         let policy = crate::policy::ServerPolicy {
@@ -1321,10 +1377,36 @@ mod limits_tests {
         assert_eq!(
             reply["result"]["limits"],
             json!({"land_max_mb": 128, "land_max_bytes": 128 << 20, "max_file_bytes": 10 << 20,
-                   "push_commits": 7, "files_per_project": 9}),
+                   "push_commits": 7, "files_per_project": 9,
+                   "history_objects_max": 5000, "import_max_bytes": 3 << 20}),
             "{reply}"
         );
         assert!(reply["result"]["capabilities"].is_array(), "{reply}");
+    }
+
+    #[test]
+    fn a_cap_on_history_objects_that_makes_no_sense_stops_the_start_and_is_named() {
+        let home = tempfile::tempdir().unwrap();
+        let load = |value: &str| {
+            let text = format!("[intake]\nhistory_objects_max = {value}\n");
+            std::fs::write(home.path().join("jigd.toml"), text).unwrap();
+            super::load_intake(home.path(), None)
+        };
+        for wrong in ["0", "999", "10000001", "-5"] {
+            let refused = load(wrong).unwrap_err().message;
+            assert!(refused.contains("[intake]"), "{wrong}: {refused}");
+            if wrong != "-5" {
+                assert!(
+                    refused.contains("history_objects_max"),
+                    "{wrong}: {refused}"
+                );
+                assert!(refused.contains(wrong), "{wrong}: {refused}");
+            }
+        }
+        for fine in [1_000, 200_000, 10_000_000] {
+            assert_eq!(load(&fine.to_string()).unwrap().history_objects_max, fine);
+        }
+        assert_eq!(super::Intake::default().history_objects_max, 200_000);
     }
 }
 

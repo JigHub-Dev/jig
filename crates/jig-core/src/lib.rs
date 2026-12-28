@@ -6,6 +6,7 @@
 
 mod batch;
 mod diff;
+mod draftnames;
 mod find;
 mod follow;
 mod glob;
@@ -16,9 +17,11 @@ mod merge;
 mod order;
 mod personal;
 mod plan;
+mod removal;
 pub mod review;
 #[cfg(test)]
 mod review_tests;
+mod rsnames;
 mod rules;
 mod secrets;
 mod sequence;
@@ -28,6 +31,7 @@ pub use batch::{
     BatchInput, BatchOps, BatchPlan, PlannedMember, Rejection, Settled, plan_batch, settle,
 };
 pub use diff::{diff, draft, touches};
+pub use draftnames::{Added, ReadBlob, added_by_both, added_names, declared_twice, declares_names};
 pub use follow::{Clash, History, Moved, RenameClash, Step, resolve_rename};
 pub use glob::Glob;
 pub use gonames::{NameCache, Repeated, repeated_go_names};
@@ -45,6 +49,7 @@ pub use plan::{
     Conflicts, FolderAction, LandPlan, Resolution, SyncPlan, Take, land_plan, resolve, respell,
     sync_plan,
 };
+pub use removal::{Inversion, Kept, Lines, Outcome, invert, is_migration, undo_file};
 pub use rules::{
     Blobs, DEFAULT_MAX_BYTES, Rule, RuleMerger, RuleSet, RuleSpec, STRUCTURED_MAX_BYTES,
     looks_generated,

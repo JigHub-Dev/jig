@@ -194,11 +194,11 @@ fn same_file_conflict_leaves_the_trunk_alone_and_resolve_works_both_ways() {
     assert_eq!(e["details"]["conflicts"][0]["path"], "src/mod0/file0.rs");
     assert_eq!(e["details"]["conflicts"][0]["kind"], "modify_modify");
     assert_eq!(d.tip("demo"), 2, "the trunk did not change");
-    assert_eq!(
-        read(&p2, "src/mod0/file0.rs"),
-        "// two\n",
-        "the folder keeps its version"
+    assert!(
+        read(&p2, "src/mod0/file0.rs").starts_with("<<<<<<< mine\n// two\n"),
+        "the clashing file carries the marks"
     );
+    assert_eq!(read(&p2, "src/other.rs"), "// only two\n");
 
     let sync = d.ok("sync", json!({"folder": f2}));
     assert_eq!(sync["conflicts"].as_array().unwrap().len(), 1);
@@ -882,11 +882,17 @@ fn export_keeps_empty_directories_and_exact_permissions() {
     write(root, "bin/run.sh", "#!/bin/sh\n");
     write(root, "secreto.txt", "s\n");
     write(root, "solo-lectura.txt", "r\n");
-    for (rel, mode) in [
+    write(root, "grupo.txt", "g\n");
+    // Each mode is set, so that the umask here decides none of what is compared. The group may write
+    // one and not the other: an export that left either to a umask would differ.
+    let modes = [
         ("bin/run.sh", 0o750),
         ("secreto.txt", 0o600),
         ("solo-lectura.txt", 0o444),
-    ] {
+        ("grupo.txt", 0o664),
+        ("README.md", 0o644),
+    ];
+    for (rel, mode) in modes {
         std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
     }
     d.import("demo", root, true);
@@ -895,12 +901,7 @@ fn export_keeps_empty_directories_and_exact_permissions() {
     let r = d.ok("export", json!({"project": "demo", "dest": dest}));
     assert_eq!(r["tx"], 1);
     assert!(dest.join("vacio/hondo").is_dir());
-    for (rel, mode) in [
-        ("bin/run.sh", 0o750),
-        ("secreto.txt", 0o600),
-        ("solo-lectura.txt", 0o444),
-        ("README.md", 0o644),
-    ] {
+    for (rel, mode) in modes {
         let got = std::fs::metadata(dest.join(rel))
             .unwrap()
             .permissions()

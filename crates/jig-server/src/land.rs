@@ -324,12 +324,13 @@ impl Project {
 }
 
 /// What the last looks at packages read, given back after a while without one.
-static NAMES: std::sync::LazyLock<jig_core::NameCache> = std::sync::LazyLock::new(Default::default);
+pub(crate) static NAMES: std::sync::LazyLock<jig_core::NameCache> =
+    std::sync::LazyLock::new(Default::default);
 /// How long [`NAMES`] stays without being used.
 const NAMES_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Puts off the moment [`NAMES`] is emptied.
-fn keep_names() {
+pub(crate) fn keep_names() {
     static USED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     static TASK: std::sync::OnceLock<background::Handle> = std::sync::OnceLock::new();
     *crate::util::lock(&USED) = Some(Instant::now());
@@ -340,6 +341,7 @@ fn keep_names() {
                 Some(idle) if idle < NAMES_IDLE => background::Next::After(NAMES_IDLE - idle),
                 _ => {
                     NAMES.clear();
+                    crate::draft_names::forget();
                     background::Next::Sleep
                 }
             }
@@ -706,6 +708,15 @@ impl FolderCtx<'_> {
         let mut kept_back: Vec<Change> = Vec::new();
         let mut warnings = self.land_warnings(&extras, &mine)?;
         let mut shared_report: Option<Value> = None;
+        // `a,b,c` is not a list here (a name may hold a comma): one that names nothing is refused,
+        // and not left out in silence beside paths that do match.
+        for p in (extras.paths.iter()).filter(|p| p.contains(',') && !p.contains('{')) {
+            if crate::subagent::select_paths(&mine, std::slice::from_ref(p))?.is_empty() {
+                return Err(JigError::invalid(tr!(es: "ninguna ruta del borrador coincide con {p}; varias rutas van separadas por espacios, no por comas", en: "no path in the draft matches {p}; several paths are separated by spaces, not by commas"
+                ))
+                .with_details(json!({"reason": "comma_paths", "path": p})));
+            }
+        }
         let selection: Option<std::collections::BTreeSet<String>> = if let Some(who) = &extras.mine
         {
             let sel = self.authorship_selection(who, extras.with_shared, &mine)?;
@@ -843,6 +854,8 @@ impl FolderCtx<'_> {
                 .get_or_insert_with(Default::default)
                 .warnings = codes;
         }
+        // Worked out before the change is in: the trunk it would be compared with has it after.
+        let in_drafts = self.p.draft_warnings(&self.card, &mine);
         // The trunk of a replica is written by its server: the change goes there.
         if let Some(replica) = self.p.replica() {
             let out = crate::replica::Outgoing {
@@ -860,6 +873,7 @@ impl FolderCtx<'_> {
                 dossier: &dossier,
             };
             let mut response = self.land_replica(&replica, &mine, out)?;
+            crate::draft_names::add_warnings(&mut response, in_drafts);
             if kept_back.is_empty() && self.card.graft.take().is_some() {
                 self.save()?;
             }
@@ -879,8 +893,8 @@ impl FolderCtx<'_> {
             request_id: request_id.to_string(),
             folder: self.card.id.clone(),
             photo_hash: photo.hash,
-            base,
-            photo: photo.manifest.clone(),
+            base: std::sync::Arc::new(base),
+            photo: std::sync::Arc::new(photo.manifest.clone()),
             base_tx: self.card.base_tx,
             mine: mine.iter().map(|c| c.path.clone()).collect(),
             expect,
@@ -936,6 +950,7 @@ impl FolderCtx<'_> {
                     &mine,
                     &landed.after,
                 ));
+                warnings.extend(in_drafts);
                 let updated = if let Some(base_copy) = &base_copy {
                     // Only part of the draft entered: the rest stays as draft, still measured against the old
                     // base, so a later `sync` merges it with whatever the trunk did to those paths.

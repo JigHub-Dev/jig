@@ -120,7 +120,8 @@ fn an_import_past_its_deadline_is_refused() {
     let d = daemon("import_timeout_s = 0");
     let repo = repository(&["a"]);
     let e = refused(&d, repo.path());
-    assert!(e["message"].as_str().unwrap().contains("límite"), "{e}");
+    assert_eq!(e["details"]["reason"], "git_limit", "{e}");
+    assert_eq!(e["details"]["limit"], "time", "{e}");
 }
 
 #[test]

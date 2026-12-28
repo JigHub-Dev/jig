@@ -122,15 +122,23 @@ If the change entered but the folder could not be updated, the answer is still s
 `finish_interrupted_land` completes the folder. Nothing to enter is not an error: `landed: false`, exit 7, and if the
 content is already in the trunk, its `@N`.
 
-On a conflict in a local project the folder is not touched: run `jig sync`, fix, land again. With a resolver configured,
-`land` tries it first (`resolve.rs`, `land_with_resolver`).
+On a conflict, `land` photographs the folder and writes the marks `sync` would write into the files
+that clash, and into nothing else: no other file takes anything from the trunk and the base does not move
+(`conflict_marks.rs`, `mark_land_clash`). A clone first brings its copy of the trunk up, not the folder. A renamed file is left to `sync`, which moves it first. `details.marked` lists them and `details.photo` is the photo of the folder as it
+was; the first line of the output says it. Files with no text to mark (deletions, binaries, names) get none. With a
+resolver configured, `land` tries it first (`resolve.rs`, `land_with_resolver`) and, if it fails, the folder is not
+touched: run `jig sync`, fix, land again.
+
+`undo` back to before the marks forgets them, so that closing the clash takes an explicit `--mine` or `--theirs`.
+
+A reason over 500 characters is cut by the CLI at a sentence or a word; the rest goes whole at the start of the notes.
 
 ### land from a clone
 
 The copy sends the change with its base to the server (`replica.rs`, `land_replica`): upload missing blobs
 (`blob_missing`, `blob_put`), then `land`. The request is saved in the folder (`.jig/pending.json`) before sending, so a
 lost answer is asked again with the same id («repite jig land: se envía la misma petición y no entra dos veces», *retry:
-it cannot enter twice*). A conflict found by the server is marked in the folder.
+it cannot enter twice*). A conflict found by the server is marked in the files that clash, as in a local project.
 
 ## Exit codes
 
@@ -190,6 +198,16 @@ A reversion that cannot be confirmed (for example from a runner's word alone) is
 The author is notified, and the change can be redone on top. `jig revert` does the same by hand, through the `land` queue,
 so zones, approvals and `check` apply (`revert.rs`). Errors: «el motivo de la reversión no puede estar vacío» (*empty
 reason*); «'tx' es el @N del cambio que se revierte» (*`tx` is the change to revert*).
+
+`jig remove @N` is for what `revert` refuses: an old change with later ones written over it. It is all done in the
+client (`remove_cmd.rs`, `jig-core/src/removal.rs`) with `show`, `cat`, `log`, `blame` and `start`. The hunks of
+`@N` are inverted and placed on the tip through what changed since; a hunk a later change overlaps or touches is not
+applied, only named (`path:lines` of the tip), and migrations and generated files are never touched. Go and Rust
+imports follow what stays. The names that go are looked for in the folder's code, comments and strings apart, and a
+server that limits reads is waited for. Without `--prepare` it only reports. With it, a folder with the task
+`jig remove @N` gets the clean part written and the list of the rest in `.jig/remove.md`; that task is how a later
+`jig remove @N` knows it is done. When more lines came later than the change wrote, or more than 20 changes sit on
+them, it makes no folder without `--grown`.
 
 ## clone
 

@@ -968,7 +968,7 @@ fn jig_test_is_light_by_default_and_full_on_request() {
         light.stdout
     );
     assert!(
-        light.stdout.contains("La comprobación ligera pasó"),
+        light.stdout.contains("Pasó  comprobación ligera"),
         "{}",
         light.stdout
     );
@@ -978,7 +978,7 @@ fn jig_test_is_light_by_default_and_full_on_request() {
     let full = env.jig(&folder, &["test", "--full"]);
     assert_eq!(full.code, 0, "{}{}", full.stdout, full.stderr);
     assert!(
-        full.stdout.contains("bateria") && full.stdout.contains("Las pruebas pasaron"),
+        full.stdout.contains("bateria") && full.stdout.contains("Pasó  pruebas"),
         "{}",
         full.stdout
     );
@@ -1000,8 +1000,7 @@ fn jig_test_is_light_by_default_and_full_on_request() {
     let bad = env3.jig(&folder3, &["test"]);
     assert_eq!(bad.code, 1);
     assert!(
-        bad.stdout.contains("La comprobación ligera falló")
-            && bad.stdout.contains("repite jig test"),
+        bad.stdout.contains("Falló  comprobación ligera") && bad.stdout.contains("repite jig test"),
         "{}",
         bad.stdout
     );
@@ -1012,7 +1011,7 @@ fn the_cycle_can_be_followed_reading_only_the_output() {
     let env = Env::new();
     let (_p, folder) = env.folder(&[], "cambiar a");
     let start = env.jig(&folder, &["status"]);
-    assert!(start.stdout.contains("Borrador vacío"));
+    assert!(start.stdout.contains("Nada que entrar"), "{}", start.stdout);
     write(&folder, "src/a.txt", "uno\nDOS\ntres\n");
     let status = env.jig(&folder, &["status"]);
     assert!(
@@ -1046,7 +1045,7 @@ fn the_cycle_can_be_followed_reading_only_the_output() {
         "da seguimiento a @1",
         "Lo que comprobó el servidor",
         "check: el servidor no lo corrió",
-        "jig why",
+        "siguiente: jig show @2 --diff",
     ] {
         assert!(
             shown.stdout.contains(needle),
@@ -1114,13 +1113,13 @@ fn the_cycle_can_be_followed_reading_only_the_output() {
         shown.stdout
     );
     // Log with filters and marks.
-    let log = env.jig(&folder, &["log", "--path", "src/a.txt"]);
+    let log = env.jig(&folder, &["log", "src/a.txt"]);
     assert!(
         log.stdout.contains("@2") && log.stdout.contains("con notas"),
         "{}",
         log.stdout
     );
-    let other = env.jig(&folder, &["log", "--path", "README.md"]);
+    let other = env.jig(&folder, &["log", "README.md"]);
     assert!(
         other.stdout.contains("@1") && !other.stdout.contains("@2  "),
         "{}",
@@ -1172,7 +1171,9 @@ fn help_topics_and_the_kit_commands_answer() {
     assert_eq!(env.jig(Path::new("/"), &["agent-kit", "install"]).code, 2);
     let start = env.jig(&folder, &["start", "algo", "--project", "demo"]);
     assert!(
-        start.stdout.contains("no tiene pruebas automáticas"),
+        start
+            .stdout
+            .contains("sin pruebas automáticas: nadie prueba tu cambio"),
         "{}",
         start.stdout
     );
@@ -1208,10 +1209,14 @@ fn verification_modes_and_the_export_gate() {
     assert!(out.join("src/b.txt").exists());
     assert!(std::fs::read_to_string(&log).unwrap().lines().count() >= 1);
     let after = env.jig(&folder, &["verify"]);
-    assert!(after.stdout.contains("@verde: @"), "{}", after.stdout);
+    assert!(after.stdout.contains("Verde @"), "{}", after.stdout);
     let asked = env.jig(&folder, &["verify", "--now"]);
     assert_eq!(asked.code, 0);
-    assert!(asked.stdout.contains("Verificación pedida"));
+    assert!(
+        asked.stdout.contains("Pedida  verificación de la punta"),
+        "{}",
+        asked.stdout
+    );
     assert_eq!(
         env.jig(&folder, &["export", "--verify", out.to_str().unwrap()])
             .code,

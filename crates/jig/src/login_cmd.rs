@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
 use crate::discover::default_home;
+use crate::style;
 
 /// What each server this machine logged in to answers to `projects`: `{url, projects, public}`, or
 /// `{url, error}`.
@@ -76,14 +77,13 @@ pub fn run(args: &[String]) -> u8 {
         Err(e) => {
             // Ours is the usage, with lines of its own; the message may carry what another wrote.
             let usage = if e.details["usage"] == true {
-                format!("\n{}", USAGE.get())
+                format!("{}\n", USAGE.get())
             } else {
                 String::new()
             };
-            crate::err(&format!(
-                "jig login: {}{usage}\n",
-                crate::term::line(&e.message)
-            ));
+            let word = msg!(es: "Sin sesión", en: "Not signed in").get();
+            let head = style::head(style::bad(word), &crate::term::line(&e.message));
+            crate::err(&format!("{head}{usage}"));
             1
         }
     }
@@ -153,12 +153,9 @@ fn start(args: &[String]) -> Result<()> {
         },
         &mut std::thread::sleep,
     )?;
-    println!(
-        "{}",
-        tr!(
-            es: "Dentro de {server}. Ahora: jig clone {server}/<tu-proyecto> (cambia <tu-proyecto> por el nombre de tu proyecto, tal como sale en el servidor)",
-            en: "Signed in to {server}. Now: jig clone {server}/<your-project> (replace <your-project> with the name of your project, as it appears on the server)"
-        )
-    );
+    let word = style::good(msg!(es: "Dentro de", en: "Signed in to").get());
+    let clone =
+        tr!(es: "jig clone {server}/<tu-proyecto>", en: "jig clone {server}/<your-project>");
+    crate::out(&(style::head(format!("{word} {server}"), "") + &style::next(&clone)));
     Ok(())
 }

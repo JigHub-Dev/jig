@@ -99,7 +99,7 @@ fn explain(e: JigError, intake: &Intake, expired: bool) -> JigError {
             tr!(es: "la memoria ({} MiB, [intake] git_memory_mb)", en: "the memory ({} MiB, [intake] git_memory_mb)", intake.git_memory_mb)
         }
     };
-    JigError::invalid(tr!(es: "git pasó el límite de {what} y se detuvo", en: "git went over the limit of {what} and was stopped"))
+    JigError::invalid(tr!(es: "git se detuvo porque pasó un tope: {what}. Quien administra el servidor puede subirlo en jigd.toml", en: "git was stopped because it went over a limit: {what}. Whoever runs the server can raise it in jigd.toml"))
         .with_details(json!({"reason": "git_limit", "limit": limit}))
 }
 // lang:end

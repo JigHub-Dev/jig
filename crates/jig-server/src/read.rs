@@ -85,6 +85,13 @@ pub(crate) fn summary(r: &TxRecord) -> Value {
     out
 }
 
+/// [`summary`] of a record read without its changes, of which the reader is shown `files`.
+pub(crate) fn summary_of(r: &TxRecord, files: usize) -> Value {
+    let mut out = summary(r);
+    out["files"] = json!(files);
+    out
+}
+
 /// The paths `[export] private` names, for whoever reads only because the project is public: to them
 /// those paths are not there.
 #[derive(Default)]
@@ -305,25 +312,17 @@ impl Project {
             .unwrap_or_else(|| (hi + 1).saturating_sub(limit))
             .max(1);
         let lo = lo.max((hi + 1).saturating_sub(LOG_CAP));
-        let mut records = if lo <= hi {
-            self.store.records(lo..=hi)?
-        } else {
-            Vec::new()
-        };
-        records.reverse();
-        for record in &records {
-            note_origin(seen, record);
-        }
-        if public {
-            let mut privacy = self.privacy()?;
-            for record in &mut records {
-                privacy.strip(record)?;
-            }
+        let mut privacy = public.then(|| self.privacy()).transpose()?;
+        let mut records = Vec::new();
+        for tx in (lo..=hi).rev() {
+            let (record, files) = self.listed_change(tx, privacy.as_mut(), None)?;
+            note_origin(seen, &record);
+            records.push((record, files));
         }
         Ok(json!({
             "project": self.name,
             "tip": tip,
-            "records": records.iter().map(summary).collect::<Vec<_>>(),
+            "records": records.iter().map(|(r, files)| summary_of(r, *files)).collect::<Vec<_>>(),
         }))
     }
 

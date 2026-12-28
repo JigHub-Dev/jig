@@ -12,6 +12,8 @@ use jig_runner::worker::{Limits, Worker, backoff, revoked};
 use jig_types::lang::Text;
 use jig_types::{JigError, Result, msg, tr};
 
+use crate::style;
+
 const USAGE: Text = msg!(
     es: "uso:
   jig runner key                      muestra la huella (jkt) de la clave de este runner
@@ -79,22 +81,24 @@ pub fn run(args: &[String]) -> u8 {
     match start(args) {
         Ok(()) => 0,
         Err(e) if revoked(&e) => {
-            crate::err(&tr!(
-                es: "jig runner: me detengo, este runner ya no está autorizado: {}\n", en: "jig runner: stopping, this runner is no longer authorized: {}\n",
-                crate::term::line(&e.message)
+            let word = msg!(es: "Runner detenido", en: "Runner stopped").get();
+            crate::err(&style::head(
+                style::bad(word),
+                &tr!(es: "este runner ya no está autorizado: {}", en: "this runner is no longer authorized: {}",
+                    crate::term::line(&e.message)
+                ),
             ));
             REVOKED
         }
         Err(e) => {
             let usage = if e.details["usage"] == true {
-                format!("\n{}", USAGE.get())
+                format!("{}\n", USAGE.get())
             } else {
                 String::new()
             };
-            crate::err(&format!(
-                "jig runner: {}{usage}\n",
-                crate::term::line(&e.message)
-            ));
+            let word = msg!(es: "Runner detenido", en: "Runner stopped").get();
+            let head = style::head(style::bad(word), &crate::term::line(&e.message));
+            crate::err(&format!("{head}{usage}"));
             1
         }
     }
@@ -191,10 +195,8 @@ fn start(args: &[String]) -> Result<()> {
             },
             &mut std::thread::sleep,
         )?;
-        println!(
-            "{}",
-            msg!(es: "Máquina aprobada. Ahora: jig runner", en: "Machine approved. Now: jig runner").get()
-        );
+        let word = msg!(es: "Máquina aprobada", en: "Machine approved").get();
+        crate::out(&(style::head(style::good(word), "") + &style::next("jig runner")));
         return Ok(());
     }
     if limits.tasks_unconfined {
@@ -250,17 +252,23 @@ fn start(args: &[String]) -> Result<()> {
             Ok(done) => {
                 failures = 0;
                 if let Some(done) = done {
-                    crate::out(&tr!(
-                        es: "{} {} @{}: código {}{}\n", en: "{} {} @{}: code {}{}\n",
-                        crate::term::line(&done.job.job_id),
-                        crate::term::line(&done.job.project),
-                        done.job.tx,
-                        done.exit_code,
-                        if done.accepted {
-                            ""
-                        } else {
-                            msg!(es: " (ya no se quería)", en: " (no longer wanted)").get()
-                        }
+                    let word = tr!(es: "Trabajo @{}", en: "Job @{}", done.job.tx);
+                    let word = match done.exit_code {
+                        0 => style::good(&word),
+                        _ => style::bad(&word),
+                    };
+                    crate::out(&style::head(
+                        word,
+                        &tr!(es: "{} {} · código {}{}", en: "{} {} · code {}{}",
+                            crate::term::line(&done.job.job_id),
+                            crate::term::line(&done.job.project),
+                            done.exit_code,
+                            if done.accepted {
+                                ""
+                            } else {
+                                msg!(es: " (ya no se quería)", en: " (no longer wanted)").get()
+                            }
+                        ),
                     ));
                 }
             }

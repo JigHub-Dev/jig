@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::push_cmd::{Scan, env_named, taken_by, warnings_said};
 use crate::term::{self, err, out};
 use crate::trust_cmd::confirm;
-use crate::{App, EXIT_OTHER, EXIT_UNTRUSTED, EXIT_USAGE, Fail};
+use crate::{App, EXIT_OTHER, EXIT_UNTRUSTED, EXIT_USAGE, Fail, style};
 use jig_types::{lang::Text, msg, tr};
 
 /// The remote of the cached repository that the mirror pushes to.
@@ -361,19 +361,19 @@ fn left_out(r: &Value, said: &str) -> String {
     let (kept, left) = (list("kept_by_filter"), list("excluded"));
     let mut text = String::new();
     if !kept.is_empty() {
-        text.push_str(&tr!(es: "{} archivo(s) que jig ya tiene {said} sin actualizar (jig conserva su versión):\n", en: "{} file(s) jig already has {said} not updated (jig keeps its version):\n",
+        text.push_str(&tr!(es: "  {} archivo(s) que jig ya tiene {said} sin actualizar (jig conserva su versión):\n", en: "  {} file(s) jig already has {said} not updated (jig keeps its version):\n",
             kept.len()
         ));
     }
     for f in &kept {
         text.push_str(&format!(
-            "  {}: {}\n",
+            "    {}: {}\n",
             term::line(f["path"].as_str().unwrap_or("")),
             term::line(f["why"].as_str().unwrap_or("")),
         ));
     }
     if !left.is_empty() {
-        text.push_str(&tr!(es: "{} archivo(s) {said} fuera (solo entra código fuente):\n", en: "{} file(s) {said} out (only source code goes in):\n",
+        text.push_str(&tr!(es: "  {} archivo(s) {said} fuera (solo entra código fuente):\n", en: "  {} file(s) {said} out (only source code goes in):\n",
             left.len()
         ));
     }
@@ -382,7 +382,7 @@ fn left_out(r: &Value, said: &str) -> String {
             .as_u64()
             .map(|n| tr!(es: "{n} bytes, ", en: "{n} bytes, "));
         text.push_str(
-            &tr!(es: "  {} ({}confirmación {}): {}\n", en: "  {} ({}commit {}): {}\n",
+            &tr!(es: "    {} ({}confirmación {}): {}\n", en: "    {} ({}commit {}): {}\n",
                 term::line(f["path"].as_str().unwrap_or("")),
                 size.unwrap_or_default(),
                 short(f),
@@ -400,7 +400,9 @@ fn left_out(r: &Value, said: &str) -> String {
         ));
     }
     if !exposed.is_empty() {
-        text.push_str(msg!(es: "Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\" o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n", en: ".env files (class env) and key files (class keys) are left out because of [scan] env or keys = \"block\", or because the server does not take them. To send them: in the jig.toml of the destination (in a new project, the one in what you upload), [scan] env = \"block\", keys = \"block\" and one [[scan.allow]] per path (class, path, reason); what [scan] does not say stays off.\n").get());
+        text.push_str("  ");
+        text.push_str(msg!(es: "Los .env (clase env) y los archivos de clave (clase keys) se quedan fuera por [scan] env o keys = \"block\" o porque el servidor no los admite. Para que vayan: en el jig.toml del destino (en un proyecto nuevo, en el de lo que subes), [scan] env = \"block\", keys = \"block\" y un [[scan.allow]] por ruta (class, path, reason); lo que [scan] no diga queda apagado.\n", en: ".env files (class env) and key files (class keys) are left out because of [scan] env or keys = \"block\", or because the server does not take them. To send them: in the jig.toml of the destination (in a new project, the one in what you upload), [scan] env = \"block\", keys = \"block\" and one [[scan.allow]] per path (class, path, reason); what [scan] does not say stays off.\n").get().trim_end());
+        text.push('\n');
     }
     text
 }
@@ -409,59 +411,65 @@ fn left_out(r: &Value, said: &str) -> String {
 fn compared(r: &Value) -> String {
     let project = term::line(r["project"].as_str().unwrap_or(""));
     let commits = r["commits"].as_u64().unwrap_or(0);
+    let word = msg!(es: "Ensayo", en: "Dry run").get();
     if r["project_exists"] == false {
-        return tr!(es: "{}{project} no existe: subirlo lo crearía con {commits} confirmaciones. No se ha subido nada.", en: "{}{project} does not exist: uploading would create it with {commits} commits. Nothing was uploaded.",
-            left_out(r, msg!(es: "quedarían", en: "would be left").get())
-        );
+        return style::head(
+            style::good(word),
+            &tr!(es: "{project} no existe: subirlo lo crearía con {commits} confirmaciones. No se ha subido nada", en: "{project} does not exist: uploading would create it with {commits} commits. Nothing was uploaded"),
+        ) + &left_out(r, msg!(es: "quedarían", en: "would be left").get());
     }
-    let mut text = match r["base"]["commit"].as_str() {
-        Some(base) => {
-            tr!(es: "Base común: {} (@{}). El tronco de {project} llega a @{}.\n", en: "Common base: {} (@{}). The trunk of {project} reaches @{}.\n",
-                &base[..12.min(base.len())],
-                r["base"]["tx"],
-                r["tx"]
-            )
-        }
-        None => {
-            tr!(es: "Sin confirmación común con {project}, que llega a @{}.\n", en: "No commit in common with {project}, which reaches @{}.\n",
-                r["tx"]
-            )
-        }
+    let stopped = r["refused"].as_array();
+    let mut text = if stopped.is_some() {
+        style::head(
+            style::bad(word),
+            msg!(es: "la subida se rechazaría. No se ha subido nada", en: "the upload would be rejected. Nothing was uploaded").get(),
+        )
+    } else if r["would_upload"] == true {
+        style::head(
+            style::good(word),
+            msg!(es: "la subida entraría. No se ha subido nada", en: "the upload would go in. Nothing was uploaded").get(),
+        )
+    } else {
+        style::head(
+            style::bad(word),
+            msg!(es: "la subida se rechazaría: trae antes los cambios de jig a Git. No se ha subido nada", en: "the upload would be rejected: bring the jig changes into Git first. Nothing was uploaded").get(),
+        )
     };
-    text.push_str(&tr!(es: "Confirmaciones que faltan en jig: {commits}.\n", en: "Commits jig is missing: {commits}.\n"));
+    match r["base"]["commit"].as_str() {
+        Some(base) => text.push_str(&style::plain(&tr!(
+            es: "base común: {} (@{}). El tronco de {project} llega a @{}", en: "common base: {} (@{}). The trunk of {project} reaches @{}",
+            &base[..12.min(base.len())],
+            r["base"]["tx"],
+            r["tx"]
+        ))),
+        None => text.push_str(&style::plain(&tr!(
+            es: "sin confirmación común con {project}, que llega a @{}", en: "no commit in common with {project}, which reaches @{}",
+            r["tx"]
+        ))),
+    }
+    text.push_str(&style::plain(&tr!(es: "confirmaciones que faltan en jig: {commits}", en: "commits jig is missing: {commits}")));
     let only = r["jig_only"]["count"].as_u64().unwrap_or(0);
-    text.push_str(&tr!(es: "Cambios de jig que Git no tiene: {only}.\n", en: "jig changes Git does not have: {only}.\n"));
+    text.push_str(&style::plain(&tr!(es: "cambios de jig que Git no tiene: {only}", en: "jig changes Git does not have: {only}")));
     for c in r["jig_only"]["changes"].as_array().into_iter().flatten() {
         let motive = c["motive"].as_str().unwrap_or("");
-        text.push_str(&format!(
-            "  @{} {}\n",
+        text.push_str(&style::plain(&format!(
+            "  @{} {}",
             c["tx"],
             term::line(motive.lines().next().unwrap_or(""))
-        ));
+        )));
     }
     text.push_str(&left_out(
         r,
         msg!(es: "quedarían", en: "would be left").get(),
     ));
-    let stopped = r["refused"].as_array();
     for f in stopped.into_iter().flatten() {
-        text.push_str(
-            &tr!(es: "  no entra: {}: {}\n", en: "  does not go in: {}: {}\n",
+        text.push_str(&style::plain(
+            &tr!(es: "no entra: {}: {}", en: "does not go in: {}: {}",
                 term::line(f["path"].as_str().unwrap_or("")),
                 term::line(f["why"].as_str().unwrap_or("")),
             ),
-        );
+        ));
     }
-    if stopped.is_some() {
-        text.push_str(msg!(es: "La subida se rechazaría. No se ha subido nada.", en: "The upload would be rejected. Nothing was uploaded.").get());
-        return text;
-    }
-    text.push_str(match r["would_upload"] == true {
-        true => msg!(es: "La subida entraría. No se ha subido nada.", en: "The upload would go in. Nothing was uploaded.").get(),
-        false => {
-            msg!(es: "La subida se rechazaría: trae antes los cambios de jig a Git. No se ha subido nada.", en: "The upload would be rejected: bring the jig changes into Git first. Nothing was uploaded.").get()
-        }
-    });
     text
 }
 
@@ -469,10 +477,16 @@ fn compared(r: &Value) -> String {
 fn uploaded(r: &Value) -> String {
     let project = term::line(r["project"].as_str().unwrap_or(""));
     if r["up_to_date"] == true {
-        return tr!(es: "{project} ya tiene esa historia (@{}).\n", en: "{project} already has that history (@{}).\n", r["tx"]);
+        return style::head(
+            style::good(msg!(es: "Al día", en: "Up to date").get()),
+            &tr!(es: "{project} ya tiene esa historia (@{})", en: "{project} already has that history (@{})", r["tx"]),
+        );
     }
-    let mut text = tr!(es: "Historia subida a {project}: {} confirmaciones; el tronco llega a @{}.\n", en: "History uploaded to {project}: {} commits; the trunk reaches @{}.\n",
-        r["commits"], r["tx"]
+    let mut text = style::head(
+        style::good(msg!(es: "Historia subida", en: "History uploaded").get()),
+        &tr!(es: "a {project}: {} confirmaciones; el tronco llega a @{}", en: "to {project}: {} commits; the trunk reaches @{}",
+            r["commits"], r["tx"]
+        ),
     );
     text.push_str(&left_out(r, msg!(es: "quedaron", en: "were left").get()));
     text
@@ -482,6 +496,32 @@ fn uploaded(r: &Value) -> String {
 fn offers_history(ping: &Value) -> bool {
     (ping["result"]["capabilities"].as_array())
         .is_some_and(|c| c.iter().any(|c| c == "history_upload"))
+}
+
+/// The cap of the server a history file of `size` bytes is over; `None` also when it does not say.
+fn over_cap(ping: &Value, size: u64) -> Option<u64> {
+    let max = ping["limits"]["land_max_bytes"].as_u64()?;
+    (size > max).then_some(max)
+}
+
+/// Whether the preview `answer` says the server takes `path`; `seen` whether it got all of it.
+fn taken_there(answer: &Value, path: &str, seen: bool) -> bool {
+    let left =
+        |key: &str| (answer[key].as_array().into_iter().flatten()).any(|f| f["path"] == path);
+    answer["excluded"].is_array()
+        && !left("excluded")
+        && !left("kept_by_filter")
+        && (seen || answer["looks_inside"] != true)
+}
+
+/// Whether the tree of `sha` by itself has no two names that are one.
+fn one_tree_clean(tree: &[(String, String, String)], sha: &str) -> bool {
+    let files: Vec<(String, String, bool, String)> = (tree.iter())
+        .filter(|(mode, ..)| mode != "160000")
+        .map(|(_, oid, path)| (path.clone(), oid.clone(), false, sha.to_string()))
+        .collect();
+    let found = crate::git_history::clash(&files, |_| Ok::<bool, ()>(true));
+    matches!(found, Ok(None))
 }
 
 /// Said at the end of an upload that entered.
@@ -530,7 +570,40 @@ fn unsent(all: &[(String, String)], taken: &BTreeSet<String>) -> Vec<(String, St
         .collect()
 }
 
+/// The most contents one upload of history holds on a server that does not say: every one before
+/// it could be set (`[intake] history_objects_max`).
+const ROOM_OBJECTS: u64 = 200_000;
+
+/// The same, of a server whose `ping` answered `ping`.
+fn objects_cap(ping: &Value) -> u64 {
+    let said = ping["limits"]["history_objects_max"].as_u64();
+    said.unwrap_or(ROOM_OBJECTS)
+}
+
+/// The bytes `whole` that wait as they are, when they are over what the server holds for one upload;
+/// `None` also when it does not say.
+fn over_room(ping: &Value, whole: u64) -> Option<u64> {
+    let max = ping["limits"]["import_max_bytes"].as_u64()?;
+    (whole > max).then_some(max)
+}
+
+/// The exit of a `QuotaExceeded`.
+const EXIT_NO_SPACE: u8 = 13;
+
 /// The server's definitive answer for an operation it does not have; any other error is one.
+/// Why an upload stopped: already said to the person, or a failure still to be judged.
+pub(crate) enum Stop {
+    Said(u8),
+    Failed(Fail),
+}
+
+/// Whether the server no longer has part of what was uploaded: it takes away what was under way when
+/// it revokes a token, so sending what is missing again is all it takes.
+pub(crate) fn upload_dropped(fail: &Fail) -> bool {
+    matches!(fail, Fail::Server { error, .. }
+        if matches!(error["details"]["reason"].as_str(), Some("unknown_blob" | "offset")))
+}
+
 fn unknown_op(error: &Value) -> bool {
     // A server that answers without the reason speaks only Spanish.
     let spanish = msg!(es: "operación desconocida", en: "unknown operation").es;
@@ -579,9 +652,10 @@ fn opened(repo: &str) -> Result<(PathBuf, Option<Cloned>), String> {
 
 /// What `jig git import` says of the server's answer.
 fn imported(r: &Value) -> String {
-    let mut text = crate::render_verify::git_import(r);
-    text.push_str(&left_out(r, msg!(es: "quedaron", en: "were left").get()));
-    text
+    crate::style::before_next(
+        crate::render_verify::git_import(r),
+        &left_out(r, msg!(es: "quedaron", en: "were left").get()),
+    )
 }
 
 /// What an upload would leave out: `excluded` and `kept_by_filter`.
@@ -643,19 +717,27 @@ fn pulled(r: &Value) -> String {
     let count = r["commits"].as_u64().unwrap_or(0);
     if count == 0 {
         let ahead = r["ahead"].as_u64().unwrap_or(0);
-        text.push_str(&tr!(es: "Nada nuevo en el remoto (base {base}).", en: "Nothing new in the remote (base {base})."));
+        text.push_str(&style::head(
+            style::good(msg!(es: "Nada nuevo", en: "Nothing new").get()),
+            &tr!(es: "en el remoto (base {base})", en: "in the remote (base {base})"),
+        ));
         if ahead > 0 {
-            text.push_str(&tr!(es: " jig tiene {ahead} cambios que el remoto no tiene.", en: " jig has {ahead} changes the remote does not have."
-            ));
+            text.push_str(&style::plain(&tr!(es: "jig tiene {ahead} cambios que el remoto no tiene", en: "jig has {ahead} changes the remote does not have"
+            )));
         }
-        text.push('\n');
         return text;
     }
     if r["dry_run"] == true {
-        text.push_str(&tr!(es: "Entrarían {count} confirmaciones sobre {base}:\n", en: "{count} commits would go in on top of {base}:\n"));
+        text.push_str(&style::head(
+            style::good(msg!(es: "Ensayo", en: "Dry run").get()),
+            &tr!(es: "entrarían {count} confirmaciones sobre {base}", en: "{count} commits would go in on top of {base}"),
+        ));
     } else {
-        text.push_str(&tr!(es: "{count} confirmaciones procesadas; el tronco llega a @{}:\n", en: "{count} commits processed; the trunk reaches @{}:\n",
-            r["tx"]
+        text.push_str(&style::head(
+            style::good(msg!(es: "Traído", en: "Pulled").get()),
+            &tr!(es: "{count} confirmaciones procesadas; el tronco llega a @{}", en: "{count} commits processed; the trunk reaches @{}",
+                r["tx"]
+            ),
         ));
     }
     for c in entries.as_array().into_iter().flatten() {
@@ -674,8 +756,8 @@ fn pulled(r: &Value) -> String {
     }
     let merges = r["merges"].as_u64().unwrap_or(0);
     if merges > 0 {
-        text.push_str(&tr!(es: "{merges} fusiones aplanadas: cada una es un solo cambio con el árbol que produjo.\n", en: "{merges} merges flattened: each one is a single change with the tree it produced.\n"
-        ));
+        text.push_str(&style::detail(&tr!(es: "{merges} fusiones aplanadas: cada una es un solo cambio con el árbol que produjo", en: "{merges} merges flattened: each one is a single change with the tree it produced"
+        )));
     }
     text
 }
@@ -689,7 +771,8 @@ impl App {
                 json!({"ok": false, "error": {"code": "Invalid", "message": message}})
             ));
         } else {
-            err(&format!("{message}\n"));
+            let word = msg!(es: "No hecho", en: "Not done").get();
+            err(&style::head(style::bad(word), message.trim_end()));
         }
         EXIT_OTHER
     }
@@ -698,7 +781,7 @@ impl App {
         if self.cli.json {
             out(&format!("{}\n", json!({"ok": true, "result": result})));
         } else {
-            out(&format!("{text}\n"));
+            out(&format!("{}\n", text.trim_end()));
         }
         0
     }
@@ -802,7 +885,7 @@ impl App {
             };
         if head.as_deref() == Some(sha) {
             let same = json!({"project": project, "commits": 0, "up_to_date": true, "head": sha});
-            return self.git_say(same, &tr!(es: "{project} ya está en esa confirmación.", en: "{project} is already at that commit."));
+            return self.git_say(same, &already_at(project));
         }
         let bytes = match bundle_of(dir, name, head.as_deref()) {
             Ok(b) => b,
@@ -904,7 +987,7 @@ impl App {
         if base == Some(sha) {
             let same = json!({"project": project, "commits": 0, "up_to_date": true,
                               "head": sha, "tx": found["tx"]});
-            return Some(self.git_say(same, &tr!(es: "{project} ya está en esa confirmación.", en: "{project} is already at that commit.")));
+            return Some(self.git_say(same, &already_at(project)));
         }
         if found["pristine"] != true {
             // A base only the server's mirror knows (commits jig wrote) goes as a bundle.
@@ -922,10 +1005,21 @@ impl App {
                 return Some(self.report(Fail::Server { error, response }));
             }
         }
+        if found["pristine"] == true
+            && let Err(code) = self.fits(dir, sha, false, &ping["result"])
+        {
+            return Some(code);
+        }
         let mut history = match crate::git_history::convert(dir, base, sha, false) {
             Ok(history) => history?,
             Err(e) => return Some(self.git_refuse(&e)),
         };
+        if found["pristine"] == true
+            && let Err(code) =
+                self.check_history(project, new, dir, sha, &history, &ping["result"], false)
+        {
+            return Some(code);
+        }
         let secrets = match crate::git_history::secrets(dir, sha) {
             Ok(secrets) => secrets,
             Err(e) => return Some(self.git_refuse(&e)),
@@ -937,15 +1031,17 @@ impl App {
         let file = history.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
         let lots = crate::upload_pack::lots_of(&ping["result"]);
-        if let Err(code) = self.put_missing(project, new, dir, &history, (&hash, file), lots) {
-            return Some(code);
-        }
         let apply = json!({"project": project, "hash": hash, "new": new, "takes_secrets": true,
             "allow_mass_delete": allow_mass_delete, "agent": self.agent_id(),
             "model": self.declared_model(), "human": self.declared_human(),
             "responsible": self.declared_responsible(),
             "responsible_kind": self.declared_responsible_kind()});
-        let response = self.apply_in_turn(&apply);
+        let response =
+            match self.upload_and_apply(project, new, dir, &history, (&hash, file), lots, &apply) {
+                Err(Stop::Said(code)) => return Some(code),
+                Err(Stop::Failed(fail)) => Err(fail),
+                Ok(r) => Ok(r),
+            };
         let mut warnings = Vec::new();
         let response = response.map(|mut r| {
             mark_exposed(&mut r["result"], &unsent(&secrets, &taken));
@@ -970,7 +1066,8 @@ impl App {
         crate::git_remote_export::patient(
             || self.request(op, args.clone()),
             |why, pause| {
-                err(&tr!(es: "jig git: {}\n", en: "jig git: {}\n", crate::term::line(why)));
+                let word = msg!(es: "Esperando", en: "Waiting").get();
+                err(&style::head(style::good(word), &crate::term::line(why)));
                 std::thread::sleep(pause);
             },
         )
@@ -1010,8 +1107,7 @@ impl App {
             Err(fail) => return Some(self.report(fail)),
         };
         if offers_history(&ping) {
-            let lots = crate::upload_pack::lots_of(&ping["result"]);
-            return Some(self.import_from(project, repo, branch, history, lots));
+            return Some(self.import_from(project, repo, branch, history, &ping["result"]));
         }
         // The server reads the repository itself and leaves no secret out: it is read here first.
         let found = opened(repo).and_then(|(dir, _cloned)| {
@@ -1039,7 +1135,7 @@ impl App {
         repo: &str,
         branch: Option<&str>,
         history: bool,
-        lots: Option<crate::upload_pack::Lots>,
+        ping: &Value,
     ) -> u8 {
         let (dir, _cloned) = match opened(repo) {
             Ok(found) => found,
@@ -1055,39 +1151,233 @@ impl App {
                 msg!(es: "es un clon superficial: trae su historia entera (git fetch --unshallow)", en: "this is a shallow clone: fetch its whole history (git fetch --unshallow)").get(),
             );
         }
+        if let Err(code) = self.fits(&dir, &sha, !history, ping) {
+            return code;
+        }
         let mut converted = match crate::git_history::convert(&dir, None, &sha, !history) {
             Ok(Some(converted)) => converted,
             Ok(None) => return self.git_refuse(msg!(es: "no se pudo leer la historia del repositorio", en: "could not read the history of the repository").get()),
             Err(e) => return self.git_refuse(&e),
         };
+        if let Err(code) = self.check_history(project, true, &dir, &sha, &converted, ping, !history)
+        {
+            return code;
+        }
         let secrets = match crate::git_history::secrets(&dir, &sha) {
             Ok(secrets) => secrets,
             Err(e) => return self.git_refuse(&e),
         };
+        let lots = crate::upload_pack::lots_of(ping);
         let taken = match self.taken_secrets(project, true, &dir, &mut converted, &secrets) {
             Ok(taken) => taken,
             Err(code) => return code,
         };
         let file = converted.file.as_bytes();
         let hash = jig_types::Hash::of(file).to_hex();
-        if let Err(code) = self.put_missing(project, true, &dir, &converted, (&hash, file), lots) {
-            return code;
-        }
         let apply = json!({"project": project, "hash": hash, "new": true, "takes_secrets": true,
             "branch": name, "alone": !history, "agent": self.agent_id(),
             "model": self.declared_model(), "human": self.declared_human(),
             "responsible": self.declared_responsible(),
             "responsible_kind": self.declared_responsible_kind()});
         let mut warnings = Vec::new();
-        let response = self.apply_in_turn(&apply).map(|mut r| {
-            mark_exposed(&mut r["result"], &unsent(&secrets, &taken));
-            warnings = self.went_with(project, &taken, &mut r["result"]);
-            r
-        });
+        let sent =
+            self.upload_and_apply(project, true, &dir, &converted, (&hash, file), lots, &apply);
+        let response = match sent {
+            Err(Stop::Said(code)) => return code,
+            Err(Stop::Failed(fail)) => Err(fail),
+            Ok(mut r) => {
+                mark_exposed(&mut r["result"], &unsent(&secrets, &taken));
+                warnings = self.went_with(project, &taken, &mut r["result"]);
+                Ok(r)
+            }
+        };
         let code = self.finish(response, imported);
         err(&warnings_said(&warnings));
         warn_twins(code, &converted.files, &taken);
         code
+    }
+
+    /// Refuses, before it is converted, a new history with more objects than one upload holds:
+    /// otherwise it is found out after all of them have been sent.
+    fn fits(&self, dir: &Path, sha: &str, alone: bool, ping: &Value) -> Result<(), u8> {
+        let cap = objects_cap(ping);
+        // The history file is one more.
+        let max = cap.saturating_sub(1);
+        let count = match crate::git_history::more_objects_than(dir, sha, alone, max) {
+            Ok(None) => return Ok(()),
+            Ok(Some(count)) => count,
+            Err(e) => return Err(self.git_refuse(&e)),
+        };
+        let what = tr!(es: "la historia trae {count} objetos de Git y una subida admite {cap}. No se ha enviado nada.", en: "the history has {count} Git objects and one upload holds {cap}. Nothing was sent.");
+        let todo = if alone {
+            msg!(es: "ni el último estado cabe en una subida: quita del repositorio lo que no haga falta", en: "not even the latest state fits in one upload: take out of the repository what is not needed").get()
+        } else {
+            msg!(es: "trae el último estado sin historia (jig git import sin --history) y deja la historia en Git", en: "bring the latest state without history (jig git import without --history) and leave the history in Git").get()
+        };
+        let details = json!({"reason": "too_large", "objects": count, "max_files": cap});
+        // As the server's own refusal of it ends (`InvalidArgument`).
+        Err(self.not_uploaded("InvalidArgument", &what, todo, details, EXIT_USAGE))
+    }
+
+    /// Refuses a new history, converted, for what the server would only refuse once it has it all:
+    /// a history file over its cap, more than it holds for one upload or two names that are one.
+    #[allow(clippy::too_many_arguments)]
+    fn check_history(
+        &self,
+        project: &str,
+        new: bool,
+        dir: &Path,
+        sha: &str,
+        history: &crate::git_history::History,
+        ping: &Value,
+        alone: bool,
+    ) -> Result<(), u8> {
+        let without = msg!(es: "trae el último estado sin historia (jig git import sin --history) y deja la historia en Git", en: "bring the latest state without history (jig git import without --history) and leave the history in Git").get();
+        let size = history.file.len() as u64;
+        if let Some(max) = over_cap(ping, size) {
+            let what = tr!(es: "el archivo de historia pesa {size} bytes y este servidor admite {max} en un contenido ([intake] land_max_mb de jigd.toml). No se ha subido nada.", en: "the history file is {size} bytes and this server takes {max} in one content ([intake] land_max_mb in jigd.toml). Nothing was uploaded.");
+            let todo = if alone {
+                msg!(es: "ni el último estado cabe en una subida: quita del repositorio lo que no haga falta", en: "not even the latest state fits in one upload: take out of the repository what is not needed").get()
+            } else {
+                without
+            };
+            let details = json!({"reason": "land_too_large", "bytes": size, "max": max});
+            // As the server's own refusal of it ends.
+            return Err(self.not_uploaded("InvalidArgument", &what, todo, details, EXIT_USAGE));
+        }
+        // What surely takes that much room there; the files go compressed, so how much they take is
+        // not known here. A project that exists may already hold some of it: only of a new one.
+        let whole = history.whole + size;
+        if let Some(max) = over_room(ping, whole).filter(|_| new) {
+            let what = tr!(es: "solo los árboles, las confirmaciones y el archivo de historia ocupan {whole} bytes y este servidor admite {max} en una subida ([intake] import_max_mb de jigd.toml). No se ha subido nada.", en: "the trees, the commits and the history file alone take {whole} bytes and this server holds {max} for one upload ([intake] import_max_mb in jigd.toml). Nothing was uploaded.");
+            let todo = if alone {
+                msg!(es: "ni el último estado cabe en una subida: quita del repositorio lo que no haga falta", en: "not even the latest state fits in one upload: take out of the repository what is not needed").get()
+            } else {
+                without
+            };
+            let details = json!({"reason": "upload_too_large", "bytes": whole, "max": max});
+            return Err(self.not_uploaded("QuotaExceeded", &what, todo, details, EXIT_NO_SPACE));
+        }
+        let found = crate::git_history::clash(&history.files, |file| {
+            self.kept_there(project, new, dir, sha, file)
+        })?;
+        let Some(found) = found else {
+            return Ok(());
+        };
+        let commit: String = found.commit.chars().take(12).collect();
+        let [a, b] = &found.paths;
+        let what = if found.unicode {
+            tr!(es: "en el commit {commit} de Git, {a:?} y {b:?} son la misma ruta para jig (solo cambia la normalización Unicode) y el servidor lo rechaza. No se ha subido nada.", en: "in Git commit {commit}, {a:?} and {b:?} are the same path for jig (only the Unicode normalization differs) and the server refuses it. Nothing was uploaded.")
+        } else {
+            tr!(es: "en el commit {commit} de Git, {a:?} y {b:?} son el mismo nombre en algunos discos y el servidor lo rechaza. No se ha subido nada.", en: "in Git commit {commit}, {a:?} and {b:?} are the same name on some disks and the server refuses it. Nothing was uploaded.")
+        };
+        let clean = || crate::git_history::listed(dir, sha).map(|tree| one_tree_clean(&tree, sha));
+        let todo = if alone {
+            msg!(es: "renombra o borra uno en Git, haz commit y repite", en: "rename or delete one in Git, commit and try again").get()
+        } else if clean().map_err(|e| self.git_refuse(&e))? {
+            without
+        } else {
+            msg!(es: "renombra o borra uno en Git, haz commit y trae el último estado sin historia (jig git import sin --history)", en: "rename or delete one in Git, commit and bring the latest state without history (jig git import without --history)").get()
+        };
+        let mut details = json!({"paths": found.paths, "commit": found.commit});
+        if found.unicode {
+            details["reason"] = json!("unicode_normalization");
+        }
+        Err(self.not_uploaded("CaseCollision", &what, todo, details, EXIT_OTHER))
+    }
+
+    /// Whether the server takes this version of a file, asked of its own preview with the rules the
+    /// history had there. `false` also when that cannot be told: then nothing is refused here.
+    fn kept_there(
+        &self,
+        project: &str,
+        new: bool,
+        dir: &Path,
+        tip: &str,
+        (path, oid, link, commit): &(String, String, bool, String),
+    ) -> Result<bool, u8> {
+        // The preview does not follow a link as the upload does.
+        if *link {
+            return Ok(false);
+        }
+        let said = |e: String| self.git_refuse(&e);
+        let mut cat = crate::git_history::reader(dir).map_err(said)?;
+        let mut whole = true;
+        let mut entry = |path: &str, oid: &str, all: usize| -> Result<Value, u8> {
+            let mut bytes = cat
+                .read_object(oid, "blob")
+                .map_err(|e| self.git_refuse(&e.message))?;
+            let size = bytes.len();
+            if size > all {
+                bytes.truncate(HEAD_BYTES);
+                whole = false;
+            }
+            Ok(
+                json!({"path": path, "size": size, "link": false, "commit": commit,
+                "deleted": false, "head": STANDARD.encode(&bytes)}),
+            )
+        };
+        let mut files = Vec::new();
+        for (mode, rules, at) in crate::git_history::listed(dir, commit).map_err(said)? {
+            let name = at.rsplit('/').next().unwrap_or(&at);
+            // In a new project `.gitignore` does not count.
+            if name != ".gitignore"
+                && jig_scan::RULE_FILES.contains(&name)
+                && mode.starts_with("100")
+            {
+                files.push(entry(&at, &rules, usize::MAX)?);
+            }
+        }
+        files.push(entry(path, oid, PREVIEWED_BYTES / 2)?);
+        // The `jig.toml` of the tip, last: the upload goes by it.
+        let settings = crate::git_history::listed(dir, tip).map_err(said)?;
+        if let Some((_, oid, at)) = settings.iter().find(|(_, _, at)| at == "jig.toml") {
+            files.push(entry(at, oid, usize::MAX)?);
+        }
+        let args = json!({"project": project, "new": new, "hashes": [], "files": files,
+            "takes_secrets": true});
+        let reply = self
+            .request("history_missing", args)
+            .map_err(|fail| self.report(fail))?;
+        Ok(taken_there(&reply["result"], path, whole))
+    }
+
+    /// Says why a new history is not uploaded and what to do.
+    fn not_uploaded(&self, code: &str, what: &str, todo: &str, details: Value, exit: u8) -> u8 {
+        if self.cli.json {
+            let error =
+                json!({"code": code, "message": format!("{what} {todo}"), "details": details});
+            out(&format!("{}\n", json!({"ok": false, "error": error})));
+        } else {
+            let word = style::bad(msg!(es: "No se sube", en: "Not uploaded").get());
+            err(&format!("{}{}", style::head(word, what), style::next(todo)));
+        }
+        exit
+    }
+
+    /// [`App::put_missing`] and `history_apply`. An upload the server dropped meanwhile (a revocation
+    /// takes away what was under way) is sent again from what it still has, once.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_and_apply(
+        &self,
+        project: &str,
+        new: bool,
+        dir: &Path,
+        history: &crate::git_history::History,
+        file: (&str, &[u8]),
+        lots: Option<crate::upload_pack::Lots>,
+        apply: &Value,
+    ) -> Result<Value, Stop> {
+        let mut again = true;
+        loop {
+            let sent = self
+                .put_missing(project, new, dir, history, file, lots)
+                .and_then(|()| self.apply_in_turn(apply).map_err(Stop::Failed));
+            match sent {
+                Err(Stop::Failed(fail)) if again && upload_dropped(&fail) => again = false,
+                other => return other,
+            }
+        }
     }
 
     /// Uploads the objects of `dir` and the history file that the server does not have yet, so a
@@ -1101,7 +1391,7 @@ impl App {
         history: &crate::git_history::History,
         (file_hash, file): (&str, &[u8]),
         lots: Option<crate::upload_pack::Lots>,
-    ) -> Result<(), u8> {
+    ) -> Result<(), Stop> {
         let mut hashes: Vec<&str> = history.objects.keys().map(String::as_str).collect();
         hashes.push(file_hash);
         let mut missing = std::collections::HashSet::new();
@@ -1109,7 +1399,7 @@ impl App {
             let args = json!({"project": project, "new": new, "hashes": asked});
             let reply = self
                 .request("history_missing", args)
-                .map_err(|fail| self.report(fail))?;
+                .map_err(Stop::Failed)?;
             let absent = reply["result"]["missing"].as_array();
             missing.extend(
                 (absent.into_iter().flatten())
@@ -1122,20 +1412,21 @@ impl App {
             return self.put_lots(project, new, dir, history, file, &missing, lots.max);
         }
         let max = lots.map_or(usize::MAX, |l| l.max);
-        let mut cat = crate::git_history::reader(dir).map_err(|e| self.git_refuse(&e))?;
+        let mut cat =
+            crate::git_history::reader(dir).map_err(|e| Stop::Said(self.git_refuse(&e)))?;
         for hash in hashes.into_iter().filter(|h| missing.contains(*h)) {
             let read;
             let bytes = match history.objects.get(hash) {
                 Some((oid, kind)) => {
                     read = cat
                         .read_object(oid, kind)
-                        .map_err(|e| self.git_refuse(&e.message))?;
+                        .map_err(|e| Stop::Said(self.git_refuse(&e.message)))?;
                     &read[..]
                 }
                 None => file,
             };
             self.put_parts(project, new, hash, bytes, max)
-                .map_err(|fail| self.report(fail))?;
+                .map_err(Stop::Failed)?;
         }
         Ok(())
     }
@@ -1268,7 +1559,15 @@ impl App {
         let mut taken = BTreeSet::new();
         // As `history_upload`: nothing is converted when this history would be refused.
         if able && answer["would_upload"] == true {
-            match self.preview_upload(project, dir, base, sha, found.is_none()) {
+            // A dry run ends as the upload would.
+            let pristine = found.as_ref().is_none_or(|r| r["pristine"] == true);
+            let first = (ping.as_ref().ok().filter(|_| pristine)).map(|ping| &ping["result"]);
+            if let Some(said) = first
+                && let Err(code) = self.fits(dir, sha, false, said)
+            {
+                return code;
+            }
+            match self.preview_upload(project, dir, base, sha, found.is_none(), first) {
                 Ok(Some(((left, kept, lets), stopped))) => {
                     taken = lets;
                     answer["excluded"] = Value::Array(left);
@@ -1298,7 +1597,10 @@ impl App {
         }
         let would = answer["would_upload"] == true;
         let text = match refused {
-            true => unfiltered(&secrets),
+            true => style::head(
+                style::bad(msg!(es: "No se subiría", en: "Would not upload").get()),
+                &unfiltered(&secrets),
+            ),
             false => compared(&answer),
         };
         let refused = refused || answer["refused"].is_array();
@@ -1381,12 +1683,17 @@ impl App {
         base: Option<&str>,
         sha: &str,
         new: bool,
+        // What the server says of itself, for a history that is the first of its project.
+        first: Option<&Value>,
     ) -> Result<Option<(Previewed, Vec<Value>)>, u8> {
         let history =
             crate::git_history::convert(dir, base, sha, false).map_err(|e| self.git_refuse(&e))?;
         let Some(history) = history else {
             return Ok(None);
         };
+        if let Some(ping) = first {
+            self.check_history(project, new, dir, sha, &history, ping, false)?;
+        }
         let (mut found, mut stopped, looks_inside) =
             self.previewed_with(project, dir, &history, new, false)?;
         // Some rule looks inside files: they are sent whole, so that the same look is taken.
@@ -1572,9 +1879,10 @@ impl App {
         branch: Option<&str>,
     ) -> u8 {
         if !self.can_ask() {
-            err(
-                msg!(es: "jig: a qué repositorio se envía el código lo decide una persona, no un agente: pídele que corra en su terminal interactiva «jig git mirror set <remoto>» (sin JIG_AGENT ni --json)\n", en: "jig: a person decides which repository the code is sent to, not an agent: ask them to run “jig git mirror set <remote>” in their interactive terminal (without JIG_AGENT or --json)\n").get(),
-            );
+            let word = msg!(es: "No permitido", en: "Not allowed").get();
+            let why = msg!(es: "a qué repositorio se envía el código lo decide una persona, no un agente", en: "a person decides which repository the code is sent to, not an agent").get();
+            let ask = msg!(es: "pídele que corra en su terminal interactiva «jig git mirror set <remoto>» (sin JIG_AGENT ni --json)", en: "ask them to run “jig git mirror set <remote>” in their interactive terminal (without JIG_AGENT or --json)").get();
+            err(&(style::head(style::bad(word), why) + &style::next(ask)));
             return EXIT_UNTRUSTED;
         }
         let project = match self.git_project() {
@@ -1583,7 +1891,9 @@ impl App {
         };
         let when = when.unwrap_or("green");
         if !matches!(when, "land" | "green") {
-            err(msg!(es: "--when es land o green\n", en: "--when is land or green\n").get());
+            let word = msg!(es: "Opción no válida", en: "Invalid option").get();
+            let why = msg!(es: "--when es land o green", en: "--when is land or green").get();
+            err(&style::head(style::bad(word), why));
             return EXIT_USAGE;
         }
         let branch = branch.unwrap_or("main");
@@ -1620,7 +1930,9 @@ impl App {
                 when_text(when)
             ),
         ) {
-            err(msg!(es: "No se cambió nada.\n", en: "Nothing changed.\n").get());
+            let word = msg!(es: "Sin cambios", en: "Unchanged").get();
+            let why = msg!(es: "no se cambió nada", en: "nothing was changed").get();
+            err(&style::head(style::bad(word), why));
             return EXIT_UNTRUSTED;
         }
         let saved = (|| -> Result<(), String> {
@@ -1636,9 +1948,12 @@ impl App {
         }
         self.git_say(
             json!({"enabled": true, "target": shown, "branch": branch, "when": when}),
-            &tr!(es: "Espejo encendido: {project} → {shown} (rama {branch}, {}).\nLo empuja `jig git mirror run`; nunca fuerza.", en: "Mirror on: {project} → {shown} (branch {branch}, {}).\n`jig git mirror run` pushes it; it never forces.",
-                when_text(when)
-            ),
+            &(mirror_head(
+                &tr!(es: "{project} → {shown} (rama {branch}, {})", en: "{project} → {shown} (branch {branch}, {})",
+                    when_text(when)
+                ),
+            ) + &style::detail(msg!(es: "nunca fuerza", en: "it never forces").get())
+                + &style::next("jig git mirror run")),
         )
     }
 
@@ -1655,7 +1970,7 @@ impl App {
         }
         self.git_say(
             json!({"enabled": false}),
-            &tr!(es: "Espejo apagado en {project}. El repositorio remoto no se ha tocado.", en: "Mirror off in {project}. The remote repository was not touched."),
+            &mirror_off(&tr!(es: "en {project}; el repositorio remoto no se ha tocado", en: "in {project}; the remote repository was not touched")),
         )
     }
 
@@ -1668,23 +1983,25 @@ impl App {
         let Some(c) = read_config(&config) else {
             return self.git_say(
                 json!({"enabled": false}),
-                &tr!(es: "Espejo apagado en {project}.", en: "Mirror off in {project}."),
+                &mirror_off(&tr!(es: "en {project}", en: "in {project}")),
             );
         };
         let target = redact(c["target"].as_str().unwrap_or(""));
         let branch = c["branch"].as_str().unwrap_or("main");
         let when = c["when"].as_str().unwrap_or("green");
         let last = match c["last_tx"].as_u64() {
-            Some(tx) => tr!(es: "Último empujado: @{tx}.", en: "Last pushed: @{tx}."),
-            None => msg!(es: "Todavía no se ha empujado nada.", en: "Nothing has been pushed yet.")
+            Some(tx) => tr!(es: "último empujado: @{tx}", en: "last pushed: @{tx}"),
+            None => msg!(es: "todavía no se ha empujado nada", en: "nothing has been pushed yet")
                 .get()
                 .into(),
         };
         self.git_say(
             json!({"enabled": true, "target": target, "branch": branch, "when": when, "last_tx": c["last_tx"]}),
-            &tr!(es: "Espejo de {project} → {target} (rama {branch}, {}).\n{last}", en: "Mirror of {project} → {target} (branch {branch}, {}).\n{last}",
-                when_text(when)
-            ),
+            &(mirror_head(
+                &tr!(es: "{project} → {target} (rama {branch}, {})", en: "{project} → {target} (branch {branch}, {})",
+                    when_text(when)
+                ),
+            ) + &style::plain(&last)),
         )
     }
 
@@ -1697,7 +2014,7 @@ impl App {
         let Some(mut c) = read_config(&config) else {
             return self.git_say(
                 json!({"enabled": false, "pushed": false}),
-                &tr!(es: "Espejo apagado en {project}: no se empuja nada.", en: "Mirror off in {project}: nothing is pushed."),
+                &mirror_off(&tr!(es: "en {project}: no se empuja nada", en: "in {project}: nothing is pushed")),
             );
         };
         let (Some(target), Some(branch), Some(when)) = (
@@ -1732,7 +2049,10 @@ impl App {
             {
                 return self.git_say(
                     json!({"enabled": true, "pushed": false}),
-                    msg!(es: "Nada que empujar: todavía no hay verde.", en: "Nothing to push: there is no green yet.").get(),
+                    &style::head(
+                        style::good(msg!(es: "Nada que empujar", en: "Nothing to push").get()),
+                        msg!(es: "todavía no hay verde", en: "there is no green yet").get(),
+                    ),
                 );
             }
             Err(fail) => return self.report(fail),
@@ -1761,7 +2081,10 @@ impl App {
         }
         self.git_say(
             json!({"enabled": true, "pushed": true, "tx": tx, "head": head}),
-            &tr!(es: "Espejo al día: @{tx} en {}.", en: "Mirror up to date: @{tx} at {}.", redact(&target)),
+            &style::head(
+                style::good(msg!(es: "Espejo al día", en: "Mirror up to date").get()),
+                &tr!(es: "@{tx} en {}", en: "@{tx} at {}", redact(&target)),
+            ),
         )
     }
 }
@@ -1825,6 +2148,27 @@ impl App {
     }
 }
 
+fn mirror_head(rest: &str) -> String {
+    style::head(
+        style::good(msg!(es: "Espejo encendido", en: "Mirror on").get()),
+        rest,
+    )
+}
+
+fn mirror_off(rest: &str) -> String {
+    style::head(
+        style::good(msg!(es: "Espejo apagado", en: "Mirror off").get()),
+        rest,
+    )
+}
+
+fn already_at(project: &str) -> String {
+    style::head(
+        style::good(msg!(es: "Al día", en: "Up to date").get()),
+        &tr!(es: "{project} ya está en esa confirmación", en: "{project} is already at that commit"),
+    )
+}
+
 fn when_text(when: &str) -> &'static str {
     match when {
         "land" => {
@@ -1878,7 +2222,8 @@ fn retry_while_busy<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{redact, remote_url};
+    use super::{objects_cap, over_cap, over_room, redact, remote_url, taken_there};
+    use serde_json::json;
 
     #[test]
     fn credentials_in_a_url_are_never_shown() {
@@ -1894,6 +2239,33 @@ mod tests {
         assert!(remote_url("--upload-pack=x").is_err());
         assert!(remote_url("ext::sh -c x").is_err());
         assert!(remote_url("origin").is_err());
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_refuses_nothing_here() {
+        let ping = json!({"limits": {"land_max_bytes": 10}});
+        assert_eq!(over_cap(&ping, 11), Some(10));
+        assert_eq!(over_cap(&ping, 10), None);
+        assert_eq!(over_cap(&json!({"capabilities": []}), u64::MAX), None);
+
+        let ping = json!({"limits": {"history_objects_max": 7, "import_max_bytes": 10}});
+        assert_eq!(objects_cap(&ping), 7);
+        assert_eq!(over_room(&ping, 11), Some(10));
+        assert_eq!(over_room(&ping, 10), None);
+        // Every server before these were said held 200,000 objects.
+        let old = json!({"limits": {"land_max_bytes": 10}});
+        assert_eq!(objects_cap(&old), 200_000);
+        assert_eq!(over_room(&old, u64::MAX), None);
+
+        let answer = json!({"excluded": [{"path": "bin"}], "kept_by_filter": [{"path": "old"}]});
+        assert!(taken_there(&answer, "a", true));
+        assert!(!taken_there(&answer, "bin", true));
+        assert!(!taken_there(&answer, "old", true));
+        // Without a preview it cannot be told, nor of a file a rule would read and did not get.
+        assert!(!taken_there(&json!({"missing": []}), "a", true));
+        assert!(taken_there(&answer, "a", false));
+        let looks = json!({"excluded": [], "looks_inside": true});
+        assert!(!taken_there(&looks, "a", false));
     }
 
     #[test]

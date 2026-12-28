@@ -59,6 +59,7 @@ pub use unfinished::check_unfinished_restore;
 #[path = "backup_checked.rs"]
 mod checked;
 
+use crate::delta;
 use crate::pack::{Cache, PackSet, read_in};
 use crate::runners::record_files;
 use crate::{
@@ -452,6 +453,21 @@ impl BlobView {
 thread_local! {
     /// Manifests rebuilt from their records on this thread.
     static REBUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`REBUILT`] counts on this thread.
+fn rebuilt_here() -> u64 {
+    #[cfg(test)]
+    return REBUILT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    0
+}
+
+fn count_rebuilt(more: u64) {
+    #[cfg(test)]
+    REBUILT.with(|n| n.set(n.get() + more));
+    #[cfg(not(test))]
+    let _ = more;
 }
 
 /// The manifests rebuilt from their records, or read from a pack, and found to be what their name
@@ -960,6 +976,25 @@ fn crc32_of_prefix(path: &Path, len: u64) -> Result<u32> {
 // Checks.
 // ------------------------------------------------------------------------------------------------
 
+/// What one part of the closure check found. A problem carries the place of its record in the log,
+/// and the content it is about.
+#[derive(Default)]
+struct Closure {
+    problems: Vec<(usize, Option<Hash>, String)>,
+    contents: HashSet<Hash>,
+    proven: Proven,
+    /// Those of `proven` a walk of the changes rebuilt: two threads may pass the same link.
+    walked: HashSet<Hash>,
+}
+
+impl Closure {
+    fn note(&mut self, at: usize, content: Option<Hash>, text: String) {
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push((at, content, text));
+        }
+    }
+}
+
 /// What the pinned trunk needs that the blobs do not have (the first [`MAX_PROBLEMS`]).
 fn check_closure(
     blobs: &BlobView,
@@ -972,7 +1007,53 @@ fn check_closure(
         p.manifests.store(all.len() as u64, Ordering::Relaxed);
         p.manifests_checked.store(0, Ordering::Relaxed);
     }
-    let mut problems = Vec::new();
+    let mut all = Closure::default();
+    let mut seen_manifests: HashSet<Hash> = HashSet::new();
+    let mut manifests: Vec<(usize, &TxRecord)> = Vec::new();
+    for (at, record) in records.iter().enumerate() {
+        if let Some(notes) = record.dossier.notes
+            && all.contents.insert(notes)
+            && !blobs.has(&notes)
+        {
+            all.note(
+                at,
+                Some(notes),
+                tr!(es: "las notas {notes} de {} no están", en: "the notes {notes} of {} are missing", record.id),
+            );
+        }
+        if seen_manifests.insert(record.manifest) {
+            manifests.push((at, record));
+        }
+    }
+    // Each thread takes runs of the log, so its walk mostly goes from one record to the next.
+    let before: &Proven = proven;
+    let parts = spread(&manifests, |records| {
+        closure_of(blobs, records, progress, before)
+    });
+    for part in parts {
+        all.problems.extend(part.problems);
+        all.contents.extend(part.contents);
+        proven.extend(part.proven);
+        all.walked.extend(part.walked);
+    }
+    count_rebuilt(all.walked.len() as u64);
+    // In the order of the log, each content told once: by the first record that names it.
+    all.problems.sort_by_key(|p| p.0);
+    let mut told = HashSet::new();
+    let problems = (all.problems.into_iter())
+        .filter(|(_, content, _)| content.is_none_or(|h| told.insert(h)))
+        .map(|(.., text)| text)
+        .take(MAX_PROBLEMS)
+        .collect();
+    (problems, all.contents.len() as u64)
+}
+
+fn closure_of<'a>(
+    blobs: &BlobView,
+    records: &mut dyn Iterator<Item = &'a (usize, &'a TxRecord)>,
+    progress: Option<&BackupProgress>,
+    before: &Proven,
+) -> Closure {
     let sets = [&blobs.packs];
     let source = blobs.source(&sets);
     let mut trees = Trees::new(
@@ -980,39 +1061,19 @@ fn check_closure(
         |h: &Hash| blobs.read_verified(h),
         true,
     );
-    let mut seen_manifests: HashSet<Hash> = HashSet::new();
-    let mut seen_contents: HashSet<Hash> = HashSet::new();
-    let note = |problems: &mut Vec<String>, text: String| {
-        if problems.len() < MAX_PROBLEMS {
-            problems.push(text);
-        }
-    };
-    for record in records {
-        if let Some(notes) = record.dossier.notes
-            && seen_contents.insert(notes)
-            && !blobs.has(&notes)
-        {
-            note(
-                &mut problems,
-                tr!(es: "las notas {notes} de {} no están", en: "the notes {notes} of {} are missing", record.id),
-            );
-        }
-        if !seen_manifests.insert(record.manifest) {
-            continue;
-        }
+    let mut found = Closure::default();
+    for &(at, record) in records {
         if let Some(p) = progress {
             p.manifests_checked.fetch_add(1, Ordering::Relaxed);
         }
-        let content = |problems: &mut Vec<String>,
-                       seen: &mut HashSet<Hash>,
-                       path: &str,
-                       entry: &Entry| {
-            if matches!(entry.kind, EntryKind::Dir) || !seen.insert(entry.hash) {
+        let content = |found: &mut Closure, path: &str, entry: &Entry| {
+            if matches!(entry.kind, EntryKind::Dir) || !found.contents.insert(entry.hash) {
                 return;
             }
             if !blobs.has_content(&entry.hash, entry.size) {
-                note(
-                    problems,
+                found.note(
+                    at,
+                    Some(entry.hash),
                     tr!(es: "el contenido de {path} ({}, {} bytes) en {} falta o está truncado", en: "the content of {path} ({}, {} bytes) in {} is missing or truncated",
                         entry.hash, entry.size, record.id
                     ),
@@ -1020,20 +1081,24 @@ fn check_closure(
             }
         };
         if !long_way() {
-            let mut prove = |hash: Hash, len: u64| {
-                if proven.insert(hash, len).is_none() {
-                    #[cfg(test)]
-                    REBUILT.with(|n| n.set(n.get() + 1));
+            let mut proved = Vec::new();
+            let seen = trees.visit(
+                &record.manifest,
+                &mut |hash, len| proved.push((hash, len)),
+                &mut |path: &str, e: &Entry| content(&mut found, path, e),
+            );
+            for (hash, len) in proved {
+                if !before.contains_key(&hash) {
+                    found.proven.insert(hash, len);
+                    found.walked.insert(hash);
                 }
-            };
-            let mut entry =
-                |path: &str, e: &Entry| content(&mut problems, &mut seen_contents, path, e);
-            match trees.visit(&record.manifest, &mut prove, &mut entry) {
+            }
+            match seen {
                 Ok(Seen::Record) => continue,
                 Ok(Seen::Whole(len)) => {
                     // A loose file says nothing of a copy of it that a pack also holds.
                     if fs::symlink_metadata(blobs.path(&record.manifest)).is_err() {
-                        proven.insert(record.manifest, len);
+                        found.proven.insert(record.manifest, len);
                     }
                     continue;
                 }
@@ -1042,34 +1107,35 @@ fn check_closure(
         }
         let manifest = match blobs
             .manifest(&record.manifest)
-            .and_then(|found| match found {
+            .and_then(|kept| match kept {
                 Some((tree, bytes)) => {
-                    proven.insert(record.manifest, bytes.len() as u64);
+                    found.proven.insert(record.manifest, bytes.len() as u64);
                     Ok(tree)
                 }
                 None => {
                     let bytes = blobs.read_verified(&record.manifest)?;
                     // A loose file says nothing of a copy of it that a pack also holds.
                     if fs::symlink_metadata(blobs.path(&record.manifest)).is_err() {
-                        proven.insert(record.manifest, bytes.len() as u64);
+                        found.proven.insert(record.manifest, bytes.len() as u64);
                     }
                     Manifest::from_bytes(&bytes).map(Arc::new)
                 }
             }) {
             Ok(m) => m,
             Err(e) => {
-                note(
-                    &mut problems,
+                found.note(
+                    at,
+                    None,
                     tr!(es: "el manifiesto de {}: {}", en: "the manifest of {}: {}", record.id, e.message),
                 );
                 continue;
             }
         };
         for (path, entry) in &manifest.entries {
-            content(&mut problems, &mut seen_contents, path.as_str(), entry);
+            content(&mut found, path.as_str(), entry);
         }
     }
-    (problems, seen_contents.len() as u64)
+    found
 }
 
 /// Lists the loose blobs under `root` as `(path, expected hex)`; names that are not blobs are problems.
@@ -1191,28 +1257,49 @@ fn verify_packs(
         }
     }
     let cache = Mutex::new(Cache::new(48 << 20));
+    let mut objects: Vec<Object> = Vec::new();
     for (pi, pack) in view.packs.packs.iter().enumerate() {
         if unread(&pack.name) {
             report.reused += view.packs.in_file_order(pi).map_or(0, |o| o.len() as u64);
             continue;
         }
-        let objects = view.packs.in_file_order(pi).unwrap_or_else(|e| {
-            report.problem(tr!(es: "{name}: el paquete {}: {}", en: "{name}: pack {}: {}", pack.name, e.message));
-            Vec::new()
-        });
-        // Plain contents are independent of each other: a few threads read them ahead.
-        let mut plain = read_objects(&view.packs, &objects, proven);
-        for (at, (hash, entry)) in objects.iter().enumerate() {
-            let read = match plain[at].take() {
-                Some(read) => read,
-                None => match view.packs.manifest_record(hash) {
-                    Ok(_) if proven.contains_key(hash) => Ok(Some(())),
-                    Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
-                    Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
-                    Err(e) => Err(e),
-                },
-            };
-            match read {
+        match view.packs.in_file_order(pi) {
+            Ok(found) => objects.extend(found.into_iter().map(|(h, e)| (h, pi, e))),
+            Err(e) => report.problem(tr!(es: "{name}: el paquete {}: {}", en: "{name}: pack {}: {}", pack.name, e.message)),
+        }
+    }
+    // Chains of deltas are independent of each other, and so are the manifests: a few threads read
+    // them ahead. What they leave is read here.
+    let mut ahead = read_objects(&view.packs, &objects, proven);
+    let late: Vec<usize> = (0..objects.len())
+        .filter(|&i| {
+            let hash = &objects[i].0;
+            ahead[i].is_none()
+                && !proven.contains_key(hash)
+                && matches!(view.packs.manifest_record(hash), Ok(Some(_)))
+        })
+        .collect();
+    let rebuilt = spread(&late, |late| {
+        late.map(|&i| {
+            let found = view.manifest(&objects[i].0);
+            (i, found.map(|found| found.map(|_| ())))
+        })
+        .collect::<Vec<_>>()
+    });
+    for (i, read) in rebuilt.into_iter().flatten() {
+        ahead[i] = Some(read);
+    }
+    for (at, (hash, _, entry)) in objects.iter().enumerate() {
+        let read = match ahead[at].take() {
+            Some(read) => read,
+            None => match view.packs.manifest_record(hash) {
+                Ok(_) if proven.contains_key(hash) => Ok(Some(())),
+                Ok(Some(_)) => view.manifest(hash).map(|found| found.map(|_| ())),
+                Ok(None) => read_in(&view.packs, &cache, hash).map(|found| found.map(|_| ())),
+                Err(e) => Err(e),
+            },
+        };
+        match read {
                 Ok(Some(())) => {
                     report.hashed += 1;
                     report.hashed_bytes += entry.size;
@@ -1224,36 +1311,159 @@ fn verify_packs(
                     e.message
                 )),
             }
-        }
     }
 }
 
 /// The outcome of reading an object, `None` for those left to the caller.
 type Reads = Vec<Option<Result<Option<()>>>>;
 
-/// Reads and checks, each thread a run of the file with its own cache, every object of `objects`
-/// that is neither a manifest record nor already proven.
-fn read_objects(packs: &PackSet, objects: &[(Hash, crate::pack::Entry)], proven: &Proven) -> Reads {
+/// Threads of one check, whatever the machine: each holds a bounded part of memory.
+const CHECK_THREADS: usize = 3;
+/// What each thread keeps of the contents whose deltas it has still to read. With the caches of
+/// [`read_objects`], this is all the memory of a check that does not come from the size of one file.
+const HELD_BYTES: usize = 16 << 20;
+
+fn check_threads() -> usize {
+    if long_way() {
+        return 1;
+    }
+    threads().min(CHECK_THREADS)
+}
+
+/// Runs `work` once on each thread, which takes short runs of `items` as it goes, in their order, so
+/// that no thread is left with the slow end; what each gave.
+fn spread<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    work: impl Fn(&mut dyn Iterator<Item = &'a T>) -> R + Sync,
+) -> Vec<R> {
+    let threads = check_threads();
+    if threads < 2 || items.len() < 2 * threads {
+        return vec![work(&mut items.iter())];
+    }
+    let lang = jig_types::lang::current();
+    let size = items.len().div_ceil(threads * 16);
+    let next = AtomicUsize::new(0);
+    let (work, next) = (&work, &next);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(move || {
+                    let _lang = jig_types::lang::enter(Some(lang));
+                    let mut runs = std::iter::from_fn(|| {
+                        let from = next.fetch_add(size, Ordering::Relaxed);
+                        let to = items.len().min(from + size);
+                        (from < to).then(|| &items[from..to])
+                    })
+                    .flatten();
+                    (work(&mut runs), rebuilt_here())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| {
+                let (out, rebuilt) = worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                count_rebuilt(rebuilt);
+                out
+            })
+            .collect()
+    })
+}
+
+/// An object of a pack: its content, the pack and its entry there.
+type Object = (Hash, usize, crate::pack::Entry);
+
+/// Reads and checks every object of `objects` that is neither a manifest record nor
+/// already proven. A few threads take one chain of deltas at a time and go down it from its base, so
+/// each delta is applied once. An object is only passed from a base that checked; any other, and any
+/// that does not check this way, is read by [`read_in`], which says what is wrong with it.
+fn read_objects(packs: &PackSet, objects: &[Object], proven: &Proven) -> Reads {
     let mut out: Reads = objects.iter().map(|_| None).collect();
-    let threads = threads().min(3);
-    if long_way() || threads < 2 || objects.len() < 64 {
+    let threads = check_threads();
+    if threads < 2 || objects.len() < 64 {
         return out;
     }
-    let run = objects.len().div_ceil(threads);
+    let wanted: Vec<usize> = (0..objects.len())
+        .filter(|&i| {
+            let hash = &objects[i].0;
+            !proven.contains_key(hash) && matches!(packs.manifest_record(hash), Ok(None))
+        })
+        .collect();
+    let place: HashMap<Hash, usize> = wanted.iter().map(|&i| (objects[i].0, i)).collect();
+    // The deltas that rest on each object; a delta whose base is elsewhere starts a chain.
+    let mut over: Vec<Vec<usize>> = objects.iter().map(|_| Vec::new()).collect();
+    let mut roots = Vec::new();
+    for &i in &wanted {
+        let entry = &objects[i].2;
+        match place.get(&entry.base) {
+            Some(&base) if entry.depth > 0 => over[base].push(i),
+            _ => roots.push(i),
+        }
+    }
+    let next = AtomicUsize::new(0);
     let lang = jig_types::lang::current();
-    std::thread::scope(|scope| {
-        for (part, reads) in objects.chunks(run).zip(out.chunks_mut(run)) {
-            scope.spawn(move || {
-                let _lang = jig_types::lang::enter(Some(lang));
-                let cache = Mutex::new(Cache::new((48 << 20) / threads));
-                for ((hash, _), read) in part.iter().zip(reads) {
-                    if proven.contains_key(hash) || !matches!(packs.manifest_record(hash), Ok(None))
-                    {
-                        continue;
-                    }
-                    *read = Some(read_in(packs, &cache, hash).map(|found| found.map(|_| ())));
-                }
+    let work = || {
+        let _lang = jig_types::lang::enter(Some(lang));
+        let cache = Mutex::new(Cache::new((48 << 20) / threads));
+        let mut done: Vec<(usize, Result<Option<()>>)> = Vec::new();
+        // Depth first, each with the content of its base while there is room for it.
+        let mut todo: Vec<(usize, Option<Arc<Vec<u8>>>)> = Vec::new();
+        let mut held = 0;
+        loop {
+            let root = || Some((*roots.get(next.fetch_add(1, Ordering::Relaxed))?, None));
+            let Some((i, base)) = todo.pop().or_else(root) else {
+                break;
+            };
+            let (hash, pi, entry) = &objects[i];
+            let pi = *pi;
+            let direct = match &base {
+                Some(base) => match packs.record_at(pi, entry) {
+                    Ok((Some(_), payload)) => delta::apply(base, &payload).ok(),
+                    _ => None,
+                },
+                None if entry.depth == 0 => match packs.record_at(pi, entry) {
+                    Ok((None, content)) => Some(content),
+                    _ => None,
+                },
+                None => None,
+            };
+            // The last delta of a base lets go of it.
+            if let Some(base) = base.and_then(Arc::into_inner) {
+                held -= base.len();
+            }
+            let direct = direct.filter(|d| d.len() as u64 == entry.size && Hash::of(d) == *hash);
+            let read = match direct {
+                Some(content) => Ok(Some(content)),
+                None => read_in(packs, &cache, hash),
+            };
+            let (content, read) = match read {
+                Ok(Some(content)) => (Some(content), Ok(Some(()))),
+                Ok(None) => (None, Ok(None)),
+                Err(e) => (None, Err(e)),
+            };
+            done.push((i, read));
+            if over[i].is_empty() {
+                continue;
+            }
+            let content = content.filter(|c| held + c.len() <= HELD_BYTES).map(|c| {
+                held += c.len();
+                Arc::new(c)
             });
+            todo.extend(over[i].iter().rev().map(|&next| (next, content.clone())));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        for worker in workers {
+            let done = worker
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            for (i, read) in done {
+                out[i] = Some(read);
+            }
         }
     });
     out
@@ -1455,6 +1665,7 @@ fn verify_project(
             .collect();
         let mut records = manifests::list_records_in(&blobs_root);
         records.sort_by_key(|(hash, ..)| order.get(hash).copied().unwrap_or(usize::MAX));
+        let mut unproven = Vec::new();
         for (hash, path, _, _) in records {
             if trusted.files.contains(&path) {
                 report.reused += 1;
@@ -1465,10 +1676,24 @@ fn verify_project(
                 report.hashed_bytes += len;
                 continue;
             }
-            match view.manifest(&hash) {
-                Ok(Some((_, bytes))) => {
+            unproven.push(hash);
+        }
+        let rebuilt = spread(&unproven, |hashes| {
+            hashes
+                .map(|hash| {
+                    let found = view.manifest(hash);
+                    (*hash, found.map(|found| found.map(|(_, b)| b.len() as u64)))
+                })
+                .collect::<Vec<_>>()
+        });
+        // The problems in the order of the history, whichever thread found them.
+        let mut rebuilt: Vec<_> = rebuilt.into_iter().flatten().collect();
+        rebuilt.sort_by_key(|(hash, _)| order.get(hash).copied().unwrap_or(usize::MAX));
+        for (hash, found) in rebuilt {
+            match found {
+                Ok(Some(len)) => {
                     report.hashed += 1;
-                    report.hashed_bytes += bytes.len() as u64;
+                    report.hashed_bytes += len;
                 }
                 Ok(None) => {}
                 Err(e) => report.problem(tr!(es: "{name}: el manifiesto {hash}: {}", en: "{name}: manifest {hash}: {}", e.message)),

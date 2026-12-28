@@ -44,6 +44,8 @@ pub struct Daemon {
     /// Environment variables of the server process (fault injection in the crash tests).
     extra_env: Vec<(String, String)>,
     child: Option<Child>,
+    /// Where the server's log is added, when a test reads it.
+    pub log: Option<PathBuf>,
 }
 
 impl Daemon {
@@ -59,6 +61,7 @@ impl Daemon {
             extra_args: extra_args.iter().map(|a| a.to_string()).collect(),
             extra_env: Vec::new(),
             child: None,
+            log: None,
         };
         d.spawn();
         d
@@ -75,6 +78,7 @@ impl Daemon {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             child: None,
+            log: None,
         };
         d.spawn();
         d
@@ -113,10 +117,16 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             // `JIG_TEST_STDERR=1` shows what the server printed (a crash, a panic).
-            .stderr(if std::env::var_os("JIG_TEST_STDERR").is_some() {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
+            .stderr(match &self.log {
+                Some(file) => Stdio::from(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(file)
+                        .unwrap(),
+                ),
+                None if std::env::var_os("JIG_TEST_STDERR").is_some() => Stdio::inherit(),
+                None => Stdio::null(),
             })
             .spawn()
             .unwrap();

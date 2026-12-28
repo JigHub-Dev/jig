@@ -15,6 +15,12 @@ use crate::util::{Result, now_ms, valid_folder_id};
 const KEEP_PHOTOS: usize = 50;
 /// Photos newer than this are kept even beyond [`KEEP_PHOTOS`], in milliseconds (seven days).
 const KEEP_PHOTOS_FOR_MS: u64 = 7 * 24 * 3600 * 1000;
+/// The reason of a photo the server took by itself. It has limits of its own.
+pub(crate) const AUTO_REASON: &str = "auto";
+/// The most automatic photos a card holds.
+pub(crate) const KEEP_AUTO: usize = 50;
+/// How long an automatic photo is kept, at most, in milliseconds (one day).
+const KEEP_AUTO_FOR_MS: u64 = 24 * 3600 * 1000;
 
 /// Lifecycle of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,9 +238,13 @@ impl FolderCard {
 
     /// Records a photo and returns its id; an identical consecutive photo reuses the previous id.
     pub fn add_photo(&mut self, manifest: Hash, reason: &str) -> PhotoId {
-        if let Some(last) = self.photos.last()
+        if let Some(last) = self.photos.last_mut()
             && last.manifest == manifest
         {
+            // What an order photographs is kept as long as the order's photos are.
+            if last.reason == AUTO_REASON && reason != AUTO_REASON {
+                last.reason = reason.to_string();
+            }
             return last.id;
         }
         let id = PhotoId(self.next_photo);
@@ -249,18 +259,33 @@ impl FolderCard {
         id
     }
 
-    /// Drops the references to old photos: only the last [`KEEP_PHOTOS`] and those newer than seven
-    /// days stay. The manifests and contents they named are freed by a later garbage collection
-    /// (none exists yet: blobs are never deleted).
+    /// Drops the references to old photos: of those the orders took, only the last [`KEEP_PHOTOS`]
+    /// and those newer than seven days stay; of the automatic ones, the last [`KEEP_AUTO`] of the
+    /// last day, apart, so that they never push out the others. The newest photo always stays. The
+    /// manifests and contents no card names are freed by a later garbage collection.
     pub(crate) fn prune_photos(&mut self, now: u64) {
-        let excess = self.photos.len().saturating_sub(KEEP_PHOTOS);
-        let droppable = self
-            .photos
-            .iter()
+        let automatic = |p: &PhotoRecord| p.reason == AUTO_REASON;
+        let ordered = self.photos.iter().filter(|p| !automatic(p));
+        let excess = ordered.clone().count().saturating_sub(KEEP_PHOTOS);
+        let mut drop_ordered = ordered
             .take(excess)
             .take_while(|p| now.saturating_sub(p.time) > KEEP_PHOTOS_FOR_MS)
             .count();
-        self.photos.drain(..droppable);
+        let autos = self.photos.iter().filter(|p| automatic(p)).count();
+        let mut over = autos.saturating_sub(KEEP_AUTO);
+        let newest = self.photos.last().map(|p| p.id);
+        self.photos.retain(|p| {
+            if automatic(p) {
+                let extra = over > 0;
+                over = over.saturating_sub(1);
+                Some(p.id) == newest || !(extra || now.saturating_sub(p.time) > KEEP_AUTO_FOR_MS)
+            } else if drop_ordered > 0 {
+                drop_ordered -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -305,6 +330,34 @@ mod tests {
             marked: Vec::new(),
             lineage: Default::default(),
         }
+    }
+
+    #[test]
+    fn automatic_photos_never_push_out_the_others() {
+        let now = 100 * DAY;
+        // Ten old photos of orders, then many automatic ones.
+        let mut card = card_with(&[now - 10 * DAY; 10]);
+        for i in 0..80u8 {
+            card.add_photo(Hash::of(&[1, i]), AUTO_REASON);
+        }
+        card.prune_photos(now_ms());
+        let autos = |c: &FolderCard| c.photos.iter().filter(|p| p.reason == AUTO_REASON).count();
+        assert_eq!(autos(&card), KEEP_AUTO);
+        assert_eq!(card.photos.len(), KEEP_AUTO + 10);
+        // A day later they are gone but the newest, and the others are still there.
+        card.prune_photos(now_ms() + 2 * DAY);
+        assert_eq!(autos(&card), 1);
+        assert_eq!(card.photos.len(), 11);
+    }
+
+    #[test]
+    fn an_order_that_finds_the_folder_as_an_automatic_photo_keeps_it_as_its_own() {
+        let mut card = card_with(&[]);
+        let first = card.add_photo(Hash::of(b"x"), AUTO_REASON);
+        assert_eq!(card.add_photo(Hash::of(b"x"), "discard"), first);
+        assert_eq!(card.photos[0].reason, "discard");
+        assert_eq!(card.add_photo(Hash::of(b"x"), AUTO_REASON), first);
+        assert_eq!(card.photos[0].reason, "discard");
     }
 
     #[test]

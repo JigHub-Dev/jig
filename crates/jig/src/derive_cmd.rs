@@ -6,7 +6,7 @@
 use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
-use crate::App;
+use crate::{App, style};
 
 /// What the user asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -158,57 +158,67 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 fn copy_text(r: &Value) -> String {
     let d = &r["derived_from"];
     let rep = &r["report"];
-    tr!(
-        es: "Copiado {} @1..@{} como {} ({} registros).\n\
-         Contenidos: {} compartidos, {} copiados ({} bytes nuevos), {} paquetes compartidos. Modo {}.\n\
-         Notas: {}. El derivado nace sin verificar y sin carpetas.\n\
-         Siguiente paso: {}\n",
-        en: "Copied {} @1..@{} as {} ({} records).\n\
-             Contents: {} shared, {} copied ({} new bytes), {} packs shared. Mode {}.\n\
-             Notes: {}. The fork starts unverified and with no folders.\n\
-             Next step: {}\n",
-        s(d, "project"),
-        d["tx"],
-        s(r, "project"),
-        rep["records"],
+    let word = msg!(es: "Copiado", en: "Copied").get();
+    let mut text = style::head(
+        style::good(word),
+        &tr!(
+            es: "{} @1..@{} como {} ({} registros)",
+            en: "{} @1..@{} as {} ({} records)",
+            s(d, "project"),
+            d["tx"],
+            s(r, "project"),
+            rep["records"],
+        ),
+    );
+    text.push_str(&style::plain(&tr!(
+        es: "contenidos: {} compartidos, {} copiados ({} bytes nuevos) · paquetes: {} compartidos, {} escritos · modo {}",
+        en: "contents: {} shared, {} copied ({} new bytes) · packs: {} shared, {} written · mode {}",
         rep["blobs_shared"],
         rep["blobs_copied"],
         rep["bytes_copied"],
         rep["packs_shared"],
+        rep["packs_written"].as_u64().unwrap_or(0),
         s(r, "share_store"),
+    )));
+    text.push_str(&style::plain(&tr!(
+        es: "notas {} · sin verificar y sin carpetas",
+        en: "notes {} · unverified and with no folders",
         if r["notes_copied"] == true {
             msg!(es: "copiadas", en: "copied").get()
         } else {
             msg!(es: "no copiadas (solo su hash)", en: "not copied (only their hash)").get()
         },
-        s(r, "next"),
-    )
+    )));
+    if !s(r, "next").is_empty() {
+        text.push_str(&style::next(s(r, "next")));
+    }
+    text
 }
 
 fn info_text(r: &Value) -> String {
-    let mut text = tr!(
-        es: "{} · punta @{} · {}\n",
-        en: "{} · tip @{} · {}\n",
-        s(r, "project"),
-        r["tip"],
-        if r["public"] == true {
-            msg!(es: "pública (se lee sin token)", en: "public (readable without a token)").get()
-        } else {
-            msg!(es: "privada", en: "private").get()
-        }
+    let access = if r["public"] == true {
+        msg!(es: "pública (se lee sin token)", en: "public (readable without a token)").get()
+    } else {
+        msg!(es: "privada", en: "private").get()
+    };
+    let mut text = style::head(
+        style::good(s(r, "project")),
+        &tr!(es: "punta @{} · {access}", en: "tip @{} · {access}", r["tip"]),
     );
     if let Some(o) = r.get("origin").filter(|o| o["private"] == true) {
-        text.push_str(&tr!(es: "Es {}.\n", en: "It is {}.\n", s(o, "text")));
+        text.push_str(&style::plain(
+            &tr!(es: "es {}", en: "it is {}", s(o, "text")),
+        ));
     } else if let Some(o) = r.get("origin").filter(|o| !o.is_null()) {
-        text.push_str(&tr!(
-            es: "Copia de {}:{} hasta @{} (los @N hasta ahí son los mismos cambios), por {}, modo {}.\n",
-            en: "Copy of {}:{} up to @{} (the @N up to there are the same changes), by {}, mode {}.\n",
+        text.push_str(&style::plain(&tr!(
+            es: "copia de {}:{} hasta @{} (hasta ahí, los mismos cambios), por {}, modo {}",
+            en: "copy of {}:{} up to @{} (the same changes up to there), by {}, mode {}",
             s(o, "project"),
             s(o, "trunk"),
             o["cut_tx"],
             s(o, "copied_by"),
             s(o, "share_store"),
-        ));
+        )));
     }
     let list = |key: &str| -> String {
         r[key]
@@ -220,15 +230,15 @@ fn info_text(r: &Value) -> String {
             .join(", ")
     };
     for (label, key) in [
-        (msg!(es: "Derivados", en: "Forks").get(), "derivatives"),
+        (msg!(es: "derivados", en: "forks").get(), "derivatives"),
         (
-            msg!(es: "Comparte contenidos con", en: "Shares contents with").get(),
+            msg!(es: "comparte contenidos con", en: "shares contents with").get(),
             "shares_store_with",
         ),
     ] {
         let names = list(key);
         if !names.is_empty() {
-            text.push_str(&format!("{label}: {names}\n"));
+            text.push_str(&style::plain(&format!("{label}: {names}")));
         }
     }
     text
@@ -274,13 +284,17 @@ impl App {
                 self.finish(r, |r| {
                     let list = r["derivatives"].as_array().map_or(&[][..], Vec::as_slice);
                     if list.is_empty() {
-                        return tr!(es: "{} no tiene derivados.\n", en: "{} has no forks.\n", s(r, "project"));
+                        let word = msg!(es: "Sin derivados", en: "No forks").get();
+                        return style::head(style::good(word), s(r, "project"));
                     }
-                    list.iter()
-                        .map(|d| {
-                            tr!(es: "{} (hasta @{})\n", en: "{} (up to @{})\n", s(d, "project"), d["origin"]["cut_tx"])
-                        })
-                        .collect()
+                    let word = msg!(es: "Derivados", en: "Forks").get();
+                    let mut text = style::head(style::good(word), &list.len().to_string());
+                    for d in list {
+                        text.push_str(&style::plain(
+                            &tr!(es: "{} (hasta @{})", en: "{} (up to @{})", s(d, "project"), d["origin"]["cut_tx"]),
+                        ));
+                    }
+                    text
                 })
             }
             DeriveCmd::Show { project } => {
@@ -298,17 +312,16 @@ impl App {
                 );
                 self.finish(r, |r| {
                     if r["server_exec"] == true {
-                        tr!(
-                            es: "{}: el servidor ejecuta sus comandos.\nOjo: {}.\n",
-                            en: "{}: the server runs its commands.\nCareful: {}.\n",
-                            s(r, "project"),
-                            s(r, "note")
-                        )
+                        let word = msg!(es: "Permitido", en: "Allowed").get();
+                        style::head(
+                            style::good(word),
+                            &tr!(es: "{}: el servidor ejecuta sus comandos", en: "{}: the server runs its commands", s(r, "project")),
+                        ) + &style::plain(&tr!(es: "Ojo: {}", en: "Careful: {}", s(r, "note")))
                     } else {
-                        tr!(
-                            es: "{}: el servidor no ejecuta sus comandos.\n",
-                            en: "{}: the server does not run its commands.\n",
-                            s(r, "project")
+                        let word = msg!(es: "Apagado", en: "Off").get();
+                        style::head(
+                            style::good(word),
+                            &tr!(es: "{}: el servidor no ejecuta sus comandos", en: "{}: the server does not run its commands", s(r, "project")),
                         )
                     }
                 })
@@ -319,14 +332,17 @@ impl App {
                     json!({"project": project, "confirm": project}),
                 );
                 self.finish(r, |r| {
-                    tr!(
-                        es: "{}: desenlazado en @{} (último @ del origen: {}). Ya admite cambios propios y \
-                             no más subidas; server_exec sigue apagado.\n",
-                        en: "{}: unlinked at @{} (last @ of the source: {}). It now takes its own changes and \
-                             no more pushes; server_exec stays off.\n",
-                        s(r, "project"),
-                        r["tip"],
-                        r["last_origin_tx"]
+                    let word = tr!(es: "Desenlazado @{}", en: "Unlinked @{}", r["tip"]);
+                    style::head(
+                        style::good(&word),
+                        &tr!(
+                            es: "{} (último @ del origen: {})",
+                            en: "{} (last @ of the source: {})",
+                            s(r, "project"),
+                            r["last_origin_tx"]
+                        ),
+                    ) + &style::plain(
+                        msg!(es: "ya admite cambios propios y no más subidas; server_exec sigue apagado", en: "it now takes its own changes and no more pushes; server_exec stays off").get(),
                     )
                 })
             }
@@ -337,16 +353,17 @@ impl App {
                 }
                 let r = self.request("project_group", args);
                 self.finish(r, |r| match r["group"].as_str() {
-                    Some(group) => tr!(
-                        es: "{}: {group}; sus trabajos van a los runners de ese grupo.\n",
-                        en: "{}: {group}; its jobs go to the runners of that group.\n",
-                        s(r, "project")
+                    Some(group) => style::head(
+                        style::good(&tr!(es: "Grupo {group}", en: "Group {group}")),
+                        &tr!(es: "{}: sus trabajos van a los runners de ese grupo", en: "{}: its jobs go to the runners of that group", s(r, "project")),
                     ),
-                    None => tr!(
-                        es: "{p} no tiene grupo. Para darle uno: jig project group {p} <grupo>\n",
-                        en: "{p} has no group. To give it one: jig project group {p} <group>\n",
+                    None => style::head(
+                        style::good(msg!(es: "Sin grupo", en: "No group").get()),
+                        s(r, "project"),
+                    ) + &style::next(&tr!(
+                        es: "jig project group {p} <grupo>", en: "jig project group {p} <group>",
                         p = s(r, "project")
-                    ),
+                    )),
                 })
             }
             DeriveCmd::Public { project, on } => {
@@ -357,13 +374,15 @@ impl App {
                 let r = self.request("project_access", json!({"project": project, "public": on}));
                 self.finish(r, |r| {
                     if r["public"] == true {
-                        tr!(
-                            es: "{} es pública: cualquiera la lee sin token (solo lectura).\n",
-                            en: "{} is public: anyone can read it without a token (read only).\n",
-                            s(r, "project")
+                        style::head(
+                            style::good(msg!(es: "Pública", en: "Public").get()),
+                            &tr!(es: "{}: cualquiera la lee sin token (solo lectura)", en: "{}: anyone can read it without a token (read only)", s(r, "project")),
                         )
                     } else {
-                        tr!(es: "{} es privada.\n", en: "{} is private.\n", s(r, "project"))
+                        style::head(
+                            style::good(msg!(es: "Privada", en: "Private").get()),
+                            s(r, "project"),
+                        )
                     }
                 })
             }

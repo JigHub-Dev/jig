@@ -179,7 +179,7 @@ fn broken_and_reverted(env: &Env, p: &Path) -> u64 {
     eventually("the import is green", || {
         env.jig(p, "dueno", &["verify", "--project", "demo"])
             .stdout
-            .contains("@verde: @1")
+            .contains("Verde @1  ")
     });
     let folder = start(env, p, "ana", "poner c1");
     write(&folder, "src/c1.txt", "BREAK\n");
@@ -198,7 +198,7 @@ fn broken_and_reverted(env: &Env, p: &Path) -> u64 {
     eventually("the change is reverted", || {
         env.jig(p, "dueno", &["verify", "--project", "demo"])
             .stdout
-            .contains("revirtió @2")
+            .contains("@2 rompió una prueba · revertido como @3")
     });
     2
 }
@@ -260,7 +260,7 @@ fn with_repair_off_jig_repair_says_how_to_turn_it_on_and_once_runs_one_attempt()
     );
     assert_eq!(once.code, 0, "{}{}", once.stdout, once.stderr);
     assert!(
-        once.stdout.contains("Reparación de @2 en cola"),
+        once.stdout.contains("En cola  reparación de @2"),
         "{}",
         once.stdout
     );

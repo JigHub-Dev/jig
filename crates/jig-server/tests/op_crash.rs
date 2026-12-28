@@ -273,8 +273,27 @@ fn a_server_that_loses_its_socket_ends() {
 
 #[test]
 fn a_start_killed_midway_is_redone_whole() {
-    for point in ["apply_intent", "apply_written"] {
-        let (mut d, _, _) = two_folders("");
+    // A folder of a template is brought up to the tip by an apply; any other is put there at once.
+    for (point, template) in [
+        ("apply_intent", true),
+        ("apply_written", true),
+        ("start_placed", false),
+        ("start_ready", false),
+    ] {
+        // The template is the imported directory itself: it has to outlive the starts.
+        let source = synthetic_project(&[("a.txt", "old\n")]);
+        let mut d = if template {
+            let d = Daemon::launch();
+            let p = &source;
+            d.import("p", p.path(), true);
+            let (folder, path) = d.start("p", "mine", "a1");
+            // The trunk moves past the template, so that the next start has something to apply.
+            write(&path, "a.txt", BASE);
+            d.ok("land", land_args(&folder));
+            d
+        } else {
+            two_folders("").0
+        };
         let args = json!({"project": "p", "task": "cortada", "agent": "a3"});
         killed_at(&mut d, point, "st1", "start", args.clone());
         let again = d.call_with_id("st1", "start", args);

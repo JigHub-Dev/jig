@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{App, EXIT_OTHER, EXIT_USAGE, err, out};
+use crate::{App, EXIT_OTHER, EXIT_USAGE, err, out, style};
 use jig_types::{msg, tr};
 
 // lang:begin
@@ -850,22 +850,24 @@ impl App {
     /// `jig service ...`.
     pub(crate) fn service_cmd(&self, action: &str, opts: &ServiceOpts) -> u8 {
         if cfg!(windows) {
-            err(
-                msg!(es: "En Windows jig no instala ningún servicio: jigd arranca solo con la primera orden que lo necesita.\n", en: "On Windows jig installs no service: jigd starts by itself with the first command that needs it.\n").get(),
-            );
+            let word = msg!(es: "Sin servicio", en: "No service").get();
+            err(&style::head(
+                style::bad(word),
+                msg!(es: "en Windows jig no instala ninguno: jigd arranca solo con la primera orden que lo necesita", en: "jig installs none on Windows: jigd starts by itself with the first command that needs it").get(),
+            ));
             return EXIT_USAGE;
         }
         let spec = match self.service_spec(opts) {
             Ok(s) => s,
             Err(m) => {
-                err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
+                err(&style::head(service_failed(), &m));
                 return EXIT_USAGE;
             }
         };
         let path = match self.unit_path(&spec, opts) {
             Ok(p) => p,
             Err(m) => {
-                err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
+                err(&style::head(service_failed(), &m));
                 return EXIT_USAGE;
             }
         };
@@ -885,7 +887,8 @@ impl App {
                 } else {
                     self.install_linux(&spec, &path, opts)
                 };
-                self.service_done(result)
+                let word = msg!(es: "Servicio instalado", en: "Service installed").get();
+                self.service_done(word, result)
             }
             "uninstall" => {
                 let result = if mac {
@@ -893,19 +896,24 @@ impl App {
                 } else {
                     self.uninstall_linux(&spec, &path, opts)
                 };
-                self.service_done(result)
+                let word = msg!(es: "Servicio quitado", en: "Service removed").get();
+                self.service_done(word, result)
             }
             _ => self.status_cmd(&spec, &path, opts),
         }
     }
 
-    fn service_done(&self, result: Result<String, String>) -> u8 {
+    fn service_done(&self, word: &str, result: Result<String, String>) -> u8 {
         match result {
             Ok(text) => {
                 if self.cli.json {
                     out(&format!("{}\n", json!({"ok": true, "message": text})));
                 } else {
-                    out(&format!("{text}\n"));
+                    let mut said = style::head(style::good(word), "");
+                    for line in text.lines() {
+                        said.push_str(&style::plain(line));
+                    }
+                    out(&said);
                 }
                 0
             }
@@ -916,7 +924,7 @@ impl App {
                         json!({"ok": false, "error": {"message": m}})
                     ));
                 } else {
-                    err(&tr!(es: "Error: {m}\n", en: "Error: {m}\n"));
+                    err(&style::head(service_failed(), &m));
                 }
                 EXIT_OTHER
             }
@@ -1275,33 +1283,39 @@ impl App {
                     "home": spec.home})
             ));
         } else {
-            let mut text = tr!(es: "Servicio {} ({manager}): {}\n  archivo: {} ({})\n", en: "Service {} ({manager}): {}\n  file: {} ({})\n",
-                spec.label,
-                if ok {
-                    msg!(es: "EN MARCHA", en: "RUNNING").get()
-                } else {
-                    msg!(es: "NO está en marcha como servicio", en: "NOT running as a service").get()
-                },
+            let word = if ok {
+                style::good(msg!(es: "Servicio en marcha", en: "Service running").get())
+            } else {
+                style::bad(msg!(es: "Servicio NO está en marcha", en: "Service NOT running").get())
+            };
+            let mut text = style::head(word, &format!("{} ({manager})", spec.label));
+            text.push_str(&style::plain(&tr!(
+                es: "archivo: {} ({})",
+                en: "file: {} ({})",
                 path.display(),
-                if installed { msg!(es: "existe", en: "exists").get() } else { msg!(es: "no existe", en: "does not exist").get() },
-            );
-            text.push_str(&format!("  {manager}: {detail}\n"));
-            text.push_str(&match answering {
-                Some(pid) => tr!(es: "  jigd responde en {} (pid {pid})\n", en: "  jigd answers on {} (pid {pid})\n", socket.display()),
-                None => tr!(es: "  jigd no responde en {}\n", en: "  jigd does not answer on {}\n", socket.display()),
-            });
+                if installed { msg!(es: "existe", en: "exists").get() } else { msg!(es: "no existe", en: "does not exist").get() }
+            )));
+            text.push_str(&style::detail(&format!("{manager}: {detail}")));
+            text.push_str(&style::plain(&match answering {
+                Some(pid) => tr!(es: "jigd responde en {} (pid {pid})", en: "jigd answers on {} (pid {pid})", socket.display()),
+                None => tr!(es: "jigd no responde en {}", en: "jigd does not answer on {}", socket.display()),
+            }));
             if answering.is_some() && !running {
-                text.push_str(
-                    msg!(es: "  Ojo: el jigd que responde no es el del servicio (se arrancó a mano).\n", en: "  Note: the jigd that answers is not the service’s (it was started by hand).\n").get(),
-                );
+                text.push_str(&style::plain(
+                    msg!(es: "Ojo: el jigd que responde no es el del servicio (se arrancó a mano)", en: "Note: the jigd that answers is not the service’s (it was started by hand)").get(),
+                ));
             }
             if !installed {
-                text.push_str(msg!(es: "  Para instalarlo: jig service install\n", en: "  To install it: jig service install\n").get());
+                text.push_str(&style::next("jig service install"));
             }
             out(&text);
         }
         if ok { 0 } else { 1 }
     }
+}
+
+fn service_failed() -> String {
+    style::bad(msg!(es: "Falló el servicio", en: "Service failed").get())
 }
 
 fn launchd_domain(uid: &str, label: &str) -> String {

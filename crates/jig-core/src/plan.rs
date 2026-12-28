@@ -31,8 +31,6 @@ pub enum LandPlan {
         new_trunk: Manifest,
         /// The transaction's changes relative to the tip the plan was made against.
         changes_vs_tip: Vec<Change>,
-        /// The folder's base after landing, assuming its files are brought to `new_trunk`.
-        new_base: Manifest,
         /// Paths a rule combined from both sides.
         joined: Vec<MergeNote>,
         /// Generated paths to recompute once `new_trunk` is written into the folder.
@@ -60,7 +58,6 @@ pub fn land_plan(
         return Ok(LandPlan::Empty);
     }
     Ok(LandPlan::Changes {
-        new_base: result.merged.clone(),
         new_trunk: result.merged,
         changes_vs_tip,
         joined: result.joined,

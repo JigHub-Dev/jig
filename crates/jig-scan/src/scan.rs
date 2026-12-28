@@ -44,11 +44,11 @@ pub struct ScanStats {
     pub bytes_read: u64,
 }
 
-/// Result of [`scan`].
+/// Result of [`scan`] (and, with a shared manifest, of [`StatCache::scan_shared`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanOutcome {
+pub struct ScanOutcome<M = Manifest> {
     /// The full state of the folder.
-    pub manifest: Manifest,
+    pub manifest: M,
     /// Contents that were new to the store when this scan stored them (re-read files and symlink
     /// targets), without duplicates.
     pub new_blobs: Vec<Hash>,
@@ -62,6 +62,44 @@ pub struct ScanOutcome {
 /// With fewer files to read than this the work stays on the calling thread: threads would cost more than
 /// they save.
 const PAR_READ_MIN: usize = 32;
+
+/// How many files the full walk finds before they are looked at, together.
+const LOOK_BATCH: usize = 4096;
+
+/// What looking at one path the walker found gave, before anything is done with it.
+struct Looked {
+    st: std::io::Result<Stat>,
+    /// The content the stat cache names for it, when the store holds it.
+    cached: Option<Hash>,
+}
+
+/// The `lstat` of `path` and what the cache knows of it: only reads, so many can run at once.
+fn look_at(
+    folder: &Path,
+    store: &Store,
+    cache: &StatCache,
+    prev: Option<&HashMap<&str, &WFile>>,
+    path: &Path,
+) -> Looked {
+    let st = lstat(path);
+    let cached = st
+        .as_ref()
+        .ok()
+        .filter(|st| st.kind == FileKind::File)
+        .and_then(|st| {
+            let rel = RelPath::from_path(path.strip_prefix(folder).ok()?).ok()?;
+            let remembered = prev
+                .and_then(|p| p.get(rel.as_str()))
+                .is_some_and(|f| f.sig == FileSig::of(st) && !f.racy && !f.symlink);
+            if remembered {
+                return None;
+            }
+            cache
+                .lookup(rel.as_str(), st)
+                .filter(|h| store.has_content(h, st.size))
+        });
+    Looked { st, cached }
+}
 
 /// A file whose content must be read and stored, queued by `visit_file` and done by `Acc::flush`.
 struct Job {
@@ -94,6 +132,50 @@ const MAX_RELISTED_DIRS: usize = 256;
 /// changed is looked at again: the content of files whose signature changed and, with `readdir`,
 /// the directories whose signature changed. The full walk is the fallback.
 pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanOutcome> {
+    let out = scan_arc(folder, store, cache)?;
+    Ok(ScanOutcome {
+        manifest: Arc::unwrap_or_clone(out.manifest),
+        new_blobs: out.new_blobs,
+        stats: out.stats,
+        manifest_hash: out.manifest_hash,
+    })
+}
+
+impl StatCache {
+    /// [`scan`], handing out the manifest this cache remembers instead of a copy of it.
+    pub fn scan_shared(
+        &mut self,
+        folder: &Path,
+        store: &Store,
+    ) -> Result<ScanOutcome<Arc<Manifest>>> {
+        scan_arc(folder, store, self)
+    }
+
+    /// [`add_versioned`] on a shared manifest, which is copied only if something is added.
+    pub fn add_versioned_shared(
+        &self,
+        folder: &Path,
+        store: &Store,
+        base: &Manifest,
+        photo: &mut Arc<Manifest>,
+    ) -> Result<bool> {
+        let files = versioned_files(folder, store, self, base, photo)?;
+        let added = !files.is_empty();
+        if added {
+            let photo = Arc::make_mut(photo);
+            for file in files {
+                photo.insert(file.rel, file.entry);
+            }
+        }
+        Ok(added)
+    }
+}
+
+fn scan_arc(
+    folder: &Path,
+    store: &Store,
+    cache: &mut StatCache,
+) -> Result<ScanOutcome<Arc<Manifest>>> {
     let walk_start = now_ns();
     let root = lstat(folder)?;
     if root.kind != FileKind::Dir {
@@ -124,11 +206,39 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
         sig: DirSig::of(&root),
         racy: is_racy(walk_start, &root),
     });
+    // Files are looked at a batch at a time, on several threads, and then taken in walk order.
+    let mut found: Vec<PathBuf> = Vec::new();
+    let known_now: &StatCache = cache;
+    let take = |acc: &mut Acc, found: &mut Vec<PathBuf>| -> Result<()> {
+        let trial = jig_store::Trial::current();
+        let looked = par_collect(found.len(), |i| {
+            let look = || look_at(folder, store, known_now, prev.as_ref(), &found[i]);
+            match &trial {
+                Some(trial) => trial.run(look),
+                None => look(),
+            }
+        });
+        for (path, looked) in found.drain(..).zip(looked) {
+            acc.visit_file(folder, store, known_now, prev.as_ref(), &path, looked)?;
+            if let Some(max) = known_now.entries.0
+                && acc.wfiles.len() as u64 > max
+            {
+                return Err(JigError::invalid(tr!(es: "la carpeta pasa de {max} archivos ([intake] entries_per_commit de jigd.toml)", en: "the folder has more than {max} files ([intake] entries_per_commit in jigd.toml)"
+                ))
+                .with_details(serde_json::json!({"reason": "too_many_entries", "max": max})));
+            }
+        }
+        Ok(())
+    };
     for item in walker.build() {
         let ent = match item {
             Ok(e) => e,
             Err(err) if err.io_error().is_some_and(is_not_found) => continue,
-            Err(err) => return Err(walk_error(&err)),
+            Err(err) => {
+                // What the walk found before the error is judged first, as it came.
+                take(&mut acc, &mut found)?;
+                return Err(walk_error(&err));
+            }
         };
         if ent.file_type().is_some_and(|t| t.is_dir()) {
             if ent.depth() > 0 {
@@ -144,16 +254,13 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
             continue;
         }
         if ent.depth() > 0 {
-            acc.visit_file(folder, store, cache, prev.as_ref(), ent.path())?;
-            if let Some(max) = cache.entries.0
-                && acc.wfiles.len() as u64 > max
-            {
-                return Err(JigError::invalid(tr!(es: "la carpeta pasa de {max} archivos ([intake] entries_per_commit de jigd.toml)", en: "the folder has more than {max} files ([intake] entries_per_commit in jigd.toml)"
-                ))
-                .with_details(serde_json::json!({"reason": "too_many_entries", "max": max})));
+            found.push(ent.into_path());
+            if found.len() >= LOOK_BATCH {
+                take(&mut acc, &mut found)?;
             }
         }
     }
+    take(&mut acc, &mut found)?;
 
     // Before anything the walk collected is used: a walk cut short is not the folder.
     rules_outcome(&rules)?;
@@ -177,7 +284,7 @@ pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanO
     if entries.len() < acc.wfiles.len() {
         refuse_two_spellings(&acc)?;
     }
-    let manifest = build_manifest(entries)?;
+    let manifest = Arc::new(build_manifest(entries)?);
     cache.replace(std::mem::take(&mut acc.next_cache));
     cache.warm = WarmSlot(if acc.warm_ok && acc.stats.skipped_special == 0 {
         remember(
@@ -211,10 +318,29 @@ pub fn add_versioned(
     base: &Manifest,
     photo: &mut Manifest,
 ) -> Result<bool> {
+    let files = versioned_files(folder, store, cache, base, photo)?;
+    let added = !files.is_empty();
+    for file in files {
+        photo.insert(file.rel, file.entry);
+    }
+    Ok(added)
+}
+
+/// The files of `folder` that [`add_versioned`] adds to `photo`.
+fn versioned_files(
+    folder: &Path,
+    store: &Store,
+    cache: &StatCache,
+    base: &Manifest,
+    photo: &Manifest,
+) -> Result<Vec<WFile>> {
     let mut names = jig_fs::Names::default();
     let mut there = Vec::new();
+    // Both are in path order: one pass over the two instead of a search per file.
+    let mut photographed = photo.entries.keys().peekable();
     'base: for (path, entry) in &base.entries {
-        if entry.kind == EntryKind::Dir || photo.entries.contains_key(path) {
+        while photographed.next_if(|p| *p < path).is_some() {}
+        if entry.kind == EntryKind::Dir || photographed.peek() == Some(&path) {
             continue;
         }
         // Never through a link, and only under the name the base gives it.
@@ -232,22 +358,20 @@ pub fn add_versioned(
         }
     }
     if there.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let hidden = crate::apply::ignored_by_rule_files(folder, there)?;
     let mut acc = Acc::new(cache);
     for path in &hidden {
-        acc.visit_file(folder, store, cache, None, &path.to_fs_path(folder))?;
+        let on_disk = path.to_fs_path(folder);
+        let looked = look_at(folder, store, cache, None, &on_disk);
+        acc.visit_file(folder, store, cache, None, &on_disk, looked)?;
     }
     if !acc.blocked.is_empty() {
         return Err(blocked_error(&acc.blocked));
     }
     acc.flush(store)?;
-    let added = !acc.wfiles.is_empty();
-    for file in acc.wfiles {
-        photo.insert(file.rel, file.entry);
-    }
-    Ok(added)
+    Ok(acc.wfiles)
 }
 
 /// What a scan collects while it looks at files.
@@ -331,8 +455,9 @@ impl Acc {
         cache: &StatCache,
         prev: Option<&HashMap<&str, &WFile>>,
         path: &Path,
+        looked: Looked,
     ) -> Result<()> {
-        let st = match lstat(path) {
+        let st = match looked.st {
             Ok(st) => st,
             Err(e) if is_not_found(&e) => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -405,9 +530,7 @@ impl Acc {
         self.stats.files += 1;
         let known = match same {
             Some(e) => Some(e.hash),
-            None => cache
-                .lookup(rel.as_str(), &st)
-                .filter(|h| store.has_content(h, st.size)),
+            None => looked.cached,
         };
         let Some(hash) = known else {
             // Read and stored later, with the others, in `flush`; its slot keeps the walk order.
@@ -743,7 +866,7 @@ fn remember(
     generated: Option<FileSig>,
     dirs: Vec<DirRec>,
     files: Vec<WFile>,
-    manifest: &Manifest,
+    manifest: &Arc<Manifest>,
 ) -> Option<Warm> {
     let rules = rule_files(folder, dirs.iter().map(|d| d.rel.as_str()), walk_start)?;
     Some(Warm {
@@ -794,7 +917,7 @@ fn rule_files<'a>(
 }
 
 enum Warmth {
-    Done(ScanOutcome),
+    Done(ScanOutcome<Arc<Manifest>>),
     /// The full walk is needed; the old state (if any) can still vouch for unchanged files.
     Full(Option<Warm>),
 }
@@ -910,7 +1033,8 @@ fn relist(
             fresh_set.insert(rel.to_string());
             yielded.insert(rel.to_string());
         } else if targets.contains(parent) || fresh_set.contains(parent) {
-            acc.visit_file(folder, store, cache, Some(&prev), ent.path())?;
+            let looked = look_at(folder, store, cache, Some(&prev), ent.path());
+            acc.visit_file(folder, store, cache, Some(&prev), ent.path(), looked)?;
         }
     }
     rules_outcome(&rules)?;
@@ -1073,7 +1197,9 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
             let entry = Entry::file_with_mode(st.mode, hash, st.size);
             if entry != f.entry {
                 changed = true;
-                warm.manifest.entries.insert(f.rel.clone(), entry);
+                Arc::make_mut(&mut warm.manifest)
+                    .entries
+                    .insert(f.rel.clone(), entry);
             }
             f.sig = FileSig::of(&st);
             f.racy = false;
@@ -1093,7 +1219,9 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
         let entry = Entry::file_with_mode(stable.mode, hash, stable.size);
         if entry != f.entry {
             changed = true;
-            warm.manifest.entries.insert(f.rel.clone(), entry);
+            Arc::make_mut(&mut warm.manifest)
+                .entries
+                .insert(f.rel.clone(), entry);
         }
         f.sig = FileSig::of(&stable);
         f.racy = racy;
@@ -1119,13 +1247,19 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
                 files.push(f);
                 continue;
             }
-            changed |= warm.manifest.entries.remove(&f.rel).is_some();
+            changed |= Arc::make_mut(&mut warm.manifest)
+                .entries
+                .remove(&f.rel)
+                .is_some();
             if !acc.next_cache.contains_key(f.rel.as_str()) {
                 cache.remove_entry(f.rel.as_str());
             }
         }
         for f in &acc.wfiles {
-            changed |= warm.manifest.entries.insert(f.rel.clone(), f.entry) != Some(f.entry);
+            changed |= Arc::make_mut(&mut warm.manifest)
+                .entries
+                .insert(f.rel.clone(), f.entry)
+                != Some(f.entry);
         }
         files.append(&mut acc.wfiles);
         warm.files = files;
@@ -1147,7 +1281,7 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
                     .get(&rel)
                     .is_some_and(|e| e.kind == EntryKind::Dir)
             {
-                warm.manifest.entries.remove(&rel);
+                Arc::make_mut(&mut warm.manifest).entries.remove(&rel);
                 changed = true;
             }
         }
@@ -1169,7 +1303,9 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
                 if !existed && seen_blobs.insert(EntryKind::DIR_HASH) {
                     new_blobs.push(EntryKind::DIR_HASH);
                 }
-                changed |= warm.manifest.entries.insert(rel, Entry::empty_dir())
+                changed |= Arc::make_mut(&mut warm.manifest)
+                    .entries
+                    .insert(rel, Entry::empty_dir())
                     != Some(Entry::empty_dir());
             } else if warm
                 .manifest
@@ -1177,7 +1313,7 @@ fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warm
                 .get(&rel)
                 .is_some_and(|e| e.kind == EntryKind::Dir)
             {
-                warm.manifest.entries.remove(&rel);
+                Arc::make_mut(&mut warm.manifest).entries.remove(&rel);
                 changed = true;
             }
         }

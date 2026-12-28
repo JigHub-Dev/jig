@@ -119,11 +119,26 @@ impl Source<'_> {
         Manifest::from_bytes(&bytes)
     }
 
+    /// The record of `hash` the packs hold.
+    fn packed(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        for set in self.sets {
+            if let Some(record) = set.manifest_record(hash)? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
     /// [`Source::rebuild`] as a check, keeping the tree in `parsed` for the records on top of it.
-    pub(crate) fn check_into(&self, hash: &Hash, parsed: &Parsed) -> Result<()> {
-        let (tree, _) = self
-            .rebuild(hash, &[parsed])?
-            .ok_or_else(|| JigError::corrupt(format!("manifest {hash} is not stored")))?;
+    /// With `packed` the copy in the packs is the one checked, also when there is a loose one.
+    pub(crate) fn check_into(&self, hash: &Hash, packed: bool, parsed: &Parsed) -> Result<()> {
+        let kept = match packed {
+            true => self.packed(hash)?,
+            false => self.record(hash)?,
+        };
+        let record =
+            kept.ok_or_else(|| JigError::corrupt(format!("manifest {hash} is not stored")))?;
+        let (tree, _) = self.rebuild_from(record, hash, &[parsed])?;
         let weight = crate::manifest_weight(&tree);
         let project = self.root.parent().unwrap_or(self.root);
         parsed.insert((project.to_path_buf(), *hash), Arc::new(tree), weight);
@@ -137,9 +152,19 @@ impl Source<'_> {
         hash: &Hash,
         held: &[&Parsed],
     ) -> Result<Option<(Manifest, Vec<u8>)>> {
-        let Some(top) = self.record(hash)? else {
-            return Ok(None);
-        };
+        match self.record(hash)? {
+            Some(top) => self.rebuild_from(top, hash, held).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Source::rebuild`] with the record of `hash` at hand.
+    fn rebuild_from(
+        &self,
+        top: Vec<u8>,
+        hash: &Hash,
+        held: &[&Parsed],
+    ) -> Result<(Manifest, Vec<u8>)> {
         let project = self.root.parent().unwrap_or(self.root);
         let head = mlist::header(&top)?;
         let mut chain = vec![top];
@@ -173,7 +198,7 @@ impl Source<'_> {
                 "manifest {hash} does not match its hash (rebuilt from its records)"
             )));
         }
-        Ok(Some((tree, bytes)))
+        Ok((tree, bytes))
     }
 }
 
@@ -456,7 +481,7 @@ impl BlobStore {
     pub(crate) fn put_manifest(
         &self,
         tree: &Manifest,
-        base: Option<&Hash>,
+        base: Option<(Hash, Option<&Manifest>)>,
         charged: bool,
     ) -> Result<Hash> {
         let bytes = tree.canonical_bytes();
@@ -465,14 +490,21 @@ impl BlobStore {
         if self.keeps_manifest(&hash, size) {
             return Ok(hash);
         }
-        let base = base
-            .filter(|b| **b != hash)
-            .and_then(|b| Some((*b, self.base_of(b)?)));
-        let record = mlist::encode(
-            tree,
-            size,
-            base.as_ref().map(|(h, (t, d))| (*h, t.as_ref(), *d)),
-        )?;
+        let record = match base.filter(|(base, _)| *base != hash) {
+            Some((base, Some(held))) => {
+                // The caller holds its tree: only how it is kept is asked.
+                let depth = (self.contains(&base))
+                    .then(|| self.manifest_depth(&base).ok())
+                    .flatten();
+                mlist::encode(tree, size, depth.map(|depth| (base, held, depth)))?
+            }
+            Some((base, None)) => {
+                let held = self.base_of(&base);
+                let held = held.as_ref().map(|(held, depth)| (base, &**held, *depth));
+                mlist::encode(tree, size, held)?
+            }
+            None => mlist::encode(tree, size, None)?,
+        };
         self.write_record(&hash, &record, charged)?;
         Ok(hash)
     }

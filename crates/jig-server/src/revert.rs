@@ -8,6 +8,7 @@
 // lang:file
 
 use jig_types::{msg, tr};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
@@ -383,8 +384,8 @@ impl Project {
             request_id: req.request_id.to_string(),
             folder: String::new(),
             photo_hash,
-            base: after.clone(),
-            photo: before.clone(),
+            base: Arc::new(after.clone()),
+            photo: Arc::new(before.clone()),
             base_tx: req.of.0,
             mine: diff(after, before).into_iter().map(|c| c.path).collect(),
             expect: Vec::new(),

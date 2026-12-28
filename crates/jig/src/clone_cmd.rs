@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, SERVER_FILE, new_request_id};
 use crate::discover::default_home;
+use crate::style;
 
 const USAGE: Text = msg!(
     es: "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
@@ -80,14 +81,13 @@ pub fn run(args: &[String]) -> u8 {
         Err(e) => {
             // Ours is the usage, with lines of its own; the message may carry what another wrote.
             let usage = if e.details["usage"] == true {
-                format!("\n{}", USAGE.get())
+                format!("{}\n", USAGE.get())
             } else {
                 String::new()
             };
-            crate::err(&format!(
-                "jig clone: {}{usage}\n",
-                crate::term::line(&e.message)
-            ));
+            let word = msg!(es: "No clonado", en: "Not cloned").get();
+            let head = style::head(style::bad(word), &crate::term::line(&e.message));
+            crate::err(&format!("{head}{usage}"));
             1
         }
     }
@@ -191,30 +191,38 @@ fn start(args: &[String]) -> Result<()> {
     }
     let receive_only = reply["result"]["receive_only"] == true;
     let by_hand = match link {
-        None if !receive_only => {
-            tr!(es: " Para trabajar: jig --server {server} --project {project} start \"tarea\"", en: " To work: jig --server {server} --project {project} start \"task\"")
-        }
-        _ => String::new(),
+        None if !receive_only => Some(
+            tr!(es: "jig --server {server} --project {project} start \"tarea\"", en: "jig --server {server} --project {project} start \"task\""),
+        ),
+        _ => None,
     };
     let project = reply["result"]["project"]
         .as_str()
         .filter(|s| s.eq_ignore_ascii_case(&project))
         .map_or(project.clone(), str::to_string);
-    crate::out(&tr!(
-        es: "{project} de {server} en @{}.{by_hand}\n", en: "{project} from {server} at @{}.{by_hand}\n",
-        reply["result"]["tx"]
-    ));
+    // The name of the project stays the first word: scripts read it there.
+    let mut text = style::head(
+        style::good(&project),
+        &tr!(es: "clonado de {server} en @{}", en: "cloned from {server} at @{}", reply["result"]["tx"]),
+    );
     if receive_only {
-        crate::out(&tr!(
-            es: "{project} solo recibe las subidas de otro servidor: aquí puedes leerlo (jig log, jig show, jig cat) y clonarlo, pero no entran cambios. Se cambia en el proyecto de origen.\n", en: "{project} only receives pushes from another server: here you can read it (jig log, jig show, jig cat) and clone it, but no changes land. Change it in the project it comes from.\n"
+        text.push_str(&style::plain(
+            msg!(es: "solo recibe las subidas de otro servidor: se lee y se clona, no entran cambios", en: "only receives pushes from another server: read and clone it, no changes land").get(),
         ));
     } else if anonymous {
-        crate::out(&tr!(
-            es: "Sin sesión: el clon es de solo lectura (start y sync funcionan). Para que tus cambios entren con jig land necesitas permiso de escritura en el proyecto e iniciar sesión: jig login {server}\n", en: "No session: the clone is read-only (start and sync work). For your changes to land with jig land you need write permission on the project and to sign in: jig login {server}\n"
-        ));
+        // With a folder here the last line says how to sign in.
+        text.push_str(&style::plain(&if link.is_some() {
+            msg!(es: "sin sesión: solo lectura", en: "no session: read-only").get().to_string()
+        } else {
+            tr!(es: "sin sesión: solo lectura; para entrar cambios (con permiso de escritura): jig login {server}", en: "no session: read-only; to land changes (with write permission): jig login {server}")
+        }));
     }
+    crate::out(&text);
     crate::client_config::warn(&reply["result"]);
     let Some((mut link, mut name)) = link else {
+        if let Some(command) = by_hand {
+            crate::out(&style::next(&command));
+        }
         return Ok(());
     };
     // Named after the project as the server spells it.
@@ -236,9 +244,13 @@ fn start(args: &[String]) -> Result<()> {
     );
     crate::link::make(&dir, &link, &folder, &again)?;
     crate::out(&match receive_only {
-        true => tr!(es: "Sus archivos están en {name}.\n", en: "Its files are in {name}.\n"),
-        false => tr!(
-            es: "Para trabajar:\n  cd {name}\n  (edita con lo de siempre)\n  jig land \"mensaje\"\n", en: "To work:\n  cd {name}\n  (edit as usual)\n  jig land \"message\"\n"
+        true => style::plain(&tr!(es: "archivos en {name}", en: "files in {name}")),
+        false if anonymous => {
+            let step = crate::render::land_step(&json!({"no_land": {"server": server}}));
+            style::next(&tr!(es: "cd {name}, edita y {step}", en: "cd {name}, edit, then {step}"))
+        }
+        false => style::next(
+            &tr!(es: "cd {name}, edita y: jig land \"mensaje\"", en: "cd {name}, edit, then: jig land \"message\""),
         ),
     });
     Ok(())

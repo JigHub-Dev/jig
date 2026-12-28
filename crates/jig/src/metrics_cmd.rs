@@ -8,7 +8,7 @@ use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::new_request_id;
-use crate::{App, EXIT_USAGE, err};
+use crate::{App, EXIT_USAGE, err, style};
 
 /// What the user asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -307,34 +307,34 @@ fn space_text(u: &Value) -> String {
     let quota = u["quota_bytes"].as_u64();
     let mut out = match quota {
         Some(q) => tr!(
-            es: "Espacio en {place}: {} de {} ({} %).\n",
-            en: "Space on {place}: {} of {} ({}%).\n",
+            es: "Espacio en {place}: {} de {} ({} %)\n",
+            en: "Space on {place}: {} of {} ({}%)\n",
             size_text(used),
             size_text(q),
             used.saturating_mul(100) / q.max(1)
         ),
         None => {
-            tr!(es: "Espacio en {place}: {} (sin tope).\n", en: "Space on {place}: {} (no limit).\n", size_text(used))
+            tr!(es: "Espacio en {place}: {} (sin tope)\n", en: "Space on {place}: {} (no limit)\n", size_text(used))
         }
     };
     if n(u, "upload_bytes") > 0 {
         out.push_str(&tr!(
-            es: "  Incluye {} de subidas a medias, que caducan al cabo de una hora.\n",
-            en: "  Includes {} of unfinished uploads, which expire after an hour.\n",
+            es: "  incluye {} de subidas a medias, que caducan al cabo de una hora\n",
+            en: "  includes {} of unfinished uploads, which expire after an hour\n",
             size_text(n(u, "upload_bytes"))
         ));
     }
     if n(u, "unreferenced_bytes") > 0 {
         out.push_str(&tr!(
-            es: "  Hay además {} sin referencias pendientes de recoger (ya no cuentan).\n",
-            en: "  There are also {} unreferenced, waiting to be collected (they no longer count).\n",
+            es: "  hay además {} sin referencias pendientes de recoger (ya no cuentan)\n",
+            en: "  there are also {} unreferenced, waiting to be collected (they no longer count)\n",
             size_text(n(u, "unreferenced_bytes"))
         ));
     }
     if quota.is_some_and(|q| used >= q - q / 10) {
         out.push_str(msg!(
-            es: "  Lo que dejó una subida que falló cuenta hasta que el servidor lo recoge (unos minutos).\n",
-            en: "  What a failed upload left behind counts until the server collects it (a few minutes).\n"
+            es: "  lo que dejó una subida que falló cuenta hasta que el servidor lo recoge (unos minutos)\n",
+            en: "  what a failed upload left behind counts until the server collects it (a few minutes)\n"
         )
         .get());
     }
@@ -344,36 +344,43 @@ fn space_text(u: &Value) -> String {
 /// The text of `jig stats`.
 pub fn stats_text(r: &Value) -> String {
     let t = &r["totals"];
-    let mut out = tr!(
-        es: "Reversiones en {} (@{}..@{}): {} cambios entrados, {} revertidos ({}), {} incidentes con culpable, {} reaplicados.\n",
-        en: "Reverts in {} (@{}..@{}): {} changes landed, {} reverted ({}), {} incidents with a culprit, {} reapplied.\n",
-        s(r, "project"),
-        n(&r["range"], "from"),
-        n(&r["range"], "to"),
+    let word = msg!(es: "Reversiones", en: "Reverts").get();
+    let mut out = style::head(
+        style::good(word),
+        &format!(
+            "{} (@{}..@{})",
+            s(r, "project"),
+            n(&r["range"], "from"),
+            n(&r["range"], "to")
+        ),
+    );
+    out.push_str(&style::plain(&tr!(
+        es: "{} cambios entrados, {} revertidos ({}), {} incidentes con culpable, {} reaplicados",
+        en: "{} changes landed, {} reverted ({}), {} incidents with a culprit, {} reapplied",
         n(t, "entered"),
         n(t, "reverted"),
         pct(&t["rate"]),
         n(t, "incidents"),
         n(t, "reapplied"),
-    );
+    )));
     let w = &r["window"];
     let every = s(w, "mode") == "every";
     if every {
-        out.push_str(&tr!(
-            es: "Tendencia: bloques de {} cambios, el más nuevo primero.\n",
-            en: "Trend: blocks of {} changes, newest first.\n",
+        out.push_str(&style::detail(&tr!(
+            es: "tendencia: bloques de {} cambios, el más nuevo primero",
+            en: "trend: blocks of {} changes, newest first",
             n(w, "every")
-        ));
+        )));
     } else {
-        out.push_str(&tr!(
-            es: "Tendencia: los últimos {} contra los {} anteriores.\n",
-            en: "Trend: the last {} against the previous {}.\n",
+        out.push_str(&style::detail(&tr!(
+            es: "tendencia: los últimos {} contra los {} anteriores",
+            en: "trend: the last {} against the previous {}",
             span_text(n(w, "recent_s")),
             span_text(n(w, "previous_s"))
-        ));
+        )));
     }
     if n(r, "incidents_known") == 0 {
-        out.push_str(msg!(es: "(Aún no hay incidentes anotados con culpable: el verificador los anota desde esta versión.)\n", en: "(No incidents with a culprit recorded yet: the verifier records them from this version on.)\n").get());
+        out.push_str(&style::detail(msg!(es: "aún no hay incidentes anotados con culpable: el verificador los anota desde esta versión", en: "no incidents with a culprit recorded yet: the verifier records them from this version on").get()));
     }
     let detail = r["detail"] == true;
     let by: Vec<&str> = r["by"]
@@ -385,9 +392,9 @@ pub fn stats_text(r: &Value) -> String {
     for dim in by {
         let table = &r["tables"][dim];
         let groups = table["groups"].as_array().cloned().unwrap_or_default();
-        out.push_str(&format!("\n{}\n", table_title(dim, detail)));
+        out.push_str(&style::plain(&style::bold(table_title(dim, detail))));
         if groups.is_empty() {
-            out.push_str(msg!(es: "  (ningún cambio entrado en ese tramo)\n", en: "  (no change landed in that range)\n").get());
+            out.push_str(&style::plain(msg!(es: "  (ningún cambio entrado en ese tramo)", en: "  (no change landed in that range)").get()));
             continue;
         }
         let key_w = groups
@@ -397,7 +404,7 @@ pub fn stats_text(r: &Value) -> String {
             .unwrap_or(5)
             .clamp(5, 48);
         let mut header = format!(
-            "  {}  {}  {}  {}  {}  {}",
+            "    {}  {}  {}  {}  {}  {}",
             pad("", key_w),
             pad_left(msg!(es: "entrados", en: "landed").get(), 8),
             pad_left(msg!(es: "revert.", en: "revert.").get(), 7),
@@ -423,7 +430,7 @@ pub fn stats_text(r: &Value) -> String {
         for g in &groups {
             let key: String = s(g, "key").chars().take(key_w).collect();
             let mut line = format!(
-                "  {}  {}  {}  {}  {}  {}",
+                "    {}  {}  {}  {}  {}  {}",
                 pad(&key, key_w),
                 pad_left(&n(g, "entered").to_string(), 8),
                 pad_left(&n(g, "reverted").to_string(), 7),
@@ -453,11 +460,15 @@ pub fn stats_text(r: &Value) -> String {
         }
         let hidden = n(table, "total_groups").saturating_sub(n(table, "shown"));
         if hidden > 0 {
-            out.push_str(&tr!(es: "  … y {hidden} más (sube -n)\n", en: "  … and {hidden} more (raise -n)\n"));
+            out.push_str(&style::plain(
+                &tr!(es: "  … y {hidden} más (sube -n)", en: "  … and {hidden} more (raise -n)"),
+            ));
         }
     }
     if r["space"].is_object() {
-        out.push_str(&format!("\n{}", space_text(&r["space"])));
+        for line in space_text(&r["space"]).lines() {
+            out.push_str(&style::plain(line));
+        }
     }
     out
 }
@@ -483,14 +494,19 @@ fn ago(ms: u64) -> String {
 pub fn cuts_text(r: &Value) -> String {
     let list = r["cuts"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
-        return msg!(es: "No hay tropiezos en este filtro.\n", en: "No stumbles match this filter.\n").get().into();
+        let word = msg!(es: "Sin tropiezos", en: "No stumbles").get();
+        return style::head(
+            style::good(word),
+            msg!(es: "en este filtro", en: "match this filter").get(),
+        );
     }
     let single = list.len() == 1 && r["total"] == 1 && r["open"].is_null();
     let mut out = String::new();
     if !single {
-        out.push_str(&tr!(
-            es: "Tropiezos ({}): {} abiertos, {} resueltos; mostrando {} de {}, {}.\n",
-            en: "Stumbles ({}): {} open, {} resolved; showing {} of {}, {}.\n",
+        let word = msg!(es: "Tropiezos", en: "Stumbles").get();
+        let counted = tr!(
+            es: "({}): {} abiertos, {} resueltos; mostrando {} de {}, {}",
+            en: "({}): {} open, {} resolved; showing {} of {}, {}",
             s(r, "state"),
             n(r, "open"),
             n(r, "resolved"),
@@ -501,7 +517,8 @@ pub fn cuts_text(r: &Value) -> String {
             } else {
                 msg!(es: "los más frecuentes", en: "most frequent").get()
             }
-        ));
+        );
+        out.push_str(&style::head(style::good(word), &counted));
     }
     for c in &list {
         let state = match s(c, "state") {
@@ -527,16 +544,21 @@ pub fn cuts_text(r: &Value) -> String {
             ),
             _ => String::new(),
         };
-        out.push_str(&tr!(
-            es: "{}  ×{}  {} {}  «{}»{}\n",
-            en: "{}  ×{}  {} {}  “{}”{}\n",
-            s(c, "id"),
+        let said = tr!(
+            es: "×{}  {} {}  «{}»{}",
+            en: "×{}  {} {}  “{}”{}",
             n(c, "count"),
             s(c, "code"),
             s(c, "op"),
             s(c, "message"),
             state
-        ));
+        );
+        // One alone is the answer itself; in a list each one is a line under the count.
+        out.push_str(&if single {
+            style::head(style::good(s(c, "id")), &said)
+        } else {
+            style::plain(&format!("{}  {said}", s(c, "id")))
+        });
         let agents: Vec<String> = c["agents"]
             .as_array()
             .into_iter()
@@ -544,9 +566,9 @@ pub fn cuts_text(r: &Value) -> String {
             .take(3)
             .map(|a| format!("{} ({})", s(a, "agent"), n(a, "count")))
             .collect();
-        out.push_str(&tr!(
-            es: "          primera {}, última {}; agentes: {}\n",
-            en: "          first {}, last {}; agents: {}\n",
+        out.push_str(&style::plain(&tr!(
+            es: "    primera {}, última {}; agentes: {}",
+            en: "    first {}, last {}; agents: {}",
             ago(n(c, "first_ms")),
             ago(n(c, "last_ms")),
             if agents.is_empty() {
@@ -554,11 +576,11 @@ pub fn cuts_text(r: &Value) -> String {
             } else {
                 agents.join(", ")
             }
-        ));
+        )));
         for e in c["examples"].as_array().into_iter().flatten() {
-            out.push_str(&tr!(
-                es: "          ej. {}: {}{}\n",
-                en: "          e.g. {}: {}{}\n",
+            out.push_str(&style::plain(&tr!(
+                es: "    ej. {}: {}{}",
+                en: "    e.g. {}: {}{}",
                 ago(n(e, "ms")),
                 s(e, "message"),
                 if s(e, "source") == "client" {
@@ -566,14 +588,16 @@ pub fn cuts_text(r: &Value) -> String {
                 } else {
                     ""
                 }
-            ));
+            )));
         }
         if let Some(note) = c["resolved"]["note"].as_str() {
-            out.push_str(&tr!(es: "          nota del arreglo: {note}\n", en: "          fix note: {note}\n"));
+            out.push_str(&style::plain(
+                &tr!(es: "    nota del arreglo: {note}", en: "    fix note: {note}"),
+            ));
         }
     }
     if !single {
-        out.push_str(msg!(es: "Para marcar uno arreglado: jig cuts resolve <id> @N (el @N que lo arregló). Detalle: jig cuts <id>.\n", en: "To mark one fixed: jig cuts resolve <id> @N (the @N that fixed it). Detail: jig cuts <id>.\n").get());
+        out.push_str(&style::next(msg!(es: "jig cuts <id> (detalle) · jig cuts resolve <id> @N (el @N que lo arregló)", en: "jig cuts <id> (detail) · jig cuts resolve <id> @N (the @N that fixed it)").get()));
     }
     out
 }
@@ -831,8 +855,8 @@ mod tests {
         assert!(text.contains("[resuelto por @120]"), "{text}");
         assert!(text.contains("visto por el cliente"), "{text}");
         assert_eq!(
-            cuts_text(&json!({"cuts": []})),
-            "No hay tropiezos en este filtro.\n"
+            crate::style::paint(&cuts_text(&json!({"cuts": []})), false, str::to_string),
+            "Sin tropiezos  en este filtro\n"
         );
     }
 }

@@ -75,6 +75,32 @@ fn tx_of(r: &Value) -> u64 {
     r["result"]["tx"].as_u64().unwrap()
 }
 
+/// Every record from `@2` to the tip is the one before plus the file of the change it says, read back
+/// from what the server keeps. Returns which changes are in, in the order they entered.
+fn each_adds_its_own(d: &Daemon) -> Vec<usize> {
+    let at = |tx: u64| {
+        let dest = tempfile::tempdir().unwrap();
+        let to = dest.path().join("t");
+        d.ok("export", json!({"project": "demo", "tx": tx, "dest": to}));
+        common::tree(&to)
+    };
+    let mut before = at(1);
+    let mut order = Vec::new();
+    for tx in 2..=d.tip("demo") {
+        let shown = d.ok("show", json!({"project": "demo", "tx": tx}));
+        let motive = shown["motive"].as_str().unwrap();
+        let i: usize = motive.strip_prefix("cambio ").unwrap().parse().unwrap();
+        before.push((
+            format!("own/{i}.txt"),
+            format!("contenido {i}").into_bytes(),
+        ));
+        before.sort();
+        assert_eq!(at(tx), before, "@{tx}: {motive}");
+        order.push(i);
+    }
+    order
+}
+
 #[test]
 fn thirty_lands_at_once_enter_with_one_check_and_consecutive_numbers() {
     let counts = tempfile::tempdir().unwrap();
@@ -168,6 +194,12 @@ fn one_broken_change_leaves_the_batch_and_the_others_enter_within_the_bound() {
     d.ok("export", json!({"project": "demo", "dest": dest}));
     assert!(!dest.join("broken.txt").exists());
     assert!(!dest.join("own/17.txt").exists());
+    // The ones after it were joined again without it, and each is where its answer said.
+    let order = each_adds_its_own(&d);
+    for (i, _, r) in landed(&results) {
+        assert_eq!(order[tx_of(r) as usize - 2], *i, "{r}");
+        assert_eq!(r["result"]["batch"]["position"], tx_of(r) - 1, "{r}");
+    }
     assert_eq!(read(&dest, "own/16.txt"), "contenido 16");
     // The culprit's folder still has its work and its trouble is its own.
     let status = d.ok("status", json!({"folder": culprit.1}));
@@ -600,6 +632,51 @@ fn a_batch_equals_landing_the_same_changes_one_at_a_time() {
         );
         assert_eq!(x["changes"], y["changes"], "@{tx}");
         assert_eq!(x["motive"], y["motive"], "@{tx}");
+    }
+}
+
+/// A server that dies before the first record of a group, and between two of them: what entered is
+/// whole and in order, nothing else is there, and the rest enters once when it is asked again.
+#[test]
+fn a_group_cut_between_two_of_its_changes_leaves_whole_the_ones_that_entered() {
+    for (point, entered) in [("land_before_append", 0), ("land_between_appends#3", 3)] {
+        let mut d = Daemon::launch();
+        let p = synthetic_project(&[("jig.toml", "[batch]\nwindow_ms = 1500\n")]);
+        d.import("demo", p.path(), true);
+        let n = 6;
+        let folders: Vec<(String, PathBuf)> = (0..n)
+            .map(|i| d.start("demo", &format!("tarea {i}"), &format!("agente{i}")))
+            .collect();
+        for (i, (_, path)) in folders.iter().enumerate() {
+            write(path, &format!("own/{i}.txt"), &format!("contenido {i}"));
+        }
+        let args = |i: usize| json!({"folder": folders[i].0, "motive": format!("cambio {i}")});
+        d.stop();
+        d.set_env("JIG_FAULT", point);
+        d.restart();
+        let _asking: Vec<_> = (0..n)
+            .map(|i| common::send_and_forget(&d.socket(), &format!("req-{i}"), "land", args(i)))
+            .collect();
+        assert!(
+            common::wait_until(Duration::from_secs(60), || d.has_exited()),
+            "{point} was never reached"
+        );
+        d.clear_env();
+        d.restart();
+        let first = each_adds_its_own(&d);
+        assert_eq!(first.len(), entered, "{point}");
+
+        for i in 0..n {
+            let r = d.call_with_id(&format!("req-{i}"), "land", args(i));
+            assert_eq!(r["ok"], true, "{point}: {r}");
+            if let Some(at) = first.iter().position(|k| *k == i) {
+                assert_eq!(tx_of(&r), at as u64 + 2, "{point}: {r}");
+            }
+        }
+        let mut order = each_adds_its_own(&d);
+        assert_eq!(order[..entered], first[..], "{point}");
+        order.sort_unstable();
+        assert_eq!(order, (0..n).collect::<Vec<_>>(), "{point}: once each");
     }
 }
 

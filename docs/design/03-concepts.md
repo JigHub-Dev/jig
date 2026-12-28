@@ -104,7 +104,8 @@ break the syntax. Changes to the same existing line still clash. A new rule coun
 land `jig.toml` first (`jig land --paths jig.toml "..."`). The first rule that matches a path wins. A refused
 `land` whose clash is two additions at the end of a file says which block to add.
 
-`jig sync` brings the trunk into the folder and marks only the clashing hunks, with `mine`, `base` and `theirs`
+A refused `land` leaves the marks in the clashing files and says so. `jig sync` brings the trunk into the folder and
+marks only the clashing hunks, with `mine`, `base` and `theirs`
 sections. `jig resolve <path>` closes each file. A project may enable a **resolver**, an external command that
 tries first ([resolvers/README.md](../../resolvers/README.md)).
 

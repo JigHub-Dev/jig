@@ -9,7 +9,7 @@ when_to_use: Clashes when landing (Conflict), jig sync or jig resolve, a reverte
 The normal cycle is in the instruction block: `jig start "task"` → edit → `jig land "why"`.
 Build and test as your project asks. The server also verifies what has entered.
 This skill covers the rest. Every command takes `--json`. The output of each command ends with the possible next
-step: read it before trying something else. When the task is done: `jig release` (`jig land` does not free the folder).
+step: read it before trying something else. When the task is done: `jig release` (`jig land` does not free the folder; `jig land "why" --release` lands and frees it).
 
 The task of `jig start` says in a few words what changes for whoever uses the product, without names of files or functions (bad: “approvals: the reason also counts in what is held”; good: “See all the changes of one task together”), so it is understood when reading `jig log`.
 Sub-agents put the name of the main agent first, `JIG_AGENT=<main>/<name>`, so that their work shows together.
@@ -28,9 +28,13 @@ Sub-agents put the name of the main agent first, `JIG_AGENT=<main>/<name>`, so t
 
 ## Clashes (`Conflict`, code 3)
 
-1. `jig sync` brings the trunk into your folder and lists every clashing path, with the reason and the task of the other
-   change, under what arrived from the trunk (other people's), yours and in conflict. In each clashing text file it
-   leaves the content already merged and marks only the stretches that clash: `<<<<<<< mine` (yours), `||||||| base`
+If the first line of `jig land` says “I left the marks in …”, those files already have them (a snapshot was saved first
+and nothing else was touched): go to step 2.
+Otherwise:
+
+1. `jig sync` brings the trunk into your folder. It says what arrived from others, what of yours has not landed
+   (“yours, not landed: …”) and every clashing path, with the @N, the agent and the reason of the other change. In each
+   clashing text file it leaves the content already merged and marks only the stretches that clash: `<<<<<<< mine` (yours), `||||||| base`
    (how it was before), `=======` and `>>>>>>> theirs` (the trunk's). If the project has a resolver, it may resolve by
    itself; if not, carry on:
 2. Recommended way: edit each marked stretch, leave only the final text, delete ALL the mark lines (`<<<<<<<`,
@@ -84,7 +88,7 @@ What is good enough to deploy is said by `[verify] green` of the project (`full`
 - `jig why <path>`: the changes that touched that file (reason, links).
 - `jig why <path>:<line>`: the change that introduced that line.
 - `jig show @N`: the full card: reason, notes, links both ways, evidence, later notes, files.
-- `jig log --path <path> --agent <name> --since 2h`.
+- `jig log <path> --agent <name> --since 2h`.
 - `jig search "question in your own words" [--code|--changes] [-n N] [--json]`: files (path:lines) and `@N` changes similar in meaning; with no model installed it is lexical search and the first line says so. `jig search --status` and `--reindex` for the index.
 
 ## Write a good card when landing

@@ -288,18 +288,20 @@ impl Session {
         if self.fresh() {
             return Ok(());
         }
-        self.refresh_unless(key, &|| self.fresh())
+        self.refresh_unless(key, &|| self.fresh()).map(drop)
     }
 
     /// Replaces the token `refused` even though it has not expired, unless another process already did.
-    pub(crate) fn renew_rejected(&self, key: &Key, refused: &str) -> Result<()> {
+    /// `true`: the new one was asked for here.
+    pub(crate) fn renew_rejected(&self, key: &Key, refused: &str) -> Result<bool> {
         self.refresh_unless(key, &|| {
             std::fs::read_to_string(Session::token_file(&self.dir))
                 .is_ok_and(|t| t.trim() != refused)
         })
     }
 
-    fn refresh_unless(&self, key: &Key, done: &dyn Fn() -> bool) -> Result<()> {
+    /// Asks the issuer for new tokens unless `done`; `true` when it asked.
+    fn refresh_unless(&self, key: &Key, done: &dyn Fn() -> bool) -> Result<bool> {
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -317,7 +319,7 @@ impl Session {
         }
         // Whoever held the lock may have renewed it.
         if done() {
-            return Ok(());
+            return Ok(false);
         }
         let refresh = std::fs::read_to_string(self.dir.join("refresh"))
             .map_err(|_| closed(tr!(es: "no hay sesión guardada: {}", en: "no saved session: {}", self.login.command())))?;
@@ -345,7 +347,8 @@ impl Session {
                 )),
             });
         }
-        save_tokens(&self.dir, &reply)
+        save_tokens(&self.dir, &reply)?;
+        Ok(true)
     }
 }
 

@@ -9,7 +9,7 @@
 //! half were worth telling); even then, off for one folder with the file `.jig/clash-off` and for one
 //! process with `JIG_CLASH=off`.
 
-mod symbols;
+pub(crate) mod symbols;
 
 use jig_fs::os::CommandExt;
 use jig_types::lang::{self, Lang};

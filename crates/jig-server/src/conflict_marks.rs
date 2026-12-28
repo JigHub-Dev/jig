@@ -11,7 +11,7 @@ use jig_core::{
     DEFAULT_MAX_BYTES, Merge3, Rule, line_hunks, merge_files, merge3_lines, merge3_lines_marked,
     merge3_lines_union, merge3_lines_union_marked, split_lines,
 };
-use jig_types::{Entry, EntryKind, Manifest, RelPath, TxId};
+use jig_types::{Entry, EntryKind, JigError, Manifest, RelPath, TxId, tr};
 use serde_json::{Value, json};
 
 use crate::card::MarkedFile;
@@ -407,6 +407,69 @@ impl FolderCtx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// After a `land` refused for a clash: photographs the folder and writes the marks `sync` would
+    /// write into the files that clash, and into nothing else. The base does not move and no other
+    /// file takes anything from the trunk. The refusal comes back saying which files carry marks
+    /// (`marked`) and which photo holds the folder as it was (`photo`).
+    pub(crate) fn mark_land_clash(&mut self, refused: &mut JigError) -> Result<()> {
+        // Recorded before anything is written: without it nothing is marked.
+        let photo = self.photo("land")?;
+        let before = self.card.marked.clone();
+        let snap = self.p.tip_state()?;
+        let mut conflicts = refused.details["conflicts"].clone();
+        // Only a file with that same name here and on the trunk. One that was renamed is left to
+        // `sync`, which moves it first: marked here, the folder would hold both names.
+        let here: Vec<Value> = (conflicts.as_array().into_iter().flatten())
+            .filter(|c| {
+                let path = c["path"].as_str().and_then(|p| RelPath::new(p).ok());
+                path.is_some_and(|p| photo.manifest.get(&p).is_some() && snap.1.get(&p).is_some())
+            })
+            .cloned()
+            .collect();
+        let mut result = json!({"conflicts": here});
+        self.mark_conflicts(&mut result, &snap)?;
+        let done = result["conflicts"].take();
+        let done: &[Value] = done.as_array().map_or(&[], Vec::as_slice);
+        for item in conflicts.as_array_mut().into_iter().flatten() {
+            if let Some(seen) = done.iter().find(|c| c["path"] == item["path"]) {
+                *item = seen.clone();
+            }
+        }
+        let listed = |path: &str| done.iter().any(|c| c["path"] == path);
+        // What an earlier clash marked and this `land` did not send is still to be closed.
+        let kept: Vec<MarkedFile> = before.into_iter().filter(|f| !listed(&f.path)).collect();
+        if !kept.is_empty() {
+            self.card.marked.extend(kept);
+            self.save()?;
+        }
+        if conflicts
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["marks"] == "marked"))
+        {
+            refused.details["marked"] = conflicts.clone();
+            refused.details["photo"] = json!(photo.id.0);
+            refused.details["next"] = json!(
+                tr!(es: "edita los tramos marcados, cierra cada archivo con jig resolve <ruta> y repite jig land", en: "edit the marked sections, close each file with jig resolve <path> and run jig land again")
+            );
+        }
+        refused.details["conflicts"] = conflicts;
+        Ok(())
+    }
+
+    /// `undo` put back files that carry no marks: they are not marked files any more, so closing
+    /// their clash takes an explicit `--mine` or `--theirs`, never "the file as it stands".
+    pub(crate) fn forget_marks_undone(&mut self, written: &[RelPath], now: &Manifest) {
+        let store = &self.p.store;
+        self.card.marked.retain(|file| {
+            !written.iter().any(|p| p.as_str() == file.path)
+                || RelPath::new(&file.path)
+                    .ok()
+                    .and_then(|p| now.get(&p).copied())
+                    .and_then(|e| store.read(&e.hash).ok())
+                    .is_some_and(|content| has_leftover_marks(&content))
+        });
     }
 
     /// Paths of `photo` that still hold the marks `sync` wrote and were not closed with `jig resolve`.

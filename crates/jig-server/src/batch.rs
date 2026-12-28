@@ -83,8 +83,9 @@ pub(crate) struct Job {
     pub folder: String,
     /// Hash of the folder's photo (kept in the ledger so a retry can finish writing the folder).
     pub photo_hash: Hash,
-    pub base: Manifest,
-    pub photo: Manifest,
+    /// Shared with whoever else holds that tree: a `land` copies only the one it changes.
+    pub base: Arc<Manifest>,
+    pub photo: Arc<Manifest>,
     pub base_tx: u64,
     /// The paths of the folder's draft.
     pub mine: BTreeSet<RelPath>,
@@ -453,7 +454,7 @@ impl Gate<'_, '_, '_> {
     /// Brings the batch folder to the tree of the first `n` members and runs the gate on it.
     /// `Ok(Err(e))` is a failing gate, `Err(e)` a problem of the server itself.
     fn try_run(&mut self, n: usize) -> Result<std::result::Result<Regenerated, JigError>> {
-        let target = if n == 0 {
+        let target: &Manifest = if n == 0 {
             self.tip_manifest
         } else {
             &self.members[n - 1].planned.after
@@ -508,8 +509,8 @@ impl Gate<'_, '_, '_> {
             return;
         }
         let prev = match pos.checked_sub(1) {
-            Some(i) => self.members[i].planned.after.clone(),
-            None => self.tip_manifest.clone(),
+            Some(i) => &*self.members[i].planned.after,
+            None => self.tip_manifest,
         };
         let jobs = self.batch.jobs;
         let inputs: Vec<BatchInput<'_>> = tail
@@ -520,7 +521,7 @@ impl Gate<'_, '_, '_> {
             })
             .collect();
         let store = &self.p.store;
-        let plan = plan_batch(&prev, &inputs, &self.kit.merger(), &mut |_, acc, merged| {
+        let plan = plan_batch(prev, &inputs, &self.kit.merger(), &mut |_, acc, merged| {
             validate_config_change(store, merged, acc)
         });
         for (i, _) in plan.rejected {
@@ -605,6 +606,16 @@ impl BatchOps for Gate<'_, '_, '_> {
 impl Project {
     /// Queues a `land` and waits for its verdict, leading the batch when it is its turn.
     pub(crate) fn submit(&self, job: Job, rx: &Receiver<Msg>) -> Result<Outcome> {
+        self.submit_held(job, rx, None)
+    }
+
+    /// [`Project::submit`] of who already holds, in `held`, what the job names.
+    pub(crate) fn submit_held(
+        &self,
+        job: Job,
+        rx: &Receiver<Msg>,
+        held: Option<&crate::gc::Pinned>,
+    ) -> Result<Outcome> {
         if self.ext.hooks.upstream.written_elsewhere(self) {
             return Err(JigError::new(
                 ErrorCode::Unsupported,
@@ -612,7 +623,7 @@ impl Project {
             ));
         }
         let charge = crate::identity_caps::charge(self.base_name(), &[job.mine.len()])?;
-        let _pinned = self.pin(job.contents());
+        let _pinned = held.is_none().then(|| self.pin(job.contents()));
         let who = json!({
             "folder": job.folder,
             "agent": job.author.agent,
@@ -1222,20 +1233,24 @@ impl Project {
         let size = c.members.len();
         let jobs = batch.jobs;
         // The tree each member leaves: the planned one, with the regenerated paths on the last.
-        let mut trees: Vec<Manifest> = c.members.iter().map(|m| m.planned.after.clone()).collect();
+        let mut trees: Vec<Arc<Manifest>> = (c.members.iter())
+            .map(|m| Arc::clone(&m.planned.after))
+            .collect();
         if let Some(last) = trees.last_mut() {
-            for (path, entry) in &c.regenerated {
-                match entry {
-                    Some(e) => last.entries.insert(path.clone(), *e),
-                    None => last.entries.remove(path),
-                };
+            if !c.regenerated.is_empty() {
+                let last = Arc::make_mut(last);
+                for (path, entry) in &c.regenerated {
+                    match entry {
+                        Some(e) => last.entries.insert(path.clone(), *e),
+                        None => last.entries.remove(path),
+                    };
+                }
+                last.prune_dirs();
             }
-            last.prune_dirs();
             last.validate()?;
             // The regeneration may have written a new name.
             last.check_new_names(c.tip_manifest)?;
         }
-        let trees: Vec<Arc<Manifest>> = trees.into_iter().map(Arc::new).collect();
         let mut hashes = Vec::with_capacity(size);
         let mut changes: Vec<Vec<Change>> = Vec::with_capacity(size);
         let mut previous = c.tip_manifest;
@@ -1245,8 +1260,8 @@ impl Project {
             // Who asked stored its photo: a tree that is that photo is not stored again. Any other
             // enters after the one before, so it is kept as its changes against it.
             let hash = match hashes.last() {
-                _ if **tree == job.photo && self.store.contains(&job.photo_hash) => job.photo_hash,
-                Some(before) => self.store.put_manifest_after(before, tree)?,
+                _ if **tree == *job.photo && self.store.contains(&job.photo_hash) => job.photo_hash,
+                Some(before) => self.store.put_manifest_over(before, previous, tree)?,
                 None => self.store.put_manifest(tree)?,
             };
             hashes.push(hash);
@@ -1468,6 +1483,7 @@ impl Project {
                             break;
                         }
                     }
+                    crate::util::crash_point("land_between_appends");
                 }
             }
             // A window that opened since the admission: what did not enter is not remembered as if it had.
@@ -1760,12 +1776,12 @@ pub(crate) mod tests {
             request_id: request_id.into(),
             folder: "p-01".into(),
             photo_hash,
-            base: s.tip.clone(),
+            base: Arc::new(s.tip.clone()),
             mine: files
                 .iter()
                 .map(|(p, _)| RelPath::new(p).unwrap())
                 .collect(),
-            photo,
+            photo: Arc::new(photo),
             base_tx: 1,
             expect: Vec::new(),
             motive: "mío".into(),

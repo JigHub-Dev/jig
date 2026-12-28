@@ -1,8 +1,11 @@
 // lang:file
-//! Agent-facing text: facts, paths and the possible next step.
+//! What `jig` says: the shape of `style`, one text for people and agents.
 
+use jig_types::lang::Text;
 use jig_types::{msg, tr};
 use serde_json::Value;
+
+use crate::style::{self, bad, bold, detail, dim, good, head, next, plain};
 
 /// How many paths a listing shows before it only counts the rest.
 const SHOWN: usize = 12;
@@ -93,12 +96,12 @@ fn counts(summary: &Value) -> String {
 
 fn conflict_meaning(kind: &str) -> &'static str {
     match kind {
-        "modify_modify" => msg!(es: "tú y el tronco modificaron el archivo de forma distinta", en: "you and the trunk changed the file in different ways").get(),
-        "modify_delete" => msg!(es: "tú lo modificaste y el tronco lo borró", en: "you changed it and the trunk deleted it").get(),
-        "delete_modify" => msg!(es: "tú lo borraste y el tronco lo modificó", en: "you deleted it and the trunk changed it").get(),
-        "add_add" => msg!(es: "tú y el tronco lo crearon con contenido distinto", en: "you and the trunk created it with different content").get(),
-        "file_directory" => msg!(es: "un archivo choca con un directorio del mismo nombre", en: "a file clashes with a directory of the same name").get(),
-        "case_collision" => msg!(es: "dos rutas solo se diferencian en mayúsculas y minúsculas", en: "two paths differ only in letter case").get(),
+        "modify_modify" => msg!(es: "cambiado en los dos lados", en: "changed on both sides").get(),
+        "modify_delete" => msg!(es: "tú lo modificaste, el tronco lo borró", en: "you changed it, the trunk deleted it").get(),
+        "delete_modify" => msg!(es: "tú lo borraste, el tronco lo modificó", en: "you deleted it, the trunk changed it").get(),
+        "add_add" => msg!(es: "creado en los dos lados", en: "created on both sides").get(),
+        "file_directory" => msg!(es: "archivo contra directorio del mismo nombre", en: "file against a directory of the same name").get(),
+        "case_collision" => msg!(es: "rutas que solo difieren en mayúsculas", en: "paths that differ only in letter case").get(),
         _ => msg!(es: "choca con el tronco", en: "clashes with the trunk").get(),
     }
 }
@@ -133,21 +136,38 @@ fn side_lines(label: &str, side: &Value) -> String {
         .filter_map(Value::as_str)
         .collect();
     if lines.is_empty() {
-        return tr!(es: "      {label}| (sin líneas)\n", en: "      {label}| (no lines)\n");
+        return format!(
+            "    {}  {}\n",
+            dim(label),
+            msg!(es: "(sin líneas)", en: "(no lines)").get()
+        );
     }
     let mut out = String::new();
     for (i, line) in lines.iter().take(HUNK_LINES).enumerate() {
-        let tag = if i == 0 { label } else { "         " };
-        out.push_str(&format!("      {tag}| {line}\n"));
+        if i == 0 {
+            out.push_str(&format!("    {}  {line}\n", dim(label)));
+        } else {
+            out.push_str(&format!("            {line}\n"));
+        }
     }
     let hidden = lines.len().saturating_sub(HUNK_LINES) as u64 + n(side, "lines_more");
     if hidden > 0 {
         out.push_str(&tr!(
-            es: "         | … y {hidden} líneas más\n",
-            en: "         | … and {hidden} more lines\n"
+            es: "            … y {hidden} líneas más\n",
+            en: "            … and {hidden} more lines\n"
         ));
     }
     out
+}
+
+/// The note of a conflict about names, as what happened and what each side keeps. The client puts
+/// the strings of an answer on one line before they are rendered, so ` ⏎ ` is that break too.
+fn name_note(conflict: &Value) -> Option<(&str, &str)> {
+    let note = s(conflict, "note");
+    ["\n", " ⏎ "].iter().find_map(|br| {
+        note.split_once(br)
+            .filter(|(_, choices)| choices.starts_with("jig resolve "))
+    })
 }
 
 fn conflict_lines(conflicts: &Value) -> String {
@@ -168,82 +188,92 @@ fn conflict_lines(conflicts: &Value) -> String {
             } else {
                 String::new()
             };
-            tr!(
-                es: "tus líneas {} chocan con las del tronco ({}){extra}",
-                en: "your lines {} clash with the trunk's ({}){extra}",
-                span_text(&h["mine"]),
-                span_text(&h["theirs"])
-            )
+            let (mine, theirs) = (span_text(&h["mine"]), span_text(&h["theirs"]));
+            if mine == theirs && n(&h["mine"], "count") == 1 {
+                tr!(es: "línea {mine}{extra}", en: "line {mine}{extra}")
+            } else {
+                tr!(
+                    es: "líneas: tuyas {mine}, tronco {theirs}{extra}",
+                    en: "lines: yours {mine}, trunk {theirs}{extra}"
+                )
+            }
         } else if !keys.is_empty() {
             tr!(
-                es: "{} {} cambió distinto en los dos lados",
-                en: "{} {} changed differently on each side",
+                es: "{} {}",
+                en: "{} {}",
                 if keys.len() == 1 {
-                    msg!(es: "la clave", en: "key").get()
+                    msg!(es: "clave", en: "key").get()
                 } else {
-                    msg!(es: "las claves", en: "keys").get()
+                    msg!(es: "claves", en: "keys").get()
                 },
                 keys.join(", ")
             )
+        } else if let Some((happened, _)) = name_note(c) {
+            // Who changed it follows with a comma.
+            happened.trim_end_matches('.').to_string()
         } else if let Some(note) = c["note"].as_str() {
             note.to_string()
         } else {
             conflict_meaning(s(c, "kind")).to_string()
         };
+        let mut facts = vec![what];
         let change = &c["theirs_change"];
-        let by = if change.is_object() && change["in_batch"] == true {
-            tr!(
-                es: ", cambiado por la carpeta {} «{}» (agente {}), que entra en el mismo lote",
-                en: ", changed by folder {} “{}” (agent {}), which lands in the same batch",
-                s(change, "folder"),
+        if change.is_object() && change["in_batch"] == true {
+            facts.push(tr!(
+                es: "{} «{}» (carpeta {}, mismo lote)",
+                en: "{} “{}” (folder {}, same batch)",
+                s(change, "agent"),
                 s(change, "motive"),
-                s(change, "agent")
-            )
+                s(change, "folder")
+            ));
         } else if change.is_object() {
-            tr!(
-                es: ", cambiado en @{} «{}» (agente {})",
-                en: ", changed in @{} “{}” (agent {})",
+            facts.push(tr!(
+                es: "@{} {} «{}»",
+                en: "@{} {} “{}”",
                 n(change, "tx"),
-                short(s(change, "motive").lines().next().unwrap_or(""), 70),
-                s(change, "agent")
-            )
-        } else {
-            String::new()
-        };
-        let by = match change["note"].as_str() {
-            Some(note) if !note.is_empty() => {
-                tr!(es: "{by}; nota del autor: «{}»", en: "{by}; author's note: “{}”", short(note, 100))
-            }
-            _ => by,
-        };
-        let fallback = c["fallback"]
-            .as_str()
-            .map(|f| {
-                tr!(
-                    es: " [la regla {rule} no pudo aplicarse; se probó por {f}]",
-                    en: " [rule {rule} could not be applied; tried by {f}]"
-                )
-            })
-            .unwrap_or_default();
-        let marks = match s(c, "marks") {
-            "marked" => msg!(es: " (marcado en el archivo)", en: " (marked in the file)").get(),
-            "edited" => {
-                msg!(es: " (ya editado, sin marcas)", en: " (already edited, no marks)").get()
-            }
-            _ => "",
-        };
+                s(change, "agent"),
+                short(s(change, "motive").lines().next().unwrap_or(""), 70)
+            ));
+        }
+        if let Some(note) = change["note"].as_str().filter(|note| !note.is_empty()) {
+            facts.push(tr!(es: "nota: «{}»", en: "note: “{}”", short(note, 100)));
+        }
+        match s(c, "marks") {
+            "marked" => facts.push(
+                msg!(es: "marcado en el archivo", en: "marked in the file")
+                    .get()
+                    .into(),
+            ),
+            "edited" => facts.push(
+                msg!(es: "ya editado, sin marcas", en: "already edited, no marks")
+                    .get()
+                    .into(),
+            ),
+            _ => {}
+        }
+        if let Some(f) = c["fallback"].as_str() {
+            facts.push(tr!(
+                es: "la regla {} no pudo aplicarse, se probó {f}",
+                en: "rule {} could not be applied, tried {f}",
+                rule_label(rule)
+            ));
+        }
         out.push_str(&format!(
-            "  {}  [{}]{marks}  {what}{by}{fallback}\n",
+            "  {}  {}\n",
             s(c, "path"),
-            rule_label(rule)
+            dim(&facts.join(" · "))
         ));
+        // On its own line: who changed it is said of what happened, not of a choice.
+        if let Some((_, choices)) = name_note(c) {
+            out.push_str(&format!("      {choices}\n"));
+        }
         for h in hunks.iter().take(HUNK_SHOWN) {
             out.push_str(&side_lines(
-                msg!(es: "tuyo:    ", en: "mine:    ").get(),
+                msg!(es: "tuyo  ", en: "yours ").get(),
                 &h["mine"],
             ));
             out.push_str(&side_lines(
-                msg!(es: "tronco:  ", en: "trunk:   ").get(),
+                msg!(es: "tronco", en: "trunk ").get(),
                 &h["theirs"],
             ));
         }
@@ -267,19 +297,19 @@ fn merge_notes(r: &Value) -> String {
     };
     let joined = paths("joined");
     if !joined.is_empty() {
-        out.push_str(&tr!(
-            es: "Unidos de verdad (tú y el tronco tocaron el mismo archivo): {}.\n",
-            en: "Truly merged (you and the trunk touched the same file): {}.\n",
+        out.push_str(&detail(&tr!(
+            es: "unidos con lo del tronco: {}",
+            en: "merged with the trunk's: {}",
             shown_list(&joined)
-        ));
+        )));
     }
     for rn in r["renumbered"].as_array().into_iter().flatten() {
-        out.push_str(&tr!(
-            es: "Renumerado {} → {} (otra migración tomó ese número).\n",
-            en: "Renumbered {} → {} (another migration took that number).\n",
+        out.push_str(&plain(&tr!(
+            es: "renumerado {} → {}",
+            en: "renumbered {} → {}",
             s(rn, "from"),
             s(rn, "to")
-        ));
+        )));
     }
     let regenerated: Vec<&str> = r["regenerated"]
         .as_array()
@@ -288,11 +318,11 @@ fn merge_notes(r: &Value) -> String {
         .filter_map(Value::as_str)
         .collect();
     if !regenerated.is_empty() {
-        out.push_str(&tr!(
-            es: "Regenerado con el comando del proyecto: {}.\n",
-            en: "Regenerated with the project's command: {}.\n",
+        out.push_str(&detail(&tr!(
+            es: "regenerado: {}",
+            en: "regenerated: {}",
             regenerated.join(", ")
-        ));
+        )));
     }
     let pending: Vec<&str> = r["regenerate_pending"]
         .as_array()
@@ -304,11 +334,11 @@ fn merge_notes(r: &Value) -> String {
         let last = r["regenerated_in"]
             .as_u64()
             .map_or_else(String::new, |tx| format!(" @{tx}"));
-        out.push_str(&tr!(
-            es: "Por regenerar: {} (se regeneró una sola vez para todo el lote, en{last}; tu cambio quedó con la versión del tronco de esos archivos; jig sync trae la regenerada).\n",
-            en: "To regenerate: {} (regenerated only once for the whole batch, in{last}; your change kept the trunk's version of those files; jig sync brings the regenerated one).\n",
+        out.push_str(&plain(&tr!(
+            es: "por regenerar: {} (se hace una vez para el lote, en{last}; quedó la versión del tronco, jig sync trae la nueva)",
+            en: "to regenerate: {} (done once for the batch, in{last}; the trunk's version was kept, jig sync brings the new one)",
             pending.join(", ")
-        ));
+        )));
     }
     out
 }
@@ -358,36 +388,40 @@ pub struct TestRun<'a> {
     pub receipt_stored: bool,
     /// Whether the server said the change will be tested after it enters.
     pub will_verify: Option<bool>,
+    /// What follows a green one ([`land_step`]).
+    pub land_step: &'a str,
 }
 
 /// The answer of `jig test`: the verdict with its time, the exact command that ran (so the agent knows
 /// what it covers) and the next step (contract F9 §3).
 pub fn test_result(t: &TestRun<'_>) -> String {
-    let (what, ok_word, bad_word, over_word) = if t.heavy {
-        (
-            msg!(es: "Las pruebas", en: "The tests").get(),
-            msg!(es: "pasaron", en: "passed").get(),
-            msg!(es: "fallaron", en: "failed").get(),
-            msg!(es: "superaron", en: "exceeded").get(),
-        )
+    let what = if t.heavy {
+        msg!(es: "pruebas", en: "tests").get()
     } else {
-        (
-            msg!(es: "La comprobación ligera", en: "The light check").get(),
-            msg!(es: "pasó", en: "passed").get(),
-            msg!(es: "falló", en: "failed").get(),
-            msg!(es: "superó", en: "exceeded").get(),
-        )
+        msg!(es: "comprobación ligera", en: "light check").get()
     };
-    let verdict = if t.exit_code == 0 {
-        ok_word.to_string()
+    let time = duration(t.duration_ms);
+    let mut out = if t.exit_code == 0 {
+        head(
+            good(msg!(es: "Pasó", en: "Passed").get()),
+            &tr!(es: "{what} · código 0 · {time}", en: "{what} · code 0 · {time}"),
+        )
     } else if t.timed_out {
-        tr!(
-            es: "{over_word} el límite de {} s y se detuvo",
-            en: "{over_word} the {} s limit and was stopped",
-            t.limit_s)
+        head(
+            bad(msg!(es: "Detenida", en: "Timed out").get()),
+            &tr!(
+                es: "{what} · superó el límite de {} s",
+                en: "{what} · over the {} s limit",
+                t.limit_s
+            ),
+        )
     } else {
-        bad_word.to_string()
+        head(
+            bad(msg!(es: "Falló", en: "Failed").get()),
+            &tr!(es: "{what} · código {} · {time}", en: "{what} · code {} · {time}", t.exit_code),
+        )
     };
+    out.push_str(&plain(&short(t.label, COMMAND_SHOWN)));
     let origin = match t.source {
         "check" => {
             msg!(es: "[commands] check de jig.toml", en: "[commands] check of jig.toml").get()
@@ -397,29 +431,27 @@ pub fn test_result(t: &TestRun<'_>) -> String {
                 .get()
         }
         "test" => msg!(es: "[commands] test de jig.toml", en: "[commands] test of jig.toml").get(),
-        _ => msg!(es: "el comando que pasaste", en: "the command you passed").get(),
+        _ => msg!(es: "tu comando", en: "your command").get(),
     };
-    let receipt_text = if t.receipt_stored {
-        msg!(es: "Comprobante guardado para este contenido exacto.", en: "Receipt saved for this exact content.").get()
+    let receipt = if t.receipt_stored {
+        msg!(es: "comprobante guardado", en: "receipt saved").get()
     } else {
-        msg!(es: "La carpeta cambió durante la corrida o no se pudo guardar el comprobante.", en: "The folder changed during the run or the receipt could not be saved.").get()
+        msg!(es: "sin comprobante (la carpeta cambió o no se pudo guardar)", en: "no receipt (the folder changed or it could not be saved)").get()
     };
-    let next = if t.exit_code != 0 {
-        msg!(es: "Siguiente paso: arregla lo que dice la salida y repite jig test.", en: "Next step: fix what the output says and run jig test again.").get()
-    } else if t.heavy {
-        msg!(es: "Siguiente paso: jig land \"por qué\".", en: "Next step: jig land \"why\".").get()
-    } else if t.will_verify == Some(true) {
-        msg!(es: "Siguiente paso: jig land \"por qué\" (esto cubre solo ese comando; no corriste la batería: el servidor prueba después, según el modo del proyecto).", en: "Next step: jig land \"why\" (this covers only that command; you did not run the full suite: the server tests later, as the project's mode says).").get()
+    out.push_str(&detail(&format!("{origin} · {receipt}")));
+    if t.exit_code == 0 && !t.heavy {
+        out.push_str(&detail(if t.will_verify == Some(true) {
+            msg!(es: "cubre solo ese comando · el servidor prueba después de entrar", en: "covers only that command · the server tests after landing").get()
+        } else {
+            msg!(es: "cubre solo ese comando", en: "covers only that command").get()
+        }));
+    }
+    out.push_str(&next(if t.exit_code != 0 {
+        msg!(es: "arregla lo que dice la salida y repite jig test", en: "fix what the output says, then jig test").get()
     } else {
-        msg!(es: "Siguiente paso: jig land \"por qué\" (esto cubre solo ese comando; no corriste la batería).", en: "Next step: jig land \"why\" (this covers only that command; you did not run the full suite).").get()
-    };
-    tr!(
-        es: "{what} {verdict} (código {}) en {}.\nComando ({origin}): {}\n{receipt_text}\n{next}\n",
-        en: "{what} {verdict} (code {}) in {}.\nCommand ({origin}): {}\n{receipt_text}\n{next}\n",
-        t.exit_code,
-        duration(t.duration_ms),
-        short(t.label, COMMAND_SHOWN)
-    )
+        t.land_step
+    }));
+    out
 }
 
 /// `12,3 s` or `850 ms`.
@@ -434,206 +466,168 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// What to do next about the conflicts listed: the recommended path first, `--theirs` last.
+/// What to do about the conflicts listed: the next step and, under it, what `--theirs` would lose.
+/// The end of an answer.
 fn resolve_hint(conflicts: &Value) -> String {
     let all: &[Value] = conflicts.as_array().map(Vec::as_slice).unwrap_or(&[]);
     // A conflict about names says in its note what each side keeps; no text of a file is at stake.
-    let (names, list): (Vec<&Value>, Vec<&Value>) = all
-        .iter()
-        .partition(|c| s(c, "note").contains("\njig resolve "));
-    let names_advice = msg!(
-        es: "Choques de nombres: la nota de cada uno dice qué nombre queda con --theirs (el del tronco) y con --mine (el tuyo). Elige con jig resolve <ruta> --theirs o --mine: una orden cierra todas las rutas de ese choque.\n",
-        en: "Name clashes: the note of each one says which name stays with --theirs (the trunk's) and with --mine (yours). Pick with jig resolve <path> --theirs or --mine: one command closes every path of that clash.\n"
-    )
-    .get();
+    let (names, list): (Vec<&Value>, Vec<&Value>) =
+        all.iter().partition(|c| name_note(c).is_some());
     if list.is_empty() && !names.is_empty() {
-        return names_advice.to_string();
+        return next(msg!(
+            es: "jig resolve <ruta> --theirs o --mine, según la nota (choques de nombres: una orden cierra todas sus rutas)",
+            en: "jig resolve <path> --theirs or --mine, as the note says (name clashes: one command closes all their paths)"
+        ).get());
     }
     let first = list
         .first()
         .map(|c| s(c, "path"))
         .unwrap_or(msg!(es: "<ruta>", en: "<path>").get());
+    let target = if list.len() > 1 {
+        tr!(es: "{first} (y cada uno de los demás)", en: "{first} (and each of the others)")
+    } else {
+        first.to_string()
+    };
     let marks = |c: &Value| s(c, "marks").to_string();
     let any = |m: &str| list.iter().any(|c| marks(c) == m);
     let unknown = list
         .iter()
         .any(|c| c.get("marks").is_none_or(Value::is_null) || marks(c) == "pending");
+    let (marked, edited, none) = (any("marked"), any("edited"), any("none"));
     let mut out = String::new();
-    if any("marked") {
-        out.push_str(msg!(
-            es: "Camino recomendado: los archivos con marcas ya traen lo del tronco unido; solo los tramos marcados chocan, cada uno con tres partes: <<<<<<< mine (lo tuyo), ||||||| base (como estaba antes) y, tras =======, >>>>>>> theirs (lo del tronco). Deja el texto final sin ninguna línea de marca (<<<<<<<, |||||||, =======, >>>>>>>) y cierra con jig resolve <ruta>.\n",
-            en: "Recommended: files with marks already hold the trunk's changes merged in; only the marked stretches clash, each in three parts: <<<<<<< mine (yours), ||||||| base (as it was before) and, after =======, >>>>>>> theirs (the trunk's). Leave the final text with no mark line (<<<<<<<, |||||||, =======, >>>>>>>) and close with jig resolve <path>.\n"
-        ).get());
+    if edited && (marked || unknown) {
+        out.push_str(&detail(
+            msg!(
+                es: "ya editados, sin marcas: jig resolve <ruta> los cierra",
+                en: "already edited, no marks: jig resolve <path> closes them"
+            )
+            .get(),
+        ));
     }
-    if any("edited") {
-        out.push_str(msg!(
-            es: "Los archivos «ya editados» no tienen marcas: si el contenido es el final, jig resolve <ruta> los cierra.\n",
-            en: "“Already edited” files have no marks: if the content is final, jig resolve <path> closes them.\n"
-        ).get());
+    if none && (marked || unknown || edited) {
+        out.push_str(&detail(msg!(
+            es: "sin marcas (borrados, binarios, JSON por claves): jig resolve <ruta> --mine o --theirs",
+            en: "no marks (deletions, binaries, JSON by keys): jig resolve <path> --mine or --theirs"
+        ).get()));
     }
-    if unknown {
-        out.push_str(msg!(
-            es: "Camino recomendado: jig sync trae el tronco y deja marcados, en cada archivo de texto, solo los tramos que chocan (lo demás queda unido); edítalos y cierra con jig resolve <ruta>.\n",
-            en: "Recommended: jig sync brings the trunk and marks, in each text file, only the stretches that clash (the rest is merged); edit them and close with jig resolve <path>.\n"
-        ).get());
-    }
-    if any("none") {
-        out.push_str(msg!(
-            es: "Los archivos sin marcas (borrados, binarios, JSON por claves…) se cierran eligiendo una versión: jig resolve <ruta> --mine o --theirs.\n",
-            en: "Files with no marks (deletions, binaries, JSON by keys…) are closed by picking a version: jig resolve <path> --mine or --theirs.\n"
-        ).get());
-    }
-    out.push_str(&tr!(
-        es: "Último recurso: jig resolve {first} --theirs se queda con el archivo entero del tronco y descarta TODOS tus cambios en él (la salida dice cuántas líneas); --mine conserva el tuyo y descarta lo del tronco.\n",
-        en: "Last resort: jig resolve {first} --theirs takes the trunk's whole file and discards ALL your changes in it (the output says how many lines); --mine keeps yours and discards the trunk's.\n"
-    ));
     if !names.is_empty() {
-        out.push_str(names_advice);
+        out.push_str(&detail(msg!(
+            es: "choques de nombres: jig resolve <ruta> --theirs o --mine, según la nota (cierra todas sus rutas)",
+            en: "name clashes: jig resolve <path> --theirs or --mine, as the note says (closes all its paths)"
+        ).get()));
     }
+    if marked {
+        out.push_str(&next(
+            msg!(
+                es: "quita las marcas <<<<<<< ||||||| ======= >>>>>>>",
+                en: "remove the <<<<<<< ||||||| ======= >>>>>>> marks"
+            )
+            .get(),
+        ));
+        out.push_str(&tr!(
+            es: "             y luego jig resolve {target}\n",
+            en: "        then jig resolve {target}\n"
+        ));
+    } else if unknown {
+        out.push_str(&detail(
+            msg!(
+                es: "jig sync marca solo los tramos que chocan; lo demás queda unido",
+                en: "jig sync marks only the clashing hunks; the rest is merged"
+            )
+            .get(),
+        ));
+        out.push_str(&next(&tr!(
+            es: "jig sync, arregla las líneas marcadas, jig resolve {target}",
+            en: "jig sync, fix the marked lines, jig resolve {target}"
+        )));
+    } else if edited {
+        out.push_str(&next(&tr!(
+            es: "jig resolve {target} (si el contenido es el final)",
+            en: "jig resolve {target} (if the content is final)"
+        )));
+    } else {
+        out.push_str(&next(&tr!(
+            es: "jig resolve {target} --theirs o --mine",
+            en: "jig resolve {target} --theirs or --mine"
+        )));
+    }
+    out.push_str(&detail(
+        msg!(
+            es: "archivo entero: --theirs descarta TODO lo tuyo · --mine descarta lo del tronco",
+            en: "whole file instead: --theirs drops ALL yours · --mine drops the trunk's"
+        )
+        .get(),
+    ));
     out
 }
 
 /// `jig import`.
 pub fn import(r: &Value, dir: &str) -> String {
     let project = s(r, "project");
-    let mut out = tr!(
-        es: "Proyecto {project} creado desde {dir}: @1 con {}.\n",
-        en: "Project {project} created from {dir}: @1 with {}.\n",
-        files(n(r, "files"))
+    let mut out = head(
+        good(msg!(es: "Importado @1", en: "Imported @1").get()),
+        &format!("{project} · {}", files(n(r, "files"))),
     );
+    out.push_str(&plain(&tr!(es: "desde {dir}", en: "from {dir}")));
     if r.get("template").and_then(Value::as_bool) == Some(true) {
-        out.push_str(msg!(es: "Esa carpeta quedó registrada como plantilla para las carpetas nuevas.\n", en: "That folder is now registered as the template for new folders.\n").get());
+        out.push_str(&detail(msg!(es: "esa carpeta es ahora la plantilla de las carpetas nuevas", en: "that folder is now the template for new folders").get()));
     }
-    out.push_str(&tr!(
-        es: "Para trabajar: jig start \"tarea\" --project {project}\n",
-        en: "To work: jig start \"task\" --project {project}\n"
-    ));
+    out.push_str(&next(&tr!(
+        es: "jig start \"tarea\" --project {project}",
+        en: "jig start \"task\" --project {project}"
+    )));
     out
 }
 
-/// `jig start`.
+/// `jig start`: the path first. What to do next is said by the caller, after the trunk's notes.
 pub fn start(r: &Value) -> String {
-    let mut out = format!("{}\n", s(r, "path"));
-    let base = n(r, "base_tx");
-    let tip = n(r, "tip");
-    let origin = match s(r, "status") {
-        "created" | "reused" => {
-            let verb = if s(r, "status") == "created" {
-                msg!(es: "creada", en: "created").get()
-            } else {
-                msg!(es: "lista", en: "ready").get()
-            };
-            let behind = n(r, "behind");
-            if behind == 0 {
-                tr!(
-                    es: "Carpeta {} {verb}: limpia (sin restos de otro agente) y en la punta del tronco, @{base}.",
-                    en: "Folder {} {verb}: clean (no leftovers of another agent) and at the tip of the trunk, @{base}.",
-                    s(r, "folder")
-                )
-            } else {
-                tr!(
-                    es: "Carpeta {} {verb}: limpia (sin restos de otro agente) en @{base}; el tronco ya está en @{tip} ({} cambiaron mientras tanto): jig sync los trae.",
-                    en: "Folder {} {verb}: clean (no leftovers of another agent) at @{base}; the trunk is already at @{tip} ({} changed meanwhile): jig sync brings them.",
-                    s(r, "folder"),
-                    files(behind)
-                )
-            }
+    let mut out = format!("{}\n", good(s(r, "path")));
+    let (base, tip, behind) = (n(r, "base_tx"), n(r, "tip"), n(r, "behind"));
+    let made = matches!(s(r, "status"), "created" | "reused");
+    let mut ready = match (made, behind == 0) {
+        (true, true) => tr!(es: "lista en @{base}", en: "ready at @{base}"),
+        (true, false) => tr!(
+            es: "lista en @{base} · el tronco ya está en @{tip} ({} cambiados): jig sync los trae",
+            en: "ready at @{base} · the trunk is already at @{tip} ({} changed): jig sync brings them",
+            files(behind)
+        ),
+        (false, true) => {
+            tr!(es: "ya la tenías · al día en @{tip}", en: "already yours · up to date at @{tip}")
         }
-        _ => {
-            let behind = n(r, "behind");
-            if behind == 0 {
-                tr!(
-                    es: "Ya tenías la carpeta {} para esta tarea; está al día con @{tip}.",
-                    en: "You already had folder {} for this task; it is up to date with @{tip}.",
-                    s(r, "folder")
-                )
-            } else {
-                tr!(
-                    es: "Ya tenías la carpeta {} para esta tarea; tu base es @{base} y el tronco está en @{tip} ({} cambiaron).",
-                    en: "You already had folder {} for this task; your base is @{base} and the trunk is at @{tip} ({} changed).",
-                    s(r, "folder"),
-                    files(behind)
-                )
-            }
-        }
+        (false, false) => tr!(
+            es: "ya la tenías · base @{base}, tronco @{tip} ({} cambiados)",
+            en: "already yours · base @{base}, trunk @{tip} ({} changed)",
+            files(behind)
+        ),
     };
-    out.push_str(&origin);
-    out.push('\n');
-    out.push_str(&followed(r));
-    for w in r["warnings"].as_array().into_iter().flatten() {
-        out.push_str(&tr!(
-            es: "Aviso: {}.\n",
-            en: "Notice: {}.\n",
-            s(w, "message")));
-        if !s(w, "next").is_empty() {
-            out.push_str(&tr!(
-                es: "Siguiente paso: {}.\n",
-                en: "Next step: {}.\n",
-                s(w, "next")));
-        }
+    if !s(r, "task").is_empty() {
+        ready.push_str(&format!(" · {}", short(s(r, "task"), 60)));
     }
-    out.push_str(&tr!(
-        es: "Puesto {}; puertos desde {} (variables en .jig/env).\n",
-        en: "Slot {}; ports from {} (variables in .jig/env).\n",
-        n(r, "slot"),
+    out.push_str(&plain(&ready));
+    out.push_str(&followed(r));
+    let mut facts = Vec::new();
+    if made {
+        facts.push(msg!(es: "limpia", en: "clean").get().to_string());
+    }
+    let health = crate::render_verify::health(&r["trunk"], &r["will_verify"]);
+    if !health.is_empty() {
+        facts.push(health);
+    }
+    facts.push(tr!(
+        es: "puertos desde {} (.jig/env)",
+        en: "ports from {} (.jig/env)",
         n(r, "port_base")
     ));
-    match r.get("clone_mode").and_then(Value::as_str) {
-        Some("clone") => out.push_str(msg!(es: "Archivos: reflink (comparten bloques con el almacén; copia instantánea).\n", en: "Files: reflink (they share blocks with the store; instant copy).\n").get()),
-        Some("copy") => out.push_str(
-            msg!(es: "Archivos: copia normal (este disco no soporta reflink; en Linux conviene btrfs o XFS con reflink, ver docs/LINUX.md).\n", en: "Files: plain copy (this disk does not support reflink; on Linux use btrfs or XFS with reflink, see docs/LINUX.md).\n").get(),
-        ),
-        Some("mixed") => out.push_str(msg!(es: "Archivos: reflink en parte y copia normal en parte.\n", en: "Files: partly reflink and partly plain copy.\n").get()),
-        _ => {}
+    out.push_str(&detail(&facts.join(" · ")));
+    match (r["agents_test"] == false, r["will_verify"] == false) {
+        (true, false) => out.push_str(&plain(msg!(es: "no corras pruebas, las corre el servidor antes del release (compilar, check y lint sí)", en: "do not run tests, the server runs them before the release (compile, check and lint are fine)").get())),
+        (true, true) => out.push_str(&plain(msg!(es: "no corras pruebas (compilar, check y lint sí) · sin pruebas automáticas", en: "do not run tests (compile, check and lint are fine) · no automatic tests").get())),
+        (false, true) => out.push_str(&plain(msg!(es: "sin pruebas automáticas: nadie prueba tu cambio", en: "no automatic tests: nobody tests your change").get())),
+        (false, false) => {}
     }
-    let zones = r.get("busy_zones").and_then(Value::as_array);
-    if zones.is_some_and(|z| !z.is_empty()) {
-        out.push_str(msg!(es: "Otras carpetas con cambios sin entrar:\n", en: "Other folders with changes not landed:\n").get());
-        for z in zones.into_iter().flatten() {
-            let paths: Vec<&str> = z
-                .get("paths")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .take(6)
-                .collect();
-            let total = n(z, "total");
-            let more = if total > paths.len() as u64 {
-                tr!(
-                    es: " (+{} más)",
-                    en: " (+{} more)",
-                    total - paths.len() as u64)
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "  {} (\"{}\"): {}{more}\n",
-                s(z, "folder"),
-                s(z, "task"),
-                paths.join(", ")
-            ));
-        }
-    }
-    out.push_str(&crate::render_board::occupied(r));
+    out.push_str(&busy_folders(r));
     out.push_str(&crate::approval_cmd::notices(r));
     out.push_str(&crate::dossier_cmd::concerns(r));
-    let tests = match (r["agents_test"] == false, r["will_verify"] == false) {
-        (true, false) => {
-            msg!(es: " Puedes compilar y correr la comprobación o el lint del proyecto, pero no corras pruebas: las corre el servidor antes del release.", en: " You may compile and run the project's check or lint, but do not run tests: the server runs them before the release.").get()
-        }
-        (true, true) => {
-            msg!(es: " Puedes compilar y correr la comprobación o el lint del proyecto, pero no corras pruebas. Este proyecto no tiene pruebas automáticas.", en: " You may compile and run the project's check or lint, but do not run tests. This project has no automatic tests.").get()
-        }
-        (false, false) => msg!(es: " El servidor verifica después de entrar, según el modo del proyecto.", en: " The server verifies after landing, as the project's mode says.").get(),
-        (false, true) => {
-            msg!(es: " Este proyecto no tiene pruebas automáticas: nadie prueba el cambio por ti.", en: " This project has no automatic tests: nobody tests the change for you.").get()
-        }
-    };
-    out.push_str(&tr!(
-        es: "Siguiente paso posible: editar ahí y entrar con jig land \"por qué\".{tests} jig help da el resto.\n",
-        en: "Possible next step: edit there and land with jig land \"why\".{tests} jig help gives the rest.\n"
-    ));
     out
 }
 
@@ -655,20 +649,75 @@ pub fn responsible_label(r: &Value) -> Option<String> {
     ))
 }
 
-/// `jig status`.
+/// `jig status`: what happened and its details. [`status_next`] closes the answer.
 pub fn status(r: &Value) -> String {
-    let task = r.get("task").and_then(Value::as_str);
-    let mut out = tr!(
-        es: "Carpeta {} ({}), tarea: {}. Base @{}, tronco @{}.\n",
-        en: "Folder {} ({}), task: {}. Base @{}, trunk @{}.\n",
-        s(r, "folder"),
-        s(r, "state"),
-        task.map(|t| format!("\"{t}\""))
-            .unwrap_or_else(|| msg!(es: "ninguna", en: "none").get().into()),
+    let draft = &r["draft"];
+    let total = n(draft, "total");
+    let conflicts = &r["conflicts"];
+    let clashing = conflicts.as_array().map_or(0, Vec::len) as u64;
+    let mut name = s(r, "folder").to_string();
+    if let Some(task) = r.get("task").and_then(Value::as_str) {
+        name.push_str(&format!(" · {task}"));
+    }
+    let mut out = if clashing > 0 {
+        head(
+            bad(msg!(es: "Choque", en: "Clash").get()),
+            &tr!(es: "{} por arreglar · {name}", en: "{} to fix · {name}", files(clashing)),
+        )
+    } else if total == 0 {
+        head(
+            good(msg!(es: "Nada que entrar", en: "Nothing to land").get()),
+            &name,
+        )
+    } else {
+        let what = if total == 1 {
+            tr!(es: "1 cambio por entrar", en: "1 change to land")
+        } else {
+            tr!(es: "{total} cambios por entrar", en: "{total} changes to land")
+        };
+        head(good(&what), &name)
+    };
+    if total > 0 {
+        out.push_str(&change_lines(draft, "  "));
+    }
+    let behind = n(r, "behind_total");
+    let mut facts = vec![tr!(
+        es: "base @{} · tronco @{}",
+        en: "base @{} · trunk @{}",
         n(r, "base_tx"),
-        n(r, "tip"),
-    );
-    let who: Vec<String> = [
+        n(r, "tip")
+    )];
+    let health = crate::render_verify::health(&r["trunk"], &r["will_verify"]);
+    if !health.is_empty() {
+        facts.push(health);
+        if r["trunk"]["unknown"].is_null() && n(&r["trunk"], "unverified") == 0 {
+            facts.push(
+                msg!(es: "nada sin verificar", en: "nothing unverified")
+                    .get()
+                    .into(),
+            );
+        }
+    }
+    if behind > 0 {
+        let lack = match behind {
+            1 => msg!(es: "te falta", en: "you lack"),
+            _ => msg!(es: "te faltan", en: "you lack"),
+        };
+        facts.push(tr!(
+            es: "{} {} del tronco",
+            en: "{} {} of the trunk",
+            lack.get(),
+            files(behind)
+        ));
+        if clashing == 0 {
+            facts.push(msg!(es: "ninguno choca", en: "none clashes").get().into());
+        }
+    }
+    if !matches!(s(r, "state"), "" | "busy") {
+        facts.push(tr!(es: "estado {}", en: "state {}", s(r, "state")));
+    }
+    out.push_str(&detail(&facts.join(" · ")));
+    let mut who: Vec<String> = [
         (msg!(es: "modelo", en: "model").get(), "model"),
         (msg!(es: "persona", en: "person").get(), "human"),
     ]
@@ -680,70 +729,36 @@ pub fn status(r: &Value) -> String {
     })
     .collect();
     if !who.is_empty() {
-        out.push_str(&tr!(
-            es: "Quién firma tus cambios (declarado, no verificado): {}.\n",
-            en: "Who signs your changes (declared, not verified): {}.\n",
-            who.join(", ")
-        ));
+        who = vec![tr!(es: "firma (declarada): {}", en: "signed (declared): {}", who.join(", "))];
     }
     if let Some(label) = responsible_label(&r["responsible"]) {
-        out.push_str(&tr!(
-            es: "Responsable del agente: {label}.\n",
-            en: "Responsible for the agent: {label}.\n"));
+        who.push(tr!(es: "responsable: {label}", en: "responsible: {label}"));
+    }
+    if !who.is_empty() {
+        out.push_str(&detail(&who.join(" · ")));
     }
     out.push_str(&followed(r));
     if let Some(warning) = r["follow_warning"].as_str() {
-        out.push_str(&tr!(
-            es: "Aviso: {warning}.\nSe compara con lo último que llegó a este equipo (@{}).\n",
-            en: "Notice: {warning}.\nComparing with the last that reached this machine (@{}).\n",
+        out.push_str(&plain(&tr!(
+            es: "Aviso: {warning}; se compara con lo último que llegó a este equipo (@{})",
+            en: "Warning: {warning}; comparing with the last that reached this machine (@{})",
             n(r, "tip")
-        ));
+        )));
     }
     if r["unanswered_land"] == true {
-        out.push_str(msg!(es: "Hay un land sin respuesta: repite jig land (no entra dos veces).\n", en: "There is a land with no answer: run jig land again (it does not land twice).\n").get());
+        out.push_str(&plain(msg!(es: "hay un land sin respuesta: repite jig land (no entra dos veces)", en: "a land got no answer: run jig land again (it does not land twice)").get()));
     }
-    let draft = &r["draft"];
-    if n(draft, "total") == 0 {
-        out.push_str(msg!(es: "Borrador vacío: no hay cambios sin entrar.\n", en: "Empty draft: nothing left to land.\n").get());
-    } else {
-        out.push_str(&tr!(
-            es: "Borrador: {}.\n",
-            en: "Draft: {}.\n",
-            counts(draft)));
-        out.push_str(&change_lines(draft, "  "));
-    }
-    let behind = n(r, "behind_total");
-    if behind > 0 {
-        out.push_str(&tr!(
-            es: "El tronco tiene {} que tu carpeta no tiene todavía.\n",
-            en: "The trunk has {} that your folder does not have yet.\n",
-            files(behind)
-        ));
-    }
-    let conflicts = &r["conflicts"];
-    if conflicts.as_array().is_some_and(|c| !c.is_empty()) {
-        out.push_str(
-            msg!(es: "Conflictos con el tronco:\n", en: "Conflicts with the trunk:\n").get(),
-        );
+    if clashing > 0 {
         out.push_str(&conflict_lines(conflicts));
-        out.push_str(&resolve_hint(conflicts));
-    } else if behind > 0 {
-        out.push_str(msg!(es: "Ninguno choca con tus cambios; jig sync los trae.\n", en: "None clashes with your changes; jig sync brings them.\n").get());
     }
     for notice in r["notices"].as_array().into_iter().flatten() {
         if let Some(text) = notice.as_str() {
-            out.push_str(&tr!(
-                es: "Aviso: {text}\n",
-                en: "Notice: {text}\n"));
+            out.push_str(&plain(&tr!(es: "Aviso: {text}", en: "Warning: {text}")));
         }
     }
     out.push_str(&crate::render_board::overlaps(r));
     out.push_str(&crate::approval_cmd::notices(r));
     out.push_str(&crate::dossier_cmd::concerns(r));
-    let landable = r["disk_full"] != true && conflicts.as_array().is_none_or(Vec::is_empty);
-    if n(draft, "total") > 0 && landable {
-        out.push_str(msg!(es: "Siguiente paso posible: jig land \"por qué\" entra tu cambio.\n", en: "Possible next step: jig land \"why\" lands your change.\n").get());
-    }
     out
 }
 
@@ -753,76 +768,61 @@ fn followed(r: &Value) -> String {
     if n(moved, "files") == 0 {
         return String::new();
     }
-    tr!(
-        es: "La carpeta se puso al día sola: @{} → @{} ({} del tronco).\n",
-        en: "The folder updated itself: @{} → @{} ({} from the trunk).\n",
+    detail(&tr!(
+        es: "la carpeta se puso al día sola: @{} → @{} ({} del tronco)",
+        en: "the folder updated itself: @{} → @{} ({} from the trunk)",
         n(moved, "from"),
         n(moved, "to"),
         files(n(moved, "files"))
-    )
+    ))
 }
 
 /// `jig sync`: the result first, then what came from the trunk, what is yours and what clashes.
+/// [`sync_next`] closes the answer.
 pub fn sync(r: &Value) -> String {
     let entered = &r["entered"];
     let total = n(entered, "total");
     let conflicts = &r["conflicts"];
     let clashing = conflicts.as_array().map(Vec::len).unwrap_or(0) as u64;
+    let tip = n(r, "tip");
     let mut out = if clashing > 0 {
-        tr!(
-            es: "Al día con @{} salvo {} que {} con tus cambios (abajo, «En conflicto»).\n",
-            en: "Up to date with @{} except {} that {} with your changes (below, “In conflict”).\n",
-            n(r, "tip"),
-            files(clashing),
-            if clashing == 1 { msg!(es: "choca", en: "clashes").get() } else { msg!(es: "chocan", en: "clash").get() }
+        head(
+            bad(msg!(es: "Choque", en: "Clash").get()),
+            &tr!(es: "al día con @{tip} · {} por arreglar", en: "synced to @{tip} · {} to fix", files(clashing)),
         )
     } else if total == 0 {
-        tr!(
-            es: "Al día con @{}: no había cambios nuevos en el tronco.\n",
-            en: "Up to date with @{}: there were no new changes on the trunk.\n",
-            n(r, "tip")
+        head(
+            good(&tr!(es: "Al día @{tip}", en: "Up to date @{tip}")),
+            msg!(es: "sin cambios nuevos en el tronco", en: "no new changes on the trunk").get(),
         )
     } else {
-        tr!(
-            es: "Al día con @{} (tu base era @{}).\n",
-            en: "Up to date with @{} (your base was @{}).\n",
-            n(r, "tip"),
-            n(r, "base_tx_before")
+        head(
+            good(&tr!(es: "Al día @{tip}", en: "Up to date @{tip}")),
+            &tr!(es: "desde @{}", en: "from @{}", n(r, "base_tx_before")),
         )
     };
     if total > 0 {
-        out.push_str(&tr!(
-            es: "Llegó del tronco, ya está en tu carpeta ({}):\n{}",
-            en: "Came from the trunk, already in your folder ({}):\n{}",
-            files(total),
-            change_words(entered, "  ", SYNC_SHOWN)
-        ));
+        out.push_str(&change_words(entered, "  ", SYNC_SHOWN));
     }
     out.push_str(&merge_notes(r));
     let draft = n(r, "draft");
     if draft > 0 {
-        out.push_str(&tr!(
-            es: "Tuyo, sin entrar todavía: {} (jig status los lista).\n",
-            en: "Yours, not landed yet: {} (jig status lists them).\n",
+        out.push_str(&detail(&tr!(
+            es: "tuyo sin entrar: {} (jig status)",
+            en: "yours, not landed: {} (jig status)",
             files(draft)
-        ));
+        )));
     }
     if clashing > 0 {
-        out.push_str(&tr!(
-            es: "En conflicto ({}; el tronco y tú cambiaron lo mismo):\n",
-            en: "In conflict ({}; the trunk and you changed the same thing):\n",
-            files(clashing)
-        ));
         out.push_str(&conflict_lines(conflicts));
-        out.push_str(&resolve_hint(conflicts));
     }
     let skipped = r["skipped"].as_array().map(Vec::len).unwrap_or(0);
     if skipped > 0 {
-        out.push_str(&tr!(
-            es: "{} no se tocaron porque la carpeta cambió o los ignoran las reglas.\n",
-            en: "{} not touched because the folder changed or the rules ignore them.\n",
+        out.push_str(&plain(&tr!(
+            es: "sin tocar: {} (la carpeta cambió o las reglas las ignoran)",
+            en: "left alone: {} (the folder changed or the rules ignore them)",
             plural(skipped as u64, msg!(es: "ruta", en: "path").get(), msg!(es: "rutas", en: "paths").get())
-        ));
+        )));
     }
     out.push_str(&crate::render_board::resolver_failure(
         &serde_json::json!({"resolver": r["resolver"]}),
@@ -830,12 +830,12 @@ pub fn sync(r: &Value) -> String {
     out.push_str(&crate::render_board::resolved(r));
     out.push_str(&crate::render_board::overlaps(r));
     for one in r["came_back"].as_array().into_iter().flatten() {
-        out.push_str(&tr!(
-            es: "Habías borrado {} y el tronco lo tiene ahora como {}: ha vuelto. Bórralo otra vez si aún no lo quieres.\n",
-            en: "You had deleted {} and the trunk now has it as {}: it is back. Delete it again if you still do not want it.\n",
-            s(one, "deleted"),
-            s(one, "path")
-        ));
+        out.push_str(&plain(&tr!(
+            es: "volvió: {} (lo habías borrado como {}); bórralo otra vez si no lo quieres",
+            en: "back: {} (you had deleted it as {}); delete it again if you do not want it",
+            s(one, "path"),
+            s(one, "deleted")
+        )));
     }
     let ignored: Vec<&str> = r["ignored_tracked"]
         .as_array()
@@ -844,11 +844,11 @@ pub fn sync(r: &Value) -> String {
         .filter_map(Value::as_str)
         .collect();
     if !ignored.is_empty() {
-        out.push_str(&tr!(
-            es: "Llegaron del tronco archivos que las reglas de tu borrador ignoran: {}. Quedan versionados, como en Git: sus cambios entran con jig land; si no los quieres, bórralos.\n",
-            en: "Files came from the trunk that the rules of your draft ignore: {}. They stay versioned, as in Git: their changes go in with jig land; if you do not want them, delete them.\n",
+        out.push_str(&plain(&tr!(
+            es: "llegaron del tronco aunque tus reglas los ignoran: {} (quedan versionados y entran con jig land; bórralos si no los quieres)",
+            en: "came from the trunk although your rules ignore them: {} (they stay versioned and go in with jig land; delete them if unwanted)",
             ignored.join(", ")
-        ));
+        )));
     }
     out
 }
@@ -858,7 +858,7 @@ const SYNC_SHOWN: usize = 8;
 /// How many other changes of a batch a `land` names.
 const OTHERS_SHOWN: usize = 5;
 
-/// `nuevo a.rs`, `modificado b.rs`, `borrado c.rs` lines for a change summary, capped.
+/// `new a.rs`, `modified b.rs`, `deleted c.rs` lines for a change summary, capped.
 fn change_words(summary: &Value, indent: &str, cap: usize) -> String {
     let list = summary.get("changes").and_then(Value::as_array);
     let mut out = String::new();
@@ -888,11 +888,11 @@ fn batch_notes(r: &Value) -> String {
     if size <= 1 {
         return String::new();
     }
-    let mut out = tr!(
-        es: "Entró en un lote de {size} cambios (tú, el {} de {size}).\n",
-        en: "Landed in a batch of {size} changes (yours was {} of {size}).\n",
+    let mut out = detail(&tr!(
+        es: "lote de {size}, tú el {}",
+        en: "batch of {size}, yours was {}",
         n(batch, "position")
-    );
+    ));
     let with: Vec<String> = batch["with"]
         .as_array()
         .into_iter()
@@ -903,18 +903,18 @@ fn batch_notes(r: &Value) -> String {
         })
         .collect();
     if !with.is_empty() {
-        out.push_str(&tr!(
-            es: "Con: {}",
-            en: "With: {}",
+        let mut line = tr!(
+            es: "con: {}",
+            en: "with: {}",
             with[..with.len().min(OTHERS_SHOWN)].join(", ")
-        ));
+        );
         if with.len() > OTHERS_SHOWN {
-            out.push_str(&tr!(
+            line.push_str(&tr!(
                 es: " … y {} más: jig log",
                 en: " … and {} more: jig log",
                 with.len() - OTHERS_SHOWN));
         }
-        out.push_str(".\n");
+        out.push_str(&detail(&line));
     }
     for o in batch["overlaps"]
         .as_array()
@@ -936,10 +936,7 @@ fn batch_notes(r: &Value) -> String {
             .collect();
         let mut what = Vec::new();
         if !paths.is_empty() {
-            what.push(tr!(
-                es: "los archivos {}",
-                en: "the files {}",
-                paths.join(", ")));
+            what.push(paths.join(", "));
         }
         if !zones.is_empty() {
             what.push(tr!(
@@ -947,27 +944,28 @@ fn batch_notes(r: &Value) -> String {
                 en: "the zone {}",
                 zones.join(", ")));
         }
-        out.push_str(&tr!(
-            es: "Ojo: @{} «{}» (agente {}) tocó también {}; se unió sin choque.\n",
-            en: "Note: @{} “{}” (agent {}) also touched {}; merged without a clash.\n",
+        out.push_str(&plain(&tr!(
+            es: "ojo: @{} «{}» ({}) tocó también {}; unido sin choque",
+            en: "note: @{} “{}” ({}) also touched {}; merged without a clash",
             n(o, "tx"),
             short(s(o, "motive").lines().next().unwrap_or(""), 70),
             s(o, "agent"),
             what.join(msg!(es: " y ", en: " and ").get())
-        ));
+        )));
     }
     if batch["culprit_search"] == true {
-        out.push_str(&tr!(
-            es: "Para entrar hubo que buscar un culpable: {} corridas de check en el lote.\n",
-            en: "To land, a culprit had to be searched for: {} check runs in the batch.\n",
+        out.push_str(&detail(&tr!(
+            es: "se buscó un culpable: {} corridas de check",
+            en: "a culprit was searched for: {} check runs",
             n(batch, "checks")
-        ));
+        )));
     }
     out
 }
 
-/// What an answer says when its change entered without `[commands] check`; empty when it ran, when
-/// nothing entered and for a reason this client does not know.
+/// What an answer says when its change entered without `[commands] check` because it could not run;
+/// empty when it ran, when nothing entered, when none is declared and for a reason this client does
+/// not know.
 pub(crate) fn unchecked_line(r: &Value) -> String {
     if r["checked"] != false {
         return String::new();
@@ -975,8 +973,6 @@ pub(crate) fn unchecked_line(r: &Value) -> String {
     let why = match r["check_skipped"].as_str() {
         Some("host_only") => msg!(es: "este servidor no ejecuta pruebas; las corre un runner", en: "this server does not run tests; a runner runs them").get(),
         Some("server_exec_off") => msg!(es: "este proyecto no puede ejecutar órdenes en el servidor", en: "this project cannot run commands on the server").get(),
-        // Most projects without a check never will have one: a hint, not a warning.
-        Some("no_check_declared") => return msg!(es: "(sin check declarado)\n", en: "(no check declared)\n").get().to_string(),
         _ => return String::new(),
     };
     tr!(
@@ -985,111 +981,112 @@ pub(crate) fn unchecked_line(r: &Value) -> String {
         n(r, "tx"))
 }
 
-/// A successful `jig land`: «Entró @N» is the first line.
+/// A successful `jig land`: «Entró @N» opens the first line.
 pub fn land(r: &Value) -> String {
     if r.get("pending").and_then(Value::as_bool) == Some(true) {
         return crate::approval_cmd::render_pending(r);
     }
     if r.get("landed").and_then(Value::as_bool) != Some(true) {
         let mut out = if r.get("already_in_trunk").and_then(Value::as_bool) == Some(true) {
-            tr!(
-                es: "Ya estaba en el tronco: @{} contiene lo que tenías sin entrar.\n",
-                en: "Already on the trunk: @{} contains what you had not landed.\n",
-                n(r, "tx")
+            head(
+                good(msg!(es: "Ya en el tronco", en: "Already landed").get()),
+                &tr!(
+                    es: "@{} tiene lo que no habías entrado",
+                    en: "@{} contains what you had not landed",
+                    n(r, "tx")
+                ),
             )
         } else {
-            let moved = if r["base_moved"] == true {
-                tr!(
-                    es: " Tu base pasó de @{} a @{}.",
-                    en: " Your base went from @{} to @{}.",
+            let mut out = head(
+                bad(msg!(es: "No entró", en: "Not landed").get()),
+                msg!(es: "nada cambió desde tu base", en: "nothing changed since your base").get(),
+            );
+            let mut facts = vec![tr!(es: "tronco @{}", en: "trunk @{}", n(r, "tip"))];
+            if r["base_moved"] == true {
+                facts.push(tr!(
+                    es: "tu base pasó de @{} a @{}",
+                    en: "your base went from @{} to @{}",
                     n(r, "base_tx_before"),
                     n(r, "base_tx")
-                )
-            } else {
-                String::new()
-            };
-            tr!(
-                es: "Nada que entrar: tu carpeta no tiene cambios propios respecto a tu base (el tronco está en @{}).{moved} No se registró ningún cambio.\n",
-                en: "Nothing to land: your folder has no changes of its own against your base (the trunk is at @{}).{moved} No change was recorded.\n",
-                n(r, "tip")
-            )
+                ));
+            }
+            out.push_str(&detail(&facts.join(" · ")));
+            out
         };
         let total = n(&r["entered"], "total");
         if total > 0 {
-            out.push_str(&tr!(
-                es: "Se puso al día: {} del tronco entraron a tu carpeta.\n",
-                en: "Brought up to date: {} from the trunk went into your folder.\n",
+            out.push_str(&detail(&tr!(
+                es: "puesta al día: {} del tronco en tu carpeta",
+                en: "brought up to date: {} from the trunk in your folder",
                 files(total)
-            ));
+            )));
         }
         return out;
     }
     let tx = n(r, "tx");
-    let changes = &r["changes"];
     let entered = n(&r["entered"], "total");
-    let mut out = tr!(
-        es: "Entró @{tx} ({}: {}).\n",
-        en: "Landed @{tx} ({}: {}).\n",
-        files(n(changes, "total")),
-        counts(changes)
+    let mut out = head(
+        good(&tr!(es: "Entró @{tx}", en: "Landed @{tx}")),
+        s(r, "motive"),
     );
+    let mut line = changed(&r["changes"]);
+    if r["checked"] == false && r["check_skipped"] == "no_check_declared" {
+        line.push_str(msg!(es: " · sin check declarado", en: " · no check declared").get());
+    }
+    let health = crate::render_verify::health(&r["trunk"], &r["will_verify"]);
+    if !health.is_empty() {
+        line.push_str(&format!(" · {health}"));
+    }
+    out.push_str(&detail(&line));
     for text in r["notices"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
     {
-        out.push_str(&tr!(
-            es: "Aviso: {text}\n",
-            en: "Notice: {text}\n"));
+        let text = text.trim_end_matches('.');
+        out.push_str(&plain(&tr!(es: "Aviso: {text}", en: "Warning: {text}")));
     }
     let notes_file = &r["notes_file"];
     if notes_file.is_object() {
-        out.push_str(&tr!(
-            es: "Tu archivo de notas {} no entró en el cambio{} (la próxima vez: --notes - con la nota por la entrada estándar).\n",
-            en: "Your notes file {} did not go into the change{} (next time: --notes - with the note on standard input).\n",
+        out.push_str(&plain(&tr!(
+            es: "tu archivo de notas {} no entró{} (la próxima vez: --notes - con la nota por la entrada estándar)",
+            en: "your notes file {} did not go in{} (next time: --notes - with the note on standard input)",
             s(notes_file, "path"),
             if notes_file["removed"] == true {
                 msg!(es: " y se borró de la carpeta", en: " and was deleted from the folder").get()
             } else {
                 ""
             }
-        ));
+        )));
     }
     let check = &r["check"];
     if check.is_object() {
-        out.push_str(&tr!(
-            es: "check: pasó «{}» en {} ([commands] check de jig.toml; lo corrió el servidor sobre el tronco más tu cambio{}).\n",
-            en: "check: passed “{}” in {} ([commands] check of jig.toml; the server ran it on the trunk plus your change{}).\n",
-            short(s(check, "command"), COMMAND_SHOWN),
+        out.push_str(&detail(&tr!(
+            es: "check pasó en {}: {}",
+            en: "check passed in {}: {}",
             duration(n(check, "duration_ms")),
-            if n(&r["batch"], "size") > 1 {
-                msg!(es: " y los demás del lote", en: " and the others of the batch").get()
-            } else {
-                ""
-            }
-        ));
+            short(s(check, "command"), COMMAND_SHOWN)
+        )));
     } else if r.get("checked").and_then(Value::as_bool) == Some(true) {
-        out.push_str(msg!(es: "check: pasó (lo corrió el servidor sobre el tronco más tu cambio).\n", en: "check: passed (the server ran it on the trunk plus your change).\n").get());
+        out.push_str(&detail(msg!(es: "check pasó", en: "check passed").get()));
     }
-    out.push_str(&unchecked_line(r));
+    out.push_str(&untested(r));
     if entered > 0 {
-        out.push_str(&tr!(
-            es: "{} cambiaron en el tronco desde tu base; ninguno choca con los tuyos.\n",
-            en: "{} changed on the trunk since your base; none clashes with yours.\n",
-            files(entered)
-        ));
+        let changed = match entered {
+            1 => msg!(es: "cambió", en: "changed"),
+            _ => msg!(es: "cambiaron", en: "changed"),
+        };
+        out.push_str(&detail(&tr!(
+            es: "{} {} en el tronco desde tu base; ninguno choca",
+            en: "{} {} on the trunk since your base; none clashes",
+            files(entered),
+            changed.get()
+        )));
     }
     out.push_str(&merge_notes(r));
     out.push_str(&crate::render_board::resolved(r));
     out.push_str(&batch_notes(r));
-    if n(r, "replans") > 0 {
-        out.push_str(&tr!(
-            es: "El tronco avanzó {} durante la entrada; se volvió a unir sin choques.\n",
-            en: "The trunk moved {} while landing; merged again without clashes.\n",
-            plural(n(r, "replans"), msg!(es: "vez", en: "time").get(), msg!(es: "veces", en: "times").get())
-        ));
-    }
     out
 }
 
@@ -1099,74 +1096,112 @@ pub fn land_next(r: &Value) -> String {
     if r.get("landed").and_then(Value::as_bool) != Some(true) {
         return String::new();
     }
-    format!(
-        "{}\n",
-        r.get("next_step").and_then(Value::as_str).unwrap_or(
-            msg!(es: "¿Terminaste la tarea? Ejecuta jig release (jig land no libera tu carpeta). ¿Sigues? Sigue editando y entra con jig land.", en: "Done with the task? Run jig release (jig land does not release your folder). Still going? Keep editing and land with jig land.").get()
-        )
-    )
+    let release =
+        msg!(es: "jig release cuando termines la tarea, o entra con --release", en: "jig release when the task is done, or land with --release")
+            .get();
+    // With notes or links, where to read them back.
+    if r["with_dossier"] == true {
+        let tx = n(r, "tx");
+        next(&format!("{release} · jig show @{tx}"))
+    } else {
+        next(release)
+    }
 }
 
 /// Where the server writes what went wrong.
-const SERVER_LOG: jig_types::lang::Text = msg!(
-    es: "jigd.out y jigd.err en el hogar de jig, ~/.jig salvo otro, en la máquina del servidor",
-    en: "jigd.out and jigd.err in the jig home, ~/.jig unless another, on the server's machine"
+const SERVER_LOG: Text = msg!(
+    es: "jigd.out y jigd.err en ~/.jig, en la máquina del servidor",
+    en: "jigd.out and jigd.err in ~/.jig, on the server's machine"
 );
+
+/// The files a refused `land` left conflict marks in.
+fn marked_paths(details: &Value) -> String {
+    (details["marked"].as_array().into_iter().flatten())
+        .filter(|c| c["marks"] == "marked")
+        .map(|c| s(c, "path"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// What the client prints for a failed request, and the exit code it maps to.
 pub fn error(e: &Value) -> (String, u8) {
     let code = s(e, "code");
     let message = s(e, "message");
     let details = &e["details"];
+    let refused = |word: Text| head(bad(word.get()), message);
+    let not_landed = || msg!(es: "No entró", en: "Not landed").get();
     match (code, s(details, "reason")) {
         ("Conflict", "graft_conflict") => {
-            let mut out = tr!(
-                es: "Injerto con choques: {} .. {} no entró limpio en {}.\n",
-                en: "Graft with clashes: {} .. {} did not apply cleanly to {}.\n",
-                s(details, "from"),
-                s(details, "to"),
-                s(details, "folder")
+            let mut out = head(
+                bad(msg!(es: "Injerto con choques", en: "Graft clashes").get()),
+                &tr!(
+                    es: "{} .. {} en {}",
+                    en: "{} .. {} into {}",
+                    s(details, "from"),
+                    s(details, "to"),
+                    s(details, "folder")
+                ),
             );
             for c in details["conflicts"].as_array().into_iter().flatten() {
-                out.push_str(&tr!(es: "  {} (tramos marcados)\n", en: "  {} (marked stretches)\n", s(c, "path")));
+                out.push_str(&plain(
+                    &tr!(es: "{} (tramos marcados)", en: "{} (marked stretches)", s(c, "path")),
+                ));
             }
             if let Some(rest) = details["remaining"].as_str() {
-                out.push_str(
-                    &tr!(es: "Falta por injertar: {rest}.\n", en: "Still to graft: {rest}.\n"),
-                );
+                out.push_str(&plain(
+                    &tr!(es: "falta por injertar: {rest}", en: "still to graft: {rest}"),
+                ));
             }
-            out.push_str(
-                &tr!(es: "Siguiente paso: {}\n", en: "Next step: {}\n", s(details, "next")),
-            );
+            out.push_str(&next(s(details, "next")));
             (out, 3)
         }
         ("Conflict", "merge") if details["reverts"].is_u64() => {
             let of = n(details, "reverts");
-            let mut out = tr!(
-                es: "No se revirtió @{of}: choca con lo que entró después (tronco @{}).\n",
-                en: "@{of} was not reverted: it clashes with what landed afterwards (trunk @{}).\n",
-                n(details, "tip")
+            let mut out = head(
+                bad(&tr!(es: "@{of} no revertido", en: "@{of} not reverted")),
+                &tr!(
+                    es: "choca con lo que entró después (tronco @{})",
+                    en: "it clashes with what landed afterwards (trunk @{})",
+                    n(details, "tip")
+                ),
             );
             out.push_str(&conflict_lines(&details["conflicts"]));
-            out.push_str(&tr!(
-                es: "Arréglalo a mano: jig start \"arreglar @{of}\", edita y jig land \"por qué\" --fixes @{of}.\n",
-                en: "Fix it by hand: jig start \"fix @{of}\", edit and jig land \"why\" --fixes @{of}.\n"
-            ));
+            out.push_str(&next(&tr!(
+                es: "jig start \"arreglar @{of}\", edita, jig land \"por qué\" --fixes @{of}",
+                en: "jig start \"fix @{of}\", edit, jig land \"why\" --fixes @{of}"
+            )));
             (out, 3)
         }
-        ("Conflict", _) if !details["conflicts"].is_array() => (
-            tr!(es: "Conflicto: {message}\n", en: "Conflict: {message}\n"),
-            3,
-        ),
+        ("Conflict", _) if !details["conflicts"].is_array() => {
+            (refused(msg!(es: "Choque", en: "Conflict")), 3)
+        }
         ("Conflict", _) => {
             let conflicts = &details["conflicts"];
             let count = conflicts.as_array().map(Vec::len).unwrap_or(0) as u64;
-            let mut out = tr!(
-                es: "No entró: {} chocan con el tronco (@{}).\n",
-                en: "Not landed: {} clash with the trunk (@{}).\n",
-                files(count),
-                n(details, "tip")
+            let clashes = match count {
+                1 => msg!(es: "choca", en: "clashes"),
+                _ => msg!(es: "chocan", en: "clash"),
+            };
+            let mut out = head(
+                bad(not_landed()),
+                &tr!(
+                    es: "{} {} con @{}",
+                    en: "{} {} with @{}",
+                    files(count),
+                    clashes.get(),
+                    n(details, "tip")
+                ),
             );
+            // Marks written into the folder are said in that same first line.
+            let marked = marked_paths(details);
+            if !marked.is_empty() {
+                out.pop();
+                let photo = tr!(es: "la foto #{}", en: "snapshot #{}", n(details, "photo"));
+                out.push_str(&tr!(
+                    es: " · Dejé las marcas en {marked} (antes guardé tu carpeta en {photo})\n",
+                    en: " · I left the marks in {marked} (first I saved your folder in {photo})\n"
+                ));
+            }
             out.push_str(&conflict_lines(conflicts));
             // What the server added to the message under its first line, such as a rule to declare.
             if let Some((_, more)) = message.split_once('\n') {
@@ -1174,48 +1209,51 @@ pub fn error(e: &Value) -> (String, u8) {
                 out.push('\n');
             }
             out.push_str(&crate::render_board::resolver_failure(details));
-            out.push_str(msg!(es: "El tronco no cambió; tu carpeta conserva tus versiones.\n", en: "The trunk did not change; your folder keeps your versions.\n").get());
+            out.push_str(&detail(if marked.is_empty() {
+                msg!(es: "el tronco no cambió · tu carpeta conserva tus versiones", en: "the trunk did not change · your folder keeps your versions").get()
+            } else {
+                msg!(es: "el tronco no cambió · tu versión está dentro de las marcas; el resto de tu carpeta no se tocó", en: "the trunk did not change · your version is inside the marks; the rest of your folder was not touched").get()
+            }));
             out.push_str(&resolve_hint(conflicts));
             (out, 3)
         }
         ("CheckFailed", "regenerate_failed") => {
-            let mut out = tr!(
-                es: "No entró: {message} ({}); no se pudo regenerar {}. El tronco no cambió.\n",
-                en: "Not landed: {message} ({}); could not regenerate {}. The trunk did not change.\n",
-                s(details, "command"),
-                details["paths"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            let paths = details["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut out = head(
+                bad(not_landed()),
+                &tr!(
+                    es: "{message} ({}); no se pudo regenerar {paths}",
+                    en: "{message} ({}); could not regenerate {paths}",
+                    s(details, "command")
+                ),
             );
             let output = s(details, "output").trim_end();
             if !output.is_empty() {
-                out.push_str(msg!(es: "Salida:\n", en: "Output:\n").get());
                 out.push_str(output);
                 out.push('\n');
             }
-            out.push_str(msg!(es: "Tu carpeta contiene el tronco más tu cambio.\n", en: "Your folder holds the trunk plus your change.\n").get());
+            out.push_str(&detail(msg!(es: "el tronco no cambió · tu carpeta tiene el tronco más tu cambio", en: "the trunk did not change · your folder holds the trunk plus your change").get()));
             (out, 4)
         }
-        ("CheckFailed", "not_verified") => (
-            tr!(
-                es: "No se exportó: {message}.\nNo es un error tuyo si el cambio roto es de otro: el servidor prueba el tronco y jig verify dice quién es el responsable.\n",
-                en: "Not exported: {message}.\nIt is not your error if the broken change is somebody else\'s: the server tests the trunk and jig verify says who is responsible.\n"
-            ),
-            4,
-        ),
-        ("InvalidArgument", "verify_unavailable") => (
-            tr!(
-                es: "No se puede verificar: {message}. jig export --green <carpeta> exporta el último @verde sin verificar de nuevo.\n",
-                en: "Cannot verify: {message}. jig export --green <folder> exports the last green @N without verifying again.\n"
-            ),
-            2,
-        ),
+        ("CheckFailed", "not_verified") => {
+            let mut out = refused(msg!(es: "No exportado", en: "Not exported"));
+            out.push_str(&detail(msg!(es: "si lo roto es de otro, no es error tuyo", en: "if the break is somebody else's, it is not your error").get()));
+            out.push_str(&next(msg!(es: "jig verify dice quién es el responsable", en: "jig verify says who is responsible").get()));
+            (out, 4)
+        }
+        ("InvalidArgument", "verify_unavailable") => {
+            let mut out = refused(msg!(es: "No se puede verificar", en: "Cannot verify"));
+            out.push_str(&next(msg!(es: "jig export --green <carpeta> exporta el último verde sin verificar de nuevo", en: "jig export --green <folder> exports the last green without verifying again").get()));
+            (out, 2)
+        }
         ("CheckFailed", "reverted_content_needs_test") => {
-            let mut out = tr!(es: "No entró: {message}. El tronco no cambió.\n", en: "Not landed: {message}. The trunk did not change.\n");
+            let mut out = refused(msg!(es: "No entró", en: "Not landed"));
             let tests: Vec<&str> = details["tests"]
                 .as_array()
                 .into_iter()
@@ -1223,26 +1261,27 @@ pub fn error(e: &Value) -> (String, u8) {
                 .filter_map(Value::as_str)
                 .collect();
             if !tests.is_empty() {
-                out.push_str(&tr!(es: "Pruebas que fallaron: {}.\n", en: "Failed tests: {}.\n", tests.join(", ")));
+                out.push_str(&plain(
+                    &tr!(es: "pruebas que fallaron: {}", en: "failed tests: {}", tests.join(", ")),
+                ));
             }
             let summary = s(details, "summary");
             if !summary.is_empty() {
-                out.push_str(&tr!(es: "Resumen: {summary}\n", en: "Summary: {summary}\n"));
+                out.push_str(&plain(summary));
             }
             let ran = match s(details, "ran") {
                 "rerun" => msg!(es: "solo las pruebas por las que se revirtió", en: "only the tests it was reverted for").get(),
                 "affected" => msg!(es: "las pruebas que afecta el cambio", en: "the tests the change affects").get(),
                 _ => msg!(es: "la batería completa", en: "the full suite").get(),
             };
-            out.push_str(&tr!(
-                es: "Corrió {ran}: {} (código {}).\n",
-                en: "Ran {ran}: {} (code {}).\n",
+            out.push_str(&detail(&tr!(
+                es: "corrió {ran}: {} (código {})",
+                en: "ran {ran}: {} (code {})",
                 s(details, "command"),
                 details["exit_code"]
-            ));
+            )));
             let tail = s(details, "output_tail").trim_end();
             if !tail.is_empty() {
-                out.push_str(msg!(es: "Salida (desde la primera línea de fallo):\n", en: "Output (from the first failing line):\n").get());
                 out.push_str(tail);
                 out.push('\n');
             }
@@ -1253,165 +1292,180 @@ pub fn error(e: &Value) -> (String, u8) {
                 .filter_map(Value::as_u64)
                 .map(|r| format!("jig show @{r}"))
                 .collect();
-            out.push_str(&tr!(
-                es: "Siguiente paso: arregla el contenido para que esas pruebas pasen y repite jig land{}. Tu carpeta contiene el tronco más tu cambio.\n",
-                en: "Next step: fix the content so those tests pass and run jig land again{}. Your folder holds the trunk plus your change.\n",
-                if by.is_empty() {
-                    String::new()
-                } else {
-                    tr!(es: " (el informe de la reversión: {})", en: " (the revert report: {})", by.join(", "))
-                }
-            ));
+            if !by.is_empty() {
+                out.push_str(&plain(
+                    &tr!(es: "informe de la reversión: {}", en: "revert report: {}", by.join(", ")),
+                ));
+            }
+            out.push_str(&detail(msg!(es: "el tronco no cambió · tu carpeta tiene el tronco más tu cambio", en: "the trunk did not change · your folder holds the trunk plus your change").get()));
+            out.push_str(&next(msg!(es: "arregla el contenido para que pasen y repite jig land", en: "fix the content so they pass, then jig land again").get()));
             (out, 4)
         }
         ("CheckFailed", reason) => {
             let mut out = if reason == "zone_failed" || details["timed_out"].as_bool() == Some(true)
             {
-                tr!(
-                    es: "No entró: {message} ({}). El tronco no cambió.\n",
-                    en: "Not landed: {message} ({}). The trunk did not change.\n",
-                    s(details, "command")
+                head(
+                    bad(not_landed()),
+                    &format!("{message} ({})", s(details, "command")),
                 )
             } else {
-                tr!(
-                    es: "No entró: el comando check falló con código {} ({}). El tronco no cambió.\n",
-                    en: "Not landed: the check command failed with code {} ({}). The trunk did not change.\n",
-                    details["exit_code"],
-                    s(details, "command")
+                head(
+                    bad(not_landed()),
+                    &tr!(
+                        es: "check falló con código {} ({})",
+                        en: "check failed with code {} ({})",
+                        details["exit_code"],
+                        s(details, "command")
+                    ),
                 )
             };
             let output = s(details, "output").trim_end();
             if !output.is_empty() {
-                out.push_str(msg!(es: "Salida:\n", en: "Output:\n").get());
                 out.push_str(output);
                 out.push('\n');
             }
             if n(&details["batch"], "size") > 1 {
-                out.push_str(&tr!(
-                    es: "Tu cambio iba en un lote de {} y es el que rompe: los demás entraron.\n",
-                    en: "Your change was in a batch of {} and it is the one that breaks: the others landed.\n",
+                out.push_str(&plain(&tr!(
+                    es: "en un lote de {}, el que rompe es el tuyo: los demás entraron",
+                    en: "in a batch of {}, yours is the one that breaks: the others landed",
                     n(&details["batch"], "size")
-                ));
+                )));
             }
-            out.push_str(msg!(es: "Tu carpeta contiene el tronco más tu cambio.\n", en: "Your folder holds the trunk plus your change.\n").get());
+            out.push_str(&detail(msg!(es: "el tronco no cambió · tu carpeta tiene el tronco más tu cambio", en: "the trunk did not change · your folder holds the trunk plus your change").get()));
+            out.push_str(&next(
+                msg!(es: "arréglalo y repite jig land", en: "fix it, then jig land again").get(),
+            ));
             (out, 4)
         }
         // What `[scan]` refused is said by the server: field or path, line and class, never the value.
         ("BlockedPath", "scan") => {
             let texts = (details["findings"].as_array().into_iter().flatten())
                 .any(|f| f["field"].is_string());
-            let next = if texts {
-                msg!(es: "Siguiente paso: quítalo del motivo, la tarea o las notas y repite ([[scan.allow]] solo vale para archivos).\n", en: "Next step: take it out of the reason, the task or the notes and run it again ([[scan.allow]] only applies to files).\n").get()
+            let advice = if texts {
+                next(msg!(es: "quítalo del motivo, la tarea o las notas y repite ([[scan.allow]] solo vale para archivos)", en: "take it out of the reason, the task or the notes and run it again ([[scan.allow]] only applies to files)").get())
             } else {
-                ""
+                String::new()
             };
-            (format!("{message}\n{next}"), 1)
+            (format!("{message}\n{advice}"), 1)
         }
         // The server names the paths and how to let them in: said as it is, whatever its wording.
         ("BlockedPath", _) => (format!("{message}\n"), 1),
+        // Where the caller's own folders are is added by the caller of this function.
+        ("InvalidArgument", "not_owner") => (refused(msg!(es: "No es tuya", en: "Not yours")), 2),
+        // The message ends with the command to copy; in text that command is the next step.
+        ("InvalidArgument", "comma_paths" | "glued_version") if details["next"].is_string() => {
+            let said = message.split('\n').next().unwrap_or("");
+            let said = said
+                .strip_suffix(". Escribe:")
+                .or_else(|| said.strip_suffix(". Type:"))
+                .unwrap_or(said);
+            let word = msg!(es: "Argumento inválido", en: "Invalid argument").get();
+            (head(bad(word), said) + &next(s(details, "next")), 2)
+        }
         ("InvalidArgument", _) => (
-            tr!(es: "Argumento inválido: {message}\n", en: "Invalid argument: {message}\n"),
+            refused(msg!(es: "Argumento inválido", en: "Invalid argument")),
             2,
         ),
-        ("Busy" | "TooBusy" | "Unavailable", _) => (
-            tr!(es: "Ocupado: {message}. Se puede reintentar.\n", en: "Busy: {message}. It can be retried.\n"),
-            5,
-        ),
+        ("Busy" | "TooBusy" | "Unavailable", _) => {
+            let mut out = refused(msg!(es: "Ocupado", en: "Busy"));
+            out.push_str(&next(msg!(es: "repite la orden", en: "run it again").get()));
+            (out, 5)
+        }
         ("NotFound", _) => {
-            let next = match s(details, "next") {
-                "" => {
-                    msg!(
-                        es: "comprueba el nombre: jig status (tu carpeta), jig photos (sus fotos), jig log (los cambios), jig tree (los archivos)",
-                        en: "check the name: jig status (your folder), jig photos (its snapshots), jig log (the changes), jig tree (the files)"
-                    )
-                    .get()
-                }
-                next => next,
+            let advice = match s(details, "next") {
+                "" => msg!(
+                    es: "comprueba el nombre: jig status · jig log · jig tree · jig photos",
+                    en: "check the name: jig status · jig log · jig tree · jig photos"
+                )
+                .get(),
+                advice => advice,
             };
             (
-                tr!(es: "No existe: {message}\nSiguiente paso: {next}.\n", en: "Not found: {message}\nNext step: {next}.\n"),
+                refused(msg!(es: "No existe", en: "Not found")) + &next(advice),
                 1,
             )
         }
-        ("Unsupported", _) => (
-            tr!(es: "No se puede: {message}\n", en: "Not possible: {message}\n"),
-            8,
-        ),
+        ("Unsupported", _) => (refused(msg!(es: "No se puede", en: "Not possible")), 8),
         ("Forbidden", "untrusted_commands") => (format!("jig: {message}\n"), crate::EXIT_UNTRUSTED),
         ("Forbidden", _) => {
-            let mut out = tr!(es: "Sin permiso: {message}\n", en: "Not allowed: {message}\n");
-            let (needed, next) = (s(details, "needed"), s(details, "next"));
+            let mut out = refused(msg!(es: "Sin permiso", en: "Not allowed"));
+            let (needed, advice) = (s(details, "needed"), s(details, "next"));
             if !needed.is_empty() {
-                out.push_str(&tr!(es: "Permiso que falta: {needed}.\n", en: "Missing permission: {needed}.\n"));
+                out.push_str(&plain(
+                    &tr!(es: "falta el permiso {needed}", en: "missing permission {needed}"),
+                ));
             }
-            if !next.is_empty() {
-                out.push_str(&tr!(es: "Siguiente paso: {next}\n", en: "Next step: {next}\n"));
+            if !advice.is_empty() {
+                out.push_str(&next(advice));
             }
             (out, 10)
         }
-        ("Closed", _) => (
-            tr!(
-                es: "Tronco cerrado: {message}\nSiguiente paso: las lecturas siguen; para seguir trabajando crea otro tronco desde su punta (jig trunk create).\n",
-                en: "Trunk closed: {message}\nNext step: reads still work; to go on working create another trunk from its tip (jig trunk create).\n"
-            ),
-            11,
-        ),
-        ("TrunkLimit", _) => (
-            tr!(
-                es: "Demasiados troncos: {message}\nSiguiente paso: cierra uno que ya no uses (jig trunk close <nombre>).\n",
-                en: "Too many trunks: {message}\nNext step: close one you no longer use (jig trunk close <name>).\n"
-            ),
-            12,
-        ),
-        ("QuotaExceeded", _) => (
-            tr!(es: "Sin espacio: {message}\n", en: "No space: {message}\n"),
-            13,
-        ),
-        ("Clobber", _) => (
-            tr!(es: "No entró: {message}\n", en: "Not landed: {message}\n"),
-            15,
-        ),
-        ("Unlanded", _) => (format!("jig: {message}\n"), 16),
-        ("Gone", _) => (
-            tr!(
-                es: "Ya no está: {message}\nSiguiente paso: vuelve a leer el estado actual y sigue desde el cursor que el error indica (jig events --json sin --after da el cursor de ahora).\n",
-                en: "Gone: {message}\nNext step: read the current state again and go on from the cursor the error gives (jig events --json without --after gives the cursor of now).\n"
-            ),
-            9,
-        ),
-        ("Io", "offline") => (
-            tr!(es: "Sin conexión: {message}\n", en: "No connection: {message}\n"),
-            1,
-        ),
-        ("Io", "disk_full") => (
-            tr!(es: "Sin espacio: {message}\n", en: "No space: {message}\n"),
-            13,
-        ),
-        ("Io", _) => (
-            tr!(
-                es: "Error: {message}\nSiguiente paso: repite el comando; si sigue, jig health y mira el log del servidor ({log}).\n",
-                en: "Error: {message}\nNext step: run the command again; if it persists, jig health and look at the server log ({log}).\n",
-                log = SERVER_LOG.get()
-            ),
-            1,
-        ),
-        ("Internal", _) => (
-            tr!(
-                es: "Error: {message}\nSiguiente paso: repite el comando una vez; si sigue, es un fallo de jig: jig health, el log del servidor ({log}) y avisa a quien lo administra.\n",
-                en: "Error: {message}\nNext step: run the command once more; if it persists, it is a bug in jig: jig health, the server log ({log}) and tell whoever runs it.\n",
-                log = SERVER_LOG.get()
-            ),
-            1,
-        ),
-        ("Corrupt", _) => (
-            tr!(
-                es: "Error: {message}\nSiguiente paso: no borres nada; jig health, el log del servidor ({log}) y avisa a quien lo administra (puede hacer falta un respaldo: jig backup --list).\n",
-                en: "Error: {message}\nNext step: delete nothing; jig health, the server log ({log}) and tell whoever runs it (a backup may be needed: jig backup --list).\n",
-                log = SERVER_LOG.get()
-            ),
-            1,
-        ),
-        _ => (format!("Error {code}: {message}\n"), 1),
+        ("Closed", _) => {
+            let mut out = refused(msg!(es: "Tronco cerrado", en: "Trunk closed"));
+            out.push_str(&detail(
+                msg!(es: "las lecturas siguen", en: "reads still work").get(),
+            ));
+            out.push_str(&next(msg!(es: "jig trunk create (otro tronco desde su punta)", en: "jig trunk create (another trunk from its tip)").get()));
+            (out, 11)
+        }
+        ("TrunkLimit", _) => {
+            let mut out = refused(msg!(es: "Demasiados troncos", en: "Too many trunks"));
+            out.push_str(&next(msg!(es: "jig trunk close <nombre> (uno que ya no uses)", en: "jig trunk close <name> (one you no longer use)").get()));
+            (out, 12)
+        }
+        ("QuotaExceeded", _) => (refused(msg!(es: "Sin espacio", en: "No space")), 13),
+        ("Clobber", _) => (refused(msg!(es: "No entró", en: "Not landed")), 15),
+        ("Unlanded", "unlanded") => {
+            let held = &details["unlanded"];
+            let mut out = head(
+                bad(msg!(es: "No soltada", en: "Not released").get()),
+                &tr!(es: "{} sin entrar", en: "{} not landed", files(n(held, "total"))),
+            );
+            out.push_str(&change_lines(held, "  "));
+            out.push_str(&plain(&tr!(
+                es: "guardados en la foto {}",
+                en: "kept in snapshot {}",
+                n(details, "photo")
+            )));
+            out.push_str(&next(msg!(es: "jig land \"por qué\", o jig release --discard para descartarlos", en: "jig land \"why\", or jig release --discard to drop them").get()));
+            (out, 16)
+        }
+        ("Unlanded", _) => (refused(msg!(es: "No soltada", en: "Not released")), 16),
+        ("Gone", _) => {
+            let mut out = refused(msg!(es: "Ya no está", en: "Gone"));
+            out.push_str(&next(msg!(es: "lee el estado actual y sigue desde el cursor que da (jig events --json sin --after da el de ahora)", en: "read the current state and go on from the cursor it gives (jig events --json without --after gives the one of now)").get()));
+            (out, 9)
+        }
+        ("Io", "offline") => (refused(msg!(es: "Sin conexión", en: "No connection")), 1),
+        ("Io", "disk_full") => (refused(msg!(es: "Sin espacio", en: "No space")), 13),
+        ("Io", _) => {
+            let log = SERVER_LOG.get();
+            let mut out = refused(msg!(es: "Error", en: "Error"));
+            out.push_str(&next(&tr!(
+                es: "repite la orden; si sigue, jig health y el log del servidor ({log})",
+                en: "run it again; if it persists, jig health and the server log ({log})"
+            )));
+            (out, 1)
+        }
+        ("Internal", _) => {
+            let log = SERVER_LOG.get();
+            let mut out = refused(msg!(es: "Error", en: "Error"));
+            out.push_str(&next(&tr!(
+                es: "repite una vez; si sigue es un fallo de jig: jig health, log del servidor ({log}) y avisa a quien lo administra",
+                en: "run it once more; if it persists it is a jig bug: jig health, server log ({log}) and tell whoever runs it"
+            )));
+            (out, 1)
+        }
+        ("Corrupt", _) => {
+            let log = SERVER_LOG.get();
+            let mut out = refused(msg!(es: "Error", en: "Error"));
+            out.push_str(&next(&tr!(
+                es: "no borres nada; jig health, log del servidor ({log}) y avisa a quien lo administra (puede hacer falta un respaldo: jig backup --list)",
+                en: "delete nothing; jig health, server log ({log}) and tell whoever runs it (a backup may be needed: jig backup --list)"
+            )));
+            (out, 1)
+        }
+        _ => (head(bad("Error"), &format!("{code}: {message}")), 1),
     }
 }
 
@@ -1462,8 +1516,8 @@ pub fn diff_page(r: &Value, first: bool) -> String {
     let (what, cmd) = match s(label, "kind") {
         "draft" => (
             tr!(
-                es: "tu borrador contra su base @{}",
-                en: "your draft against its base @{}",
+                es: "borrador contra su base @{}",
+                en: "draft vs base @{}",
                 n(label, "base_tx")),
             "jig diff".to_string(),
         ),
@@ -1478,8 +1532,8 @@ pub fn diff_page(r: &Value, first: bool) -> String {
         ),
         "range" => (
             tr!(
-                es: "@{}..@{} (diferencia neta entre los dos árboles)",
-                en: "@{}..@{} (net difference between the two trees)",
+                es: "@{}..@{} (diferencia neta)",
+                en: "@{}..@{} (net difference)",
                 n(label, "from"),
                 n(label, "to")
             ),
@@ -1505,61 +1559,62 @@ pub fn diff_page(r: &Value, first: bool) -> String {
         .unwrap_or_default();
     let matching = n(r, "matching");
     if matching == 0 {
-        return tr!(
-            es: "Diff de {what}{only}: sin cambios.\n",
-            en: "Diff of {what}{only}: no changes.\n");
+        return head(
+            good(msg!(es: "Sin cambios", en: "No changes").get()),
+            &dim(&format!("{what}{only}")),
+        );
     }
     let stat = r["stat_only"] == true;
+    let rows: Vec<&Value> = r["files"].as_array().into_iter().flatten().collect();
+    // One file with its text: its name and counts are the first line.
+    let single = first && !stat && matching == 1 && rows.len() == 1 && rows[0]["diff"].is_string();
     let mut out = String::new();
     if first {
-        out.push_str(&tr!(
-            es: "Diff de {what}{only}: {}.\n",
-            en: "Diff of {what}{only}: {}.\n",
-            files(matching)));
-        if r.get("added").is_some() && (stat || n(r, "hidden") > 0) {
-            out.push_str(&tr!(
-                es: "Total: +{} -{} líneas.\n",
-                en: "Total: +{} -{} lines.\n",
+        let title = if single {
+            file_title(rows[0])
+        } else if r.get("added").is_some() {
+            format!(
+                "{}  +{} -{}",
+                files(matching),
                 n(r, "added"),
                 n(r, "removed")
-            ));
-        }
+            )
+        } else {
+            files(matching)
+        };
+        out.push_str(&head(good(&title), &dim(&format!("{what}{only}"))));
     }
-    let rows = r["files"].as_array().into_iter().flatten();
     if stat {
-        for f in rows {
+        for f in &rows {
             out.push_str(&diff_row(f));
         }
-        out.push_str(&tr!(
-            es: "Solo el resumen: para el texto, {cmd}{} (el tope es de {} KB) o {cmd} --all (todo, por partes).\n",
-            en: "Only the summary: for the text, {cmd}{} (the cap is {} KB) or {cmd} --all (everything, in parts).\n",
-            if only.is_empty() { msg!(es: " <ruta>", en: " <path>").get() } else { "" },
+        out.push_str(&detail(&tr!(
+            es: "solo el resumen (tope de {} KB)",
+            en: "summary only ({} KB cap)",
             n(r, "cap_bytes") / 1000
-        ));
+        )));
+        let path = if only.is_empty() {
+            msg!(es: " <ruta>", en: " <path>").get()
+        } else {
+            ""
+        };
+        out.push_str(&next(&tr!(
+            es: "{cmd}{path} · {cmd} --all (todo, por partes)",
+            en: "{cmd}{path} · {cmd} --all (everything, in parts)"
+        )));
         return out;
     }
     let mut cut = Vec::new();
     for f in rows {
         match f["diff"].as_str() {
             Some(d) => {
-                if s(f, "op") == "rename" {
-                    out.push_str(&tr!(
-                        es: "renombrado {}",
-                        en: "renamed {}",
-                        diff_name(f)));
-                } else {
-                    out.push_str(&format!("diff {}", s(f, "path")));
+                if !single {
+                    out.push_str(&format!("{}\n", bold(&file_title(f))));
                 }
-                if let Some(c) = diff_counts(f)
-                    .filter(|_| s(f, "op") != "rename" || n(f, "added") + n(f, "removed") > 0)
-                {
-                    out.push_str(&format!(" ({c})"));
-                }
-                out.push('\n');
-                out.push_str(d);
+                out.push_str(&diff_text(d));
             }
             None if f.get("note").is_some() => {
-                out.push_str(&format!("diff {} ({})\n", diff_name(f), s(f, "note")));
+                out.push_str(&format!("{}  ({})\n", bold(&diff_name(f)), s(f, "note")));
             }
             None if s(f, "op") == "rename" => {
                 out.push_str(&tr!(
@@ -1571,40 +1626,45 @@ pub fn diff_page(r: &Value, first: bool) -> String {
         }
     }
     if !cut.is_empty() {
-        out.push_str(&tr!(
-            es: "Sin texto por el tope de {} KB ({}), con sus líneas:\n",
-            en: "Without text because of the {} KB cap ({}), with their lines:\n",
+        out.push_str(&plain(&tr!(
+            es: "recortado: sin texto por el tope de {} KB ({})",
+            en: "cut: no text because of the {} KB cap ({})",
             n(r, "cap_bytes") / 1000,
             files(cut.len() as u64)
-        ));
+        )));
         for f in &cut {
             out.push_str(&diff_row(f));
         }
-        out.push_str(&tr!(
-            es: "… recortado: faltan {} por el tope de {} KB. Pide todo el texto con {cmd} --all (por partes), un archivo con {cmd} <ruta>, o solo el resumen con {cmd} --stat.\n",
-            en: "… cut: {} missing because of the {} KB cap. Ask for the whole text with {cmd} --all (in parts), one file with {cmd} <path>, or only the summary with {cmd} --stat.\n",
-            files(cut.len() as u64),
-            n(r, "cap_bytes") / 1000,
-        ));
     }
     if r["rename_limited"] == true && r["next"].is_null() {
-        out.push_str(msg!(es: "Aviso: la búsqueda de renombres llegó a su límite de trabajo; algunos pueden salir como borrado y archivo nuevo.\n", en: "Notice: the rename search reached its work limit; some may show as a deletion and a new file.\n").get());
+        out.push_str(&plain(msg!(es: "Aviso: la búsqueda de renombres llegó a su límite; alguno puede salir como borrado y archivo nuevo", en: "Warning: the rename search reached its limit; some may show as a deletion and a new file").get()));
+    }
+    if !cut.is_empty() {
+        out.push_str(&next(&tr!(
+            es: "{cmd} --all (por partes) · {cmd} <ruta> · {cmd} --stat",
+            en: "{cmd} --all (in parts) · {cmd} <path> · {cmd} --stat"
+        )));
     }
     out
 }
 
-/// The open conflict about the names of `path`, among those `status` lists.
-pub fn name_clash(conflicts: &Value, path: &str) -> Option<Value> {
+/// Whether a conflict is about names: closing it closes every path it holds.
+pub fn is_name_clash(conflict: &Value) -> bool {
+    name_note(conflict).is_some()
+}
+
+/// The open conflict of `path`, among those `status` lists.
+pub fn open_conflict(conflicts: &Value, path: &str) -> Option<Value> {
     conflicts
         .as_array()?
         .iter()
-        .find(|c| s(c, "path") == path && s(c, "note").contains("\njig resolve "))
+        .find(|c| s(c, "path") == path)
         .cloned()
 }
 
 /// What `resolve` did about names: what had happened, the choice made and what follows from it.
 fn names_done(clash: &Value, path: &str, take: &str) -> String {
-    let (happened, choices) = s(clash, "note").split_once('\n').unwrap_or_default();
+    let (happened, choices) = name_note(clash).unwrap_or_default();
     let theirs = take == "theirs";
     // The note's second line: `jig resolve <path> --theirs <what>; --mine <what>`.
     let chosen = choices
@@ -1616,136 +1676,264 @@ fn names_done(clash: &Value, path: &str, take: &str) -> String {
     let own = happened.starts_with(&format!("{path}: "));
     let then = match (s(clash, "kind"), own, theirs) {
         ("modify_modify", _, true) => tr!(
-            es: "{path} se quitó de tu carpeta y quedó el nombre del tronco. Si habías cambiado su contenido, esos cambios no entran.",
-            en: "{path} was removed from your folder and the trunk's name stayed. If you had changed its content, those changes do not land."
+            es: "{path} se quitó y queda el nombre del tronco; tus cambios a su contenido no entran",
+            en: "{path} was removed and the trunk's name stays; your changes to its content do not land"
         ),
         ("modify_modify", _, false) => tr!(
-            es: "Queda tu nombre, {path}; jig land borrará del tronco el otro.",
-            en: "Your name, {path}, stays; jig land will remove the other one from the trunk."
+            es: "queda {path}; jig land borrará del tronco el otro",
+            en: "{path} stays; jig land will remove the other one from the trunk"
         ),
         ("delete_modify", _, true) => tr!(
-            es: "Tu borrado de {path} no se aplica: el archivo queda con el nombre del tronco.",
-            en: "Your removal of {path} is not applied: the file stays under the trunk's name."
+            es: "tu borrado de {path} no se aplica: queda con el nombre del tronco",
+            en: "your removal of {path} is not applied: it stays under the trunk's name"
         ),
         ("delete_modify", _, false) => tr!(
-            es: "El archivo queda borrado: jig land lo quitará del tronco.",
-            en: "The file stays removed: jig land will remove it from the trunk."
+            es: "queda borrado: jig land lo quitará del tronco",
+            en: "it stays removed: jig land will remove it from the trunk"
         ),
         ("modify_delete", true, true) => tr!(
-            es: "{path} se movió a la carpeta nueva, junto con lo que el tronco movió.",
-            en: "{path} was moved to the new folder, along with what the trunk moved."
+            es: "{path} se movió a la carpeta nueva",
+            en: "{path} was moved to the new folder"
         ),
         ("modify_delete", true, false) => tr!(
-            es: "{path} se queda donde está; lo que el tronco movió ya está en la carpeta nueva de tu copia.",
-            en: "{path} stays where it is; what the trunk moved is now in the new folder of your copy."
+            es: "{path} se queda; lo que movió el tronco ya está en la carpeta nueva de tu copia",
+            en: "{path} stays; what the trunk moved is now in the new folder of your copy"
         ),
         ("modify_delete", false, true) => tr!(
-            es: "{path} se borró de tu carpeta. Si habías cambiado su contenido, esos cambios se descartaron.",
-            en: "{path} was removed from your folder. If you had changed its content, those changes were discarded."
+            es: "{path} se borró; tus cambios a su contenido se descartaron",
+            en: "{path} was removed; your changes to its content were discarded"
         ),
         ("modify_delete", false, false) => tr!(
-            es: "{path} queda; jig land lo añadirá al tronco.",
-            en: "{path} stays; jig land will add it to the trunk."
+            es: "{path} queda; jig land lo añadirá al tronco",
+            en: "{path} stays; jig land will add it to the trunk"
         ),
         ("add_add", _, true) => tr!(
-            es: "En {path} quedó el archivo del tronco.",
-            en: "{path} now holds the trunk's file."
+            es: "en {path} quedó el archivo del tronco",
+            en: "{path} now holds the trunk's file"
         ),
         ("add_add", _, false) => tr!(
-            es: "En {path} queda tu archivo.",
-            en: "{path} keeps your file."
+            es: "en {path} queda tu archivo",
+            en: "{path} keeps your file"
         ),
         _ => String::new(),
     };
-    tr!(
-        es: "{happened}\nElegido --{take}: {chosen}. {then}\n",
-        en: "{happened}\nPicked --{take}: {chosen}. {then}\n"
-    )
+    plain(happened) + &plain(&format!("--{take}: {chosen}. {then}"))
 }
 
-/// `jig resolve`; `named` is the conflict about names it closed, if it was one.
-pub fn resolve(r: &Value, named: Option<&Value>) -> String {
-    let side = match s(r, "take") {
-        "mine" => msg!(es: "tu versión", en: "your version").get(),
-        "edited" => msg!(es: "tu edición", en: "your edit").get(),
-        _ => msg!(es: "la versión del tronco", en: "the trunk's version").get(),
+/// What `resolve` did with a file that one side deleted: there is one version, so there are no
+/// lines to count. `None` for any other conflict.
+fn deletion_done(conflict: &Value, path: &str, take: &str) -> Option<String> {
+    let then = match (s(conflict, "kind"), take) {
+        ("modify_delete", "theirs") => tr!(
+            es: "el tronco ya no tiene {path}: quitado de tu carpeta, tus cambios en él se perdieron (reaplica a mano lo que necesites)",
+            en: "the trunk no longer has {path}: removed from your folder, your changes in it were lost (reapply by hand what you need)"
+        ),
+        ("modify_delete", _) => tr!(
+            es: "el tronco ya no tiene {path}: el tuyo se queda y jig land lo vuelve a añadir",
+            en: "the trunk no longer has {path}: yours stays and jig land adds it again"
+        ),
+        ("delete_modify", "theirs") => tr!(
+            es: "tu borrado de {path} no se aplica: vuelve como está en el tronco",
+            en: "your removal of {path} is not applied: it is back as the trunk has it"
+        ),
+        ("delete_modify", _) => tr!(
+            es: "{path} queda borrado: jig land lo quita del tronco, con lo que el tronco cambió en él",
+            en: "{path} stays removed: jig land removes it from the trunk, with what the trunk changed in it"
+        ),
+        _ => return None,
     };
-    let mut out = tr!(
-        es: "Resuelto {} con {side}.\n",
-        en: "Resolved {} with {side}.\n",
-        s(r, "path"));
-    let lost = &r["discarded"];
-    // About names there are no lines to count: what was done is said instead.
-    if let Some(clash) = named {
-        out.push_str(&names_done(clash, s(r, "path"), s(r, "take")));
-    } else if lost.is_object() {
-        let (whose, what) = if s(lost, "side") == "mine" {
-            (
-                msg!(es: "tus", en: "your").get(),
-                msg!(es: "Tus cambios en ese archivo se perdieron: si necesitabas algo de ellos, reaplícalo a mano", en: "Your changes in that file were lost: if you needed any of them, reapply it by hand").get(),
-            )
-        } else {
-            (
-                msg!(es: "del tronco", en: "the trunk's").get(),
-                msg!(es: "Lo que el tronco cambió en ese archivo no está en tu versión", en: "What the trunk changed in that file is not in your version").get(),
-            )
-        };
-        if lost["hunks"].is_null() {
-            out.push_str(&tr!(
-                es: "Se descartó la versión {whose} del archivo (no es texto: no se cuentan líneas).\n",
-                en: "Discarded {whose} version of the file (not text: no lines counted).\n"
-            ));
-        } else {
-            out.push_str(&tr!(
-                es: "Se descartaron {}: {} (+{} −{} líneas). {what}.\n",
-                en: "Discarded {}: {} (+{} −{} lines). {what}.\n",
-                plural(n(lost, "hunks"), msg!(es: "tramo", en: "stretch").get(), msg!(es: "tramos", en: "stretches").get()),
-                if s(lost, "side") == "mine" {
-                    msg!(es: "tu trabajo en este archivo", en: "your work in this file").get()
-                } else {
-                    msg!(es: "el trabajo de otros en este archivo", en: "the work of others in this file").get()
-                },
-                n(lost, "added"),
-                n(lost, "removed")
-            ));
+    Some(plain(&then))
+}
+
+/// `jig resolve`; `closed` is the conflict it closed, as it was while open.
+pub fn resolve(r: &Value, closed: Option<&Value>) -> String {
+    resolved(r, closed) + &after_resolved(r)
+}
+
+/// What one `resolve` closed and what it dropped.
+pub fn resolved(r: &Value, closed: Option<&Value>) -> String {
+    let conflicts = &r["conflicts"];
+    let open = conflicts.as_array().is_some_and(|c| !c.is_empty());
+    let mut rest = s(r, "path").to_string();
+    match s(r, "take") {
+        "mine" => rest.push_str(msg!(es: " · tu versión", en: " · your version").get()),
+        "edited" => {}
+        _ => {
+            rest.push_str(msg!(es: " · la versión del tronco", en: " · the trunk's version").get())
         }
     }
-    let conflicts = &r["conflicts"];
-    if conflicts.as_array().is_some_and(|c| !c.is_empty()) {
-        out.push_str(
-            msg!(es: "Quedan conflictos abiertos:\n", en: "Conflicts still open:\n").get(),
-        );
-        out.push_str(&conflict_lines(conflicts));
-    } else {
-        out.push_str(
-            msg!(es: "No quedan conflictos abiertos.\n", en: "No conflicts left open.\n").get(),
-        );
+    if !open {
+        rest.push_str(msg!(es: " · sin choques abiertos", en: " · no conflicts left").get());
+    }
+    let mut out = head(good(msg!(es: "Resuelto", en: "Resolved").get()), &rest);
+    let lost = &r["discarded"];
+    // About names and deletions there are no lines to count: what was done is said instead.
+    if let Some(clash) = closed.filter(|c| name_note(c).is_some()) {
+        out.push_str(&names_done(clash, s(r, "path"), s(r, "take")));
+    } else if let Some(done) = closed.and_then(|c| deletion_done(c, s(r, "path"), s(r, "take"))) {
+        out.push_str(&done);
+    } else if lost.is_object() {
+        let mine = s(lost, "side") == "mine";
+        if lost["hunks"].is_null() {
+            out.push_str(&plain(if mine {
+                msg!(es: "descartada tu versión del archivo (no es texto): tus cambios se perdieron", en: "discarded your version of the file (not text): your changes were lost").get()
+            } else {
+                msg!(es: "descartada la versión del tronco del archivo (no es texto): lo del tronco no está en la tuya", en: "discarded the trunk's version of the file (not text): the trunk's change is not in yours").get()
+            }));
+        } else {
+            out.push_str(&plain(&tr!(
+                es: "descartados {} {} (+{} −{} líneas){}",
+                en: "discarded {} {} (+{} −{} lines){}",
+                plural(n(lost, "hunks"), msg!(es: "tramo", en: "stretch").get(), msg!(es: "tramos", en: "stretches").get()),
+                if mine {
+                    msg!(es: "de tu trabajo", en: "of your work").get()
+                } else {
+                    msg!(es: "del trabajo de otros", en: "of the work of others").get()
+                },
+                n(lost, "added"),
+                n(lost, "removed"),
+                if mine {
+                    msg!(es: ": reaplica a mano lo que necesites", en: ": reapply by hand what you need").get()
+                } else {
+                    ""
+                }
+            )));
+        }
     }
     out
 }
 
+/// How an answer of `resolve` ends: what is still open, and what to do now.
+pub fn after_resolved(r: &Value) -> String {
+    let conflicts = &r["conflicts"];
+    if conflicts.as_array().is_some_and(|c| !c.is_empty()) {
+        plain(msg!(es: "quedan conflictos abiertos:", en: "conflicts still open:").get())
+            + &conflict_lines(conflicts)
+            + &resolve_hint(conflicts)
+    } else {
+        next(&land_step(r))
+    }
+}
+
+/// The step an answer asks for once the work is done: `jig land`, or, where the server takes none
+/// from this copy (`no_land`), to propose the change to whoever runs the project.
+pub(crate) fn land_step(r: &Value) -> String {
+    let no_land = &r["no_land"];
+    let Some(url) = no_land["server"].as_str() else {
+        return msg!(es: "jig land \"por qué\"", en: "jig land \"why\"")
+            .get()
+            .to_string();
+    };
+    if no_land["session"] == true {
+        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con una cuenta que tenga permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with an account that has write permission: jig login {url}")
+    } else {
+        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with write permission: jig login {url}")
+    }
+}
+
 /// `jig undo`.
 pub fn undo(r: &Value) -> String {
-    tr!(
-        es: "La carpeta volvió a la foto {} ({} escritos, {} borrados). Antes se guardó la foto {} con el estado anterior.\n",
-        en: "The folder went back to snapshot {} ({} written, {} deleted). Snapshot {} with the previous state was saved first.\n",
-        n(r, "restored"),
-        n(r, "written"),
-        n(r, "deleted"),
-        n(r, "safety_photo")
-    )
+    let mut out = head(
+        good(msg!(es: "Restaurada", en: "Restored").get()),
+        &tr!(
+            es: "foto {} ({} escritos, {} borrados)",
+            en: "snapshot {} ({} written, {} deleted)",
+            n(r, "restored"),
+            n(r, "written"),
+            n(r, "deleted")
+        ),
+    );
+    let before = n(r, "safety_photo");
+    out.push_str(&plain(&tr!(
+        es: "lo de antes quedó en la foto {before} (jig undo {before})",
+        en: "what was there is in snapshot {before} (jig undo {before})"
+    )));
+    out
+}
+
+/// `jig undo <photo> <path>...`.
+pub fn restored(r: &Value) -> String {
+    let photo = n(r, "photo");
+    let safety = n(r, "safety_photo");
+    let (written, deleted) = (n(r, "written_total"), n(r, "deleted_total"));
+    let mut out = if written + deleted == 0 {
+        style::head(
+            style::good(msg!(es: "Nada que traer", en: "Nothing to bring back").get()),
+            &tr!(es: "eso ya está como en la foto {photo}", en: "that is already as in snapshot {photo}"),
+        )
+    } else {
+        style::head(
+            style::good(
+                &tr!(es: "Traído de la foto {photo}", en: "Brought back from snapshot {photo}"),
+            ),
+            &tr!(es: "escritos: {written}, borrados: {deleted}", en: "written: {written}, deleted: {deleted}"),
+        )
+    };
+    let paths = |key: &str| -> Vec<&str> {
+        r[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    for (key, total, what) in [
+        (
+            "written",
+            written,
+            msg!(es: "como en la foto", en: "as in the snapshot").get(),
+        ),
+        (
+            "deleted",
+            deleted,
+            msg!(es: "borrado: no estaba en la foto", en: "deleted: it was not in the snapshot")
+                .get(),
+        ),
+    ] {
+        let listed = paths(key);
+        for path in listed.iter().take(SHOWN) {
+            out.push_str(&style::plain(&format!("{path}  {}", style::dim(what))));
+        }
+        let shown = listed.len().min(SHOWN) as u64;
+        if total > shown {
+            out.push_str(&style::detail(&tr!(es: "… y {} más ({what}; --json los nombra)", en: "… and {} more ({what}; --json names them)", total - shown)));
+        }
+    }
+    for (key, what) in [
+        ("ignored", msg!(es: "Ignorados, no se tocan", en: "Ignored, left alone").get()),
+        (
+            "skipped",
+            msg!(es: "No se pudieron cambiar (mira qué hay en esa ruta y repite)", en: "Could not be changed (see what is at that path and repeat)").get(),
+        ),
+    ] {
+        let listed = paths(key);
+        if !listed.is_empty() {
+            let shown = &listed[..listed.len().min(SHOWN)];
+            out.push_str(&style::plain(&format!("{what}: {}", shown.join(", "))));
+        }
+    }
+    if written + deleted > 0 {
+        out.push_str(&style::next(&tr!(
+            es: "jig undo {safety} deja la carpeta como estaba antes",
+            en: "jig undo {safety} leaves the folder as it was before"
+        )));
+    }
+    out
 }
 
 /// `jig discard`.
 pub fn discard(r: &Value) -> String {
     let total = n(r, "total");
     let mut out = if total == 0 {
-        msg!(es: "Nada que descartar: ninguno de esos archivos difiere de tu base.\n", en: "Nothing to discard: none of those files differs from your base.\n").get().to_string()
+        head(
+            good(msg!(es: "Nada que descartar", en: "Nothing to discard").get()),
+            msg!(es: "ninguno difiere de tu base", en: "none of them differs from your base").get(),
+        )
     } else {
-        tr!(
-            es: "Devueltos a tu base: {}.\n",
-            en: "Put back to your base: {}.\n",
-            files(total))
+        head(
+            good(msg!(es: "Descartado", en: "Discarded").get()),
+            &tr!(es: "{} de vuelta a tu base", en: "{} back to your base", files(total)),
+        )
     };
     let listed: Vec<&Value> = r["discarded"].as_array().into_iter().flatten().collect();
     for f in &listed {
@@ -1766,10 +1954,10 @@ pub fn discard(r: &Value) -> String {
             total - listed.len() as u64));
     }
     for (key, what) in [
-        ("ignored", msg!(es: "Ignorados, no se tocan", en: "Ignored, left alone").get()),
+        ("ignored", msg!(es: "ignorados, no se tocan", en: "ignored, left alone").get()),
         (
             "skipped",
-            msg!(es: "No se pudieron cambiar (mira qué hay en esa ruta y repite)", en: "Could not be changed (see what is at that path and repeat)").get(),
+            msg!(es: "no se pudieron cambiar (mira qué hay en esa ruta y repite)", en: "could not be changed (see what is at that path and repeat)").get(),
         ),
     ] {
         let paths: Vec<&str> = r[key]
@@ -1780,13 +1968,13 @@ pub fn discard(r: &Value) -> String {
             .take(SHOWN)
             .collect();
         if !paths.is_empty() {
-            out.push_str(&format!("{what}: {}.\n", paths.join(", ")));
+            out.push_str(&plain(&format!("{what}: {}", paths.join(", "))));
         }
     }
     if let Some(undo) = r["undo"].as_str() {
-        out.push_str(&tr!(
-            es: "Para recuperarlo: {undo}\n",
-            en: "To get it back: {undo}\n"));
+        out.push_str(&plain(
+            &tr!(es: "para recuperarlo: {undo}", en: "to get it back: {undo}"),
+        ));
     }
     out
 }
@@ -1794,91 +1982,146 @@ pub fn discard(r: &Value) -> String {
 /// `jig release`.
 pub fn release(r: &Value) -> String {
     if r.get("already").and_then(Value::as_bool) == Some(true) {
-        return tr!(
-            es: "La carpeta {} ya no está a tu nombre: no se cambió nada.\n",
-            en: "Folder {} is no longer in your name: nothing changed.\n",
-            s(r, "folder")
+        return head(
+            good(msg!(es: "Nada que soltar", en: "Nothing to release").get()),
+            &tr!(es: "{} ya no está a tu nombre", en: "{} is no longer in your name", s(r, "folder")),
         );
     }
     let pending = n(&r["unlanded"], "total");
-    let mut out = tr!(
-        es: "Carpeta {} liberada.\n",
-        en: "Folder {} released.\n",
-        s(r, "folder"));
+    let mut out = head(
+        good(msg!(es: "Liberada", en: "Released").get()),
+        s(r, "folder"),
+    );
     if let Some(warning) = r.get("warning").and_then(Value::as_str) {
-        out.push_str(&tr!(
-            es: "Aviso: {warning}.\n",
-            en: "Notice: {warning}.\n"));
-    }
-    if pending > 0 {
-        out.push_str(&tr!(
-            es: "Tenía {} sin entrar; quedan guardados en la foto {} (jig undo {} los recupera en una carpeta que tengas).\n",
-            en: "It had {} not landed; they are kept in snapshot {} (jig undo {} recovers them in a folder you have).\n",
-            files(pending),
-            n(r, "photo"),
-            n(r, "photo")
+        out.push_str(&plain(
+            &tr!(es: "Aviso: {warning}", en: "Warning: {warning}"),
         ));
     }
+    out.push_str(&crate::render_verify::warning_lines(r));
+    if pending > 0 {
+        let photo = n(r, "photo");
+        out.push_str(&plain(&tr!(
+            es: "{} sin entrar, en la foto {photo} (jig undo {photo} en una carpeta tuya)",
+            en: "{} not landed, in snapshot {photo} (jig undo {photo} in a folder of yours)",
+            files(pending)
+        )));
+    }
     out
+}
+
+/// What `jig photos` calls a photo, from its stored reason. "before" and "after" are said only where
+/// every photo of that reason is taken on that side of the operation; `land`, `sync`, `reclaim` and
+/// `test` are taken on both, or at different moments, so they are only named.
+///
+/// `rebase` is the folder right after jig wrote the trunk into it: the start of a task when it is the
+/// first photo of the folder or follows a `start` or a `release`, else an update.
+fn photo_name<'a>(reason: &'a str, first: bool, previous: &str) -> &'a str {
+    let start = msg!(es: "inicio", en: "start");
+    let known = match reason {
+        "start" => start,
+        "rebase" if first || matches!(previous, "start" | "release") => start,
+        "rebase" => msg!(es: "al día", en: "updated"),
+        "status" => msg!(es: "estado", en: "status"),
+        "auto" => msg!(es: "automática", en: "automatic"),
+        "land" => msg!(es: "entrada", en: "land"),
+        "sync" => msg!(es: "sincronización", en: "sync"),
+        "resolve" => msg!(es: "antes de resolver", en: "before resolve"),
+        "undo" => msg!(es: "antes de deshacer", en: "before undo"),
+        "discard" => msg!(es: "antes de descartar", en: "before discard"),
+        "discarded" => msg!(es: "después de descartar", en: "after discard"),
+        "child" => msg!(es: "antes de abrir un subagente", en: "before subagent start"),
+        "child-finish" => msg!(es: "al terminar el subagente", en: "subagent finished"),
+        "adopt" => msg!(es: "antes de adoptar", en: "before adopt"),
+        "split" => msg!(es: "antes de dividir", en: "before split"),
+        "reclaim" => msg!(es: "recuperación de un cambio", en: "reclaim"),
+        "graft" => msg!(es: "antes de injertar", en: "before graft"),
+        "reapply" => msg!(es: "después de reaplicar", en: "after reapply"),
+        "repair" => msg!(es: "después de reparar", en: "after repair"),
+        "regenerate" => msg!(es: "después de regenerar", en: "after regenerate"),
+        "trunk_closed" => msg!(es: "cierre del tronco", en: "trunk closed"),
+        "manual" => msg!(es: "a mano", en: "manual"),
+        "test" => msg!(es: "prueba", en: "test"),
+        other => return other,
+    };
+    known.get()
 }
 
 /// `jig photos`.
 pub fn photos(r: &Value) -> String {
-    let mut out = tr!(
-        es: "Fotos de {}:\n",
-        en: "Snapshots of {}:\n",
-        s(r, "folder"));
+    let mut out = head(
+        good(msg!(es: "Fotos", en: "Snapshots").get()),
+        s(r, "folder"),
+    );
+    let mut previous = "";
     for p in r["photos"].as_array().into_iter().flatten() {
-        out.push_str(&format!(
-            "  {}  {}  {}  {}\n",
+        let name = photo_name(s(p, "reason"), n(p, "photo") == 1, previous);
+        // An automatic photo is between two steps, not one of them.
+        if s(p, "reason") != "auto" {
+            previous = s(p, "reason");
+        }
+        let line = format!(
+            "{}  {}  {}  {}",
             n(p, "photo"),
             format_time(n(p, "time")),
-            s(p, "reason"),
+            name,
             p.get("files")
                 .and_then(Value::as_u64)
                 .map(files)
                 .unwrap_or_default()
-        ));
+        );
+        // The automatic ones are the secondary ones.
+        out.push_str(&match s(p, "reason") {
+            "auto" => detail(&line),
+            _ => plain(&line),
+        });
     }
     out
 }
 
-/// `jig log`.
+/// `jig log`: every change is a line that starts with its `@N`.
 pub fn log(r: &Value) -> String {
-    let mut out = tr!(
-        es: "Tronco de {} en @{}:\n",
-        en: "Trunk of {} at @{}:\n",
-        s(r, "project"), n(r, "tip"));
+    let green = r["verde"]["tx"]
+        .as_u64()
+        .map(|g| dim(&tr!(es: "verde en @{g}", en: "green at @{g}")))
+        .unwrap_or_default();
+    let mut out = head(
+        good(&format!("{} @{}", s(r, "project"), n(r, "tip"))),
+        &green,
+    );
     for t in r["records"].as_array().into_iter().flatten() {
+        let mut marks = String::new();
+        if let Some(by) = t.get("reverted_by").and_then(Value::as_u64) {
+            let said = tr!(es: "revertido por @{by}", en: "reverted by @{by}");
+            marks.push_str(&format!("  {}", bad(&said)));
+        }
+        marks.push_str(&according_to_git(t));
+        marks.push_str(&crate::dossier_cmd::log_marks(t));
+        marks.push_str(&marker_names(t));
+        let mut motive = short(s(t, "motive"), LOG_MOTIVE);
+        if motive.chars().count() > LOG_MOTIVE {
+            // The mark of the cut counts too.
+            motive = short(&motive, LOG_MOTIVE - 1);
+        }
+        let used =
+            motive.chars().count() + marks.chars().filter(|c| !crate::style::is_mark(*c)).count();
+        let pad = " ".repeat(LOG_WIDTH.saturating_sub(used));
         out.push_str(&format!(
-            "@{}  {}  {}  {}  ({}){}\n",
-            n(t, "tx"),
-            format_time(n(t, "time_unix_ms")),
-            s(t, "agent"),
-            s(t, "motive"),
-            files(n(t, "files")),
-            t["merged_by"]
-                .as_str()
-                .map(|by| tr!(
-                    es: " [autor declarado: {}; unió: {by}]",
-                    en: " [declared author: {}; landed by: {by}]",
-                    t["human"].as_str().unwrap_or("-")
-                ))
-                .unwrap_or_default()
+            "{}  {motive}{marks}{pad}  {}\n",
+            bold(&format!("{:<3}", format!("@{}", n(t, "tx")))),
+            dim(&format!(
+                "{:<4} {}",
+                s(t, "agent"),
+                log_time(n(t, "time_unix_ms"))
+            ))
         ));
-        let marks = format!(
-            "{}{}{}",
-            according_to_git(t),
-            crate::dossier_cmd::log_marks(t),
-            marker_names(t)
-        );
-        if !marks.is_empty() {
-            out.pop();
-            out.push_str(&marks);
-            out.push('\n');
+        if let Some(by) = t["merged_by"].as_str() {
+            out.push_str(&detail(&tr!(
+                es: "autor declarado: {}; unió: {by}",
+                en: "declared author: {}; landed by: {by}",
+                t["human"].as_str().unwrap_or("-")
+            )));
         }
     }
-    out.push_str(msg!(es: "Siguiente paso posible: jig show @N abre la ficha de un cambio; jig why <ruta>[:línea] explica una ruta.\n", en: "Possible next step: jig show @N opens the card of a change; jig why <path>[:line] explains a path.\n").get());
     out
 }
 
@@ -1916,71 +2159,69 @@ pub(crate) fn according_to_git(r: &Value) -> String {
     }
 }
 
-/// `jig show`.
+/// `jig show`: the change itself. What the agent says, what the server checked and the next step
+/// are added by the caller.
 pub fn show(r: &Value) -> String {
-    let mut out = tr!(
-        es: "@{} (padre @{}) · {}\nMotivo: {}\nTarea: {}\nAutor: {}{} · {}\n",
-        en: "@{} (parent @{}) · {}\nReason: {}\nTask: {}\nAuthor: {}{} · {}\n",
-        n(r, "tx"),
-        n(r, "parent"),
-        s(&r["kind"], "type"),
-        s(r, "motive"),
-        s(r, "task"),
-        s(r, "agent"),
-        r.get("folder")
-            .and_then(Value::as_str)
-            .map(|f| tr!(
-                es: " en {f}",
-                en: " in {f}"))
-            .unwrap_or_default(),
-        format_time(n(r, "time_unix_ms")),
-    );
+    let motive = s(r, "motive");
+    let mut out = head(good(&format!("@{}", n(r, "tx"))), &bold(motive));
+    let mut meta = vec![s(r, "agent").to_string()];
+    if let Some(folder) = r.get("folder").and_then(Value::as_str) {
+        meta.push(folder.to_string());
+    }
+    meta.push(format_time(n(r, "time_unix_ms")));
+    meta.push(tr!(es: "tras @{}", en: "after @{}", n(r, "parent")));
+    let kind = s(&r["kind"], "type");
+    if !matches!(kind, "" | "land") {
+        meta.push(kind.to_string());
+    }
+    out.push_str(&detail(&meta.join(" · ")));
+    let task = s(r, "task");
+    if !task.is_empty() && task != motive {
+        out.push_str(&plain(&tr!(es: "tarea: {task}", en: "task: {task}")));
+    }
     // Read only because the project is public: the server leaves fields out.
     let public = r["public_view"] == true;
     if let Some(label) = responsible_label(&r["responsible"]) {
-        out.push_str(&tr!(
-            es: "Responsable del agente: {label}\n",
-            en: "Responsible for the agent: {label}\n"));
+        out.push_str(&detail(&tr!(
+            es: "Responsable del agente: {label}",
+            en: "Responsible for the agent: {label}")));
     } else if public && r["responsible"].is_object() {
         let name = r["responsible"]["display"]
             .as_str()
             .unwrap_or(msg!(es: "«(oculto)»", en: "“(hidden)”").get());
-        out.push_str(&tr!(
-            es: "Responsable del agente: {name}\n",
-            en: "Responsible for the agent: {name}\n"));
+        out.push_str(&detail(&tr!(
+            es: "Responsable del agente: {name}",
+            en: "Responsible for the agent: {name}")));
     }
     if public {
-        out.push_str(msg!(es: "Carpeta y quién lo unió: «(oculto)»\n", en: "Folder and who landed it: “(hidden)”\n").get());
+        out.push_str(&detail(msg!(es: "carpeta y quién lo unió: «(oculto)»", en: "folder and who landed it: “(hidden)”").get()));
     }
     if let Some(by) = r["merged_by"].as_str() {
-        out.push_str(&tr!(
-            es: "Autor declarado: {} · lo unió (comprobado por el servidor): {by}\n",
-            en: "Declared author: {} · landed by (checked by the server): {by}\n",
+        out.push_str(&plain(&tr!(
+            es: "autor declarado: {} · lo unió (comprobado por el servidor): {by}",
+            en: "declared author: {} · landed by (checked by the server): {by}",
             r["human"].as_str().unwrap_or("-")
-        ));
+        )));
     } else if let Some(human) = r["human"].as_str() {
-        out.push_str(&tr!(
-            es: "Persona (declarada): {human}\n",
-            en: "Person (declared): {human}\n"));
+        out.push_str(&detail(&tr!(
+            es: "persona (declarada): {human}",
+            en: "person (declared): {human}")));
     }
     if let Some(commit) = r["git_commit"].as_str() {
-        out.push_str(&tr!(
-            es: "Confirmación de Git: {commit}\n",
-            en: "Git commit: {commit}\n"));
+        out.push_str(&plain(
+            &tr!(es: "commit de Git: {commit}", en: "Git commit: {commit}"),
+        ));
     }
     let said = according_to_git(r);
     if !said.is_empty() {
-        out.push_str(&tr!(
-            es: "Origen:{said}\n",
-            en: "Origin:{said}\n"));
+        out.push_str(&detail(said.trim()));
     }
     let names = marker_names(r);
     if !names.is_empty() {
-        out.push_str(&tr!(
-            es: "Marcadores:{names}\n",
-            en: "Markers:{names}\n"));
+        out.push_str(&plain(
+            &tr!(es: "marcadores:{names}", en: "markers:{names}"),
+        ));
     }
-    out.push_str(&format!("{}:\n", files(n(r, "files"))));
     for c in r["changes"].as_array().into_iter().flatten() {
         let mark = match s(c, "op") {
             "add" => "A",
@@ -2002,21 +2243,26 @@ pub fn projects(r: &Value) -> String {
             en: "On {}:\n",
             crate::term::line(s(server, "url"))));
         if let Some(error) = server["error"].as_str() {
-            out.push_str(&tr!(
-                es: "  no se pudo preguntar: {}\n",
-                en: "  could not ask: {}\n",
+            out.push_str(&plain(&tr!(
+                es: "no se pudo preguntar: {}",
+                en: "could not ask: {}",
                 crate::term::line(error)
-            ));
+            )));
             continue;
         }
         let there = names(server, "  ");
-        out.push_str(match there.is_empty() {
-            true => msg!(es: "  ningún proyecto que esta sesión pueda ver\n", en: "  no project this session can see\n").get(),
-            false => &there,
-        });
+        if there.is_empty() {
+            out.push_str(&detail(msg!(es: "ningún proyecto que esta sesión pueda ver", en: "no project this session can see").get()));
+        } else {
+            out.push_str(&there);
+        }
     }
     if out.is_empty() {
-        out.push_str(msg!(es: "No hay proyectos: jig import <carpeta> --project <nombre>.\n", en: "There are no projects: jig import <folder> --project <name>.\n").get());
+        out.push_str(&head(
+            good(msg!(es: "Sin proyectos", en: "No projects").get()),
+            "",
+        ));
+        out.push_str(&next(msg!(es: "jig import <carpeta> --project <nombre>", en: "jig import <folder> --project <name>").get()));
     }
     out
 }
@@ -2048,14 +2294,12 @@ fn names(r: &Value, indent: &str) -> String {
 
 /// `jig export`.
 pub fn export(r: &Value) -> String {
-    tr!(
-        es: "Exportado @{} en {} ({}).\n{}",
-        en: "Exported @{} to {} ({}).\n{}",
-        n(r, "tx"),
-        s(r, "dest"),
-        files(n(r, "files")),
-        export_rules(r)
-    )
+    let mut out = head(
+        good(&tr!(es: "Exportado @{}", en: "Exported @{}", n(r, "tx"))),
+        &format!("{}  ({})", s(r, "dest"), files(n(r, "files"))),
+    );
+    out.push_str(&export_rules(r));
+    out
 }
 
 /// Whether the content rules were applied to an export, from which files, and what they could not read.
@@ -2074,33 +2318,31 @@ pub fn export_rules(r: &Value) -> String {
             .join(", ")
     };
     let mut out = if rules["skipped"] == true {
-        msg!(es: "Reglas de contenido sin comprobar (--skip-export-scan).\n", en: "Content rules not checked (--skip-export-scan).\n").get().to_string()
+        plain(msg!(es: "reglas de contenido sin comprobar (--skip-export-scan)", en: "content rules not checked (--skip-export-scan)").get())
     } else if rules["applied"] == true {
-        tr!(
-            es: "Reglas de contenido aplicadas: {}.\n",
-            en: "Content rules applied: {}.\n",
-            list("files"))
+        detail(&tr!(
+            es: "reglas de contenido aplicadas: {}",
+            en: "content rules applied: {}",
+            list("files")))
     } else {
-        msg!(es: "Sin archivo de reglas de contenido: no se comprobó.\n", en: "No content rules file: nothing was checked.\n").get().to_string()
+        detail(msg!(es: "sin archivo de reglas de contenido: no se comprobó", en: "no content rules file: nothing was checked").get())
     };
     if n(rules, "unread_count") > 0 {
-        out.push_str(&tr!(
-            es: "Sin leer como texto ({}): {}.\n",
-            en: "Not read as text ({}): {}.\n",
+        out.push_str(&plain(&tr!(
+            es: "sin leer como texto ({}): {}",
+            en: "not read as text ({}): {}",
             n(rules, "unread_count"),
             list("unread")
-        ));
+        )));
     }
     out
 }
 
 /// `jig folders`.
 pub fn folders(r: &Value) -> String {
-    let mut out = tr!(
-        es: "Carpetas de {} (tronco @{}):\n",
-        en: "Folders of {} (trunk @{}):\n",
-        s(r, "project"),
-        n(r, "tip")
+    let mut out = head(
+        good(&format!("{} @{}", s(r, "project"), n(r, "tip"))),
+        msg!(es: "carpetas", en: "folders").get(),
     );
     for f in r["folders"].as_array().into_iter().flatten() {
         let task = f
@@ -2118,8 +2360,37 @@ pub fn folders(r: &Value) -> String {
             files(n(f, "draft_total")),
             s(f, "path")
         ));
+        out.push_str(&folder_files(f));
     }
     out
+}
+
+/// Files named under a folder of `jig folders`.
+const FOLDER_FILES: usize = 6;
+
+/// Who works in a folder of `jig folders` and on which files; empty when it has nothing to land.
+fn folder_files(f: &Value) -> String {
+    let paths: Vec<&str> = f["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(FOLDER_FILES)
+        .collect();
+    if paths.is_empty() {
+        return String::new();
+    }
+    let total = n(f, "draft_total");
+    let more = if total > paths.len() as u64 {
+        tr!(es: " (+{} más)", en: " (+{} more)", total - paths.len() as u64)
+    } else {
+        String::new()
+    };
+    let agent = match s(f, "agent") {
+        "" => String::new(),
+        agent => format!("{agent}: "),
+    };
+    plain(&format!("  {agent}{}{more}", paths.join(", ")))
 }
 
 /// A UTC `YYYY-MM-DD HH:MM:SS` rendering of a Unix time in milliseconds.
@@ -2143,10 +2414,214 @@ pub fn format_time(ms: u64) -> String {
     )
 }
 
+/// `1 new file`; with more than one kind, the total and each of them.
+fn changed(summary: &Value) -> String {
+    let (a, m, d) = (
+        n(summary, "added"),
+        n(summary, "modified"),
+        n(summary, "deleted"),
+    );
+    match (a, m, d) {
+        (1, 0, 0) => tr!(es: "1 archivo nuevo", en: "1 new file"),
+        (_, 0, 0) if a > 0 => tr!(es: "{a} archivos nuevos", en: "{a} new files"),
+        (0, 1, 0) => tr!(es: "1 archivo modificado", en: "1 modified file"),
+        (0, _, 0) if m > 0 => tr!(es: "{m} archivos modificados", en: "{m} modified files"),
+        (0, 0, 1) => tr!(es: "1 archivo borrado", en: "1 deleted file"),
+        (0, 0, _) if d > 0 => tr!(es: "{d} archivos borrados", en: "{d} deleted files"),
+        _ => format!("{}: {}", files(n(summary, "total")), counts(summary)),
+    }
+}
+
+/// What `jig start` says about the other folders with changes not landed: how many, and where the
+/// list is.
+fn busy_folders(r: &Value) -> String {
+    match r["busy_zones"].as_array().map_or(0, Vec::len) {
+        0 => String::new(),
+        1 => plain(msg!(es: "1 carpeta con cambios sin entrar · jig folders la lista", en: "1 folder with unlanded changes · jig folders lists it").get()),
+        many => plain(&tr!(
+            es: "{many} carpetas con cambios sin entrar · jig folders las lista",
+            en: "{many} folders with unlanded changes · jig folders lists them"
+        )),
+    }
+}
+
+/// The end of `jig status`: what to do now, if anything.
+pub fn status_next(r: &Value) -> String {
+    let conflicts = &r["conflicts"];
+    if conflicts.as_array().is_some_and(|c| !c.is_empty()) {
+        return resolve_hint(conflicts);
+    }
+    let to_land = n(&r["draft"], "total") > 0 && r["disk_full"] != true;
+    if r["unanswered_land"] == true {
+        // Only the same `land` again says what became of the first.
+        next(msg!(es: "jig land \"por qué\"", en: "jig land \"why\"").get())
+    } else if to_land {
+        next(&land_step(r))
+    } else if n(r, "behind_total") > 0 {
+        next("jig sync")
+    } else {
+        String::new()
+    }
+}
+
+/// The end of `jig sync`: what to do about its clashes.
+pub fn sync_next(r: &Value) -> String {
+    let conflicts = &r["conflicts"];
+    if conflicts.as_array().is_some_and(|c| !c.is_empty()) {
+        resolve_hint(conflicts)
+    } else {
+        String::new()
+    }
+}
+
+/// [`unchecked_line`] as a detail of an answer.
+pub(crate) fn untested(r: &Value) -> String {
+    let line = unchecked_line(r);
+    if line.is_empty() {
+        return line;
+    }
+    plain(line.trim_end().trim_end_matches('.'))
+}
+
+/// The name of a file of a diff with its line counts.
+fn file_title(f: &Value) -> String {
+    let mut title = diff_name(f);
+    if let Some(c) =
+        diff_counts(f).filter(|_| s(f, "op") != "rename" || n(f, "added") + n(f, "removed") > 0)
+    {
+        title.push_str(&format!("  {c}"));
+    }
+    title
+}
+
+/// The text of a file's diff, colored by line and without its two header lines: the name is already
+/// said above it.
+fn diff_text(diff: &str) -> String {
+    let mut lines = diff.lines().peekable();
+    if lines.next_if(|l| l.starts_with("--- ")).is_some() {
+        lines.next_if(|l| l.starts_with("+++ "));
+    }
+    lines
+        .map(|line| match line.chars().next() {
+            Some('+') => good(line) + "\n",
+            Some('-' | '@') => dim(line) + "\n",
+            _ => format!("{line}\n"),
+        })
+        .collect()
+}
+
+/// The longest motive a line of `jig log` carries; `jig show @N` has it whole.
+const LOG_MOTIVE: usize = 120;
+/// The column where the author of a line of `jig log` starts, when the motive is short enough.
+const LOG_WIDTH: usize = 57;
+
+/// The time of a line of `jig log`: as much of the date as is not today's.
+fn log_time(ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let (then, today) = (format_time(ms), format_time(now));
+    if then[..10] == today[..10] {
+        then[11..16].to_string()
+    } else if then[..4] == today[..4] {
+        then[5..16].to_string()
+    } else {
+        then[..10].to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_say_before_or_after_only_where_it_is_certain() {
+        use jig_types::lang::{self, Lang};
+        let cases = [
+            ("discard", "antes de descartar", "before discard"),
+            ("discarded", "después de descartar", "after discard"),
+            ("undo", "antes de deshacer", "before undo"),
+            ("repair", "después de reparar", "after repair"),
+            ("sync", "sincronización", "sync"),
+            ("reclaim", "recuperación de un cambio", "reclaim"),
+            (
+                "child-finish",
+                "al terminar el subagente",
+                "subagent finished",
+            ),
+            ("trunk_closed", "cierre del tronco", "trunk closed"),
+            ("unheard-of", "unheard-of", "unheard-of"),
+        ];
+        let listed: Vec<Value> = (cases.iter().enumerate())
+            .map(|(i, c)| serde_json::json!({"photo": i + 2, "time": 0, "reason": c.0}))
+            .collect();
+        let listed = serde_json::json!({"folder": "p-01", "photos": listed});
+        for lang in [Lang::Es, Lang::En] {
+            let _speaking = lang::enter(Some(lang));
+            let said = photos(&listed);
+            for (line, (_, es, en)) in said.lines().skip(1).zip(cases) {
+                let name = if lang == Lang::Es { es } else { en };
+                assert!(
+                    line.trim_end().ends_with(&format!("  {name}")),
+                    "{line}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_photos_are_named_and_do_not_stand_between_two_steps() {
+        let photo =
+            |id: u64, reason: &str| serde_json::json!({"photo": id, "time": 0, "reason": reason});
+        let listed = serde_json::json!({"folder": "p-01", "photos": [
+            photo(2, "start"), photo(3, "auto"), photo(4, "rebase"),
+        ]});
+        let said = photos(&listed);
+        assert!(
+            said.contains("automatic") || said.contains("automática"),
+            "{said}"
+        );
+        // The `rebase` after it still follows the `start`: it is named as the start.
+        assert!(
+            !said.contains("updated") && !said.contains("al día"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn photos_call_the_first_one_start_and_never_rebase() {
+        use jig_types::lang::{self, Lang};
+        let photo = |id: u64, reason: &str| json!({"photo": id, "time": 0, "reason": reason});
+        let listed = json!({"folder": "p-01", "photos": [
+            photo(1, "rebase"), photo(2, "status"), photo(3, "land"), photo(4, "rebase"),
+            photo(5, "release"), photo(6, "rebase"), photo(7, "start"), photo(8, "rebase"),
+        ]});
+        for (lang, start, updated) in [
+            (Lang::Es, "inicio", "al día"),
+            (Lang::En, "start", "updated"),
+        ] {
+            let _speaking = lang::enter(Some(lang));
+            let said = photos(&listed);
+            let spanish = lang == Lang::Es;
+            let status = if spanish { "estado" } else { "status" };
+            let land = if spanish { "entrada" } else { "land" };
+            let wanted = [start, status, land, updated, "release", start, start, start];
+            assert_eq!(said.lines().count(), wanted.len() + 1, "{said}");
+            for (line, name) in said.lines().skip(1).zip(wanted) {
+                assert!(
+                    line.trim_end().ends_with(&format!("  {name}")),
+                    "{line}: {name}"
+                );
+            }
+            assert!(!said.contains("rebase"), "{said}");
+        }
+    }
     use serde_json::json;
+
+    /// What a pipe gets: no color marks.
+    fn bare(text: &str) -> String {
+        crate::style::paint(text, false, str::to_string)
+    }
 
     fn scan_refusal(message: &str, finding: Value) -> String {
         error(&json!({"code": "BlockedPath", "message": message,
@@ -2175,7 +2650,7 @@ mod tests {
             json!({"path": null, "field": "notas", "type": "keys", "line": 3}),
         );
         assert!(text.contains("notas, línea 3"), "{text}");
-        assert!(text.contains("Siguiente paso:"), "{text}");
+        assert!(text.contains("siguiente:"), "{text}");
     }
 
     #[test]
@@ -2204,33 +2679,33 @@ mod tests {
             source: "check",
             heavy: false,
             will_verify: None,
+            land_step: "jig land",
             exit_code: 0,
             timed_out: false,
             limit_s: 600,
             duration_ms: 12_300,
             receipt_stored: true,
         };
-        let text = test_result(&run);
+        let text = bare(&test_result(&run));
         assert!(
-            text.starts_with("La comprobación ligera pasó (código 0) en 12,3 s."),
+            text.starts_with("Pasó  comprobación ligera · código 0 · 12,3 s\n"),
             "{text}"
         );
         assert!(
-            text.contains("Comando ([commands] check de jig.toml): cargo check --workspace -j 4\n"),
+            text.contains("\n  cargo check --workspace -j 4\n"),
             "{text}"
         );
-        assert!(text.contains("esto cubre solo ese comando"), "{text}");
+        assert!(text.contains("[commands] check de jig.toml"), "{text}");
+        assert!(text.contains("cubre solo ese comando"), "{text}");
         let long = "x ".repeat(200);
-        let t = test_result(&TestRun {
+        let t = bare(&test_result(&TestRun {
             label: &long,
             source: "agent_test",
             ..run
-        });
-        let line = t.lines().find(|l| l.starts_with("Comando")).unwrap();
-        assert!(
-            line.contains("agent_test") && line.chars().count() < 200 && line.ends_with('…'),
-            "{line}"
-        );
+        }));
+        let line = t.lines().nth(1).unwrap();
+        assert!(line.chars().count() < 200 && line.ends_with('…'), "{line}");
+        assert!(t.contains("agent_test"), "{t}");
     }
 
     #[test]
@@ -2245,6 +2720,116 @@ mod tests {
         assert!(text.contains("\nTry the union rule.\n"), "{text}");
     }
 
+    /// What `resolve` answers, with the note as `jig` renders it: already on one line.
+    fn resolved(path: &str, take: &str, conflict: &Value) -> String {
+        let side = if take == "mine" { "theirs" } else { "mine" };
+        let r = json!({"path": path, "take": take, "conflicts": [],
+            "discarded": {"side": side, "hunks": null}});
+        resolve(&r, Some(conflict))
+    }
+
+    #[test]
+    fn a_name_clash_is_recognised_in_a_note_put_on_one_line() {
+        let mut answer = json!({"conflicts": [{"path": "b", "kind": "modify_modify", "rule": "file",
+            "note": "a: you renamed it to b and @2 to c.\njig resolve b --theirs keeps c; --mine keeps b",
+            "theirs_change": {"tx": 2, "motive": "one", "agent": "a1"}}]});
+        crate::term::flatten(&mut answer);
+        let _english = jig_types::lang::enter(Some(jig_types::lang::Lang::En));
+        let shown = conflict_lines(&answer["conflicts"]);
+        // Who changed it goes with what happened, not after the choice of `--mine`.
+        assert_eq!(
+            shown,
+            format!(
+                "  b  {}\n      jig resolve b --theirs keeps c; --mine keeps b\n",
+                dim("a: you renamed it to b and @2 to c · @2 a1 “one”")
+            )
+        );
+        assert_eq!(resolve_hint(&answer["conflicts"]).lines().count(), 1);
+    }
+
+    #[test]
+    fn after_a_name_clash_or_a_deletion_resolve_says_what_happened_in_both_languages() {
+        use jig_types::lang::{Lang, enter};
+        let named =
+            |path: &str, kind: &str, note: &str| json!({"path": path, "kind": kind, "note": note});
+        let both = named(
+            "b",
+            "modify_modify",
+            "a: … ⏎ jig resolve b --theirs keeps c; --mine keeps b",
+        );
+        let i_deleted = named(
+            "a",
+            "delete_modify",
+            "a: … ⏎ jig resolve a --theirs keeps c; --mine deletes it",
+        );
+        let they_deleted = named(
+            "b",
+            "modify_delete",
+            "a: … ⏎ jig resolve b --theirs deletes it; --mine keeps b",
+        );
+        let moved = named(
+            "d/n",
+            "modify_delete",
+            "d/n: … ⏎ jig resolve d/n --theirs moves it; --mine leaves it",
+        );
+        let gone = json!({"path": "a", "kind": "modify_delete", "note": null});
+        let kept = json!({"path": "a", "kind": "delete_modify", "note": null});
+        #[rustfmt::skip]
+        let cases = [
+            (&both, "b", "theirs", "b se quitó y queda el nombre del tronco", "b was removed and the trunk's name stays"),
+            (&both, "b", "mine", "queda b; jig land borrará del tronco el otro", "b stays; jig land will remove the other one"),
+            (&i_deleted, "a", "theirs", "tu borrado de a no se aplica: queda con el nombre del tronco", "your removal of a is not applied: it stays under the trunk's name"),
+            (&i_deleted, "a", "mine", "queda borrado: jig land lo quitará del tronco", "it stays removed: jig land will remove it"),
+            (&they_deleted, "b", "theirs", "b se borró; tus cambios a su contenido se descartaron", "b was removed; your changes to its content were discarded"),
+            (&they_deleted, "b", "mine", "b queda; jig land lo añadirá al tronco", "b stays; jig land will add it"),
+            (&moved, "d/n", "theirs", "d/n se movió a la carpeta nueva", "d/n was moved to the new folder"),
+            (&moved, "d/n", "mine", "d/n se queda; lo que movió el tronco", "d/n stays; what the trunk moved"),
+            (&gone, "a", "theirs", "el tronco ya no tiene a: quitado de tu carpeta, tus cambios en él se perdieron", "the trunk no longer has a: removed from your folder, your changes in it were lost"),
+            (&gone, "a", "mine", "el tronco ya no tiene a: el tuyo se queda y jig land lo vuelve a añadir", "the trunk no longer has a: yours stays and jig land adds it again"),
+            (&kept, "a", "theirs", "tu borrado de a no se aplica: vuelve como está en el tronco", "your removal of a is not applied: it is back"),
+            (&kept, "a", "mine", "a queda borrado: jig land lo quita del tronco, con lo que el tronco cambió en él", "a stays removed: jig land removes it from the trunk, with what the trunk changed in it"),
+        ];
+        for (conflict, path, take, es, en) in cases {
+            for (lang, want) in [(Lang::Es, es), (Lang::En, en)] {
+                let _lang = enter(Some(lang));
+                let done = resolved(path, take, conflict);
+                assert!(done.contains(want), "{done}");
+                assert!(
+                    !done.contains("líneas") && !done.contains("lines"),
+                    "{done}"
+                );
+            }
+        }
+        // A file that is not text, on both sides: still no lines, and said in a sentence.
+        let binary = json!({"path": "x", "kind": "modify_modify", "note": null});
+        for (lang, take, want) in [
+            (
+                Lang::Es,
+                "theirs",
+                "descartada tu versión del archivo (no es texto",
+            ),
+            (
+                Lang::Es,
+                "mine",
+                "descartada la versión del tronco del archivo",
+            ),
+            (
+                Lang::En,
+                "theirs",
+                "discarded your version of the file (not text",
+            ),
+            (
+                Lang::En,
+                "mine",
+                "discarded the trunk's version of the file",
+            ),
+        ] {
+            let _lang = enter(Some(lang));
+            let done = resolved("x", take, &binary);
+            assert!(done.contains(want), "{done}");
+        }
+    }
+
     #[test]
     fn clashes_about_names_are_explained_by_names_and_resolve_says_what_it_did() {
         let named = json!({"path": "b", "marks": "none",
@@ -2253,9 +2838,9 @@ mod tests {
         assert_eq!(hint.lines().count(), 1, "{hint}");
         let mixed = resolve_hint(&json!([named, {"path": "x.txt", "marks": "none"}]));
         assert!(mixed.contains("jig resolve x.txt --theirs"), "{mixed}");
-        assert!(mixed.ends_with(&hint), "{mixed}");
+        assert!(mixed.contains("choques de nombres"), "{mixed}");
         let conflicts = json!([{"path": "b", "kind": "modify_modify", "note": named["note"]}]);
-        let clash = name_clash(&conflicts, "b").unwrap();
+        let clash = open_conflict(&conflicts, "b").unwrap();
         let old_shape = json!({"path": "b", "take": "theirs", "conflicts": [],
             "discarded": {"side": "mine", "hunks": null}});
         let done = resolve(&old_shape, Some(&clash));
@@ -2268,14 +2853,14 @@ mod tests {
     }
 
     #[test]
-    fn the_conflict_hint_explains_the_three_parts_and_to_remove_every_mark() {
-        let hint = resolve_hint(&serde_json::json!([{"path": "a.txt", "marks": "marked"}]));
+    fn the_conflict_hint_says_to_remove_every_mark_and_what_a_whole_side_drops() {
+        let hint = bare(&resolve_hint(
+            &serde_json::json!([{"path": "a.txt", "marks": "marked"}]),
+        ));
         assert!(
-            hint.contains("<<<<<<< mine (lo tuyo)")
-                && hint.contains("||||||| base (como estaba antes)")
-                && hint.contains(">>>>>>> theirs (lo del tronco)")
-                && hint.contains("sin ninguna línea de marca")
-                && hint.contains("jig resolve <ruta>"),
+            hint.contains("<<<<<<< ||||||| ======= >>>>>>>")
+                && hint.contains("jig resolve a.txt")
+                && hint.contains("--theirs descarta TODO lo tuyo"),
             "{hint}"
         );
     }
@@ -2288,7 +2873,7 @@ mod tests {
                 "output_tail": "--- FAIL: B"}});
         let (text, code) = error(&e);
         assert_eq!(code, 4);
-        assert!(text.contains("Pruebas que fallaron: a::b."), "{text}");
+        assert!(text.contains("pruebas que fallaron: a::b\n"), "{text}");
         assert!(
             text.contains("solo las pruebas por las que se revirtió"),
             "{text}"
@@ -2315,7 +2900,7 @@ mod tests {
             land(&json!({"landed": true, "tx": 7, "checked": false, "check_skipped": "host_only"}));
         assert!(
             text.contains(
-                "Entró @7 sin probar: este servidor no ejecuta pruebas; las corre un runner.\n"
+                "Entró @7 sin probar: este servidor no ejecuta pruebas; las corre un runner\n"
             ),
             "{text}"
         );
@@ -2328,7 +2913,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "Entró @7 sin probar: este proyecto no puede ejecutar órdenes en el servidor.\n"
+                "Entró @7 sin probar: este proyecto no puede ejecutar órdenes en el servidor\n"
             ),
             "{text}"
         );
@@ -2339,12 +2924,31 @@ mod tests {
         let text = land(
             &json!({"landed": true, "tx": 7, "checked": false, "check_skipped": "no_check_declared"}),
         );
-        assert!(text.contains("\n(sin check declarado)\n"), "{text}");
+        assert!(text.contains("sin check declarado"), "{text}");
         assert!(!text.contains("sin probar"), "{text}");
         let text = land(&json!({"landed": true, "tx": 7, "checked": true}));
         assert!(
             !text.contains("sin check") && !text.contains("sin probar"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn every_change_of_the_log_is_a_line_that_starts_with_its_number() {
+        let text = bare(&log(&json!({"project": "shop", "tip": 6, "records": [
+            {"tx": 6, "agent": "ana", "motive": "x ".repeat(100), "time_unix_ms": 0},
+            {"tx": 4, "agent": "dan", "motive": "round tax", "time_unix_ms": 0, "reverted_by": 6},
+        ]})));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "shop @6", "{text}");
+        assert!(
+            lines[1].starts_with("@6 ") && lines[1].contains("…") && lines[1].contains("ana"),
+            "{text}"
+        );
+        assert!(
+            lines[2].starts_with("@4 ") && lines[2].contains("revertido por @6"),
+            "{text}"
+        );
+        assert_eq!(lines.len(), 3, "{text}");
     }
 }

@@ -191,6 +191,63 @@ fn the_git_of_an_export_is_capped_too() {
 }
 
 #[test]
+fn a_mirror_over_the_file_cap_says_so_and_leaves_no_half_pack() {
+    let mut fx = fixture();
+    write(&fx, "ruido", &noise(3 << 20));
+    assert_eq!(fx.upload("p", "main", true)["ok"], true);
+    let project = fx.server.project("p").unwrap();
+    let mirror = project.mirror_dir();
+    let _ = std::fs::remove_dir_all(&mirror);
+    fx.server.intake.git_file_mb = 1;
+    let half = || -> Vec<String> {
+        (std::fs::read_dir(mirror.join("objects/pack")).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("tmp_"))
+            .collect()
+    };
+    let ask = || fx.call("git_mirror", json!({"project": "p", "sync": true}));
+    // One that fails and, asked while it runs, one without that limit, which goes on.
+    let (refused, made) = std::thread::scope(|threads| {
+        let failing = threads.spawn(ask);
+        let other = threads.spawn(|| {
+            // The mirror appears once the first one has the turn.
+            for _ in 0..10_000 {
+                if mirror.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            project.git_mirror(true)
+        });
+        (failing.join().unwrap(), other.join().unwrap())
+    });
+    assert_eq!(
+        refused["error"]["details"]["limit"], "file_size",
+        "{refused}"
+    );
+    let said = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        said.contains("git_file_mb") && said.contains("1 MiB") && said.contains("jigd.toml"),
+        "{said}"
+    );
+    assert!(!said.contains(mirror.to_str().unwrap()), "{said}");
+    assert_eq!(made.unwrap()["exported_up_to"], 1);
+    assert!(half().is_empty(), "{:?}", half());
+
+    // What was there before an attempt is not its own to remove.
+    std::fs::remove_dir_all(&mirror).unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&mirror)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    std::fs::write(mirror.join("objects/pack/tmp_pack_ajeno"), b"x").unwrap();
+    assert_eq!(reason(&ask()), "git_limit");
+    assert_eq!(half(), ["tmp_pack_ajeno"]);
+}
+
+#[test]
 fn a_restart_removes_what_a_killed_server_left() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

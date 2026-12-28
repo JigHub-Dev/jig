@@ -899,6 +899,29 @@ fn opening_waits_for_a_lock_that_a_dying_process_is_about_to_release() {
 }
 
 #[test]
+fn a_run_of_unsynced_appends_writes_what_one_at_a_time_does() {
+    let (one, many) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Store::stage(one.path(), "demo").unwrap();
+    let b = Store::stage(many.path(), "demo").unwrap();
+    for id in 1..=20u64 {
+        a.append_unsynced(&record_for(&a, id)).unwrap();
+    }
+    let run: Vec<_> = (1..=20u64).map(|id| record_for(&b, id)).collect();
+    b.append_run_unsynced(&run[..7]).unwrap();
+    b.append_run_unsynced(&run[7..]).unwrap();
+    let log = |s: &Store| std::fs::read(s.dir().join("log").join("trunk.log")).unwrap();
+    assert_eq!(log(&a), log(&b));
+    assert_eq!(b.tip(), TxId(20));
+    assert!(!b.dir().join("log").join("trunk.log.group").exists());
+    // A run that does not follow the tip writes nothing.
+    assert_eq!(
+        b.append_run_unsynced(&run[3..5]).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(log(&a), log(&b));
+}
+
+#[test]
 fn unsynced_appends_are_ordinary_records_once_the_log_is_flushed() {
     let home = tempfile::tempdir().unwrap();
     let store = Store::stage(home.path(), "demo").unwrap();

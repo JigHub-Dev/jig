@@ -895,6 +895,83 @@ fn a_noted_blob_that_went_away_is_missed() {
     assert!(backup(home.path(), dest.path(), &BackupOptions::default()).is_err());
 }
 
+/// A pack with chains of deltas long enough to be read by several threads: three files of 8 KB,
+/// each changed thirty times.
+fn chains_home() -> (tempfile::TempDir, Store) {
+    let (home, store) = make_home(1);
+    let mut hints = std::collections::HashMap::new();
+    for file in 0..3 {
+        let mut body: String = (0..200)
+            .map(|line| format!("file {file} line {line} {}\n", Hash::of(&[file, line])))
+            .collect();
+        let mut before = store.put_bytes(body.as_bytes()).unwrap();
+        for version in 0..30 {
+            body.push_str(&format!("version {version}\n"));
+            let hash = store.put_bytes(body.as_bytes()).unwrap();
+            hints.insert(hash, before);
+            before = hash;
+        }
+    }
+    store.sync_blobs().unwrap();
+    store.mark_packs_allowed().unwrap();
+    store
+        .blobs()
+        .repack(&crate::RepackOptions {
+            grace: Duration::ZERO,
+            max_depth: 50,
+            is_live: &|_| true,
+            hints: &hints,
+            dry_run: false,
+            max_loose_bytes: None,
+            keep_loose: &|_| false,
+            keep_old_packs: false,
+            cache_bytes: usize::MAX,
+        })
+        .unwrap();
+    (home, store)
+}
+
+/// What the deep check of the packs says, reading ahead on threads or one object after another.
+fn pack_report(blobs: &Path, one_by_one: bool) -> (Vec<String>, u64, u64) {
+    crate::copy::LONG_WAY.set(one_by_one);
+    let view = BlobView::open(blobs);
+    let mut report = VerifyReport::default();
+    let trusted = checked::Trusted::default();
+    verify_packs(&view, true, &mut report, "demo", &Proven::new(), &trusted);
+    crate::copy::LONG_WAY.set(false);
+    (report.problems, report.hashed, report.hashed_bytes)
+}
+
+#[test]
+fn a_damaged_delta_and_a_damaged_base_are_found_reading_chains_on_threads() {
+    let (_home, store) = chains_home();
+    let blobs = store.dir().join("blobs");
+    let view = BlobView::open(&blobs);
+    let objects = view.packs.in_file_order(0).unwrap();
+    assert!(objects.len() >= 64, "{}", objects.len());
+    let whole = pack_report(&blobs, false);
+    assert!(whole.0.is_empty(), "{:?}", whole.0);
+    assert_eq!(whole, pack_report(&blobs, true));
+
+    // A base with deltas on it, and a delta in the middle of a chain.
+    let rests_on = |h: &Hash| objects.iter().any(|(_, e)| e.depth > 0 && e.base == *h);
+    let base = objects.iter().find(|(h, e)| e.depth == 0 && rests_on(h));
+    let middle = objects.iter().find(|(h, e)| e.depth > 1 && rests_on(h));
+    let (base, middle) = (base.unwrap(), middle.unwrap());
+    let pack = view.packs.packs[0].path.clone();
+    for (hash, entry) in [base, middle] {
+        let last = entry.offset + entry.rec_len() - 1;
+        flip_byte(&pack, last);
+        let found = pack_report(&blobs, false);
+        assert_eq!(found, pack_report(&blobs, true));
+        let hex = hash.to_hex();
+        assert!(found.0.iter().any(|p| p.contains(&hex)), "{:?}", found.0);
+        assert!(found.1 < whole.1);
+        flip_byte(&pack, last);
+    }
+    assert_eq!(whole, pack_report(&blobs, false));
+}
+
 /// The closure check, the long way and walking the changes: problems, contents and what it proved.
 fn both_closures(store: &Store, root: &Path) -> Vec<String> {
     let records = store.records(1..).unwrap();

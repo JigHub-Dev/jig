@@ -120,6 +120,15 @@ impl Writer {
         }
     }
 
+    /// Whether this request came from somewhere other than the local socket or this process.
+    pub(crate) fn over_the_network(&self) -> bool {
+        self.token.is_some()
+            || self
+                .who
+                .as_deref()
+                .is_some_and(|w| !w.starts_with("local:"))
+    }
+
     pub(crate) fn current() -> Writer {
         CURRENT.with_borrow(Clone::clone)
     }
@@ -270,6 +279,8 @@ mod tests {
             [
                 // The history search bench, in its tests: a store nobody else opens.
                 "dossier/logq.rs",
+                // Its tests: a store nobody else opens.
+                "feed.rs",
                 "gc/scale_tests.rs",
                 "gitbridge.rs",
                 // A project staged by `push_apply`: nobody can open it yet.
@@ -277,10 +288,14 @@ mod tests {
                 "replica.rs"
             ]
         );
+        // The same for a run of records: only the first copy of a trunk.
+        assert_eq!(files(["append", "_run_unsynced("].concat()), ["replica.rs"]);
         assert_eq!(
             files(["store", ".append("].concat()),
             [
                 "batch.rs",
+                // Its tests.
+                "diffs.rs",
                 "folder_ops.rs",
                 "inline_land.rs",
                 "server.rs",
@@ -295,10 +310,13 @@ mod tests {
                 "batch.rs",
                 "gitupload.rs",
                 "graft.rs",
-                "inline_land.rs",
                 "land.rs",
                 "revert.rs"
             ]
+        );
+        assert_eq!(
+            files([".submit", "_held(job"].concat()),
+            ["batch.rs", "inline_land.rs"]
         );
     }
 }

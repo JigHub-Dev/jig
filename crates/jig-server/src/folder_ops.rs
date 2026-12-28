@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::card::{FolderCard, FolderState, PhotoRecord};
-use crate::config::MAX_FOLDERS;
+use crate::config::{MAX_FOLDERS, ProjectConfig};
 use crate::ledger::{self, LedgerEntry};
 use crate::project::{FolderCtx, Project, TipState};
 use crate::rulemerge::{MergeKit, draft_config, joined_list, renumbered_list};
@@ -96,7 +96,7 @@ fn unlanded(
     };
     JigError::new(
         ErrorCode::Unlanded,
-        tr!(es: "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard (con un jig anterior: jig discard --all y luego jig release)", en: "{folder} was not released: it has {} not landed ({}{more}; kept in snapshot {photo}). Land them with jig land \"why\" or, if you no longer want them, jig release --discard (with an older jig: jig discard --all and then jig release)",
+        tr!(es: "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard", en: "{folder} was not released: it has {} not landed ({}{more}; kept in snapshot {photo}). Land them with jig land \"why\" or, if you no longer want them, jig release --discard",
             match held.len() {
                 1 => msg!(es: "1 archivo", en: "1 file").get().to_string(),
                 n => tr!(es: "{n} archivos", en: "{n} files"),
@@ -115,6 +115,12 @@ fn unlanded(
 
 /// How many times a `start` re-plans when the folder it chose disappears or changes under it.
 pub(crate) const START_ATTEMPTS: usize = 5;
+
+/// What a new folder's rules say about the tree put into it.
+pub(crate) const FOLDER_RULES: crate::tree_cache::Rules = crate::tree_cache::Rules {
+    writable: jig_scan::check_writable,
+    leaves_out: |folder, tree| Ok(!jig_scan::ignored_among(folder, tree.entries.keys())?.is_empty()),
+};
 
 /// A root-level `nota*.md|txt` or `note*.md|txt`: the file agents write their `land` notes in.
 pub(crate) fn is_scratch_notes(path: &str) -> bool {
@@ -383,7 +389,7 @@ impl FolderCtx<'_> {
     }
 
     /// `raw` (relative to the root of the folder, or absolute inside it) as a path of the project.
-    fn inside(&self, raw: &str) -> Result<RelPath> {
+    pub(crate) fn inside(&self, raw: &str) -> Result<RelPath> {
         let outside = || {
             JigError::invalid(
                 tr!(es: "{raw} está fuera de la carpeta {} ({}): usa rutas relativas a su raíz", en: "{raw} is outside folder {} ({}): use paths relative to its root",
@@ -571,13 +577,17 @@ impl FolderCtx<'_> {
                         return Err(prepare_failure("relocate", &out, cfg.relocate_timeout()));
                     }
                 }
+                let stamps = crate::tree_cache::stamp_held(&tip_manifest, &path)?;
+                self.seed_placed(&stamps);
                 let photo = self.photo("start")?;
                 self.rebase_apply(&photo.manifest, &tip_manifest, &tip_manifest, tip)?;
             }
             None => {
-                std::fs::create_dir_all(&path)?;
-                self.write_env_files(&cfg)?;
-                self.rebase_apply(&Manifest::new(), &tip_manifest, &tip_manifest, tip)?;
+                if !self.check_out_new(&cfg, tip, &tip_manifest)? {
+                    std::fs::create_dir_all(&path)?;
+                    self.write_env_files(&cfg)?;
+                    self.rebase_apply(&Manifest::new(), &tip_manifest, &tip_manifest, tip)?;
+                }
                 if let Some(cmd) = &cfg.commands.setup
                     && self.p.runs_commands()
                 {
@@ -592,6 +602,7 @@ impl FolderCtx<'_> {
         self.assign();
         self.write_ignore(&cfg, &tip_manifest)?;
         self.install_kit(&cfg, &tip_manifest);
+        crate::util::crash_point("start_ready");
         // Totals are per process, so a start that runs beside another can count its files; the mode is
         // a report, not a decision.
         let made = jig_fs::clone_totals();
@@ -602,6 +613,35 @@ impl FolderCtx<'_> {
         .mode();
         self.card.clone_mode = (mode != "none").then(|| mode.to_string());
         self.save()
+    }
+
+    /// The tip put into a folder that is not there yet, all at once. `false` when it has to be
+    /// applied file by file instead.
+    fn check_out_new(&mut self, cfg: &ProjectConfig, tip: TxId, tree: &Manifest) -> Result<bool> {
+        if tip.0 == 0
+            || [crate::batch::BATCH_ID, crate::verify::VERIFY_ID].contains(&&*self.card.id)
+        {
+            return Ok(false);
+        }
+        let of = self.p.store.record_head(tip)?.manifest;
+        let cache = self.p.cache_dir().join("trees");
+        let preserve = cfg.preserve_mtime();
+        let path = self.path();
+        let from = crate::tree_cache::Source {
+            store: &self.p.store,
+            rules: &FOLDER_RULES,
+            tree,
+            of,
+            preserve_mtime: preserve,
+        };
+        let Some(stamps) = self.p.trees.check_out(&from, &cache, &path)? else {
+            return Ok(false);
+        };
+        self.write_env_files(cfg)?;
+        self.card.base = of;
+        self.card.base_tx = tip.0;
+        self.note_placed(&stamps, of, tree.len())?;
+        Ok(true)
     }
 
     pub(crate) fn start_report(&self, origin: Origin) -> Result<Value> {
@@ -1437,6 +1477,7 @@ impl Project {
             let safety = ctx.photo("undo")?;
             self.store.sync_blobs()?;
             let out = ctx.apply(&safety.manifest, &wanted)?;
+            ctx.forget_marks_undone(&out.written, &wanted);
             ctx.save()?;
             let skipped: Vec<&str> = out
                 .skipped_dirty
@@ -1761,14 +1802,20 @@ impl Project {
         // `board` and the dashboard read the latest photo and must agree with what `status` just
         // counted (contract F7 §2.5). `no_photo` is for programs that refresh often: they only scan.
         let manifest = match saving {
-            Some(true) => ctx.scan()?.manifest,
-            Some(false) => ctx.photo("status")?.manifest,
-            None => ctx.look()?,
+            Some(true) => ctx.scan_shared()?.manifest,
+            Some(false) => ctx.photo_shared("status")?.manifest,
+            None => Arc::new(ctx.look()?),
         };
-        let base = ctx.base()?;
+        let base = ctx.base_shared()?;
         let (tip, tip_manifest, cfg) = self.tip_state()?;
+        let drafted = draft(&base, &manifest);
+        // A clean folder whose base is the tip, with nothing marked, has nothing to join: all of
+        // what the join reports would come out empty.
+        let nothing_to_join =
+            drafted.is_empty() && ctx.card.marked.is_empty() && base == tip_manifest;
         // Joining the draft with the trunk reads what the draft holds from the store.
-        let (cfg, behind, behind_total, conflicts, joined) = if saving.is_some() {
+        let (cfg, behind, behind_total, conflicts, joined) = if saving.is_some() && !nothing_to_join
+        {
             let cfg = draft_config(&self.store, &base, &manifest, &tip_manifest, &cfg)?;
             let kit = MergeKit::new(&self.store, &cfg)?
                 .by_hand(!self.runs_commands())
@@ -1787,7 +1834,6 @@ impl Project {
         } else {
             (cfg, json!([]), 0, json!([]), json!([]))
         };
-        let drafted = draft(&base, &manifest);
         let c = &ctx.card;
         let mut status = json!({
             "folder": c.id,
@@ -1829,8 +1875,9 @@ impl Project {
                 .collect::<Vec<_>>(),
             "approvals": self.approval_notices(c.agent.as_deref().filter(|_| c.agent_explicit)),
         });
+        self.warn_repeated_in_status(&mut status, saving, &ctx.card, &manifest, &drafted);
         if saving.is_none() {
-            let said = msg!(es: "no queda sitio en el disco: esto se leyó sin guardar foto y sin comparar con el tronco. Libera espacio (jig release --discard suelta la carpeta y la borra, con su borrador)", en: "the disk is full: this was read without saving a snapshot and without comparing with the trunk. Free some space (jig release --discard releases the folder and deletes it, draft included)").get();
+            let said =msg!(es: "no queda sitio en el disco: esto se leyó sin guardar foto y sin comparar con el tronco. Libera espacio (jig release --discard suelta la carpeta y la borra, con su borrador)", en: "the disk is full: this was read without saving a snapshot and without comparing with the trunk. Free some space (jig release --discard releases the folder and deletes it, draft included)").get();
             status["disk_full"] = json!(true);
             let half = msg!(es: "la carpeta quedó a medio poner al día con el tronco: con sitio, jig sync la termina", en: "the folder was left half brought up to date with the trunk: with room, jig sync finishes it").get();
             if let Some(notices) = status["notices"].as_array_mut() {

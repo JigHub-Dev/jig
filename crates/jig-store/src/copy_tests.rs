@@ -2,7 +2,7 @@
 //! missing notes keep out.
 
 use jig_fs::os::MetadataExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -104,7 +104,10 @@ fn all_blobs_read(store: &Store) {
 }
 
 fn pack_all(store: &Store) {
-    let hints = HashMap::new();
+    pack_with(store, &HashMap::new());
+}
+
+fn pack_with(store: &Store, hints: &HashMap<Hash, Hash>) {
     let live = |_: &Hash| true;
     store
         .blobs()
@@ -112,7 +115,7 @@ fn pack_all(store: &Store) {
             grace: Duration::ZERO,
             max_depth: 50,
             is_live: &live,
-            hints: &hints,
+            hints,
             dry_run: false,
             max_loose_bytes: None,
             keep_loose: &|_| false,
@@ -198,8 +201,8 @@ fn a_cut_keeps_later_changes_out_and_the_next_one_continues() {
         report.packs_shared, 0,
         "con un corte no se comparte un paquete entero"
     );
-    assert!(report.packed_rebuilt > 0);
-    assert!(!dst.blobs().packs_dir().exists());
+    assert_eq!(report.packs_written, 1);
+    assert_eq!(files_under(&dst.blobs().packs_dir()).len(), 2);
     let later = Hash::of(&content(5));
     assert!(!dst.contains(&later), "el contenido de @5 no viaja");
     assert!(!dst.contains(&src.record(TxId(5)).unwrap().dossier.notes.unwrap()));
@@ -562,8 +565,8 @@ fn a_copy_holds_what_opening_every_tree_would_have_copied() {
             "{packed} {until:?} {notes}"
         );
         assert_eq!(
-            (before.blobs, before.packed_rebuilt),
-            (after.blobs, after.packed_rebuilt)
+            (before.blobs, before.packs_written, before.packed_rebuilt),
+            (after.blobs, after.packs_written, after.packed_rebuilt)
         );
         for r in new.records(1..).unwrap() {
             let m = new.read_manifest(&r.manifest).unwrap();
@@ -573,6 +576,182 @@ fn a_copy_holds_what_opening_every_tree_would_have_copied() {
             }
         }
     }
+}
+
+/// Every hash and every path a store says anywhere on disk below `blobs/`: the names of its files,
+/// the index and the headers of its packs, and what each manifest record names.
+fn said(store: &Store) -> (BTreeSet<Hash>, BTreeSet<String>) {
+    let blobs = store.dir().join("blobs");
+    let mut hashes = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut manifests = BTreeSet::new();
+    for file in files_under(&blobs) {
+        let name: String = file.rsplit('/').take(2).collect::<Vec<_>>()[..]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        if let Ok(hash) = Hash::from_hex(&name) {
+            hashes.insert(hash);
+            manifests.insert(hash);
+        } else {
+            assert!(file.starts_with("packs/"), "{file} is no content");
+        }
+    }
+    let set = store.blobs().packs_snapshot();
+    assert!(set.problems.is_empty(), "{:?}", set.problems);
+    for (pi, pack) in set.packs.iter().enumerate() {
+        let held = set.in_file_order(pi).unwrap();
+        let known: u64 = held.iter().map(|(_, e)| e.rec_len()).sum();
+        assert_eq!(known + 8, pack.pack_len, "the index says all there is");
+        for (hash, e) in held {
+            hashes.insert(hash);
+            manifests.insert(hash);
+            if e.depth > 0 {
+                hashes.insert(e.base);
+            }
+        }
+    }
+    for hash in manifests {
+        if let Some(record) = store.blobs().manifest_record(&hash).unwrap() {
+            hashes.extend(crate::mlist::header(&record).unwrap().base);
+            for (path, entry) in crate::mlist::changes(&record).unwrap() {
+                paths.insert(path.as_str().to_string());
+                hashes.extend(entry.filter(|e| e.kind != EntryKind::Dir).map(|e| e.hash));
+            }
+        }
+    }
+    (hashes, paths)
+}
+
+/// Long versions of one file, alike enough to be kept as deltas.
+fn version(n: usize) -> String {
+    (0..400usize)
+        .map(|i| format!("line {i} of {}\n", if i % 40 == n { n } else { 0 }))
+        .collect()
+}
+
+#[test]
+fn a_cut_or_no_notes_leaves_no_trace_of_what_stays() {
+    for packs in [1, 2] {
+        let home = tempfile::tempdir().unwrap();
+        let mut h = History::new(home.path());
+        let mut hints = HashMap::new();
+        for n in 0..8usize {
+            h.file("a.txt", &version(n));
+            h.file(&format!("only-{n}.txt"), &format!("body {n}"));
+            // A change after the cut may have been kept against by one before it.
+            hints.insert(
+                Hash::of(version(n).as_bytes()),
+                Hash::of(version(n + 1).as_bytes()),
+            );
+            h.land(if n == 2 || n == 5 {
+                Kept::ThroughOne
+            } else {
+                Kept::Follows
+            });
+            if packs == 2 && n == 3 {
+                pack_with(&h.store, &hints);
+            }
+        }
+        // The last version has nothing newer to rest on.
+        hints.remove(&Hash::of(version(7).as_bytes()));
+        pack_with(&h.store, &hints);
+        let src = h.store;
+        let cut = 5u64;
+        let o = CopyOptions {
+            until: Some(cut),
+            ..opts(ShareMode::Clone)
+        };
+        let (dst, report) = copy(home.path(), &src, "derivado", &o);
+        assert!(report.packed_rebuilt > 0, "{report:?}");
+        assert!(report.packs_written > 0, "{report:?}");
+
+        let mut may: BTreeSet<Hash> = union_of_trees(&dst);
+        may.extend(dst.records(1..).unwrap().iter().map(|r| r.manifest));
+        let mut places: BTreeSet<String> = (0..cut).map(|n| format!("only-{n}.txt")).collect();
+        places.insert("a.txt".into());
+        let (hashes, paths) = said(&dst);
+        assert_eq!(hashes, may, "packs: {packs}");
+        assert_eq!(paths, places, "packs: {packs}");
+        // The same question of the source finds what stays, so it can tell.
+        let (all, everywhere) = said(&src);
+        assert!(all.contains(&Hash::of(version(7).as_bytes())));
+        assert!(everywhere.contains("between.txt") && everywhere.contains("only-7.txt"));
+
+        for n in 0..cut as usize {
+            let body = version(n);
+            assert_eq!(
+                dst.read(&Hash::of(body.as_bytes())).unwrap(),
+                body.as_bytes()
+            );
+        }
+        let checked = dst.blobs().verify_all();
+        assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+        all_blobs_read(&dst);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let (src, notes) = project(home.path(), "origen", 6);
+    pack_all(&src);
+    let o = CopyOptions {
+        notes: false,
+        ..opts(ShareMode::Clone)
+    };
+    let (dst, _) = copy(home.path(), &src, "sin-notas", &o);
+    let (hashes, _) = said(&dst);
+    assert!(notes.iter().flatten().all(|n| !hashes.contains(n)));
+    assert!(notes.iter().flatten().all(|n| said(&src).0.contains(n)));
+}
+
+#[test]
+fn a_cut_refuses_a_pack_damaged_in_what_it_does_not_take() {
+    let home = tempfile::tempdir().unwrap();
+    let mut h = History::new(home.path());
+    h.file("a.txt", "one");
+    h.land(Kept::Follows);
+    let late = Hash::of(b"a body of after the cut");
+    h.file("b.txt", "a body of after the cut");
+    h.land(Kept::Follows);
+    pack_all(&h.store);
+    let set = h.store.blobs().packs_snapshot();
+    let (pi, e) = set.find(&late).unwrap().unwrap();
+    let file = set.packs[pi].path.clone();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[(e.offset + e.rec_len() - 1) as usize] ^= 1;
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    drop((set, h));
+    let src = Store::open(home.path(), "origen").unwrap();
+    let o = CopyOptions {
+        until: Some(1),
+        ..opts(ShareMode::Clone)
+    };
+    let staged = Store::stage(home.path(), "derivado").unwrap();
+    let e = src.copy_history_into(&staged, &o).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Corrupt);
+    assert!(e.message.contains("does not take"), "{}", e.message);
+}
+
+#[test]
+fn a_cut_that_takes_all_of_a_pack_shares_it_whole() {
+    let home = tempfile::tempdir().unwrap();
+    let mut h = History::new(home.path());
+    for n in 0..3 {
+        h.file("a.txt", &version(n));
+        h.land(Kept::Follows);
+    }
+    pack_all(&h.store);
+    h.file("a.txt", &version(3));
+    h.land(Kept::Follows);
+    let o = CopyOptions {
+        until: Some(3),
+        ..opts(ShareMode::Clone)
+    };
+    let (dst, report) = copy(home.path(), &h.store, "derivado", &o);
+    assert_eq!((report.packs_shared, report.packs_written), (1, 0));
+    assert!(!dst.contains(&Hash::of(version(3).as_bytes())));
+    all_blobs_read(&dst);
 }
 
 /// A record whose CRC is sound and whose tree is not the one its name says.

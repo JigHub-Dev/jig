@@ -140,6 +140,14 @@ fn compiled_binary(head: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Whether a file at `path` is left out of every history, whatever it holds: a guess for what writes
+/// contents ahead of the screen.
+pub(crate) fn never_lands(path: &RelPath) -> bool {
+    let comps: Vec<&str> = path.components().collect();
+    comps.iter().any(|c| jig_scan::is_builtin_ignored_name(c))
+        || (comps[..comps.len().saturating_sub(1)].iter()).any(|c| BUILD_DIRS.contains(c))
+}
+
 fn says_generated(head: &[u8]) -> bool {
     let window = &head[..head.len().min(MARKER_WINDOW)];
     [b"DO NOT EDIT".as_slice(), b"Code generated".as_slice()]
@@ -799,6 +807,13 @@ impl ImportScreen {
             versioned: false,
             deadline: None,
         }
+    }
+
+    /// Whether the filter would leave out a file that holds `content`: a compiled program, or more
+    /// than a file may weigh. A guess for what writes ahead of the screen: an exception by name may
+    /// still take it in.
+    pub(crate) fn leaves_out(&self, content: &[u8]) -> bool {
+        compiled_binary(content).is_some() || content.len() as u64 > self.filter.max_bytes
     }
 
     /// Takes out of `manifest` the files among `paths` (the ones one commit touched) that do not

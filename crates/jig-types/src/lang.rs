@@ -138,6 +138,16 @@ pub fn stamp(request: &mut Value) {
     }
 }
 
+/// The language saved by `jig config lang` in the home `home`, if any.
+pub fn saved_in(home: &std::path::Path) -> Option<String> {
+    let config = std::fs::read_to_string(home.join("config")).ok()?;
+    config
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == "lang")
+        .map(|(_, v)| v.trim().to_string())
+}
+
 /// The language of a client: `JIG_LANG`, else the saved preference, else the locale (`LC_ALL`,
 /// `LC_MESSAGES`, `LANG`: the first that is set), else English.
 pub fn choose(jig_lang: Option<&str>, saved: Option<&str>, locale: [Option<&str>; 3]) -> Lang {

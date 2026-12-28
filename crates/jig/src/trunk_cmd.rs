@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
-use crate::{App, err};
+use crate::{App, err, style};
 
 /// Usage of `jig trunk`.
 pub const USAGE: Text = msg!(
@@ -166,11 +166,10 @@ impl App {
         } = cmd
         {
             let Some(folder) = self.folder.as_ref().map(|f| f.folder.clone()) else {
-                err(msg!(
-                    es: "jig graft se hace desde una carpeta de trabajo atada al tronco de destino (jig start \"tarea\" --trunk <destino>).\n",
-                    en: "jig graft runs from a work folder tied to the destination trunk (jig start \"task\" --trunk <destination>).\n"
-                )
-                .get());
+                let word = msg!(es: "No injertado", en: "Not grafted").get();
+                let why = msg!(es: "se hace desde una carpeta de trabajo atada al tronco de destino", en: "it runs from a work folder tied to the destination trunk").get();
+                let how = msg!(es: "jig start \"tarea\" --trunk <destino>", en: "jig start \"task\" --trunk <destination>").get();
+                err(&(style::head(style::bad(word), why) + &style::next(how)));
                 return crate::EXIT_USAGE;
             };
             let read = |f: &str| {
@@ -317,25 +316,38 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The server's next order, when it names one.
+fn next_of(r: &Value) -> String {
+    match s(r, "next") {
+        "" => String::new(),
+        command => style::next(command),
+    }
+}
+
 fn created(r: &Value) -> String {
-    let mut out = tr!(
-        es: "Tronco {} creado desde {}@{} (su @1 tiene el árbol de ese cambio; no se copió contenido).\n",
-        en: "Trunk {} created from {}@{} (its @1 has the tree of that change; no content was copied).\n",
-        s(r, "trunk"),
-        s(&r["origin"], "trunk"),
-        r["origin"]["tx"].as_u64().unwrap_or(0),
+    let word = msg!(es: "Tronco creado", en: "Trunk created").get();
+    let mut out = style::head(
+        style::good(word),
+        &tr!(
+            es: "{} desde {}@{} (su @1 tiene ese árbol)",
+            en: "{} from {}@{} (its @1 has that tree)",
+            s(r, "trunk"),
+            s(&r["origin"], "trunk"),
+            r["origin"]["tx"].as_u64().unwrap_or(0),
+        ),
     );
     if let Some(b) = r["backup"].as_str() {
-        out.push_str(&tr!(
-            es: "Primer tronco extra: el proyecto pasó al formato 3 (un jigd anterior ya no lo abre). Copia previa en {b}.\n",
-            en: "First extra trunk: the project moved to format 3 (an older jigd no longer opens it). Previous copy in {b}.\n"
-        ));
+        out.push_str(&style::plain(&tr!(
+            es: "primer tronco extra: el proyecto pasó al formato 3 (un jigd anterior ya no lo abre); copia previa en {b}",
+            en: "first extra trunk: the project moved to format 3 (an older jigd no longer opens it); previous copy in {b}"
+        )));
     }
     if let Some(i) = r["info_before"].as_str() {
-        out.push_str(&tr!(es: "El project.json anterior quedó en {i}.\n", en: "The previous project.json was kept in {i}.\n"));
+        out.push_str(&style::plain(
+            &tr!(es: "project.json anterior en {i}", en: "previous project.json in {i}"),
+        ));
     }
-    out.push_str(&tr!(es: "Siguiente paso: {}\n", en: "Next step: {}\n", s(r, "next")));
-    out
+    out + &next_of(r)
 }
 
 fn state_word(row: &Value) -> String {
@@ -355,7 +367,11 @@ fn state_word(row: &Value) -> String {
 }
 
 fn list(r: &Value) -> String {
-    let mut out = String::new();
+    let word = msg!(es: "Troncos", en: "Trunks").get();
+    let mut out = style::head(
+        style::good(word),
+        &tr!(es: "{} abiertos de {} permitidos", en: "{} open of {} allowed", r["open"], r["max"]),
+    );
     for t in r["trunks"].as_array().into_iter().flatten() {
         let origin = match t["origin"].as_object() {
             Some(o) => tr!(
@@ -368,9 +384,9 @@ fn list(r: &Value) -> String {
                 .get()
                 .to_string(),
         };
-        out.push_str(&tr!(
-            es: "{}\t{}\tpunta @{}\t@verde {}\t{}\t{}\n",
-            en: "{}\t{}\ttip @{}\t@verde {}\t{}\t{}\n",
+        out.push_str(&style::plain(&tr!(
+            es: "{}\t{}\tpunta @{}\t@verde {}\t{}\t{}",
+            en: "{}\t{}\ttip @{}\t@verde {}\t{}\t{}",
             s(t, "name"),
             state_word(t),
             t["tip"].as_u64().unwrap_or(0),
@@ -379,30 +395,24 @@ fn list(r: &Value) -> String {
                 .map_or("-".to_string(), |g| format!("@{g}")),
             origin,
             s(t, "purpose"),
-        ));
+        )));
     }
-    out.push_str(&tr!(
-        es: "{} abiertos de {} permitidos.\nSiguiente paso: {}\n",
-        en: "{} open of {} allowed.\nNext step: {}\n",
-        r["open"],
-        r["max"],
-        s(r, "next")
-    ));
-    out
+    out + &next_of(r)
 }
 
 fn show(r: &Value) -> String {
     let t = &r["trunk_detail"];
-    let mut out = tr!(
-        es: "{}\t{}\tpunta @{}\t{}\n",
-        en: "{}\t{}\ttip @{}\t{}\n",
-        s(t, "name"),
-        state_word(t),
-        t["tip"].as_u64().unwrap_or(0),
-        s(t, "purpose")
+    let mut out = style::head(
+        style::good(&tr!(es: "Tronco {}", en: "Trunk {}", s(t, "name"))),
+        &tr!(es: "{} · punta @{}", en: "{} · tip @{}", state_word(t), t["tip"].as_u64().unwrap_or(0)),
     );
+    if !s(t, "purpose").is_empty() {
+        out.push_str(&style::plain(s(t, "purpose")));
+    }
     if let Some(by) = t["created_by"].as_str() {
-        out.push_str(&tr!(es: "Creado por {by}.\n", en: "Created by {by}.\n"));
+        out.push_str(&style::detail(
+            &tr!(es: "creado por {by}", en: "created by {by}"),
+        ));
     }
     let p = &r["pending_graft"];
     let ranges: Vec<String> = p["ranges"]
@@ -421,20 +431,20 @@ fn show(r: &Value) -> String {
             }
         })
         .collect();
-    out.push_str(&tr!(
-        es: "Pendiente de injertar en {}: {}.\n",
-        en: "Pending graft into {}: {}.\n",
+    out.push_str(&style::plain(&tr!(
+        es: "pendiente de injertar en {}: {}",
+        en: "pending graft into {}: {}",
         s(p, "to"),
         if ranges.is_empty() {
             msg!(es: "nada", en: "nothing").get().to_string()
         } else {
             ranges.join(", ")
         }
-    ));
+    )));
     for g in r["grafted_to"].as_array().into_iter().flatten() {
-        out.push_str(&tr!(
-            es: "  injertado en {}@{} ({}@{}..{}{}{})\n",
-            en: "  grafted into {}@{} ({}@{}..{}{}{})\n",
+        out.push_str(&style::plain(&tr!(
+            es: "injertado en {}@{} ({}@{}..{}{}{})",
+            en: "grafted into {}@{} ({}@{}..{}{}{})",
             s(g, "trunk"),
             g["tx"].as_u64().unwrap_or(0),
             s(t, "name"),
@@ -442,26 +452,28 @@ fn show(r: &Value) -> String {
             g["to"].as_u64().unwrap_or(0),
             if g["squash"] == true { msg!(es: ", en uno", en: ", squashed").get() } else { "" },
             if g["exact"] == true { msg!(es: ", exacto", en: ", exact").get() } else { "" },
-        ));
+        )));
     }
-    out.push_str(&tr!(es: "Siguiente paso: {}\n", en: "Next step: {}\n", s(r, "next")));
-    out
+    out + &next_of(r)
 }
 
 fn closed(r: &Value) -> String {
     let freed = r["freed_folders"].as_array().map_or(0, Vec::len);
-    tr!(
-        es: "Tronco {} cerrado ({}{}). Las lecturas siguen; {} carpeta(s) liberadas.\nSiguiente paso: {}\n",
-        en: "Trunk {} closed ({}{}). Reads still work; {} folder(s) released.\nNext step: {}\n",
-        s(r, "trunk"),
-        s(r, "reason"),
-        r["grafted_to"]
-            .as_str()
-            .map(|t| tr!(es: ", injertado en {t}", en: ", grafted into {t}"))
-            .unwrap_or_default(),
-        freed,
-        s(r, "next"),
-    )
+    let word = msg!(es: "Cerrado", en: "Closed").get();
+    style::head(
+        style::good(word),
+        &tr!(
+            es: "tronco {} ({}{}) · las lecturas siguen · {} carpeta(s) liberadas",
+            en: "trunk {} ({}{}) · reads still work · {} folder(s) released",
+            s(r, "trunk"),
+            s(r, "reason"),
+            r["grafted_to"]
+                .as_str()
+                .map(|t| tr!(es: ", injertado en {t}", en: ", grafted into {t}"))
+                .unwrap_or_default(),
+            freed,
+        ),
+    ) + &next_of(r)
 }
 
 fn grafted(r: &Value) -> String {
@@ -476,19 +488,27 @@ fn grafted(r: &Value) -> String {
             .filter_map(|c| c["path"].as_str())
             .collect();
         let verdict = if r["clean"] == true {
-            tr!(
-                es: "Prueba: {} .. {} entraría en {} sin chocar. No se tocó nada.\n",
-                en: "Dry run: {} .. {} would land in {} without clashing. Nothing was touched.\n",
-                s(r, "from"),
-                s(r, "to"),
-                s(r, "trunk")
+            let word = msg!(es: "Prueba", en: "Dry run").get();
+            style::head(
+                style::good(word),
+                &tr!(
+                    es: "{} .. {} entraría en {} sin chocar; no se tocó nada",
+                    en: "{} .. {} would land in {} without clashing; nothing was touched",
+                    s(r, "from"),
+                    s(r, "to"),
+                    s(r, "trunk")
+                ),
             )
         } else {
-            tr!(
-                es: "Prueba: chocaría en {} ({}). No se tocó nada.\n",
-                en: "Dry run: it would clash at {} ({}). Nothing was touched.\n",
-                s(r, "clashes_at"),
-                paths.join(", ")
+            let word = msg!(es: "Chocaría", en: "Would clash").get();
+            style::head(
+                style::bad(word),
+                &tr!(
+                    es: "en {} ({}); no se tocó nada",
+                    en: "at {} ({}); nothing was touched",
+                    s(r, "clashes_at"),
+                    paths.join(", ")
+                ),
             )
         };
         return verdict + &crate::render_verify::warning_lines(r);
@@ -499,22 +519,24 @@ fn grafted(r: &Value) -> String {
     for step in r["grafted"].as_array().into_iter().flatten() {
         warnings.push_str(&crate::render_verify::warning_lines(step));
     }
-    tr!(
-        es: "Injertado {} .. {} en {}: {} cambio(s) entrados (último @{}){}.\n{}{warnings}Siguiente paso: {}\n",
-        en: "Grafted {} .. {} into {}: {} change(s) landed (latest @{}){}.\n{}{warnings}Next step: {}\n",
-        s(r, "from"),
-        s(r, "to"),
-        s(r, "trunk"),
-        n,
-        r["tx"].as_u64().unwrap_or(0),
-        if r["exact"] == true {
-            msg!(es: ", exactos", en: ", exact").get()
-        } else {
-            msg!(es: ", con ediciones tuyas", en: ", with your edits").get()
-        },
-        crate::render::unchecked_line(r),
-        s(r, "next"),
-    )
+    let word = tr!(es: "Injertado @{}", en: "Grafted @{}", r["tx"].as_u64().unwrap_or(0));
+    let head = style::head(
+        style::good(&word),
+        &tr!(
+            es: "{} .. {} en {} · {} cambio(s){}",
+            en: "{} .. {} into {} · {} change(s){}",
+            s(r, "from"),
+            s(r, "to"),
+            s(r, "trunk"),
+            n,
+            if r["exact"] == true {
+                msg!(es: ", exactos", en: ", exact").get()
+            } else {
+                msg!(es: ", con ediciones tuyas", en: ", with your edits").get()
+            },
+        ),
+    );
+    head + &crate::render::unchecked_line(r) + &warnings + &next_of(r)
 }
 
 #[cfg(test)]
@@ -603,25 +625,24 @@ mod tests {
     #[test]
     fn a_graft_says_its_warnings_as_a_land_does() {
         let warning = serde_json::json!({"code": "scan_warn", "message": "notas, línea 1: keys", "next": "x"});
-        let line = "Aviso (scan_warn): notas, línea 1: keys. x\n";
+        let line = crate::render_verify::warning_lines(&serde_json::json!({"warnings": [warning]}));
         for r in [
             serde_json::json!({"grafted": [{"tx": 8}], "warnings": [warning]}),
             serde_json::json!({"grafted": [{"tx": 8, "warnings": [warning]}]}),
             serde_json::json!({"dry_run": true, "clean": true, "warnings": [warning]}),
         ] {
             let text = grafted(&r);
-            assert_eq!(text.matches(line).count(), 1, "{text}");
+            assert_eq!(text.matches(&line).count(), 1, "{text}");
         }
     }
 
     #[test]
     fn a_graft_says_it_entered_untested() {
-        let text = grafted(&serde_json::json!({
+        let answer = serde_json::json!({
             "grafted": [{"tx": 8}], "tx": 8, "checked": false, "check_skipped": "server_exec_off"
-        }));
-        assert!(
-            text.contains("\nEntró @8 sin probar: este proyecto no puede ejecutar"),
-            "{text}"
-        );
+        });
+        let text = grafted(&answer);
+        let line = crate::render::unchecked_line(&answer);
+        assert!(!line.is_empty() && text.contains(&line), "{text}");
     }
 }

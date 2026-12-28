@@ -9,7 +9,7 @@ when_to_use: Choques al entrar (Conflict), jig sync o jig resolve, un cambio rev
 El ciclo normal está en el bloque de instrucciones: `jig start "tarea"` → editar → `jig land "por qué"`.
 Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró.
 Esta skill cubre lo demás. Todo comando acepta `--json`. La salida de cada comando termina con el siguiente paso
-posible: léela antes de probar otra cosa. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta).
+posible: léela antes de probar otra cosa. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta; `jig land "por qué" --release` entra y la libera).
 
 La tarea de `jig start` dice en pocas palabras qué cambia para quien usa el producto, sin nombres de archivos ni de funciones (mal: «aprobaciones: el motivo también cuenta en lo retenido»; bien: «Ver juntos todos los cambios de un encargo»), así se entiende al leer `jig log`.
 Los subagentes llevan delante el nombre del agente principal, `JIG_AGENT=<principal>/<nombre>`, para que su trabajo se vea junto.
@@ -28,8 +28,11 @@ Los subagentes llevan delante el nombre del agente principal, `JIG_AGENT=<princi
 
 ## Choques (`Conflict`, código 3)
 
-1. `jig sync` trae el tronco a tu carpeta y lista cada ruta en choque, con el motivo y la tarea del cambio ajeno,
-   bajo «Llegó del tronco» (lo de otros), «Tuyo» y «En conflicto». En cada archivo de texto que choca deja el
+Si la primera línea de `jig land` dice «Dejé las marcas en …», esos archivos ya las tienen (antes se guardó una foto y
+no se tocó nada más): ve al paso 2. Si no:
+
+1. `jig sync` trae el tronco a tu carpeta. Dice lo que llegó de otros, lo tuyo sin entrar («tuyo sin entrar: …») y
+   cada ruta en choque, con el @N, el agente y el motivo del cambio ajeno. En cada archivo de texto que choca deja el
    contenido ya unido y marca solo los tramos que chocan: `<<<<<<< mine` (lo tuyo), `||||||| base` (como estaba
    antes), `=======` y `>>>>>>> theirs` (lo del tronco). Si el proyecto tiene resolutor, puede resolver solo; si no, sigue:
 2. Camino recomendado: edita cada tramo marcado, deja solo el texto final, borra TODAS las líneas de marca (`<<<<<<<`,
@@ -80,7 +83,7 @@ antes del release», no corras pruebas.
 - `jig why <ruta>`: los cambios que tocaron ese archivo (motivo, enlaces).
 - `jig why <ruta>:<línea>`: el cambio que introdujo esa línea.
 - `jig show @N`: la ficha completa: motivo, notas, enlaces en ambos sentidos, evidencia, notas posteriores, archivos.
-- `jig log --path <ruta> --agent <nombre> --since 2h`.
+- `jig log <ruta> --agent <nombre> --since 2h`.
 - `jig search "pregunta en tus palabras" [--code|--changes] [-n N] [--json]`: archivos (ruta:líneas) y cambios `@N` parecidos por significado; sin modelo instalado es búsqueda léxica y la primera línea lo dice. `jig search --status` y `--reindex` para el índice.
 
 ## Escribir una buena ficha al entrar

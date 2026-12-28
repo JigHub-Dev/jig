@@ -237,6 +237,35 @@ fn holder(lines: &[&str], at: usize, bare: bool) -> Option<String> {
     found
 }
 
+/// The name that line `line` of `path` gives to a function, a type or a constant.
+pub fn declared(path: &str, line: &str) -> Option<String> {
+    let bare = extension(path).is_some_and(|e| BARE.contains(&e));
+    let trimmed = line.trim();
+    if is_comment(trimmed) {
+        return None;
+    }
+    if let Some(def) = definition(trimmed, bare) {
+        let (kind, name) = def.text.split_once(' ')?;
+        // These name what is defined elsewhere, or a folder of the code.
+        if matches!(kind.split('<').next()?, "impl" | "mod" | "extension") {
+            return None;
+        }
+        let name = ident(name);
+        let name = name.rsplit('.').next().unwrap_or("").to_string();
+        return (!name.is_empty()).then_some(name);
+    }
+    let mut words = trimmed
+        .split_whitespace()
+        .skip_while(|w| MODIFIERS.contains(w) || w.starts_with("pub("));
+    if !matches!(words.next()?, "const" | "static" | "var") {
+        return None;
+    }
+    let name = ident(words.next()?);
+    // Inside a function these are locals, unless the name says otherwise.
+    let outer = indent(line) == 0 || name.starts_with(char::is_uppercase);
+    (outer && !name.is_empty() && name != "mut").then_some(name)
+}
+
 /// The functions and types of `path` that differ between `old` and `new`.
 pub fn touched(path: &str, old: &str, new: &str) -> BTreeSet<String> {
     let bare = extension(path).is_some_and(|e| BARE.contains(&e));
@@ -282,6 +311,29 @@ mod tests {
         }
         let new = RS.replace("    fn other", "    fn fresh(&self) {}\n\n    fn other");
         assert_eq!(of("a.rs", RS, &new), ["impl Foo › fn fresh"]);
+    }
+
+    #[test]
+    fn the_name_a_line_declares() {
+        for (path, line, name) in [
+            (
+                "a.rs",
+                "pub(crate) fn notify_many(x: u8) {",
+                Some("notify_many"),
+            ),
+            (
+                "a.rs",
+                "    pub const LIMIT_ALL: u8 = 1;",
+                Some("LIMIT_ALL"),
+            ),
+            ("a.rs", "impl Foo {", None),
+            ("a.rs", "// fn old() {}", None),
+            ("a.go", "func (s *Server) MarkAll(a int) {", Some("MarkAll")),
+            ("a.ts", "export class Basket<T> {", Some("Basket")),
+            ("a.ts", "    const reply = await ask();", None),
+        ] {
+            assert_eq!(declared(path, line).as_deref(), name, "{line}");
+        }
     }
 
     #[test]

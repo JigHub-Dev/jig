@@ -24,7 +24,7 @@ use jig_fs::os::{FileExt, OpenOptionsExt};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -121,6 +121,11 @@ impl Pack {
             v1,
             index,
         })
+    }
+
+    /// Reads the whole file against the hash its index keeps of it.
+    pub(crate) fn check(&self) -> Result<()> {
+        Pass::start(self)?.finish()
     }
 
     fn read_raw(&self, e: &Entry) -> Result<Vec<u8>> {
@@ -377,8 +382,17 @@ impl PackSet {
     }
 }
 
-/// Each content, by pack and hash, and when it was last asked for.
-type Held = HashMap<(u64, Hash), (Arc<Vec<u8>>, Instant)>;
+impl PackSet {
+    /// The base and the payload of the record `e` of pack `pi`, its header checked against the
+    /// index: for who follows a chain down from its base and applies each delta once.
+    pub(crate) fn record_at(&self, pi: usize, e: &Entry) -> Result<(Option<Hash>, Vec<u8>)> {
+        self.packs[pi].read_record(e)
+    }
+}
+
+/// Each content, by pack and hash: its bytes, when it was last asked for, and whether they were
+/// compared with that hash. The links rebuilt on the way to another content go in without it.
+type Held = HashMap<(u64, Hash), (Arc<Vec<u8>>, Instant, bool)>;
 
 /// Reconstructed contents kept in memory, oldest out first.
 #[derive(Debug, Default)]
@@ -400,24 +414,35 @@ impl Cache {
     /// Lets go of what nobody asked for in the last `after`. Whether anything left.
     pub(crate) fn release_unused(&mut self, after: Duration) -> bool {
         let before = self.map.len();
-        self.map.retain(|_, (_, used)| used.elapsed() < after);
+        self.map.retain(|_, (_, used, _)| used.elapsed() < after);
         if self.map.len() == before {
             return false;
         }
         self.order.retain(|key| self.map.contains_key(key));
-        self.bytes = self.map.values().map(|(data, _)| data.len()).sum();
+        self.bytes = self.map.values().map(|(data, ..)| data.len()).sum();
         self.map.shrink_to_fit();
         self.order.shrink_to_fit();
         true
     }
 
-    fn get(&mut self, key: (u64, Hash)) -> Option<Arc<Vec<u8>>> {
-        let (data, used) = self.map.get_mut(&key)?;
+    /// The bytes held for `key` and whether they were compared with its hash. Unchecked, they are
+    /// only good to apply a delta on: the result of that is checked. To serve them, [`held`].
+    fn get(&mut self, key: (u64, Hash)) -> Option<(Arc<Vec<u8>>, bool)> {
+        let (data, used, checked) = self.map.get_mut(&key)?;
         *used = Instant::now();
-        Some(Arc::clone(data))
+        Some((Arc::clone(data), *checked))
     }
 
-    fn insert(&mut self, key: (u64, Hash), data: Arc<Vec<u8>>) {
+    /// `data`, held for `key`, was compared with its hash.
+    fn passed(&mut self, key: (u64, Hash), data: &Arc<Vec<u8>>) {
+        if let Some((held, _, checked)) = self.map.get_mut(&key)
+            && Arc::ptr_eq(held, data)
+        {
+            *checked = true;
+        }
+    }
+
+    fn insert(&mut self, key: (u64, Hash), data: Arc<Vec<u8>>, checked: bool) {
         if data.len() > self.cap / 4 || self.map.contains_key(&key) {
             return;
         }
@@ -425,18 +450,31 @@ impl Cache {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
-            if let Some((d, _)) = self.map.remove(&old) {
+            if let Some((d, ..)) = self.map.remove(&old) {
                 self.bytes -= d.len();
             }
         }
         self.bytes += data.len();
         self.order.push_back(key);
-        self.map.insert(key, (data, Instant::now()));
+        self.map.insert(key, (data, Instant::now(), checked));
     }
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The content the cache holds for `hash`, compared with that name before it is first handed out as
+/// that content. A copy that is not what it says is not handed out: who asked rebuilds it and fails.
+fn held(cache: &Mutex<Cache>, set: u64, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+    let (data, checked) = locked(cache).get((set, *hash))?;
+    if !checked {
+        if Hash::of(&data) != *hash {
+            return None;
+        }
+        locked(cache).passed((set, *hash), &data);
+    }
+    Some(data)
 }
 
 /// Reads `hash` from `set`, rebuilding it from its chain of deltas and checking its hash.
@@ -445,7 +483,7 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
     let Some((pi, entry)) = set.find(hash)? else {
         return Ok(None);
     };
-    if let Some(hit) = locked(cache).get((set.id, *hash)) {
+    if let Some(hit) = held(cache, set.id, hash) {
         return Ok(Some((*hit).clone()));
     }
     let mut chain: Vec<(Hash, Entry, Vec<u8>)> = Vec::new();
@@ -482,7 +520,7 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
             break;
         };
         chain.push((cur, cur_e, payload));
-        if let Some(hit) = locked(cache).get((set.id, base)) {
+        if let Some((hit, _)) = locked(cache).get((set.id, base)) {
             data = hit;
             break;
         }
@@ -512,10 +550,10 @@ pub(crate) fn read_in(set: &PackSet, cache: &Mutex<Cache>, hash: &Hash) -> Resul
     {
         let mut c = locked(cache);
         if let Some((h, d)) = fresh_base {
-            c.insert((set.id, h), d);
+            c.insert((set.id, h), d, h == *hash);
         }
         for (h, d) in done {
-            c.insert((set.id, h), d);
+            c.insert((set.id, h), d, h == *hash);
         }
     }
     drop(chain);
@@ -735,6 +773,193 @@ impl Writer {
         }
         let hash = Hash(*self.hasher.finalize().as_bytes());
         Ok((self.offset, hash, self.entries))
+    }
+}
+
+/// How much of a pack is read at a time to carry it.
+const CARRY_CHUNK: usize = 1 << 20;
+
+/// A pack file read once from its start, hashed as it goes.
+struct Pass<'a> {
+    pack: &'a Pack,
+    file: File,
+    hasher: blake3::Hasher,
+    buf: Vec<u8>,
+    at: u64,
+}
+
+impl<'a> Pass<'a> {
+    fn start(pack: &'a Pack) -> Result<Pass<'a>> {
+        Ok(Pass {
+            pack,
+            file: File::open(&pack.path)?,
+            hasher: blake3::Hasher::new(),
+            buf: vec![0; CARRY_CHUNK],
+            at: 0,
+        })
+    }
+
+    /// Reads on up to `end`, handing the bytes to `out` if there is one.
+    fn go(&mut self, end: u64, mut out: Option<&mut Writer>) -> Result<()> {
+        while self.at < end {
+            let n = (end - self.at).min(self.buf.len() as u64) as usize;
+            self.read(n)?;
+            if let Some(w) = &mut out {
+                w.write(&self.buf[..n])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next `n` bytes, left at the start of the buffer.
+    fn read(&mut self, n: usize) -> Result<()> {
+        self.file
+            .read_exact(&mut self.buf[..n])
+            .map_err(|e| JigError::corrupt(format!("pack {}: {e}", self.pack.name)))?;
+        self.hasher.update(&self.buf[..n]);
+        self.at += n as u64;
+        Ok(())
+    }
+
+    /// Carries the record of `hash` into `out` as it is, its header checked against the index.
+    fn carry(&mut self, hash: Hash, e: &Entry, out: &mut Writer) -> Result<()> {
+        if e.offset < self.at {
+            return Err(self.pack.wrong_length(e));
+        }
+        self.go(e.offset, None)?;
+        let header = if e.depth > 0 { HDR_DELTA } else { HDR_FULL };
+        self.read(header)?;
+        self.pack.header(e, &self.buf[..header])?;
+        let offset = out.offset;
+        out.write(&self.buf[..header])?;
+        self.go(e.offset + e.rec_len(), Some(out))?;
+        out.entries.push((hash, Entry { offset, ..*e }));
+        Ok(())
+    }
+
+    /// Reads what is left and checks the whole file against the hash its index keeps.
+    fn finish(mut self) -> Result<()> {
+        self.go(self.pack.pack_len, None)?;
+        if Hash(*self.hasher.finalize().as_bytes()) != self.pack.pack_hash {
+            return Err(JigError::corrupt(format!(
+                "pack {} does not match its index",
+                self.pack.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What a copy takes of a pack.
+pub(crate) enum Taken {
+    Nothing,
+    /// All of it: the file goes as it is, and still has to be checked against its index.
+    Whole,
+    /// A new pack with what goes and nothing else.
+    Part {
+        name: String,
+        bytes: u64,
+        /// Deltas against something that stays, encoded again.
+        rebuilt: u64,
+    },
+}
+
+impl PackSet {
+    /// Writes in `dir` a pack with the contents read from pack `pi` that `goes` says, and only them:
+    /// no byte and no name of the others. The records go as they are kept, so nothing is
+    /// decompressed; the source is read once, start to end, and checked against its hash in that
+    /// same reading. A delta against something that stays is encoded again, against the nearest
+    /// content under it that goes. `goes` must also say yes to the manifests under a manifest.
+    ///
+    /// The pack is flushed; its index, written after it, is for the caller to flush.
+    pub(crate) fn take(
+        &self,
+        pi: usize,
+        goes: &(dyn Fn(&Hash) -> bool + Sync),
+        dir: &Path,
+    ) -> Result<Taken> {
+        let pack = &self.packs[pi];
+        let mut held = self.in_file_order(pi)?;
+        // The records say all there is in the file: with none left out it holds nothing else.
+        let known: u64 = held.iter().map(|(_, e)| e.rec_len()).sum();
+        let all = known + PACK_MAGIC.len() as u64 == pack.pack_len;
+        held.retain(|(h, _)| goes(h));
+        if held.is_empty() {
+            return Ok(Taken::Nothing);
+        }
+        let kept: u64 = held.iter().map(|(_, e)| e.rec_len()).sum();
+        let (whole, again): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|(_, e)| e.depth == 0 || goes(&e.base));
+        if all && kept == known && again.is_empty() {
+            return Ok(Taken::Whole);
+        }
+        let tmp = dir.join(format!("{}.part.tmp", pack.name));
+        let mut out = Writer::create(Some(&tmp))?;
+        let mut pass = Pass::start(pack)?;
+        for (hash, e) in &whole {
+            pass.carry(*hash, e, &mut out)?;
+        }
+        // Damage anywhere in the file stops the copy, also in what it does not take: what is damaged
+        // cannot be told from here, and a project with a damaged pack needs mending, not a copy.
+        pass.finish().map_err(|e| {
+            JigError::corrupt(format!(
+                "{}: it is damaged, maybe in something this copy does not take; nothing was copied",
+                e.message
+            ))
+        })?;
+        let rebuilt = again.len() as u64;
+        for (hash, e) in again {
+            self.encode_again(hash, &e, goes, &mut out)?;
+        }
+        let (bytes, hash, entries) = out.finish()?;
+        let name = hash.to_hex()[..16].to_string();
+        fs::rename(&tmp, dir.join(format!("{name}.pack")))?;
+        jig_fs::write_atomic(
+            &dir.join(format!("{name}.idx")),
+            &encode_idx(bytes, &hash, &entries),
+            jig_fs::WriteOptions {
+                mode: 0o444,
+                durable: false,
+            },
+        )?;
+        Ok(Taken::Part {
+            name,
+            bytes,
+            rebuilt,
+        })
+    }
+
+    fn encode_again(
+        &self,
+        hash: Hash,
+        e: &Entry,
+        goes: &(dyn Fn(&Hash) -> bool + Sync),
+        out: &mut Writer,
+    ) -> Result<()> {
+        let read = |h: &Hash| {
+            read_in(self, &SHARED_CACHE, h)?
+                .ok_or_else(|| JigError::corrupt(format!("blob {h} is not stored")))
+        };
+        let content = read(&hash)?;
+        // Down its chain, which `read` has just followed to the end.
+        let mut under = Some(*e);
+        while let Some(at) = under.filter(|at| at.depth > 0) {
+            under = self.find(&at.base)?.map(|(_, e)| e);
+            if goes(&at.base) {
+                if let Some(base) = under
+                    && let Some(delta) =
+                        delta::encode(&read(&at.base)?, &content, content.len() / 2)
+                {
+                    let base = Some((at.base, base.depth.saturating_add(1)));
+                    out.add(hash, e.size, e.mtime_ns, base, &delta)?;
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        out.add(hash, e.size, e.mtime_ns, None, &content)?;
+        Ok(())
     }
 }
 
@@ -1150,6 +1375,12 @@ impl BlobStore {
                     return Ok(bytes[from..to].to_vec());
                 }
                 let set = self.packs_snapshot();
+                // A content just rebuilt is still at hand, and its chain is not walked again.
+                if let Some(data) = held(self.cache, set.id, hash) {
+                    let from = data.len().min(off as usize);
+                    let to = data.len().min(from.saturating_add(len));
+                    return Ok(data[from..to].to_vec());
+                }
                 read_range_in(&set, hash, off, len)?
                     .ok_or_else(|| JigError::not_found(format!("blob {hash} does not exist")))
             }
@@ -1247,7 +1478,7 @@ impl BlobStore {
         for (hash, _, size, _) in self.list_records(Duration::ZERO) {
             r.loose += 1;
             r.bytes += size;
-            if let Err(e) = source.check_into(&hash, &Parsed::new(64 << 20)) {
+            if let Err(e) = source.check_into(&hash, false, &Parsed::new(64 << 20)) {
                 r.problems.push(format!("{hash}: {}", e.message));
             }
         }
@@ -1288,7 +1519,7 @@ impl BlobStore {
                 r.objects += 1;
                 r.bytes += e.size;
                 let read = match pack.is_manifest(e) {
-                    Ok(true) => source.check_into(h, &parsed),
+                    Ok(true) => source.check_into(h, true, &parsed),
                     Ok(false) => read_in(&set, &cache, h).map(|_| ()),
                     Err(err) => Err(err),
                 };
@@ -1573,10 +1804,9 @@ impl BlobStore {
         }
         rep.dropped_unreferenced = dropped.len() as u64;
         // Loose copies of blobs a pack that stays already holds.
-        let dups: Vec<PathBuf> = loose_dups
+        let dups: Vec<(Hash, PathBuf)> = loose_dups
             .into_iter()
             .filter(|(h, _)| o.keep_old_packs || keep.contains(h))
-            .map(|(_, p)| p)
             .collect();
         // A single pack of the old format is still work for a merge: its records get compressed.
         let nothing_new = loose.is_empty()
@@ -1586,6 +1816,7 @@ impl BlobStore {
                     && old.packs.iter().all(|p| !p.v1)));
         if nothing_new {
             rep.nothing_to_do = dups.is_empty();
+            let dups = self.readable_in(&old, dups);
             rep.ms = started.elapsed().as_millis() as u64;
             return Ok(PreparedRepack {
                 report: rep,
@@ -1637,7 +1868,11 @@ impl BlobStore {
         self.publish_pack(&tmp_pack, pack_len, pack_hash, &entries, o.cache_bytes)?;
         rep.ms = started.elapsed().as_millis() as u64;
         let mut remove = packed_loose;
-        remove.extend(dups);
+        // Those of a merge are in the new pack, which was just read.
+        remove.extend(match o.keep_old_packs {
+            true => self.readable_in(&old, dups),
+            false => dups.into_iter().map(|(_, path)| path).collect(),
+        });
         Ok(PreparedRepack {
             report: rep,
             dropped,
@@ -1652,6 +1887,25 @@ impl BlobStore {
             loaded: None,
             retire: Vec::new(),
         })
+    }
+
+    /// The files of those of `dups`, loose copies of what `packs` hold, whose packed copy reads
+    /// right: another loose one may be the only good copy, and stays.
+    fn readable_in(&self, packs: &PackSet, dups: Vec<(Hash, PathBuf)>) -> Vec<PathBuf> {
+        let cache = Mutex::new(Cache::new(SERIES_CACHE));
+        let parsed = Parsed::new(64 << 20);
+        let source = Source {
+            root: &self.root,
+            sets: &[packs],
+            cache: &cache,
+        };
+        let reads = |hash: &Hash| match packs.manifest_record(hash) {
+            Ok(Some(_)) => source.check_into(hash, true, &parsed).is_ok(),
+            Ok(None) => matches!(read_in(packs, &cache, hash), Ok(Some(_))),
+            Err(_) => false,
+        };
+        let kept = dups.into_iter().filter(|(hash, _)| reads(hash));
+        kept.map(|(_, path)| path).collect()
     }
 
     /// Reads every blob of the pack written at `tmp_pack` back and gives it its name: the pack,
@@ -1687,7 +1941,7 @@ impl BlobStore {
                         sets: &[&set, &old],
                         cache: &cache,
                     };
-                    source.check_into(h, &parsed)?;
+                    source.check_into(h, true, &parsed)?;
                     continue;
                 }
                 read_in(&set, &cache, h)?
@@ -1704,6 +1958,8 @@ impl BlobStore {
         }
         fs::rename(tmp_pack, packs_dir.join(format!("{name}.pack")))?;
         jig_fs::sync_dir(&packs_dir)?;
+        // The folder itself may be new: without its own entry, a power cut would take it whole.
+        jig_fs::sync_dir(&self.root)?;
         jig_fs::write_atomic(
             &packs_dir.join(format!("{name}.idx")),
             &encode_idx(pack_len, &pack_hash, entries),

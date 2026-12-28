@@ -8,11 +8,11 @@
 
 use std::path::Path;
 
-use jig_types::tr;
+use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
-use crate::Fail;
 use crate::client::new_request_id;
+use crate::{Fail, style};
 
 /// Sends one `land` request.
 pub(crate) type SendLand<'a> = dyn FnMut(&str, Value) -> Result<Value, Fail> + 'a;
@@ -39,9 +39,13 @@ pub(crate) fn land(
         id
     };
     if let Err(e) = write(file, id, &args) {
-        crate::err(&tr!(
-            es: "Aviso: no se pudo guardar {} ({e}): si este land se queda sin respuesta, mira jig log antes de repetirlo.\n", en: "Warning: could not save {} ({e}): if this land gets no answer, check jig log before repeating it.\n",
-            file.display()
+        let word = msg!(es: "Aviso", en: "Warning").get();
+        crate::err(&style::head(
+            style::bold(word),
+            &tr!(
+                es: "no se pudo guardar {} ({e}): si este land se queda sin respuesta, mira jig log antes de repetirlo", en: "could not save {} ({e}): if this land gets no answer, check jig log before repeating it",
+                file.display()
+            ),
         ));
     }
     let answer = send(id, args);
@@ -88,8 +92,9 @@ pub(crate) fn resume(file: &Path, send: &mut SendLand<'_>) -> Result<Option<Valu
 /// Says that the earlier `land` had entered.
 pub(crate) fn say_entered(earlier: &Value) {
     if let Some(tx) = earlier["result"]["tx"].as_u64() {
-        crate::err(&tr!(
-            es: "Tu jig land anterior había entrado como @{tx} (la respuesta no llegó); la carpeta ya está al día.\n", en: "Your previous jig land had landed as @{tx} (the answer did not arrive); the folder is already up to date.\n"
+        crate::err(&style::head(
+            style::good(&tr!(es: "Ya había entrado @{tx}", en: "Already landed @{tx}")),
+            msg!(es: "tu jig land anterior (la respuesta no llegó); la carpeta está al día", en: "your previous jig land (the answer did not arrive); the folder is up to date").get(),
         ));
     }
 }

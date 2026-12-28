@@ -4,6 +4,32 @@
 //! needs more. [`raise_nofile_limit`] lifts the soft limit as far as the system allows, and [`open_files`]
 //! counts the descriptors the process holds, for `health`.
 
+/// Closes what whoever started this process left open besides the standard three. A server outlives
+/// its caller: holding the write end of one of the caller's pipes keeps its reader waiting for as
+/// long as the server lives. Only descriptors without close-on-exec can have come through `exec`.
+///
+/// Call it first thing in `main`, before any thread and before the process opens anything.
+pub fn close_inherited() {
+    let Ok(list) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    // Collected first: the listing holds a descriptor of its own.
+    let fds: Vec<libc::c_int> = list
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in fds {
+        // SAFETY: nothing in this process owns a descriptor that came through `exec` (the caller
+        // has opened nothing yet); on a closed one both calls only fail.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 /// What the open-file limit was and what it is now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NofileLimit {

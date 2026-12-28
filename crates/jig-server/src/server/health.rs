@@ -50,7 +50,7 @@ pub(super) fn build_id() -> &'static str {
 }
 
 /// Free and total bytes of the volume holding `path` (`df -Pk`, the same on macOS and Linux).
-fn disk(path: &Path) -> Value {
+pub(super) fn disk(path: &Path) -> Value {
     let out = Command::new("df")
         .args(["-Pk"])
         .arg(path)

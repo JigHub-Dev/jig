@@ -9,7 +9,8 @@
 // lang:file
 
 use jig_types::msg;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 
 use jig_core::{diff, draft, line_hunks, split_lines};
 use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, JigError, TxId};
@@ -36,6 +37,25 @@ const RENAME_MAX_FILE: u64 = 256 * 1024;
 const RENAME_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Most deleted/added pairs compared. The budget counts work, not time: pages stay consistent.
 const RENAME_MAX_PAIRS: usize = 250_000;
+
+/// How many whole diffs keep their line totals, so that the pages of an `all` answer count them
+/// once. A few numbers each, whatever the size of the diff.
+const TOTALS_KEPT: usize = 16;
+/// `(the files counted, lines added, lines removed)`, oldest first.
+static TOTALS: Mutex<VecDeque<(Hash, u64, u64)>> = Mutex::new(VecDeque::new());
+
+fn kept_totals(key: &Hash) -> Option<(u64, u64)> {
+    let kept = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().find(|t| t.0 == *key).map(|t| (t.1, t.2))
+}
+
+fn keep_totals(key: Hash, added: u64, removed: u64) {
+    let mut kept = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= TOTALS_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back((key, added, removed));
+}
 
 /// What the caller asked of one answer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -264,6 +284,41 @@ struct Plan<'a> {
     rename_limited: bool,
 }
 
+/// The files of one side that the similarity pass reads: the free and small enough ones, in
+/// order, while the budgets of files and bytes last (`limited` says they did not).
+fn within_budget(
+    side: &[(&str, &Entry)],
+    used: &[bool],
+    read_bytes: &mut u64,
+    limited: &mut bool,
+) -> Vec<usize> {
+    let free = (0..side.len()).filter(|i| !used[*i] && side[*i].1.size <= RENAME_MAX_FILE);
+    let mut out = Vec::new();
+    for (n, i) in free.enumerate() {
+        if n >= RENAME_MAX_SIDE || *read_bytes + side[i].1.size > RENAME_MAX_BYTES {
+            *limited = true;
+            break;
+        }
+        *read_bytes += side[i].1.size;
+        out.push(i);
+    }
+    out
+}
+
+/// What the similarity pass would answer about its budgets, when the sizes alone tell: `None` when
+/// there could be more pairs than `RENAME_MAX_PAIRS`, which only reading the files settles.
+fn limited_by_sizes(
+    gone: &[(&str, &Entry)],
+    born: &[(&str, &Entry)],
+    gone_used: &[bool],
+    born_used: &[bool],
+) -> Option<bool> {
+    let (mut read_bytes, mut limited) = (0, false);
+    let g = within_budget(gone, gone_used, &mut read_bytes, &mut limited).len();
+    let b = within_budget(born, born_used, &mut read_bytes, &mut limited).len();
+    (g * b <= RENAME_MAX_PAIRS).then_some(limited)
+}
+
 /// Lines of a text file as `(hash of the line, bytes it adds up to)`, sorted by hash.
 struct Signature {
     size: u64,
@@ -331,7 +386,7 @@ impl Project {
     /// (same rule as `diff`: identical content or at least 50 % of the lines): the old path and
     /// its entry.
     pub(crate) fn rename_source(&self, changes: &[Change], path: &str) -> Option<(String, Entry)> {
-        let plan = self.plan(changes);
+        let plan = self.plan(changes, Some(path));
         plan.items
             .iter()
             .find(|i| i.op == "rename" && i.path == path)
@@ -341,7 +396,11 @@ impl Project {
     /// Pairs deleted with added files. Exact first (same content hash; among equals, the same file
     /// name wins), then by similarity of lines for small text files, within a fixed budget of
     /// files, bytes and pairs. What is not paired stays a plain delete or add.
-    fn plan<'a>(&self, changes: &'a [Change]) -> Plan<'a> {
+    ///
+    /// With `only`, the rows asked for are those under it: when no added or deleted file is among
+    /// them, no rename can be, and the lines of the others are not read unless `rename_limited`
+    /// depends on them.
+    fn plan<'a>(&self, changes: &'a [Change], only: Option<&str>) -> Plan<'a> {
         let mut items: Vec<Item<'a>> = Vec::new();
         let mut gone: Vec<(&'a str, &'a Entry)> = Vec::new();
         let mut born: Vec<(&'a str, &'a Entry)> = Vec::new();
@@ -392,7 +451,16 @@ impl Project {
                     pairs.push((i, j, 100));
                 }
             }
-            limited = self.similar_pairs(&gone, &born, &mut gone_used, &mut born_used, &mut pairs);
+            let could_rename = (gone.iter().chain(&born)).any(|(p, _)| matches_path(p, only));
+            let known = (!could_rename)
+                .then(|| limited_by_sizes(&gone, &born, &gone_used, &born_used))
+                .flatten();
+            limited = match known {
+                Some(limited) => limited,
+                None => {
+                    self.similar_pairs(&gone, &born, &mut gone_used, &mut born_used, &mut pairs)
+                }
+            };
         }
         for (i, j, pct) in pairs {
             items.push(Item {
@@ -454,13 +522,7 @@ impl Project {
         let mut read_bytes = 0u64;
         let mut sigs = |side: &[(&str, &Entry)], used: &[bool]| -> Vec<(usize, Signature)> {
             let mut out = Vec::new();
-            let free = (0..side.len()).filter(|i| !used[*i] && side[*i].1.size <= RENAME_MAX_FILE);
-            for (n, i) in free.enumerate() {
-                if n >= RENAME_MAX_SIDE || read_bytes + side[i].1.size > RENAME_MAX_BYTES {
-                    limited = true;
-                    break;
-                }
-                read_bytes += side[i].1.size;
+            for i in within_budget(side, used, &mut read_bytes, &mut limited) {
                 if let Some(sig) = self
                     .store
                     .read(&side[i].1.hash)
@@ -605,6 +667,13 @@ impl Project {
         item
     }
 
+    /// Names what the line counts of these rows come from: the contents of both sides.
+    fn totals_key(&self, items: &[&Item<'_>]) -> Option<Hash> {
+        let sides: Vec<_> = items.iter().map(|i| (i.old, i.new, i.similarity)).collect();
+        let bytes = serde_json::to_vec(&(self.store.dir(), sides)).ok()?;
+        Some(Hash::of(&bytes))
+    }
+
     pub(crate) fn diff_of(
         &self,
         label: Value,
@@ -612,7 +681,7 @@ impl Project {
         only: Option<&str>,
         opts: DiffOpts,
     ) -> Value {
-        let plan = self.plan(changes);
+        let plan = self.plan(changes, only);
         let items: Vec<&Item<'_>> = plan
             .items
             .iter()
@@ -639,17 +708,29 @@ impl Project {
                 page.push(d);
             }
             // Totals of the whole change, not only of this page.
-            let (mut added, mut removed) = (0u64, 0u64);
-            for (idx, it) in items.iter().enumerate() {
-                let inside = idx >= opts.from && idx < opts.from + page.len();
-                let d = if inside {
-                    page[idx - opts.from].clone()
-                } else {
-                    self.describe(it)
-                };
-                added += d["added"].as_u64().unwrap_or(0);
-                removed += d["removed"].as_u64().unwrap_or(0);
-            }
+            let whole = opts.from == 0 && page.len() == items.len();
+            let key = (!whole).then(|| self.totals_key(&items)).flatten();
+            let (added, removed) = key.as_ref().and_then(kept_totals).unwrap_or_else(|| {
+                let (mut added, mut removed, mut complete) = (0u64, 0u64, true);
+                for (idx, it) in items.iter().enumerate() {
+                    let inside = idx >= opts.from && idx < opts.from + page.len();
+                    let other;
+                    let d = if inside {
+                        &page[idx - opts.from]
+                    } else {
+                        other = self.describe(it);
+                        &other
+                    };
+                    added += d["added"].as_u64().unwrap_or(0);
+                    removed += d["removed"].as_u64().unwrap_or(0);
+                    // Content that could not be read may be there next time.
+                    complete &= d["note_code"] != "unavailable";
+                }
+                if let Some(key) = key.filter(|_| complete) {
+                    keep_totals(key, added, removed);
+                }
+                (added, removed)
+            });
             out["added"] = json!(added);
             out["removed"] = json!(removed);
             out["from"] = json!(opts.from);
@@ -764,14 +845,14 @@ impl FolderCtx<'_> {
         let (manifest, hash) = match snapshot {
             Some(hex) => {
                 let hash = Hash::from_hex(hex)?;
-                (self.p.store.read_manifest(&hash)?, hash)
+                (self.p.store.manifest_shared(&hash)?, hash)
             }
             None => {
-                let scan = self.scan()?;
+                let scan = self.scan_shared()?;
                 (scan.manifest, scan.hash)
             }
         };
-        let base = self.base()?;
+        let base = self.base_shared()?;
         let label = json!({"kind": "draft", "base_tx": self.card.base_tx});
         let mut out = self.p.diff_of(label, &draft(&base, &manifest), only, opts);
         out["snapshot"] = json!(hash.to_hex());
@@ -782,6 +863,209 @@ impl FolderCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jig_types::{Author, Manifest, RelPath, TxKind, TxRecord};
+
+    struct Fx {
+        _home: tempfile::TempDir,
+        _work: tempfile::TempDir,
+        project: Project,
+    }
+
+    fn fx() -> Fx {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = jig_store::Store::create(home.path(), "p").unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        Fx {
+            _home: home,
+            _work: work,
+            project,
+        }
+    }
+
+    fn file(p: &Project, text: &str) -> Entry {
+        Entry {
+            mode: None,
+            kind: EntryKind::File { executable: false },
+            hash: p.store.put_bytes(text.as_bytes()).unwrap(),
+            size: text.len() as u64,
+        }
+    }
+
+    /// Appends the trunk record `id` that leaves exactly `files`.
+    fn trunk_goes_to(p: &Project, id: u64, files: &[(&str, &str)]) {
+        let (_, from) = p.store.tip_manifest().unwrap();
+        let mut to = Manifest::new();
+        for (path, text) in files {
+            to.insert(RelPath::new(path).unwrap(), file(p, text));
+        }
+        p.store.sync_blobs().unwrap();
+        let record = TxRecord {
+            by_verifier: false,
+            id: TxId(id),
+            parent: TxId(id - 1),
+            manifest: p.store.put_manifest(&to).unwrap(),
+            changes: jig_core::diff(&from, &to),
+            kind: if id == 1 {
+                TxKind::Import
+            } else {
+                TxKind::Land
+            },
+            motive: "m".into(),
+            task: String::new(),
+            author: Author {
+                agent: "other".into(),
+                model: None,
+                human: None,
+                responsible: None,
+            },
+            folder: None,
+            time_unix_ms: 0,
+            dossier: Default::default(),
+        };
+        p.store.append(&record).unwrap();
+    }
+
+    /// A folder of `p` and where it is.
+    fn start(p: &Project) -> (String, std::path::PathBuf) {
+        let started = p.start("task", Some("a1"), None).unwrap();
+        (
+            started["folder"].as_str().unwrap().to_string(),
+            started["path"].as_str().unwrap().into(),
+        )
+    }
+
+    #[test]
+    fn every_page_of_a_diff_carries_the_totals_of_the_whole_change() {
+        let fx = fx();
+        trunk_goes_to(&fx.project, 1, &[("seed", "s\n")]);
+        let (folder, dir) = start(&fx.project);
+        for k in 0..3 {
+            let text: String = (0..30_000)
+                .map(|n| format!("file {k} line {n}\n"))
+                .collect();
+            std::fs::write(dir.join(format!("f{k}.txt")), text).unwrap();
+        }
+        let draft = |opts, snapshot: Option<&str>| {
+            fx.project
+                .diff_draft(&folder, Some("a1"), None, opts, snapshot)
+                .unwrap()
+        };
+        let stat = draft(
+            DiffOpts {
+                stat: true,
+                ..DiffOpts::default()
+            },
+            None,
+        );
+        assert_eq!(stat["added"], 90_000);
+        let snapshot = stat["snapshot"].as_str().unwrap();
+        let (mut from, mut pages, mut shown) = (0, 0, 0);
+        loop {
+            let opts = DiffOpts {
+                all: true,
+                from,
+                ..DiffOpts::default()
+            };
+            let page = draft(opts, Some(snapshot));
+            assert_eq!(page["added"], stat["added"], "page from {from}");
+            assert_eq!(page["removed"], stat["removed"], "page from {from}");
+            pages += 1;
+            shown += page["files"].as_array().unwrap().len();
+            match page["next"].as_u64() {
+                Some(next) => from = next as usize,
+                None => break,
+            }
+        }
+        assert!(pages > 1, "the change should not fit in one page");
+        assert_eq!(shown, 3);
+    }
+
+    #[test]
+    fn a_diff_of_one_path_says_what_the_whole_diff_says_of_it() {
+        let fx = fx();
+        let p = &fx.project;
+        let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
+        let edited = body.replace("line 7\n", "seven\n");
+        let path = |s: &str| RelPath::new(s).unwrap();
+        let changes = [
+            Change {
+                path: path("a/old.txt"),
+                op: ChangeOp::Delete(file(p, &body)),
+            },
+            Change {
+                path: path("b/new.txt"),
+                op: ChangeOp::Add(file(p, &edited)),
+            },
+            Change {
+                path: path("c.txt"),
+                op: ChangeOp::Modify {
+                    from: file(p, "one\n"),
+                    to: file(p, "two\n"),
+                },
+            },
+        ];
+        let of = |only| p.diff_of(json!(null), &changes, only, DiffOpts::default());
+        let whole = of(None);
+        assert_eq!(whole["files"][0]["op"], "rename", "{whole}");
+        for (only, row) in [("a/old.txt", 0), ("b", 0), ("c.txt", 1)] {
+            let one = of(Some(only));
+            assert_eq!(one["files"], json!([whole["files"][row]]), "{only}");
+            assert_eq!(one["rename_limited"], whole["rename_limited"], "{only}");
+        }
+    }
+
+    #[test]
+    fn the_sizes_alone_answer_what_the_rename_search_would_say_of_its_budgets() {
+        let fx = fx();
+        // No content is in the store: only the budgets are compared.
+        let entry = |size| Entry {
+            mode: None,
+            kind: EntryKind::File { executable: false },
+            hash: Hash([7; 32]),
+            size,
+        };
+        let cases = [
+            (3, 10, 3, false),
+            (RENAME_MAX_SIDE + 1, 1, 1, true),
+            (200, RENAME_MAX_FILE, 1, true),
+            (1, RENAME_MAX_FILE + 1, 1, false),
+        ];
+        for (gone, size, born, limited) in cases {
+            let e = entry(size);
+            let gone: Vec<(&str, &Entry)> = vec![("g", &e); gone];
+            let born: Vec<(&str, &Entry)> = vec![("b", &e); born];
+            let (mut gu, mut bu) = (vec![false; gone.len()], vec![false; born.len()]);
+            assert_eq!(limited_by_sizes(&gone, &born, &gu, &bu), Some(limited));
+            let searched =
+                fx.project
+                    .similar_pairs(&gone, &born, &mut gu, &mut bu, &mut Vec::new());
+            assert_eq!(searched, limited);
+        }
+        // More pairs than the budget: only reading the files tells.
+        let e = entry(1);
+        let many: Vec<(&str, &Entry)> = vec![("g", &e); 600];
+        let free = vec![false; 600];
+        assert_eq!(limited_by_sizes(&many, &many, &free, &free), None);
+    }
+
+    #[test]
+    fn status_of_a_clean_folder_at_the_tip_has_nothing_to_join_and_behind_it_does() {
+        let fx = fx();
+        trunk_goes_to(&fx.project, 1, &[("doc.txt", "one\n")]);
+        let (folder, _) = start(&fx.project);
+        let status = || fx.project.status(&folder, Some("a1"), true).unwrap();
+        let clean = status();
+        for key in ["behind", "conflicts", "joined"] {
+            assert_eq!(clean[key], json!([]), "{key}: {clean}");
+        }
+        assert_eq!(clean["behind_total"], 0);
+        assert_eq!(clean["draft"]["total"], 0);
+        trunk_goes_to(&fx.project, 2, &[("doc.txt", "two\n")]);
+        let behind = status();
+        assert_eq!(behind["behind_total"], 1, "{behind}");
+        assert_eq!(behind["behind"][0]["path"], "doc.txt", "{behind}");
+    }
 
     #[test]
     fn hunks_carry_the_numbers_and_the_lines_of_the_diff() {

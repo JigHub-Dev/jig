@@ -9,7 +9,7 @@ use jig_types::{msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::new_request_id;
-use crate::{App, EXIT_OTHER, EXIT_UNTRUSTED, Fail, err, out, term};
+use crate::{App, EXIT_OTHER, EXIT_UNTRUSTED, Fail, err, out, style, term};
 
 // lang:begin
 /// A text field of a trust state, ready for the terminal.
@@ -156,6 +156,14 @@ pub(crate) fn confirm(question: &str) -> bool {
 }
 
 // lang:begin
+fn not_approved() -> String {
+    style::bad(msg!(es: "Sin aprobar", en: "Not approved").get())
+}
+
+fn not_accepted() -> String {
+    style::bad(msg!(es: "No aceptado", en: "Not accepted").get())
+}
+
 impl App {
     /// Only a person at a terminal is asked: never an agent, a hook, `--json` or a pipe.
     pub(crate) fn can_ask(&self) -> bool {
@@ -218,7 +226,8 @@ impl App {
                 json!({"ok": false, "error": {"code": "Forbidden", "message": message}})
             ));
         } else {
-            err(&format!("jig: {message}\n"));
+            let word = msg!(es: "No ejecutado", en: "Not run").get();
+            err(&style::head(style::bad(word), message));
         }
         code
     }
@@ -232,12 +241,16 @@ impl App {
         let mut question = listing(state);
         if let Some(why) = too_long(state) {
             if !pinned {
-                err(&tr!(
-                    es: "{question}{} y, si estás de acuerdo, aprueba con: jig --server {} --project {} trust --hash {}\n", en: "{question}{} and, if you agree, approve with: jig --server {} --project {} trust --hash {}\n",
-                    read_first(state, &why),
+                let approve = tr!(
+                    es: "si estás de acuerdo: jig --server {} --project {} trust --hash {}", en: "if you agree: jig --server {} --project {} trust --hash {}",
                     field(state, "server"),
                     field(state, "project"),
                     field(state, "hash"),
+                );
+                err(&format!(
+                    "{question}{}{}",
+                    style::head(not_approved(), &read_first(state, &why)),
+                    style::next(&approve)
                 ));
                 return false;
             }
@@ -262,9 +275,9 @@ impl App {
 
     /// One line that says what to ask the person for; nothing was approved.
     fn waiting(&self, state: &Value) -> u8 {
-        err(&format!(
-            "jig: {}\n",
-            state["ask"].as_str().unwrap_or_default()
+        err(&style::head(
+            not_approved(),
+            state["ask"].as_str().unwrap_or_default(),
         ));
         EXIT_UNTRUSTED
     }
@@ -274,9 +287,9 @@ impl App {
     pub(crate) fn accept_rules(&self, project: &str, tx: u64, reason: &str) -> u8 {
         let local = self.client.remote.is_none();
         if (local && !self.can_ask()) || self.agent_id().is_some() {
-            err(&tr!(
-                es: "jig: aceptar reglas de verde lo decide una persona, no un agente: pídele que corra en su terminal interactiva «jig --project {project} verify --accept-rules @{tx} --reason \"motivo\"» (sin JIG_AGENT ni --json)\n", en: "jig: a person decides to accept green rules, not an agent: ask them to run in their interactive terminal “jig --project {project} verify --accept-rules @{tx} --reason \"reason\"” (without JIG_AGENT or --json)\n"
-            ));
+            let why = msg!(es: "aceptar reglas de verde lo decide una persona, no un agente", en: "a person decides to accept green rules, not an agent").get();
+            let how = tr!(es: "pídele que corra en su terminal interactiva: jig --project {project} verify --accept-rules @{tx} --reason \"motivo\" (sin JIG_AGENT ni --json)", en: "ask them to run in their interactive terminal: jig --project {project} verify --accept-rules @{tx} --reason \"reason\" (without JIG_AGENT or --json)");
+            err(&(style::head(not_accepted(), why) + &style::next(&how)));
             return EXIT_UNTRUSTED;
         }
         let args = json!({"project": project, "tx": tx, "preview": true});
@@ -294,7 +307,8 @@ impl App {
             if !confirm(&tr!(
                 es: "Con @{tx} de {project} dejan de aplicarse estas reglas de verde:\n{waived}¿Aceptarlo? [s/N] ", en: "With @{tx} of {project} these green rules stop applying:\n{waived}Accept it? [y/N] "
             )) {
-                err(msg!(es: "No se aceptó nada.\n", en: "Nothing was accepted.\n").get());
+                let nothing = msg!(es: "no se cambió nada", en: "nothing changed").get();
+                err(&style::head(not_accepted(), nothing));
                 return EXIT_UNTRUSTED;
             }
         }
@@ -303,14 +317,17 @@ impl App {
             json!({"project": project, "tx": tx, "reason": reason}),
         );
         self.finish(r, |_| {
-            tr!(es: "Aceptado: desde @{tx} valen sus reglas de verde. Queda anotado. Verifícalo: jig verify --now\n", en: "Accepted: from @{tx} its green rules apply. It is noted. Verify it: jig verify --now\n")
+            let word = tr!(es: "Aceptado @{tx}", en: "Accepted @{tx}");
+            let what = msg!(es: "desde ahí valen sus reglas de verde; queda anotado", en: "from there its green rules apply; it is noted").get();
+            style::head(style::good(&word), what) + &style::next("jig verify --now")
         })
     }
 
     /// `jig trust [--hash <huella> | --always | --revoke]`.
     pub(crate) fn trust(&self, hash: Option<&str>, always: bool, revoke: bool) -> u8 {
         if self.client.remote.is_some() {
-            err(msg!(es: "Las órdenes se aprueban sobre un clon de esta máquina: jig clone primero.\n", en: "Commands are approved on a clone of this machine: jig clone first.\n").get());
+            let why = msg!(es: "las órdenes se aprueban sobre un clon de esta máquina", en: "commands are approved on a clone of this machine").get();
+            err(&(style::head(not_approved(), why) + &style::next("jig clone")));
             return EXIT_OTHER;
         }
         let project = match self.project() {
@@ -338,26 +355,27 @@ impl App {
             0
         };
         if revoke {
-            return say(
-                &tr!(es: "Retiradas las aprobaciones de {project}.\n", en: "Approvals of {project} withdrawn.\n"),
-            );
+            let word = msg!(es: "Retiradas", en: "Withdrawn").get();
+            let what = tr!(es: "las aprobaciones de {project}", en: "the approvals of {project}");
+            return say(&style::head(style::good(word), &what));
         }
         if local || (!declared && !always) {
-            return say(&tr!(
-                es: "Nada que aprobar: {project} es de esta máquina o no declara órdenes.\n", en: "Nothing to approve: {project} belongs to this machine or declares no commands.\n"
-            ));
+            let word = msg!(es: "Nada que aprobar", en: "Nothing to approve").get();
+            let why = tr!(es: "{project} es de esta máquina o no declara órdenes", en: "{project} belongs to this machine or declares no commands");
+            return say(&style::head(style::good(word), &why));
         }
         // Where nobody can be asked, the set is still printed for whoever reads the output.
         if !self.cli.json && !self.can_ask() {
             out(&listing(state));
         }
         if state["always"] == true {
-            return say(msg!(es: "Ya tiene permiso permanente (jig trust --revoke lo quita).\n", en: "It already has standing permission (jig trust --revoke removes it).\n").get());
+            let word = msg!(es: "Ya permitido", en: "Already allowed").get();
+            let what = msg!(es: "permiso permanente (jig trust --revoke lo quita)", en: "standing permission (jig trust --revoke removes it)").get();
+            return say(&style::head(style::good(word), what));
         }
         if !always && state["trusted"] == true {
-            return say(
-                msg!(es: "Ya están aprobadas.\n", en: "They are already approved.\n").get(),
-            );
+            let word = msg!(es: "Ya aprobadas", en: "Already approved").get();
+            return say(&style::head(style::good(word), ""));
         }
         if !self.can_ask() {
             return self.waiting(state);
@@ -369,11 +387,13 @@ impl App {
         if let Some(hash) = hash
             && state["hash"] != hash
         {
-            err(msg!(es: "Esa huella no es la de las órdenes actuales: revísalas con jig trust.\n", en: "That hash is not the one of the current commands: review them with jig trust.\n").get());
+            let why = msg!(es: "esa huella no es la de las órdenes actuales", en: "that hash is not the one of the current commands").get();
+            err(&(style::head(not_approved(), why) + &style::next("jig trust")));
             return EXIT_OTHER;
         }
         if self.ask_trust(state, hash.is_some()) {
-            out(msg!(es: "Aprobadas.\n", en: "Approved.\n").get());
+            let word = msg!(es: "Aprobadas", en: "Approved").get();
+            out(&style::head(style::good(word), ""));
             return 0;
         }
         self.waiting(state)
@@ -385,11 +405,12 @@ impl App {
         if let Some(why) = too_long(state)
             && state["trusted"] != true
         {
-            err(&tr!(
-                es: "{}{} y aprueba primero con jig trust --hash {}. No se aprobó nada.\n", en: "{}{} and approve first with jig trust --hash {}. Nothing was approved.\n",
+            let first = tr!(es: "aprueba primero: jig trust --hash {}", en: "approve first: jig trust --hash {}", field(state, "hash"));
+            err(&format!(
+                "{}{}{}",
                 listing(state),
-                read_first(state, &why),
-                field(state, "hash"),
+                style::head(not_approved(), &read_first(state, &why)),
+                style::next(&first)
             ));
             return EXIT_UNTRUSTED;
         }
@@ -400,15 +421,16 @@ impl App {
             field(state, "server"),
         );
         if !confirm(&question) {
-            err(msg!(es: "No se aprobó nada.\n", en: "Nothing was approved.\n").get());
+            err(&style::head(not_approved(), ""));
             return EXIT_UNTRUSTED;
         }
         let approve =
             json!({"project": state["project"], "approve": state["hash"], "always": true});
         let approved = self.request("trust", approve);
         self.finish(approved, |_| {
-            msg!(es: "Permiso permanente guardado (jig health lo muestra; jig trust --revoke lo quita).\n", en: "Standing permission saved (jig health shows it; jig trust --revoke removes it).\n").get()
-                .to_string()
+            let word = msg!(es: "Permiso permanente", en: "Standing permission").get();
+            let what = msg!(es: "guardado · jig health lo muestra, jig trust --revoke lo quita", en: "saved · jig health shows it, jig trust --revoke removes it").get();
+            style::head(style::good(word), what)
         })
     }
 }

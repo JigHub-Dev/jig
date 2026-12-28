@@ -4,7 +4,8 @@
 //! and served by a `jigd` of its own that `jig` starts when needed. Working folders, photos, `sync` and the
 //! conflict marks are the ordinary ones. The differences:
 //!
-//! * only [`Project::pull`] writes the replica's trunk, with what the server says entered;
+//! * only [`Project::pull`] writes the replica's trunk, with what the server says entered, and
+//!   [`Project::take_in`], with a change of this copy that the server says entered next;
 //! * `land` sends the folder's change with what it started from, and the server joins it;
 //! * the request is saved in the folder before it is sent, so a lost answer is asked again with the same
 //!   id and nothing enters twice;
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -40,6 +41,7 @@ use serde_json::{Value, json};
 use crate::card::{FolderCard, FolderState};
 use crate::folder_ops::is_scratch_notes;
 use crate::project::{FolderCtx, Project};
+use crate::rulemerge::{MergeKit, draft_config};
 use crate::server::Server;
 use crate::trust::SERVER_FILE;
 use crate::util::{Args, Result, now_ms};
@@ -80,10 +82,17 @@ const BLOB_BATCH: usize = 500;
 const BLOB_PAGE: u64 = 2 * 1024 * 1024;
 /// The pages of contents asked at once, each over its own connection (the runner's client keeps as
 /// many). Memory: a lane holds one answer (at most 16 MiB uncompressed, `jig_runner::client`) and
-/// hands its contents over before asking again, so there are at most this many times that in flight,
-/// besides the page being stored. A content bigger than a page is put together by one lane only: at
-/// most two are held, the one arriving and the one being stored.
+/// hands its contents to its own writer before asking again, so there are at most this many times
+/// that in flight, besides the page each writer is storing. A content bigger than a page is put
+/// together by one lane only: at most two are held, the one arriving and the one being stored.
 const LANES: usize = 6;
+
+thread_local! {
+    /// The health of the trunk kept in that directory, asked while the `sync` this thread serves
+    /// brought it (`None`: that server does not offer the question).
+    static HEALTH: std::cell::RefCell<Option<(PathBuf, Option<Value>)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Where the trunk of a replica is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +122,81 @@ fn request_id() -> String {
     )
 }
 
-/// One copy at a time: two would append the same records.
+/// Who writes the trunk of a copy: one at a time, or two would append the same records.
+#[derive(Default)]
+struct Writers {
+    state: Mutex<Writing>,
+    free: Condvar,
+}
+
+#[derive(Default)]
+struct Writing {
+    busy: bool,
+    /// How many pulls have begun.
+    begun: u64,
+    /// The last pull that ended, by its number, and how.
+    ended: Option<(u64, Result<()>)>,
+}
+
+/// The right to write; given back when dropped, also by a panic.
+struct Turn<'a>(&'a Writers);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().busy = false;
+        self.0.free.notify_all();
+    }
+}
+
+impl Writers {
+    /// Those of the trunk kept in `dir`.
+    fn of(dir: &Path) -> Arc<Writers> {
+        static ALL: Mutex<BTreeMap<PathBuf, Arc<Writers>>> = Mutex::new(BTreeMap::new());
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(all.entry(dir.to_path_buf()).or_default())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Writing> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn turn(&self) -> Turn<'_> {
+        let mut state = self.lock();
+        while state.busy {
+            state = self.free.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.busy = true;
+        Turn(self)
+    }
+
+    /// Runs `pull`, or waits for one that began after this call, whose answer is as new: agents that
+    /// ask at the same time share a request instead of queueing one each.
+    fn pull(&self, pull: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut state = self.lock();
+        let enough = state.begun + 1;
+        let turn = loop {
+            if let Some((number, how)) = &state.ended
+                && *number >= enough
+            {
+                return how.clone();
+            }
+            if !state.busy {
+                state.busy = true;
+                break Turn(self);
+            }
+            state = self.free.wait(state).unwrap_or_else(|e| e.into_inner());
+        };
+        state.begun += 1;
+        let number = state.begun;
+        drop(state);
+        let how = pull();
+        self.lock().ended = Some((number, how.clone()));
+        drop(turn);
+        how
+    }
+}
+
+/// One new copy at a time: two would make the same one.
 fn one_pull() -> MutexGuard<'static, ()> {
     static PULL: Mutex<()> = Mutex::new(());
     PULL.lock().unwrap_or_else(|e| e.into_inner())
@@ -127,6 +210,14 @@ fn refused(replica: &Replica, why: &str) -> JigError {
         tr!(es: "{} ya no deja trabajar en {} a esta máquina ({why}): la sesión caducó, se revocó o no tiene permiso. Entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar", en: "{} no longer lets this machine work on {} ({why}): the session expired, was revoked or has no permission. Sign in again with jig login {} and retry; your work stays on this computer, nothing deleted", replica.url, replica.project, replica.url),
     )
     .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+}
+
+/// The copies whose server refused this session a `land` for lack of permission: the home of the
+/// server and the project. Only in memory: forgotten when a `land` enters, and with this `jigd`.
+static NO_WRITE: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+fn no_write() -> MutexGuard<'static, BTreeSet<(PathBuf, String)>> {
+    NO_WRITE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A copy without a session never writes to its server.
@@ -198,9 +289,10 @@ fn anonymous_error(replica: &Replica, error: &Value) -> JigError {
 fn read_only(replica: &Replica, needed: &str) -> JigError {
     JigError::new(
         ErrorCode::Forbidden,
-        tr!(es: "{} no deja a esta máquina entrar cambios en {}: su sesión no tiene el permiso {needed} (un proyecto público se puede leer y clonar, no escribir). Si debería tenerlo, entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar", en: "{} does not let this machine land changes on {}: its session does not have the {needed} permission (a public project can be read and cloned, not written). If it should have it, sign in again with jig login {} and retry; your work stays on this computer, nothing deleted", replica.url, replica.project, replica.url),
+        tr!(es: "{} no deja a esta máquina entrar cambios en {}: su sesión no tiene el permiso {needed} (un proyecto público se puede leer y clonar, no escribir). Puedes proponer tu cambio a quien lleva el proyecto (jig diff lo muestra). Si deberías tener el permiso, entra de nuevo con jig login {} y repite; tu trabajo sigue en este equipo, sin borrar", en: "{} does not let this machine land changes on {}: its session does not have the {needed} permission (a public project can be read and cloned, not written). You can propose your change to whoever runs the project (jig diff shows it). If you should have the permission, sign in again with jig login {} and retry; your work stays on this computer, nothing deleted", replica.url, replica.project, replica.url),
     )
-    .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project}))
+    .with_details(json!({"reason": "access", "server": replica.url, "project": replica.project,
+        "needed": needed}))
 }
 
 const IMITATION: Text = msg!(
@@ -403,11 +495,13 @@ fn fetch_blobs(source: &Source<'_>, store: &Store, tx: u64, tree: &Manifest) -> 
     fetch_these(source, store, tx, missing)
 }
 
+/// The stores whose tip [`repair_once`] has read whole.
+static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
 /// Stores again the contents of the tip that no longer read as their hash says (a power cut can
 /// leave one of zeros with its length, which [`fetch_blobs`] takes for present). Hashing the whole
 /// tip is done once per store in the life of this process: a cut ends it.
 fn repair_once(source: &Source<'_>, store: &Store) -> Result<()> {
-    static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     let checked = || CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     let root = store.root_dir();
     let tip = store.tip().0;
@@ -450,9 +544,10 @@ fn shared_out(missing: BTreeMap<String, u64>) -> (Vec<Vec<String>>, Vec<Vec<Stri
     (alone, pages)
 }
 
-/// Asks for the contents in [`LANES`] pages at once and stores them as they arrive. Only this thread
-/// writes, so the store sees one writer and the operation's trial (`jig_store::Trial`, which follows
-/// the thread) still covers it. The first failure stops the lanes and is the answer.
+/// Asks for the contents in [`LANES`] pages at once. Each lane has a thread that stores what it
+/// brings, so one content's file does not wait for another's; the writers run under the operation's
+/// trial (`jig_store::Trial`, which follows the thread). The first failure stops the lanes and is the
+/// answer.
 fn fetch_these(
     source: &Source<'_>,
     store: &Store,
@@ -462,14 +557,38 @@ fn fetch_these(
     let (alone, pages) = shared_out(missing);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<JigError>> = Mutex::new(None);
     let lang = jig_types::lang::current();
+    let trial = jig_store::Trial::current();
     std::thread::scope(|scope| {
-        let (hand, arrived) = sync_channel::<Result<Vec<Vec<u8>>>>(0);
-        let (next, stop, pages) = (&next, &stop, &pages);
+        let (next, stop, failed, pages) = (&next, &stop, &failed, &pages);
         // What is bigger than a page goes by the first lane only, one after another.
         let mut first = alone.as_slice();
         for _ in 0..LANES.min(alone.len() + pages.len()) {
-            let (hand, alone) = (hand.clone(), std::mem::take(&mut first));
+            let (hand, arrived) = sync_channel::<Result<Vec<Vec<u8>>>>(0);
+            let (trial, alone) = (trial.clone(), std::mem::take(&mut first));
+            scope.spawn(move || {
+                let _lang = jig_types::lang::enter(Some(lang));
+                // Leaving drops `arrived`, so the lane waiting to hand over is let go.
+                let store_all = move || -> Result<()> {
+                    arrived.into_iter().try_for_each(|contents| {
+                        contents?
+                            .iter()
+                            .try_for_each(|bytes| store.put_bytes(bytes).map(drop))
+                    })
+                };
+                let done = match &trial {
+                    Some(trial) => trial.run(store_all),
+                    None => store_all(),
+                };
+                if let Err(e) = done {
+                    stop.store(true, Ordering::Relaxed);
+                    failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(e);
+                }
+            });
             scope.spawn(move || {
                 let _lang = jig_types::lang::enter(Some(lang));
                 let queued = std::iter::from_fn(|| pages.get(next.fetch_add(1, Ordering::Relaxed)));
@@ -484,16 +603,11 @@ fn fetch_these(
                 }
             });
         }
-        drop(hand);
-        // Leaving drops `arrived`, so a lane waiting to hand over is let go.
-        let done = arrived.into_iter().try_for_each(|contents| {
-            contents?
-                .iter()
-                .try_for_each(|bytes| store.put_bytes(bytes).map(drop))
-        });
-        stop.store(true, Ordering::Relaxed);
-        done
-    })
+    });
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 // lang:begin
@@ -575,6 +689,9 @@ fn placeholder(id: u64, manifest: Hash) -> TxRecord {
     }
 }
 
+/// The placeholders written at once when a copy is made.
+const RECORD_RUN: usize = 4096;
+
 /// The first copy: the tree of the server's tip, under the server's `@N`.
 fn first_copy(source: &Source<'_>, store: &Store, first: Value) -> Result<()> {
     let (tip, tree) = fetch_tree(source, None, Some(first))?;
@@ -582,8 +699,11 @@ fn first_copy(source: &Source<'_>, store: &Store, first: Value) -> Result<()> {
     store.put_bytes(&[])?;
     let hash = store.put_manifest(&tree)?;
     store.sync_blobs()?;
-    for id in 1..tip {
-        store.append_unsynced(&placeholder(id, hash))?;
+    for from in (1..tip).step_by(RECORD_RUN) {
+        let run: Vec<TxRecord> = (from..tip.min(from + RECORD_RUN as u64))
+            .map(|id| placeholder(id, hash))
+            .collect();
+        store.append_run_unsynced(&run)?;
     }
     let mut record = placeholder(tip, hash);
     record.changes = tree
@@ -661,9 +781,13 @@ fn catch_up_once(source: &Source<'_>, store: &Store) -> Result<()> {
         return Ok(());
     };
     let mut tree = store.manifest(TxId(have))?;
+    // The contents of the tip this copy had came with it: only what the records bring can be missing.
+    // A tree fetched whole is looked at whole.
+    let mut whole = false;
     for record in &records {
         tree = applied(tree, &record.changes);
         if store.put_manifest(&tree)? != record.manifest {
+            whole = true;
             tree = fetch_tree(source, Some(record.id.0), None)?.1;
             if store.put_manifest(&tree)? != record.manifest {
                 return Err(JigError::corrupt(tr!(es: "el árbol de {} no coincide con su registro", en: "the tree of {} does not match its record", record.id))
@@ -671,7 +795,17 @@ fn catch_up_once(source: &Source<'_>, store: &Store) -> Result<()> {
             }
         }
     }
-    fetch_blobs(source, store, last, &tree)?;
+    if whole {
+        fetch_blobs(source, store, last, &tree)?;
+    } else {
+        let changed: BTreeSet<_> = (records.iter())
+            .flat_map(|r| r.changes.iter().map(|c| &c.path))
+            .collect();
+        let brought = (changed.into_iter())
+            .filter_map(|path| Some((path.clone(), *tree.get(path)?)))
+            .collect();
+        fetch_blobs(source, store, last, &Manifest { entries: brought })?;
+    }
     store.sync_blobs()?;
     for record in &records {
         store.append_unsynced(record)?;
@@ -787,10 +921,116 @@ impl Project {
         let Some(replica) = self.replica() else {
             return Ok(());
         };
-        let _one = one_pull();
-        let source = Source::new(&self.home, &replica);
-        catch_up(&source, &self.store)?;
-        repair_once(&source, &self.store)
+        Writers::of(self.store.dir()).pull(|| {
+            let source = Source::new(&self.home, &replica);
+            catch_up(&source, &self.store)?;
+            repair_once(&source, &self.store)
+        })
+    }
+
+    /// Sends the `land` and, at the same time, brings what the others landed before it, which would
+    /// otherwise be a second round trip after the answer. It is only an advance to the copy of the
+    /// trunk, like that of the tick: no folder is touched, its failure is nobody's, and what the
+    /// `land` answers decides what is done next.
+    fn land_asking_ahead(&self, replica: &Replica, pending: &Pending) -> Result<Value> {
+        std::thread::scope(|scope| {
+            let _ = std::thread::Builder::new()
+                .name("jig-ahead".into())
+                .spawn_scoped(scope, || drop(self.pull()));
+            ask(&self.home, replica, &pending.id, "land", &pending.args)
+        })
+    }
+
+    /// [`Project::pull`], asking at the same time for the health of the trunk that the answer to
+    /// `sync` carries: it waits one round trip and not two.
+    fn pull_asking_health(&self, replica: &Replica) -> Result<()> {
+        let (pulled, health) = std::thread::scope(|scope| {
+            let asked = std::thread::Builder::new()
+                .name("jig-health".into())
+                .spawn_scoped(scope, || self.ask_health(replica));
+            let pulled = self.pull();
+            (pulled, asked.ok().and_then(|asked| asked.join().ok()))
+        });
+        pulled?;
+        HEALTH.set(health.map(|view| (self.store.dir().to_path_buf(), view)));
+        Ok(())
+    }
+
+    /// After `e`, which stopped an order: whether it was for a content of the tip this copy had
+    /// lost, and it is here again. The whole tip is read once more.
+    pub(crate) fn brought_back(&self, e: &JigError) -> bool {
+        let lost = || {
+            self.store.manifest(self.store.tip()).is_ok_and(|tip| {
+                (tip.entries.values())
+                    .any(|e| e.kind != EntryKind::Dir && !self.store.has_content(&e.hash, e.size))
+            })
+        };
+        let may_be = match e.code {
+            ErrorCode::Corrupt => true,
+            // Said of a folder too.
+            ErrorCode::NotFound => self.replica().is_some() && lost(),
+            _ => false,
+        };
+        if !may_be || self.replica().is_none() {
+            return false;
+        }
+        if let Some(checked) = CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            checked.remove(self.store.root_dir());
+        }
+        self.pull().is_ok()
+    }
+
+    /// Writes in the copy the change of a `land` the server answered as entered, without asking for
+    /// it: `false` when it has to be asked. Taken only when it is the one right after the copy's tip
+    /// and the tree made here has the name the server gave: what others landed in between, or a file
+    /// the server joined, makes another tree.
+    fn take_in(&self, answer: &Value, pending: &Pending) -> Result<bool> {
+        let (Some(tx), Some(manifest)) = (
+            answer["tx"].as_u64().filter(|_| answer["landed"] == true),
+            (answer["manifest"].as_str()).and_then(|h| Hash::from_hex(h).ok()),
+        ) else {
+            return Ok(false);
+        };
+        let writers = Writers::of(self.store.dir());
+        let _turn = writers.turn();
+        let tip = self.store.tip();
+        if tip.0 + 1 != tx {
+            // Already here, brought by a pull that came after it entered.
+            return Ok(tip.0 >= tx && self.store.record(TxId(tx))?.manifest == manifest);
+        }
+        let before = self.store.manifest(tip)?;
+        // The server is sent no mode: a file keeps the one the trunk has for it, as in
+        // [`crate::inline_land::applied`]. A trunk brought from a machine with a umask of 002 has one
+        // for every file.
+        let mut sent = pending.sent.clone();
+        for change in &mut sent {
+            if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &mut change.op {
+                let old = before.get(&change.path).filter(|old| old.kind == e.kind);
+                e.mode = old.and_then(|old| old.mode);
+            }
+        }
+        let after = applied(before.clone(), &sent);
+        if after.hash() != manifest {
+            return Ok(false);
+        }
+        // As in a pull: the tree first, and then the record that names it. Cut in between, the copy is
+        // still at its tip and the next pull brings the change.
+        let stored = self.store.put_manifest(&after)?;
+        self.store.sync_blobs()?;
+        crate::util::crash_point("copy_tree_kept");
+        let said = |key: &str| pending.args[key].as_str().map(str::to_string);
+        let mut record = placeholder(tx, stored);
+        record.changes = jig_core::diff(&before, &after);
+        record.motive = said("motive").unwrap_or_default();
+        record.task = said("task").unwrap_or_default();
+        record.author.agent = said("agent").unwrap_or_else(|| "agent".into());
+        record.author.model = said("model");
+        record.author.human = said("human");
+        record.time_unix_ms = now_ms();
+        self.store.append_unsynced(&record)?;
+        self.store.sync_log()?;
+        crate::util::crash_point("copy_change_kept");
+        Ok(true)
     }
 
     /// [`Project::pull`] when the server says its tip is not the copy's: one small request, so it can
@@ -821,13 +1061,24 @@ impl Project {
         }
     }
 
+    /// For the answers of a copy nothing can land from, with no session or with one its server
+    /// refused: the server, and whether there is a session.
+    pub(crate) fn no_land(&self) -> Option<Value> {
+        let replica = self.replica()?;
+        let session = has_session(&self.home);
+        if session && !no_write().contains(&(self.home.clone(), replica.project.clone())) {
+            return None;
+        }
+        Some(json!({"server": replica.url, "session": session}))
+    }
+
     /// What the tick does for a copy. One without a session is left alone: its reads are counted.
     pub(crate) fn follow_tick(&self) {
         if self.replica().is_none() || !has_session(&self.home) {
             return;
         }
         let _ = self.pull_if_moved();
-        self.announce();
+        self.announce(None);
     }
 
     fn busy_cards(&self) -> Vec<FolderCard> {
@@ -840,9 +1091,14 @@ impl Project {
     /// `<person>/<agent>` under the session of a person, and the end of those that hold nothing any
     /// more. What is said is read at the moment of saying it, so two that cross leave the latest. A
     /// failure is nobody's error: the row expires by itself.
-    pub(crate) fn announce(&self) {
-        // The agents each project of this process has a row for.
-        static SAID: Mutex<BTreeSet<(PathBuf, String, String)>> = Mutex::new(BTreeSet::new());
+    ///
+    /// With `folder`, the one an order has just photographed, only the row of its agent is said, from
+    /// that photo: the other folders of the copy, which may be many, are not walked for an order that
+    /// did not touch them. The tick walks them all.
+    pub(crate) fn announce(&self, folder: Option<&str>) {
+        // The agents each project of this process has a row for, and its id.
+        static SAID: Mutex<BTreeMap<(PathBuf, String, String), Value>> =
+            Mutex::new(BTreeMap::new());
         let Some(replica) = self.replica() else {
             return;
         };
@@ -875,7 +1131,7 @@ impl Project {
         let say = |args: &Value| ask(&self.home, &replica, &request_id(), "presence", args);
         // The ends go first: a server that keeps one row for all of them then has it back below.
         let gone: Vec<_> = said
-            .iter()
+            .keys()
             .filter(|(home, project, name)| {
                 *home == self.home && *project == replica.project && !agents.contains_key(name)
             })
@@ -895,12 +1151,26 @@ impl Project {
             let Some(last) = cards.last() else {
                 continue;
             };
+            let its = folder.filter(|f| cards.iter().any(|c| c.id == *f));
+            if folder.is_some()
+                && its.is_none()
+                && let Some(row) = said.get(&ours(name))
+            {
+                for card in cards {
+                    rows.insert(card.id.clone(), row.clone());
+                }
+                continue;
+            }
             let mut paths = BTreeSet::new();
             for card in cards {
-                // Scanned: an edit with no order of jig is in no photo yet.
-                let changed = self.with_folder(&card.id, |ctx| {
-                    Ok(jig_core::draft(&ctx.base()?, &ctx.scan()?.manifest))
-                });
+                let changed = if its == Some(card.id.as_str()) {
+                    self.card_draft(card)
+                } else {
+                    // Scanned: an edit with no order of jig is in no photo yet.
+                    self.with_folder(&card.id, |ctx| {
+                        Ok(jig_core::draft(&ctx.base()?, &ctx.scan()?.manifest))
+                    })
+                };
                 for change in changed.unwrap_or_default() {
                     if !is_scratch_notes(change.path.as_str()) {
                         paths.insert(change.path.as_str().to_string());
@@ -926,7 +1196,7 @@ impl Project {
                 for card in cards {
                     rows.insert(card.id.clone(), answer["id"].clone());
                 }
-                said.insert(ours(name));
+                said.insert(ours(name), answer["id"].clone());
             }
         }
     }
@@ -1023,6 +1293,19 @@ impl Project {
     /// own answers; `unknown` says why it could not be asked. Nothing from a server that does not
     /// offer the question.
     pub(crate) fn server_trunk_view(&self, replica: &Replica) -> Option<Value> {
+        // What came with the `sync` of this request, unless the trunk moved between the two.
+        if let Some((dir, view)) = HEALTH.take()
+            && dir == self.store.dir()
+            && view
+                .as_ref()
+                .is_none_or(|v| v["tip"].is_null() || v["tip"] == self.store.tip().0)
+        {
+            return view;
+        }
+        self.ask_health(replica)
+    }
+
+    fn ask_health(&self, replica: &Replica) -> Option<Value> {
         let asked = json!({"project": replica.project});
         trunk_of(self.ask_server(replica, "verify_status", &asked))
     }
@@ -1146,7 +1429,7 @@ impl FolderCtx<'_> {
         if let Err(e) = &answer
             && matches!(
                 e.details["reason"].as_str(),
-                Some("access" | "token_expired")
+                Some("access" | "token_expired" | "token_revoked")
             )
         {
             self.forget_pending();
@@ -1184,7 +1467,14 @@ impl FolderCtx<'_> {
     fn send(&mut self, replica: &Replica, pending: &Pending) -> Result<Value> {
         // Uploaded again if the server dropped them while the `land` went unanswered.
         let answer = upload(&self.p.home, replica, &self.p.store, &pending.args)
-            .and_then(|()| ask(&self.p.home, replica, &pending.id, "land", &pending.args));
+            .and_then(|()| self.p.land_asking_ahead(replica, pending));
+        // Only `read_only` says which permission was missing.
+        if let Err(e) = &answer
+            && e.details["reason"] == "access"
+            && e.details["needed"].is_string()
+        {
+            no_write().insert((self.p.home.clone(), replica.project.clone()));
+        }
         let mut response = match answer {
             Ok(response) => response,
             // No definitive answer: the same request goes again the next time.
@@ -1196,7 +1486,7 @@ impl FolderCtx<'_> {
                     || matches!(
                         // An upload that lost its place starts over the next time.
                         e.details["reason"].as_str(),
-                        Some("offset" | "hash_mismatch" | "token_expired")
+                        Some("offset" | "hash_mismatch" | "token_expired" | "token_revoked")
                     ) =>
             {
                 let next = tr!(es: "repite jig land: se envía la misma petición y no entra dos veces", en: "run jig land again: the same request is sent and it does not land twice");
@@ -1214,11 +1504,12 @@ impl FolderCtx<'_> {
             Err(e) => {
                 self.forget_pending();
                 if e.details["reason"] == "merge" {
-                    return Err(self.mark_clash(e)?);
+                    return Err(self.mark_clash(e));
                 }
                 return Err(e);
             }
         };
+        no_write().remove(&(self.p.home.clone(), replica.project.clone()));
         if response["pending"] == true {
             self.forget_pending();
             return Ok(response);
@@ -1263,7 +1554,11 @@ impl FolderCtx<'_> {
         self.forget_pending();
         self.p.clear_reapply_intent(&self.card.id);
         self.p.own_client_config(&pending.sent)?;
-        match self.p.pull().and_then(|()| self.sync_inner("land")) {
+        let brought = match self.p.take_in(&response, pending) {
+            Ok(true) => Ok(()),
+            _ => self.p.pull(),
+        };
+        match brought.and_then(|()| self.sync_inner("land")) {
             Ok(_) => {}
             Err(e) => {
                 response["sync_failed"] = json!(
@@ -1301,24 +1596,45 @@ impl FolderCtx<'_> {
             .collect())
     }
 
-    /// Leaves the clash the server found marked in the folder, like a `sync` of this machine would.
-    fn mark_clash(&mut self, mut e: JigError) -> Result<JigError> {
-        self.p.pull()?;
-        let snap = self.p.tip_state()?;
-        let mut synced = self.sync_at("land", &snap)?;
-        self.mark_conflicts(&mut synced, &snap)?;
-        e.details["marked"] = synced["conflicts"].clone();
-        // What the folder now shows says more than what the server saw: lines, and which have marks.
-        if synced["conflicts"]
-            .as_array()
-            .is_some_and(|c| !c.is_empty())
-        {
-            e.details["conflicts"] = synced["conflicts"].clone();
+    /// Leaves the clash the server found marked in the files that clash, and in nothing else, as a
+    /// `land` of this machine does. Of the trunk only the copy is brought up. A folder that cannot be
+    /// marked keeps the plain refusal.
+    fn mark_clash(&mut self, mut e: JigError) -> JigError {
+        let mut marked = e.clone();
+        let done = (|| -> Result<()> {
+            self.p.pull()?;
+            // Seen from here a clash says its lines, which the server does not send.
+            let here = self.clashes_here()?;
+            for item in marked.details["conflicts"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                let same = |c: &&Value| c["path"] == item["path"];
+                if let Some(seen) = here.as_array().into_iter().flatten().find(same) {
+                    *item = seen.clone();
+                }
+            }
+            self.mark_land_clash(&mut marked)
+        })();
+        if done.is_ok() {
+            e = marked;
         }
-        e.details["next"] = json!(
-            tr!(es: "edita los tramos marcados, cierra cada archivo con jig resolve <ruta> y repite jig land", en: "edit the marked sections, close each file with jig resolve <path> and run jig land again")
-        );
-        Ok(e)
+        e
+    }
+
+    /// What of the folder clashes with the tip of the copy, as `sync` would list it.
+    fn clashes_here(&mut self) -> Result<Value> {
+        let photo = self.photo("land")?;
+        let base = self.base()?;
+        let snap = self.p.tip_state()?;
+        let cfg = draft_config(&self.p.store, &base, &photo.manifest, &snap.1, &snap.2)?;
+        let kit = MergeKit::new(&self.p.store, &cfg)?
+            .by_hand(!self.p.runs_commands())
+            .following(self.p);
+        let seen = self.plan_photo(&photo.manifest, &snap.1)?;
+        let merged = jig_core::merge_files(&base, &seen.manifest, &snap.1, &kit.merger());
+        Ok(self.p.conflict_list(self.card.base_tx, &merged.conflicts))
     }
     // lang:end
 }
@@ -1393,6 +1709,7 @@ impl Server {
                      jig --server {url} runner revoke <iss-url> <sub>"),
             ));
         }
+        HEALTH.set(None);
         let folder = args.0.get("folder").and_then(Value::as_str);
         let project = args
             .0
@@ -1463,7 +1780,7 @@ impl Server {
         }
         // A `sync` without the server would call a stale folder up to date.
         if op == "sync" {
-            project.pull()?;
+            project.pull_asking_health(&replica)?;
         }
         Ok(None)
     }
@@ -1608,6 +1925,50 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulls_asked_at_once_share_one_that_began_after_them() {
+        let writers = Writers::default();
+        let runs = AtomicUsize::new(0);
+        let first = std::sync::Barrier::new(2);
+        let slow = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                writers.pull(|| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    first.wait();
+                    slow.wait();
+                    Ok(())
+                })
+            });
+            first.wait();
+            // All these come with one already going, whose answer may be older than they are.
+            let late: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        writers.pull(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                            Err(JigError::invalid("told to all"))
+                        })
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "one at a time");
+            slow.wait();
+            for thread in late {
+                assert_eq!(thread.join().unwrap().unwrap_err().message, "told to all");
+            }
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "one more for the eight");
+        // One that panics does not keep the turn.
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = writers.pull(|| panic!("in the middle"));
+        }));
+        assert!(died.is_err());
+        assert!(writers.pull(|| Ok(())).is_ok());
+    }
 
     #[test]
     fn the_system_user_of_a_terminal_is_not_an_agent_name() {

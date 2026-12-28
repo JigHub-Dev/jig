@@ -5,6 +5,7 @@
 //! the same content, the file not empty. Anything less clear ([`History::alike`]) never joins two
 //! files; it only stops a merge in which both sides removed the same file.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -116,10 +117,10 @@ impl RenameClash {
 }
 
 /// The three trees with the followed files under one name, and what could not be followed.
-pub(crate) struct Followed {
-    pub base: Manifest,
-    pub mine: Manifest,
-    pub theirs: Manifest,
+pub(crate) struct Followed<'a> {
+    pub base: Cow<'a, Manifest>,
+    pub mine: Cow<'a, Manifest>,
+    pub theirs: Cow<'a, Manifest>,
     pub moved: Vec<Moved>,
     pub clashes: Vec<FileConflict>,
 }
@@ -381,16 +382,16 @@ fn something_to_follow(base: &Manifest, mine: &Manifest, theirs: &Manifest) -> b
 
 /// Puts each file one side renamed and the other edited under one name, and lists the conflicts
 /// about names.
-pub(crate) fn follow(
-    base: &Manifest,
-    mine: &Manifest,
-    theirs: &Manifest,
+pub(crate) fn follow<'a>(
+    base: &'a Manifest,
+    mine: &'a Manifest,
+    theirs: &'a Manifest,
     history: &dyn History,
-) -> Followed {
+) -> Followed<'a> {
     let mut out = Followed {
-        base: base.clone(),
-        mine: mine.clone(),
-        theirs: theirs.clone(),
+        base: Cow::Borrowed(base),
+        mine: Cow::Borrowed(mine),
+        theirs: Cow::Borrowed(theirs),
         moved: Vec::new(),
         clashes: Vec::new(),
     };
@@ -446,7 +447,7 @@ pub(crate) fn follow(
                     continue;
                 }
                 if let (Some(b), Some(m)) = (rekey(&out.base, a, &c), rekey(&out.mine, a, &c)) {
-                    (out.base, out.mine) = (b, m);
+                    (out.base, out.mine) = (Cow::Owned(b), Cow::Owned(m));
                     out.moved.push(Moved {
                         from: a.clone(),
                         to: c.clone(),
@@ -462,7 +463,7 @@ pub(crate) fn follow(
                     if base.get(&c).is_none()
                         && let Some(moved) = rekey(&out.base, a, &c)
                     {
-                        out.base = moved;
+                        out.base = Cow::Owned(moved);
                         out.moved.push(Moved {
                             from: a.clone(),
                             to: c,
@@ -547,7 +548,7 @@ pub(crate) fn follow(
         if let (Some(moved_base), Some(moved_theirs)) =
             (rekey(&out.base, a, b), rekey(&out.theirs, a, b))
         {
-            (out.base, out.theirs) = (moved_base, moved_theirs);
+            (out.base, out.theirs) = (Cow::Owned(moved_base), Cow::Owned(moved_theirs));
             out.moved.push(Moved {
                 from: a.clone(),
                 to: b.clone(),

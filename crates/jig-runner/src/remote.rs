@@ -58,10 +58,21 @@ pub fn forget_local_reasons(details: &mut Value) {
     }
 }
 
-/// Where the session with the server of `url` (as [`server_url`] gives it) is kept.
+/// Where the session with the server of `url` (as [`server_url`] gives it) is kept. A `home` that is
+/// already that directory, as the one of a folder of its clone is, is used as it is.
 pub fn session_dir(home: &Path, url: &str) -> PathBuf {
-    home.join("remotes")
-        .join(url.trim_start_matches("https://"))
+    let host = url.trim_start_matches("https://");
+    let of_that_server = home
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(host))
+        && home
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "remotes");
+    if of_that_server {
+        return home.to_path_buf();
+    }
+    home.join("remotes").join(host)
 }
 
 /// The key of this machine for that server.
@@ -312,6 +323,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_home_of_a_server_is_its_session_directory_and_nothing_nests_in_it() {
+        let home = Path::new("/h/remotes/a.dev:7443");
+        assert_eq!(session_dir(Path::new("/h"), "https://a.dev:7443"), home);
+        assert_eq!(session_dir(home, "https://a.dev:7443"), home);
+        assert_eq!(session_dir(home, "https://A.dev:7443"), home);
+        // Another port or server is another session, as before.
+        for other in ["a.dev", "b.dev"] {
+            let url = format!("https://{other}");
+            assert_eq!(session_dir(home, &url), home.join("remotes").join(other));
+        }
+        // Only under `remotes`: a home that happens to be named like a server is a home.
+        let named = Path::new("/h/a.dev");
+        assert_eq!(
+            session_dir(named, "https://a.dev"),
+            named.join("remotes/a.dev")
+        );
+    }
 
     #[test]
     fn a_reader_without_a_session_is_anonymous_and_writes_nothing() {

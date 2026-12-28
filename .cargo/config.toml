@@ -1,0 +1,3 @@
+# Tests (and `cargo run`) speak Spanish, whatever the locale: what they expect is written in it.
+[env]
+JIG_LANG = { value = "es", force = true }

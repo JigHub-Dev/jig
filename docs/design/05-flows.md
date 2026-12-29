@@ -140,6 +140,13 @@ The copy sends the change with its base to the server (`replica.rs`, `land_repli
 lost answer is asked again with the same id («repite jig land: se envía la misma petición y no entra dos veces», *retry:
 it cannot enter twice*). A conflict found by the server is marked in the files that clash, as in a local project.
 
+`land` ends once the server confirms the folder's own change; what others landed is not brought into the folder. The
+folder's base takes the files that entered, so later edits and `land`s build on them, and the base number stays behind
+until `status`, `sync`, `start` or `jig test` brings the rest (the CLI says so in one line, and `--json` carries
+`base_tx`). If the server joined, renumbered, regenerated or moved a file of the change, the copy and the folder are
+brought up before answering. A copy that does not hold the landed `@N` yet is not joined into the folder (`landed_tx`
+in the folder card): that `sync` fails until the server answers.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -222,7 +229,7 @@ them, it makes no folder without `--grown`.
 5. Link a working folder, unless `--no-link`.
 
 A public project can be cloned without a session; the copy reads and syncs, and `land` is refused until `jig login`. The
-copy follows the server on `start`, `status`, `land` and a tick every minute.
+copy follows the server on `start`, `status`, `sync` and a tick every minute.
 
 Errors: «sin sesión, {server} no deja leer {project}: no existe, no es público o …» (*cannot read without a session*);
 «la sesión de esta máquina en {server} caducó o se revocó: …» (*session expired or revoked*); «{server} no tiene un

@@ -290,11 +290,20 @@ impl InlineFile {
     }
 }
 
-/// `base` with the files applied.
+/// `base`, a valid tree, with the files applied: only what they bring is looked at.
 pub(crate) fn edited(store: &Store, base: &Manifest, files: &[InlineFile]) -> Result<Manifest> {
     let next = applied(store, base, files)?;
-    next.validate()?;
+    check_clashes(&next, files)?;
     Ok(next)
+}
+
+/// `next` is a valid tree with `files` applied: fails as [`Manifest::validate`] would if one of
+/// them left a path both a file and a directory.
+pub(crate) fn check_clashes(next: &Manifest, files: &[InlineFile]) -> Result<()> {
+    match next.clashes_at(files.iter().map(|f| &f.path)) {
+        true => next.validate(),
+        false => Ok(()),
+    }
 }
 
 /// [`edited`] without the check of the whole tree, for who asks it of what changed.
@@ -378,7 +387,7 @@ pub(crate) fn started_from(
     if !Arc::ptr_eq(&old, tip) {
         let changed = Arc::make_mut(&mut old);
         changed.prune_dirs();
-        changed.validate()?;
+        check_clashes(changed, files)?;
     }
     Ok(old)
 }
@@ -967,7 +976,7 @@ impl Server {
             return Ok(response);
         }
         // Refused before taking a folder: a delegated author without `act_as`, a malformed link.
-        let mut extras = land_extras(args)?;
+        let mut extras = land_extras(args, project.replica().is_some())?;
         let since = extras.unchanged_since.take();
         extras.unchanged_paths = files
             .iter()
@@ -1216,6 +1225,78 @@ mod tests {
             }
         }
         assert!(shared > 300 && refused > 100, "{shared} {refused}");
+    }
+
+    /// [`edited`] against the check of the whole tree, over edits of invented trees.
+    #[test]
+    fn an_edit_is_refused_like_the_whole_tree_would_be() {
+        let fx = store_only();
+        let project = fx.server.project("demo").unwrap();
+        let store = &project.store;
+        let paths = [
+            "a", "a/b", "a/b/c", "a/d", "a-b", "a.b", "ab", "ab/c", "b", "b/a", "b/a/c", "c/d/e",
+        ];
+        let mut seed = 23u64;
+        let mut roll = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let held = Entry {
+            kind: EntryKind::File { executable: false },
+            hash: Hash::of(b"held"),
+            size: 4,
+            mode: None,
+        };
+        let (mut taken, mut clashes) = (0, 0);
+        for _ in 0..4000 {
+            // What a trunk holds: a valid tree.
+            let mut base = Manifest::new();
+            for _ in 0..roll(6) {
+                let mut next = base.clone();
+                let entry = match roll(5) {
+                    0 => Entry::empty_dir(),
+                    _ => held,
+                };
+                next.insert(RelPath::new(paths[roll(paths.len())]).unwrap(), entry);
+                next.prune_dirs();
+                if next.validate().is_ok() {
+                    base = next;
+                }
+            }
+            let held_paths: Vec<RelPath> = base.entries.keys().cloned().collect();
+            let files: Vec<InlineFile> = (0..1 + roll(4))
+                .map(|_| {
+                    if !held_paths.is_empty() && roll(4) == 0 {
+                        return InlineFile::deleted(held_paths[roll(held_paths.len())].clone());
+                    }
+                    InlineFile {
+                        path: RelPath::new(paths[roll(paths.len())]).unwrap(),
+                        content: Some(Content::inline(format!("{}\n", roll(3)).into_bytes())),
+                        executable: None,
+                        symlink: false,
+                        base: None,
+                        unchanged_since: None,
+                        versioned: false,
+                    }
+                })
+                .collect();
+            let want =
+                applied(store, &base, &files).and_then(|next| next.validate().map(|()| next));
+            match (edited(store, &base, &files), want) {
+                (Ok(got), Ok(want)) => {
+                    assert_eq!(got, want);
+                    taken += 1;
+                }
+                (Err(got), Err(want)) => {
+                    clashes += usize::from(want.message.ends_with("a file and a directory"));
+                    assert_eq!((got.code, got.message), (want.code, want.message));
+                }
+                (got, want) => panic!("{base:?}: {got:?} and not {want:?}"),
+            }
+        }
+        assert!(taken > 500 && clashes > 500, "{taken} {clashes}");
     }
 
     #[test]

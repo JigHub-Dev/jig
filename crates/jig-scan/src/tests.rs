@@ -7,6 +7,7 @@ use jig_fs::{lstat, set_mtime_ns};
 use jig_store::Store;
 use jig_types::{Entry, EntryKind, ErrorCode, Hash, Manifest, RelPath};
 
+use crate::warm::Only;
 use crate::{ApplyOptions, StatCache, apply, apply_with, clone_tree, ignored_among, scan};
 
 struct Fx {
@@ -1933,4 +1934,117 @@ fn the_shared_scan_answers_what_the_copying_one_does() {
         after.manifest.get(&rel("a.txt")).unwrap().hash,
         Hash::of(b"edited")
     );
+}
+
+// --- partial scans ---
+
+fn only(paths: &[&str]) -> Vec<RelPath> {
+    paths.iter().map(|p| rel(p)).collect()
+}
+
+#[test]
+fn a_partial_scan_leaves_the_rest_for_the_next_whole_one_to_see() {
+    let fx = fx();
+    let d = fx.dir("a");
+    for name in ["w/x", "edited/f", "removed/f", "removed/g", "added/f"] {
+        put(&d, name, "before");
+    }
+    let mut cache = warmed(&fx, &d);
+    let before = cache.scan_shared(&d, &fx.store).unwrap().manifest;
+
+    put(&d, "w/x", "written");
+    put(&d, "edited/f", "edited by the agent");
+    std::fs::remove_file(d.join("removed/f")).unwrap();
+    put(&d, "added/new", "new");
+    let part = cache.scan_only(&d, &fx.store, &only(&["w/x"])).unwrap();
+    let mut expected = (*before).clone();
+    let written = scan(&d, &fx.store, &mut StatCache::new()).unwrap().manifest;
+    expected.insert(rel("w/x"), *written.get(&rel("w/x")).unwrap());
+    assert_eq!(*part.manifest, expected, "only what was listed is new");
+
+    let whole = assert_matches_cold(&fx, &d, &mut cache, "after a partial scan");
+    assert_eq!(whole.manifest, written);
+}
+
+#[test]
+fn a_file_too_recent_to_trust_is_read_by_every_partial_scan() {
+    let fx = fx();
+    let d = fx.dir("a");
+    put(&d, "r/doubt", "aaaa");
+    // A time ahead of the clock is never old enough.
+    let ahead = lstat(&d.join("r/doubt")).unwrap().mtime_ns + 3_600_000_000_000;
+    set_mtime_ns(&d.join("r/doubt"), ahead).unwrap();
+    settle();
+    let mut cache = StatCache::new();
+    scan(&d, &fx.store, &mut cache).unwrap();
+    for content in ["bbbb", "cccc"] {
+        put(&d, "r/doubt", content);
+        set_mtime_ns(&d.join("r/doubt"), ahead).unwrap();
+        let part = cache.scan_only(&d, &fx.store, &[]).unwrap();
+        assert_eq!(part.stats.reread, 1, "{content}");
+        let entry = part.manifest.get(&rel("r/doubt")).unwrap();
+        assert_eq!(entry.hash, Hash::of(content.as_bytes()));
+    }
+}
+
+#[test]
+fn a_partial_scan_of_what_a_write_did_gives_what_a_whole_scan_gives() {
+    let fx = fx();
+    let d = fx.dir("a");
+    for name in ["keep/f", "last/only/f", "two/gone", "two/stays", "swap"] {
+        put(&d, name, name);
+    }
+    let from = fx.scan(&d);
+    let mut to = from.clone();
+    for gone in ["last/only/f", "two/gone", "swap"] {
+        to.entries.remove(&rel(gone));
+    }
+    let new = *from.get(&rel("keep/f")).unwrap();
+    for made in ["n1/n2/n3/f", "swap/inside", "keep/more"] {
+        to.insert(rel(made), new);
+    }
+    let mut cache = warmed(&fx, &d);
+    let done = apply(&d, &from, &to, &fx.store).unwrap();
+    cache.seed(&done);
+    let paths: Vec<RelPath> = (done.written.iter())
+        .chain(&done.deleted)
+        .chain(&done.removed_dirs)
+        .cloned()
+        .collect();
+    let part = cache.scan_only(&d, &fx.store, &paths).unwrap();
+    assert_eq!(*part.manifest, fx.scan(&d));
+    assert_eq!(*part.manifest, to);
+}
+
+#[test]
+fn a_listed_directory_is_taken_whole() {
+    let fx = fx();
+    let d = fx.dir("a");
+    put(&d, "there/deep/f", "before");
+    put(&d, "other", "o");
+    let mut cache = warmed(&fx, &d);
+    put(&d, "there/deep/f", "changed in place");
+    put(&d, "fresh/a/b", "new");
+    let part = cache
+        .scan_only(&d, &fx.store, &only(&["there", "fresh"]))
+        .unwrap();
+    assert_eq!(*part.manifest, fx.scan(&d));
+}
+
+#[test]
+fn a_partial_check_looks_at_the_paths_and_the_directories_above_them() {
+    let fx = fx();
+    let d = fx.dir("a");
+    for dir in 0..20 {
+        for file in 0..10 {
+            put(&d, &format!("d{dir}/f{file}"), "x");
+        }
+    }
+    let cache = warmed(&fx, &d);
+    let warm = cache.warm.0.as_ref().unwrap();
+    let looked = |only: Option<&Only<'_>>| warm.check(&d, fx.store.dir(), only).unwrap().looked;
+    assert_eq!(looked(None), 1 + 20 + 200);
+    let paths = only(&["d3/f4"]);
+    // The folder, `d3` and the file.
+    assert_eq!(looked(Some(&Only::new(&paths))), 3);
 }

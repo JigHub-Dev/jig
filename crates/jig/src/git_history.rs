@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
 
-use jig_git::CatFile;
+use jig_git::{CatFile, in_repo};
 use jig_types::{
     Entry, EntryKind, ErrorCode, Hash, JigError, Manifest, NameIndex, RelPath, Spellings, tr,
 };
@@ -49,10 +49,10 @@ pub(crate) use crate::push_content::is_secret;
 /// The paths of an upload that carry exactly what a secret one does (`files` of [`History`]), with
 /// that one's path. They are not left out: `.env.example` may well be a copy of `.env`.
 pub(crate) fn twins(files: &[(String, String, bool, String)]) -> BTreeSet<(&str, &str)> {
-    // Git's name of the empty content: nothing to say of it.
-    const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    // Nothing to say of the empty content.
+    let empty = |oid: &str| oid == jig_git::ObjectFormat::of_id(oid).empty_blob();
     let secrets: HashMap<&str, &str> = (files.iter())
-        .filter(|(path, oid, ..)| !oid.is_empty() && oid != EMPTY && is_secret(path))
+        .filter(|(path, oid, ..)| !oid.is_empty() && !empty(oid) && is_secret(path))
         .map(|(path, oid, ..)| (oid.as_str(), path.as_str()))
         .collect();
     (files.iter())
@@ -97,9 +97,8 @@ pub(crate) fn secrets(dir: &Path, sha: &str) -> Result<Vec<(String, String)>, St
 /// A `git` of the repository `dir`, blind to its replace refs: they would change the names.
 fn blind(dir: &Path) -> Process {
     let mut cmd = Process::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .arg("--no-replace-objects")
+    in_repo(&mut cmd, dir);
+    cmd.arg("--no-replace-objects")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");

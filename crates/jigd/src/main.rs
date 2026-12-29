@@ -127,12 +127,12 @@ Usage: jigd [options]
     )
 }
 
-/// The line of `jigd --version`.
+/// The line of `jigd --version`. Scripts read it: it is the same in every language.
 fn version_line(version: &str, built_from: Option<&str>) -> String {
     match built_from {
         Some(tx) => {
             let tx = tx.trim_start_matches('@');
-            tr!(es: "jigd {version} (tronco @{tx})", en: "jigd {version} (trunk @{tx})")
+            format!("jigd {version} (trunk @{tx})")
         }
         None => format!("jigd {version}"),
     }
@@ -251,7 +251,11 @@ fn main() -> ExitCode {
         print!("{}", help());
         return ExitCode::SUCCESS;
     }
-    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+    let first: Vec<String> = std::env::args().skip(1).take(2).collect();
+    if matches!(
+        first.iter().map(String::as_str).collect::<Vec<_>>()[..],
+        ["--version", ..] | ["--json", "--version"]
+    ) {
         if std::env::args().any(|a| a == "--json") {
             println!(
                 "{}",

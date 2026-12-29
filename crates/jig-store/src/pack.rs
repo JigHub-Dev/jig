@@ -35,7 +35,7 @@ use serde::Serialize;
 
 use crate::blobs::BlobStore;
 use crate::delta;
-use crate::manifests::{Parsed, Source, loose_header};
+use crate::manifests::{Source, loose_header};
 use crate::mlist;
 use crate::packidx::{IDX_ENTRY, IDX_HEADER, IDX_MAGIC, Index};
 use crate::record::{self, MAX_DELTA_BLOB, MIN_DELTA_BLOB, Record};
@@ -174,6 +174,20 @@ impl Pack {
             .read_exact_at(&mut kind, e.offset)
             .map_err(|err| JigError::corrupt(format!("pack {}: {err}", self.name)))?;
         Ok(!self.v1 && kind[0] & KIND_MANIFEST != 0)
+    }
+
+    /// The base the manifest record `e` names, as far as its header can be read: `None` when it is a
+    /// content.
+    fn manifest_base(&self, e: &Entry) -> Result<Option<Option<Hash>>> {
+        if !self.is_manifest(e)? {
+            return Ok(None);
+        }
+        let mut head = [0u8; mlist::HEADER_MAX];
+        let len = head.len().min(e.stored as usize);
+        self.file
+            .read_exact_at(&mut head[..len], e.offset + HDR_FULL as u64)
+            .map_err(|err| JigError::corrupt(format!("pack {}: {err}", self.name)))?;
+        Ok(Some(mlist::header(&head[..len]).ok().and_then(|h| h.base)))
     }
 
     /// The base (for a delta) and the payload of the record `e`, decompressed.
@@ -770,6 +784,7 @@ impl Writer {
             o.flush()?;
             let f = o.into_inner().map_err(|e| JigError::from(e.into_error()))?;
             jig_fs::full_fsync(&f)?;
+            step("pack");
         }
         let hash = Hash(*self.hasher.finalize().as_bytes());
         Ok((self.offset, hash, self.entries))
@@ -1079,7 +1094,7 @@ impl Series<'_> {
             let _ = fs::remove_file(&self.tmp);
             return Err(e);
         }
-        let name = blobs.publish_pack(&self.tmp, len, hash, &entries, SERIES_CACHE)?;
+        let name = blobs.publish_pack(&self.tmp, len, hash, &entries, SERIES_CACHE, &|| {})?;
         let mut in_use = blobs.packs.write().unwrap_or_else(|e| e.into_inner());
         let mut names: Vec<String> = in_use.packs.iter().map(|p| p.name.clone()).collect();
         names.push(name.clone());
@@ -1088,12 +1103,11 @@ impl Series<'_> {
         // The index is durable and in use: the loose copies are redundant.
         for (h, _) in &entries {
             blobs.touched(h);
-            match fs::remove_file(blobs.get_path(h)) {
+            match blobs.unlink_loose(&blobs.get_path(h)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
         }
-        blobs.forget_usage();
         Ok(Some(name))
     }
 }
@@ -1127,6 +1141,9 @@ pub struct RepackOptions<'a> {
     pub keep_old_packs: bool,
     /// Memory for reconstructed contents while deltas are made and checked.
     pub cache_bytes: usize,
+    /// Called between one blob and the next while the pack is written and checked: it may take its
+    /// time, to leave the machine to others.
+    pub pause: &'a dyn Fn(),
 }
 
 /// A new pack that is written, checked and durable, but not yet in use: nothing has been removed.
@@ -1182,6 +1199,25 @@ pub struct PackCheck {
     pub objects: u64,
     pub bytes: u64,
     pub problems: Vec<String>,
+}
+
+impl PackCheck {
+    fn check_records(
+        &mut self,
+        source: &Source<'_>,
+        records: &[(Hash, Option<Hash>)],
+        packed: bool,
+    ) {
+        let checked = source.check_all(records, packed, |hash, found| {
+            if let Err(e) = found {
+                self.problems.push(format!("{hash}: {}", e.message));
+            }
+            Ok(())
+        });
+        if let Err(e) = checked {
+            self.problems.push(e.message);
+        }
+    }
 }
 
 /// Counts for `gc`.
@@ -1318,6 +1354,73 @@ fn sweep_copies(dir: &Path, handed: &Path, ceiling: u64, kept: Duration) -> Opti
 
 /// Copies the `size` bytes of `src` into the new file `dest`, which is removed on failure. The length
 /// is known, so no call is spent looking for the end.
+#[cfg(test)]
+pub(crate) static GOING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Between the look at a loose file and its use: where a test takes away those of [`GOING`], as a
+/// collection may.
+pub(crate) fn looked(_path: &Path) {
+    #[cfg(test)]
+    {
+        let mut going = locked(&GOING);
+        if let Some(at) = going.iter().position(|p| p == _path) {
+            going.remove(at);
+            fs::remove_file(_path).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread made durable of a pack and what it removed, in order: a test cannot cut
+    /// the power.
+    pub(crate) static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn step(_name: &'static str) {
+    #[cfg(test)]
+    STEPS.with_borrow_mut(|steps| steps.push(_name));
+}
+
+/// The files of the directories already listed.
+#[derive(Default)]
+pub(crate) struct Listed {
+    dirs: std::cell::RefCell<HashMap<PathBuf, HashSet<std::ffi::OsString>>>,
+}
+
+impl Listed {
+    fn holds(&self, path: &Path) -> bool {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let mut dirs = self.dirs.borrow_mut();
+        if let Some(names) = dirs.get(dir) {
+            return names.contains(name);
+        }
+        let names: HashSet<std::ffi::OsString> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name())
+            .collect();
+        let found = names.contains(name);
+        dirs.insert(dir.to_path_buf(), names);
+        found
+    }
+
+    /// How many directories were listed (tests).
+    #[cfg(test)]
+    pub(crate) fn listings(&self) -> usize {
+        self.dirs.borrow().len()
+    }
+}
+
+/// Whether there is no file at `path` any more.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn copy_bytes(src: &Path, dest: &Path, size: u64) -> std::io::Result<()> {
     let mut input = std::io::Read::take(File::open(src)?, size);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dest)?;
@@ -1337,6 +1440,26 @@ impl BlobStore {
 
     pub(crate) fn packs_snapshot(&self) -> Arc<PackSet> {
         self.packs.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// What `look` finds with the packs in use, asked again if they changed meanwhile: a loose file
+    /// that was not there any more went to a pack `look` did not have.
+    pub(crate) fn with_packs<T>(
+        &self,
+        look: impl Fn(&PackSet) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut set = self.packs_snapshot();
+        loop {
+            let found = look(&set);
+            if matches!(found, Ok(Some(_))) {
+                return found;
+            }
+            let now = self.packs_snapshot();
+            if Arc::ptr_eq(&set, &now) {
+                return found;
+            }
+            set = now;
+        }
     }
 
     pub(crate) fn read_packed(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
@@ -1390,12 +1513,11 @@ impl BlobStore {
 
     /// Content length of a blob that is in a pack.
     pub(crate) fn packed_size(&self, hash: &Hash) -> Option<u64> {
-        let set = self.packs_snapshot();
-        set.find(hash)
-            .ok()
-            .flatten()
-            .map(|(_, e)| e.size)
-            .or_else(|| loose_header(&self.root, hash).map(|h| h.size))
+        let size = |set: &PackSet| {
+            let packed = set.find(hash).ok().flatten().map(|(_, e)| e.size);
+            Ok(packed.or_else(|| loose_header(&self.root, hash).map(|h| h.size)))
+        };
+        self.with_packs(size).ok().flatten()
     }
 
     pub(crate) fn packed_mtime(&self, hash: &Hash) -> Option<i64> {
@@ -1410,15 +1532,35 @@ impl BlobStore {
         if look {
             return self.contains(hash);
         }
+        // The packs in memory before the disk.
+        if matches!(self.packs_snapshot().find(hash), Ok(Some(_))) {
+            return true;
+        }
         let record = crate::manifests::record_path(&self.root, hash);
+        let there = |set: &PackSet| {
+            let found = matches!(set.find(hash), Ok(Some(_)))
+                || fs::symlink_metadata(&record).is_ok_and(|m| m.is_file() && m.len() > 0);
+            Ok(found.then_some(()))
+        };
         fs::symlink_metadata(self.get_path(hash)).is_ok()
-            || matches!(self.packs_snapshot().find(hash), Ok(Some(_)))
-            || fs::symlink_metadata(record).is_ok_and(|m| m.is_file() && m.len() > 0)
+            || matches!(self.with_packs(there), Ok(Some(())))
+    }
+
+    /// [`BlobStore::logged`] for one record after another: a directory of loose files is listed once
+    /// for all of them, instead of a look at the disk for each. What the listing does not show is
+    /// asked again one by one, so what counts as missing is the same.
+    pub(crate) fn logged_listed(&self, hash: &Hash, look: bool, listed: &Listed) -> bool {
+        if look {
+            return self.contains(hash);
+        }
+        matches!(self.packs_snapshot().find(hash), Ok(Some(_)))
+            || listed.holds(&self.get_path(hash))
+            || listed.holds(&crate::manifests::record_path(&self.root, hash))
+            || self.logged(hash, false)
     }
 
     pub(crate) fn packed_contains(&self, hash: &Hash) -> bool {
-        let set = self.packs_snapshot();
-        matches!(set.find(hash), Ok(Some(_))) || loose_header(&self.root, hash).is_some()
+        self.packed_size(hash).is_some()
     }
 
     /// Packs that could not be loaded when the store was opened (damaged index or file).
@@ -1461,7 +1603,7 @@ impl BlobStore {
     /// cache and is removed.
     pub fn verify_all(&self) -> PackCheck {
         let mut r = self.verify_packs();
-        for (hash, _, size, _) in self.list_loose(Duration::ZERO) {
+        for (hash, _, size, _) in self.list_loose(Duration::ZERO, &|| {}) {
             r.loose += 1;
             r.bytes += size;
             if let Err(e) = self.sound_loose(&hash) {
@@ -1475,13 +1617,14 @@ impl BlobStore {
             sets: &[&set],
             cache: &cache,
         };
+        let mut records = Vec::new();
         for (hash, _, size, _) in self.list_records(Duration::ZERO) {
             r.loose += 1;
             r.bytes += size;
-            if let Err(e) = source.check_into(&hash, false, &Parsed::new(64 << 20)) {
-                r.problems.push(format!("{hash}: {}", e.message));
-            }
+            let base = loose_header(&self.root, &hash).and_then(|h| h.base);
+            records.push((hash, base));
         }
+        r.check_records(&source, &records, false);
         r
     }
 
@@ -1504,12 +1647,12 @@ impl BlobStore {
                 Err(e) => r.problems.push(format!("{}: {e}", pack.name)),
             }
         }
-        let parsed = Parsed::new(64 << 20);
         let source = Source {
             root: &self.root,
             sets: &[&set],
             cache: &cache,
         };
+        let mut records = Vec::new();
         for (pi, pack) in set.packs.iter().enumerate() {
             let held = set.in_file_order(pi).unwrap_or_else(|e| {
                 r.problems.push(format!("{}: {}", pack.name, e.message));
@@ -1518,9 +1661,12 @@ impl BlobStore {
             for (h, e) in &held {
                 r.objects += 1;
                 r.bytes += e.size;
-                let read = match pack.is_manifest(e) {
-                    Ok(true) => source.check_into(h, true, &parsed),
-                    Ok(false) => read_in(&set, &cache, h).map(|_| ()),
+                let read = match pack.manifest_base(e) {
+                    Ok(Some(base)) => {
+                        records.push((*h, base));
+                        Ok(())
+                    }
+                    Ok(None) => read_in(&set, &cache, h).map(|_| ()),
                     Err(err) => Err(err),
                 };
                 if let Err(err) = read {
@@ -1528,6 +1674,7 @@ impl BlobStore {
                 }
             }
         }
+        r.check_records(&source, &records, true);
         r
     }
 
@@ -1551,21 +1698,26 @@ impl BlobStore {
         let held = match jig_fs::lstat(&loose) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Ok(st) if self.check_loose(hash).is_ok() => Some(st),
-            _ if self.sound_loose(hash)? => Some(jig_fs::lstat(&loose)?),
+            _ if self.sound_loose(hash)? => jig_fs::lstat(&loose).ok(),
             _ => None,
         };
+        looked(&loose);
         if let Some(st) = held {
             // Linux only: elsewhere one `clonefile` (or the system's copy) does it all.
             let bytes_only = cfg!(target_os = "linux")
                 && !stamped
                 && st.kind == jig_fs::FileKind::File
                 && !dest.parent().is_some_and(|dir| self.reflinks_into(dir));
-            if bytes_only {
-                copy_bytes(&loose, dest, st.size)?;
-            } else {
-                jig_fs::clone_or_copy_file(&loose, dest)?;
+            let done = match bytes_only {
+                true => copy_bytes(&loose, dest, st.size),
+                false => jig_fs::clone_or_copy_file(&loose, dest).map(drop),
+            };
+            match done {
+                Ok(()) => return Ok(st.mtime_ns),
+                // Packed and taken away since it was looked at: it is read from its pack.
+                Err(_) if is_gone(&loose) => {}
+                Err(e) => return Err(e.into()),
             }
-            return Ok(st.mtime_ns);
         }
         let Some(bytes) = self.read_packed(hash)? else {
             return Err(JigError::not_found(format!("blob {hash} does not exist")));
@@ -1574,8 +1726,12 @@ impl BlobStore {
         let shares = dest.parent().is_some_and(|dir| self.reflinks_into(dir));
         // A cache that cannot be written (a full disk) does not keep the file from being written.
         if shares && self.cache_loose(hash, &bytes, mtime).is_ok() {
-            jig_fs::clone_or_copy_file(&loose, dest)?;
-            return Ok(mtime);
+            looked(&loose);
+            match jig_fs::clone_or_copy_file(&loose, dest) {
+                Ok(_) => return Ok(mtime),
+                Err(_) if is_gone(&loose) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         let mut f = OpenOptions::new()
             .write(true)
@@ -1656,42 +1812,60 @@ impl BlobStore {
         (copies.ceiling, copies.kept) = (ceiling, kept);
     }
 
-    pub(crate) fn list_loose(&self, grace: Duration) -> Vec<(Hash, PathBuf, u64, i64)> {
-        let mut out = Vec::new();
-        let Ok(rd) = fs::read_dir(&self.root) else {
-            return out;
+    /// The loose files written at least `grace` ago: hash, path, length and time. `pause` is called
+    /// all along.
+    pub(crate) fn list_loose(
+        &self,
+        grace: Duration,
+        pause: &dyn Fn(),
+    ) -> Vec<(Hash, PathBuf, u64, i64)> {
+        list_loose_in(&self.root, grace, pause)
+    }
+}
+
+/// [`BlobStore::list_loose`] of the store at `root`.
+pub(crate) fn list_loose_in(
+    root: &Path,
+    grace: Duration,
+    pause: &dyn Fn(),
+) -> Vec<(Hash, PathBuf, u64, i64)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(root) else {
+        return out;
+    };
+    let now = SystemTime::now();
+    for shard in rd.flatten() {
+        pause();
+        let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
+            continue;
         };
-        let now = SystemTime::now();
-        for shard in rd.flatten() {
-            let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
+        if prefix.len() != 2 || !shard.path().is_dir() {
+            continue;
+        }
+        for blob in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+            let Some(rest) = blob.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if prefix.len() != 2 || !shard.path().is_dir() {
+            let Ok(hash) = Hash::from_hex(&format!("{prefix}{rest}")) else {
+                continue;
+            };
+            let Ok(md) = blob.metadata() else { continue };
+            if !md.is_file() {
                 continue;
             }
-            for blob in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
-                let Some(rest) = blob.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                let Ok(hash) = Hash::from_hex(&format!("{prefix}{rest}")) else {
-                    continue;
-                };
-                let Ok(md) = blob.metadata() else { continue };
-                if !md.is_file() {
-                    continue;
-                }
-                let Ok(modified) = md.modified() else {
-                    continue;
-                };
-                if now.duration_since(modified).unwrap_or_default() < grace {
-                    continue;
-                }
-                out.push((hash, blob.path(), md.len(), ns(modified)));
+            let Ok(modified) = md.modified() else {
+                continue;
+            };
+            if now.duration_since(modified).unwrap_or_default() < grace {
+                continue;
             }
+            out.push((hash, blob.path(), md.len(), ns(modified)));
         }
-        out
     }
+    out
+}
 
+impl BlobStore {
     /// Moves old loose blobs into one pack, storing versions of the same file as deltas.
     ///
     /// The old packs are merged into the new one (their deltas stay deltas), blobs nothing
@@ -1704,7 +1878,7 @@ impl BlobStore {
         let mut prepared = self.repack_prepare(o)?;
         if !o.dry_run {
             self.repack_swap(&mut prepared, false)?;
-            while !self.repack_remove(&mut prepared, usize::MAX)? {}
+            self.repack_remove(&mut prepared, usize::MAX);
             self.repack_retire(&mut prepared);
         }
         prepared.report.ms = started.elapsed().as_millis() as u64;
@@ -1726,7 +1900,8 @@ impl BlobStore {
         // 1. What is loose.
         let mut loose: HashMap<Hash, (PathBuf, u64, i64)> = HashMap::new();
         let mut loose_dups: Vec<(Hash, PathBuf)> = Vec::new();
-        for (h, path, size, mtime) in self.list_loose(o.grace) {
+        for (h, path, size, mtime) in self.list_loose(o.grace, o.pause) {
+            (o.pause)();
             if (o.keep_loose)(&h) {
                 continue;
             }
@@ -1739,7 +1914,8 @@ impl BlobStore {
 
         // Manifest records are packed as they are.
         let mut records: HashSet<Hash> = HashSet::new();
-        for (h, path, size, mtime) in self.list_records(o.grace) {
+        for (h, path, size, mtime) in self.list_records_pausing(o.grace, o.pause) {
+            (o.pause)();
             if old.find(&h)?.is_some() {
                 loose_dups.push((h, path));
             } else if (o.is_live)(&h) && !loose.contains_key(&h) {
@@ -1771,6 +1947,7 @@ impl BlobStore {
         if !o.keep_old_packs {
             for found in old.walk() {
                 let (h, ..) = found?;
+                (o.pause)();
                 if (o.is_live)(&h) {
                     keep.insert(h);
                 }
@@ -1797,6 +1974,7 @@ impl BlobStore {
         if !o.keep_old_packs {
             for found in old.walk() {
                 let (h, ..) = found?;
+                (o.pause)();
                 if !keep.contains(&h) {
                     dropped.push(h);
                 }
@@ -1816,7 +1994,7 @@ impl BlobStore {
                     && old.packs.iter().all(|p| !p.v1)));
         if nothing_new {
             rep.nothing_to_do = dups.is_empty();
-            let dups = self.readable_in(&old, dups);
+            let dups = self.readable_in(&old, dups, o.pause);
             rep.ms = started.elapsed().as_millis() as u64;
             return Ok(PreparedRepack {
                 report: rep,
@@ -1865,12 +2043,19 @@ impl BlobStore {
         }
 
         // 4 and 5. Checked, then published.
-        self.publish_pack(&tmp_pack, pack_len, pack_hash, &entries, o.cache_bytes)?;
+        self.publish_pack(
+            &tmp_pack,
+            pack_len,
+            pack_hash,
+            &entries,
+            o.cache_bytes,
+            o.pause,
+        )?;
         rep.ms = started.elapsed().as_millis() as u64;
         let mut remove = packed_loose;
         // Those of a merge are in the new pack, which was just read.
         remove.extend(match o.keep_old_packs {
-            true => self.readable_in(&old, dups),
+            true => self.readable_in(&old, dups, o.pause),
             false => dups.into_iter().map(|(_, path)| path).collect(),
         });
         Ok(PreparedRepack {
@@ -1891,20 +2076,43 @@ impl BlobStore {
 
     /// The files of those of `dups`, loose copies of what `packs` hold, whose packed copy reads
     /// right: another loose one may be the only good copy, and stays.
-    fn readable_in(&self, packs: &PackSet, dups: Vec<(Hash, PathBuf)>) -> Vec<PathBuf> {
+    fn readable_in(
+        &self,
+        packs: &PackSet,
+        dups: Vec<(Hash, PathBuf)>,
+        pause: &dyn Fn(),
+    ) -> Vec<PathBuf> {
         let cache = Mutex::new(Cache::new(SERIES_CACHE));
-        let parsed = Parsed::new(64 << 20);
         let source = Source {
             root: &self.root,
             sets: &[packs],
             cache: &cache,
         };
-        let reads = |hash: &Hash| match packs.manifest_record(hash) {
-            Ok(Some(_)) => source.check_into(hash, true, &parsed).is_ok(),
-            Ok(None) => matches!(read_in(packs, &cache, hash), Ok(Some(_))),
-            Err(_) => false,
-        };
-        let kept = dups.into_iter().filter(|(hash, _)| reads(hash));
+        let mut good: HashSet<Hash> = HashSet::new();
+        let mut records = Vec::new();
+        for (hash, _) in &dups {
+            pause();
+            let Ok(Some((pi, entry))) = packs.find(hash) else {
+                continue;
+            };
+            match packs.packs[pi].manifest_base(&entry) {
+                Ok(Some(base)) => records.push((*hash, base)),
+                Ok(None) if matches!(read_in(packs, &cache, hash), Ok(Some(_))) => {
+                    good.insert(*hash);
+                }
+                _ => {}
+            }
+        }
+        let checked = source.check_all(&records, true, |hash, found| {
+            pause();
+            if found.is_ok() {
+                good.insert(*hash);
+            }
+            Ok(())
+        });
+        // It only ends early with an error of its caller, who has none.
+        debug_assert!(checked.is_ok());
+        let kept = dups.into_iter().filter(|(hash, _)| good.contains(hash));
         kept.map(|(_, path)| path).collect()
     }
 
@@ -1917,6 +2125,7 @@ impl BlobStore {
         pack_hash: Hash,
         entries: &[(Hash, Entry)],
         cache_bytes: usize,
+        pause: &dyn Fn(),
     ) -> Result<String> {
         let packs_dir = self.packs_dir();
         let name = pack_hash.to_hex()[..16].to_string();
@@ -1929,25 +2138,29 @@ impl BlobStore {
             set.packs
                 .push(Pack::open(&name, tmp_pack.to_path_buf(), index)?);
             let cache = Mutex::new(Cache::new(cache_bytes.min(CACHE_BYTES)));
-            let parsed = Parsed::new(64 << 20);
             let old = self.packs_snapshot();
+            let mut records = Vec::new();
             let mut order: Vec<&(Hash, Entry)> = entries.iter().collect();
             order.sort_by_key(|(_, e)| e.offset);
             for (h, e) in order {
-                if set.packs[0].is_manifest(e)? {
-                    // Its base may be in a pack that goes away only after this check.
-                    let source = Source {
-                        root: &self.root,
-                        sets: &[&set, &old],
-                        cache: &cache,
-                    };
-                    source.check_into(h, true, &parsed)?;
+                pause();
+                if let Some(base) = set.packs[0].manifest_base(e)? {
+                    records.push((*h, base));
                     continue;
                 }
                 read_in(&set, &cache, h)?
                     .ok_or_else(|| JigError::internal("a blob of the new pack is missing"))?;
             }
-            Ok(())
+            // A base may be in a pack that goes away only after this check.
+            let source = Source {
+                root: &self.root,
+                sets: &[&set, &old],
+                cache: &cache,
+            };
+            source.check_all(&records, true, |_, found| {
+                pause();
+                found
+            })
         })();
         if let Err(e) = verified {
             let _ = fs::remove_file(tmp_pack);
@@ -1960,6 +2173,7 @@ impl BlobStore {
         jig_fs::sync_dir(&packs_dir)?;
         // The folder itself may be new: without its own entry, a power cut would take it whole.
         jig_fs::sync_dir(&self.root)?;
+        step("name");
         jig_fs::write_atomic(
             &packs_dir.join(format!("{name}.idx")),
             &encode_idx(pack_len, &pack_hash, entries),
@@ -1968,6 +2182,7 @@ impl BlobStore {
                 durable: true,
             },
         )?;
+        step("index");
         Ok(name)
     }
 
@@ -2084,23 +2299,24 @@ impl BlobStore {
     }
 
     /// Removes at most `max` of the loose copies the new pack made redundant; `true` when none is left.
-    /// Call it after [`BlobStore::repack_swap`], with the writers of the project held out.
-    pub fn repack_remove(&self, p: &mut PreparedRepack, max: usize) -> Result<bool> {
+    /// Call it after [`BlobStore::repack_swap`]. Nobody need be held out: the pack in use has each of
+    /// them, durable and read back, and whoever finds the file gone reads it from there. The
+    /// folders they were in stay, for whoever is about to put another file in one.
+    pub fn repack_remove(&self, p: &mut PreparedRepack, max: usize) -> bool {
         let keep = p.loose.len().saturating_sub(max);
-        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        let in_use = self.packs_snapshot();
         for path in p.loose.drain(keep..) {
-            if fs::remove_file(&path).is_ok() {
+            // The only copy of something stays, whatever the packs in use became since.
+            let packed = crate::blobs::hash_at(&path).map(|hash| in_use.find(&hash));
+            if !matches!(packed, Some(Ok(Some(_)))) {
+                continue;
+            }
+            if self.unlink_loose(&path).is_ok() {
+                step("copy removed");
                 p.report.loose_removed += 1;
             }
-            if let Some(d) = path.parent() {
-                touched.insert(d.to_path_buf());
-            }
         }
-        for d in touched {
-            let _ = fs::remove_dir(&d); // only when empty
-        }
-        self.forget_usage();
-        Ok(p.loose.is_empty())
+        p.loose.is_empty()
     }
 
     /// Takes the pack `name` out of use and removes it. The caller has checked that nothing
@@ -2118,7 +2334,6 @@ impl BlobStore {
         fs::remove_file(dir.join(format!("{name}.idx")))?;
         fs::remove_file(dir.join(format!("{name}.pack")))?;
         jig_fs::sync_dir(&dir)?;
-        self.forget_usage();
         Ok(())
     }
 
@@ -2163,6 +2378,7 @@ impl BlobStore {
         }
         carried.sort_by_key(|(_, pi, e)| (*pi, e.offset));
         for (h, pi, e) in &carried {
+            (o.pause)();
             let pack = &old.packs[*pi];
             if pack.v1 {
                 let (base, payload) = pack.read_record(e)?;
@@ -2219,6 +2435,7 @@ impl BlobStore {
         };
         let mut packed = Vec::new();
         for h in order {
+            (o.pause)();
             let (path, size, mtime) = &loose[&h];
             let bytes = match fs::read(path) {
                 Ok(b) if b.len() as u64 == *size && Hash::of(&b) == h => Arc::new(b),
@@ -2267,6 +2484,7 @@ impl BlobStore {
             .collect();
         by_age.sort();
         for (mtime, h) in by_age {
+            (o.pause)();
             let (path, size, _) = &loose[&h];
             let Some((record, head)) = fs::read(path)
                 .ok()

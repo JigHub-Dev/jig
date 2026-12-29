@@ -105,6 +105,9 @@ enum Fail {
     Down(String),
 }
 
+/// Set once this command has printed that its `land` left the folder behind the tip.
+static SAID_BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct App {
     cli: Cli,
     client: Client,
@@ -651,7 +654,12 @@ impl App {
             err(&text);
         }
         watched.refresh();
-        if let Some(text) = watched.compose() {
+        // A `land` that said the folder stays behind has told it: what the notice would say counts
+        // as told.
+        let said = SAID_BEHIND.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(text) = watched.compose()
+            && !said
+        {
             err(&text);
         }
     }
@@ -899,14 +907,23 @@ impl App {
                 let (model, human) = (self.declared_model(), self.declared_human());
                 let (responsible, responsible_kind) =
                     (self.declared_responsible(), self.declared_responsible_kind());
+                // A `land` still without an answer goes again as written, reason included.
+                let waiting = id.as_ref().and_then(Value::as_str).map_or_else(Vec::new, |f| {
+                    pending_land::waiting_reasons(&self.pending_land_file(f))
+                });
                 let r = self.request(
                     "land",
                     json!({"folder": fid(), "agent": agent, "responsible": responsible, "responsible_kind": responsible_kind, "motive": motive, "allow_mass_delete": allow_mass_delete, "retry_resolver": retry_resolver, "notes": notes, "notes_file": inside, "links": links, "model": model, "human": human, "author": self.cli.author, "paths": self.cli.paths, "replace": self.cli.replace, "clobber_guard": true, "task": self.cli.task, "dry_run": self.cli.dry_run, "mine": self.cli.mine, "as": self.cli.as_agent, "with_shared": self.cli.with_shared, "review": self.cli.review, "review_reason": self.cli.review_reason}),
                 );
                 let r = r.map_err(with_spaced_paths);
+                let mut kept = None;
                 let r = match r {
-                    Ok(mut v) if overflow.is_some() => {
-                        say_reason_moved(&mut v);
+                    Ok(mut v) => {
+                        kept = self.kept_reason(&mut v, &waiting, motive);
+                        // Said only of the reason of this command: another one has none of it.
+                        if overflow.is_some() && kept.is_none() {
+                            say_reason_moved(&mut v);
+                        }
                         Ok(v)
                     }
                     other => other,
@@ -923,8 +940,12 @@ impl App {
                 let dossier = notes.is_some() || !links.is_empty();
                 let shown = self.finish(r, |v| {
                     let mut v = v.clone();
-                    v["motive"] = json!(render::short(&term::line(motive), 60));
+                    let reason = kept.as_deref().unwrap_or(motive);
+                    v["motive"] = json!(render::short(&term::line(reason), 60));
                     v["with_dossier"] = json!(dossier);
+                    if v["landed"] == true && v["base_tx"].is_u64() {
+                        SAID_BEHIND.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     render_verify::land(&v)
                 });
                 if shown == 0 && pending {
@@ -1646,7 +1667,13 @@ impl App {
             Err(Fail::Server { error, response })
                 if error["details"]["reason"] == "untrusted_commands" =>
             {
-                self.untrusted(op, args, response)
+                // What the first try says entered is kept through the second.
+                let said = error["details"]["notices"].clone();
+                let mut answer = self.untrusted(op, args, response);
+                for text in said.as_array().into_iter().flatten() {
+                    pending_land::also_say(&mut answer, text.as_str().unwrap_or_default());
+                }
+                answer
             }
             // The folder a person started carries their user name: they need not declare it again.
             Err(Fail::Server { error, response })
@@ -1727,7 +1754,14 @@ impl App {
         let response = match folder_id {
             Some(folder) if op == "land" && args["dry_run"] != true => {
                 let file = self.pending_land_file(&folder);
+                self.confirm_old_pending(&file.with_file_name("pending.json"));
                 pending_land::land(&file, id, args, |id, args| self.send(id, "land", args))?
+            }
+            Some(folder) if op == "land" => {
+                let file = self.pending_land_file(&folder);
+                let mut answer = self.send(id, op, args);
+                pending_land::say_waiting(&file, &mut answer);
+                answer?
             }
             Some(folder) if op == "sync" => {
                 let file = self.pending_land_file(&folder);
@@ -1738,13 +1772,78 @@ impl App {
                 self.send(id, op, args)?
             }
             Some(folder) if op == "release" => {
-                let released = self.send(id, op, args)?;
+                // `--drop-pending`: the request saved for the server is set aside, or `jigd` would
+                // refuse; a release that fails puts it back.
+                let kept = self
+                    .pending_land_file(&folder)
+                    .with_file_name("pending.json");
+                let aside = kept.with_extension("dropped");
+                let dropping = self.cli.drop_pending && std::fs::rename(&kept, &aside).is_ok();
+                let released = self.send(id, op, args);
+                if dropping {
+                    let _ = match &released {
+                        Ok(_) => std::fs::remove_file(&aside),
+                        Err(_) => std::fs::rename(&aside, &kept),
+                    };
+                }
+                let released = released?;
                 pending_land::forget(&self.pending_land_file(&folder));
                 released
             }
             _ => self.send(id, op, args)?,
         };
         Ok(response)
+    }
+
+    /// The reason recorded for what `r` says it landed, when it is not the `given` one but that of
+    /// a `land` that was waiting; a notice in `r` says so.
+    fn kept_reason(&self, r: &mut Value, waiting: &[String], given: &str) -> Option<String> {
+        // Only when one was waiting with another reason: any other `land` asks nothing more.
+        let other = waiting.iter().any(|reason| reason.trim() != given.trim());
+        if !other || r["result"]["landed"] != true {
+            return None;
+        }
+        let tx = r["result"]["tx"].as_u64()?;
+        let project = &self.folder.as_ref()?.project;
+        let shown = self.request("show", json!({"project": project, "tx": tx}));
+        let shown = shown.ok()?;
+        let recorded = shown["result"]["motive"].as_str()?;
+        if !pending_land::is_waiting_reason(recorded, waiting, given) {
+            return None;
+        }
+        let short = render::short(&term::line(recorded), 60);
+        let text = tr!(es: "se usó el motivo guardado con el envío que estaba pendiente, no el de esta orden (@{tx}: «{short}»)", en: "the reason saved with the waiting request was used, not the one of this command (@{tx}: “{short}”)");
+        match r["result"]["notices"].as_array_mut() {
+            Some(list) => list.push(json!(text)),
+            None => r["result"]["notices"] = json!([text]),
+        }
+        Some(recorded.to_string())
+    }
+
+    /// A `land` saved for longer than its server remembers is only sent again when a person says
+    /// so: `jigd` refuses it otherwise. The yes is noted as the time of the saved file.
+    fn confirm_old_pending(&self, kept: &std::path::Path) {
+        let waited = std::fs::metadata(kept)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        let Some(age) = waited else {
+            return;
+        };
+        if !jig_types::land_answer_forgotten(age) || !self.can_ask() {
+            return;
+        }
+        let days = age.as_secs() / (24 * 3600);
+        let question = tr!(es: "Hay un envío pendiente guardado hace {days} días, más de lo que el servidor recuerda: si ya había entrado, enviarlo otra vez podría repetir líneas (míralo con jig log). ¿Enviarlo? [s/N] ", en: "A land has been waiting for {days} days, longer than the server remembers: if it had already landed, sending it again could repeat lines (check with jig log). Send it? [y/N] ");
+        if trust_cmd::confirm(&question) {
+            let noted = std::fs::File::options()
+                .write(true)
+                .open(kept)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+            if let Err(e) = noted {
+                err(&format!("{}: {e}\n", kept.display()));
+            }
+        }
     }
 
     /// Where the request of the folder's last unanswered `land` waits: in that folder, whether the
@@ -1780,6 +1879,16 @@ impl App {
         }
         if response.get("ok").and_then(Value::as_bool) == Some(true) {
             client_config::warn(&response["result"]);
+            // What `cat` and `tree` print is the content itself: where it came from goes apart.
+            if matches!(op, "cat" | "tree") && !self.cli.json {
+                for notice in response["result"]["notices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    err(&format!("{}\n", notice.as_str().unwrap_or_default()));
+                }
+            }
             Ok(response)
         } else {
             client_config::warn(&response["error"]["details"]);
@@ -2246,6 +2355,10 @@ impl App {
         } else if let Some(blob) = result["blob"].as_str() {
             match std::fs::read(blob) {
                 Ok(bytes) => bytes,
+                // Packed since the answer named it: the server still has the content.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return self.cat_parts(args, &result["tx"]);
+                }
                 Err(e) => {
                     err(
                         &tr!(es: "No se pudo leer el contenido guardado: {e}\n", en: "Could not read the saved content: {e}\n"),
@@ -2404,10 +2517,23 @@ impl App {
             }
             return EXIT_NO_AGENT_TESTS;
         }
+        let mut offline = false;
         let synced = match self.request("sync", json!({"folder": folder.folder, "agent": agent})) {
             Ok(r) => r,
+            // Without a connection the tests run on what the folder holds: nothing is brought or
+            // joined, and what `sync` would have said comes from `status` and this machine.
+            Err(Fail::Server { ref error, .. }) if error["details"]["reason"] == "offline" => {
+                offline = true;
+                let mut here = status.clone();
+                if let Some(state) = self.local_trust() {
+                    here["result"]["commands"]["trust"] = state;
+                }
+                here["result"]["conflicts"] = json!([]);
+                here
+            }
             Err(fail) => return self.report(fail),
         };
+        let tested_on = synced["result"]["base_tx"].clone();
         let mut read = synced["result"].clone();
         if !self.cli.json {
             stored::read_answer(&mut read);
@@ -2447,6 +2573,12 @@ impl App {
                 )));
             }
             around.push_str(&render_board::overlaps(sync_result));
+            if offline {
+                around.push_str(&style::detail(&tr!(
+                    es: "sin conexión: se probó lo que hay en la carpeta, que parte de @{}; no dice nada de la punta del servidor", en: "no connection: what the folder holds was tested, which starts from @{}; it says nothing about the server’s tip",
+                    tested_on
+                )));
+            }
         }
         // Light by default (contract F6 §3): bring the folder up to date and compile. The battery is the
         // server's to run; `--full` (or an explicit command) is for when a person asks for it.
@@ -2578,13 +2710,15 @@ impl App {
             .and_then(|r| r["result"]["stored"].as_bool())
             .unwrap_or(false);
         if self.cli.json {
-            out(&format!(
-                "{}\n",
-                json!({"ok": exit_code == 0, "result": {
-                    "command": label, "command_source": source, "exit_code": exit_code,
-                    "duration_ms": duration.as_millis() as u64, "receipt_stored": stored,
-                    "timed_out": timed_out, "timeout_s": limit_s}})
-            ));
+            let mut answer = json!({"ok": exit_code == 0, "result": {
+                "command": label, "command_source": source, "exit_code": exit_code,
+                "duration_ms": duration.as_millis() as u64, "receipt_stored": stored,
+                "timed_out": timed_out, "timeout_s": limit_s}});
+            if offline {
+                answer["result"]["offline"] = json!(true);
+                answer["result"]["tested_on"] = tested_on;
+            }
+            out(&format!("{answer}\n"));
         } else {
             let answer = render::test_result(&render::TestRun {
                 label: &term::line(&label),

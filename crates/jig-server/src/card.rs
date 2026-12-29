@@ -104,6 +104,10 @@ impl Lineage {
     }
 }
 
+fn not_landed(tx: &u64) -> bool {
+    *tx == 0
+}
+
 /// The persistent record of one folder (`folders/<id>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderCard {
@@ -145,6 +149,9 @@ pub struct FolderCard {
     pub slot: u32,
     /// Photos, oldest first.
     pub photos: Vec<PhotoRecord>,
+    /// The `@N` of the last `land` that left the folder behind the tip, holding what it landed.
+    #[serde(default, skip_serializing_if = "not_landed")]
+    pub landed_tx: u64,
     /// The id the next photo gets.
     pub next_photo: u64,
     /// Creation time, milliseconds since the Unix epoch.
@@ -322,6 +329,7 @@ mod tests {
                 })
                 .collect(),
             next_photo: times.len() as u64 + 1,
+            landed_tx: 0,
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,

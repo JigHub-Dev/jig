@@ -202,6 +202,7 @@ Lee la salida de cada comando: dice el siguiente paso.
 - `Conflict` (código 3): otro cambió lo mismo. `jig land` suele dejar las marcas él y lo dice en su primera línea; si no, `jig sync` deja marcados en cada archivo solo los tramos que chocan (lo demás ya está unido): `<<<<<<< mine` es lo tuyo, `||||||| base` como estaba antes y `>>>>>>> theirs` (tras `=======`) lo del tronco. Deja el texto final sin ninguna línea de marca y `jig resolve <ruta>`, luego `jig land` otra vez. `--theirs` (o `--mine`) descarta tu versión (o la del tronco) del archivo entero: último recurso.
 - «revertido»: el servidor deshizo tu cambio porque rompía el tronco; `jig reapply @N` lo trae de vuelta a tu carpeta. Si tu cambio se revierte, puede que un reparador lo reintente solo: mira `jig verify` antes de rehacerlo.
 - «pendiente de aprobación» (código 6): lo decide una persona; sigue con otra cosa (`jig approvals`).
+- En una copia sin permiso para entrar, propón el cambio en vez de `jig land`.
 - Antes de tocar código que no conoces: `jig why <ruta>[:línea]` dice qué cambio lo escribió y por qué.
 - `jig note @N \"texto\" --kind review-concern` deja una observación sobre un cambio ya entrado.
 - No sabes dónde está algo: `jig search \"pregunta en tus palabras\"` (`--code`, `--changes`, `--json`) halla archivos y cambios `@N` parecidos; sin modelo instalado es búsqueda léxica y lo dice.
@@ -226,6 +227,7 @@ Read the output of every command: it names the next step.
 - `Conflict` (exit code 3): someone changed the same thing. `jig land` usually leaves the marks itself and says so on its first line; if not, `jig sync` marks in each file only the stretches that clash (the rest is already merged): `<<<<<<< mine` is yours, `||||||| base` how it was before and `>>>>>>> theirs` (after `=======`) the trunk's. Leave the final text with no mark line at all, then `jig resolve <path>`, then `jig land` again. `--theirs` (or `--mine`) throws away your version (or the trunk's) of the whole file: last resort.
 - \"reverted\": the server undid your change because it broke the trunk; `jig reapply @N` brings it back to your folder. If your change is reverted, a repairer may retry it by itself: look at `jig verify` before redoing it.
 - \"pending approval\" (exit code 6): a person decides; carry on with something else (`jig approvals`).
+- In a copy without permission to land, propose the change instead of `jig land`.
 - Before touching code you do not know: `jig why <path>[:line]` says which change wrote it and why.
 - `jig note @N \"text\" --kind review-concern` leaves an observation about a change that already entered.
 - You do not know where something is: `jig search \"question in your own words\"` (`--code`, `--changes`, `--json`) finds similar files and `@N` changes; with no model installed it is lexical search and says so.

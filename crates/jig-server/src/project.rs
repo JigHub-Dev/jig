@@ -1076,6 +1076,11 @@ impl FolderCtx<'_> {
 
     /// [`FolderCtx::scan`] without copying the manifest.
     pub(crate) fn scan_shared(&mut self) -> Result<SharedPhoto> {
+        self.scan_looking(None)
+    }
+
+    /// The scan of the whole folder or, with `only`, of those paths (see [`StatCache::scan_only`]).
+    fn scan_looking(&mut self, mut only: Option<&[RelPath]>) -> Result<SharedPhoto> {
         #[cfg(test)]
         SCANS.with(|n| n.set(n.get() + 1));
         let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
@@ -1084,6 +1089,8 @@ impl FolderCtx<'_> {
         // A rename that was cut is ended first: half done, its files would read as deleted.
         let record = self.rename_record();
         if record.exists() && self.folds() {
+            // Directories may be renamed under paths nobody listed.
+            only = None;
             let base = self.base().unwrap_or_default();
             jig_scan::finish_renames(&folder, &record, &base, self.holds_nobodys_work())?;
         }
@@ -1099,7 +1106,10 @@ impl FolderCtx<'_> {
         cache.set_intake_limit(Some(self.p.land_max.load(Ordering::Relaxed)));
         let held: Vec<&Manifest> = held_base.iter().map(|base| &**base).collect();
         self.p.set_secret_brakes(cache, &held)?;
-        let mut out = cache.scan_shared(&folder, &self.p.store)?;
+        let mut out = match only {
+            Some(paths) => cache.scan_only(&folder, &self.p.store, paths)?,
+            None => cache.scan_shared(&folder, &self.p.store)?,
+        };
         let base = self.p.store.manifest_shared(&self.card.base)?;
         // The cache does not remember these: the hash it noted, if any, is not this photo's.
         let versioned =
@@ -1167,7 +1177,17 @@ impl FolderCtx<'_> {
 
     /// [`FolderCtx::photo`] without copying the manifest.
     pub(crate) fn photo_shared(&mut self, reason: &str) -> Result<SharedPhoto> {
-        let mut photo = self.scan_shared()?;
+        self.photo_looking(reason, None)
+    }
+
+    /// A photo that looks only at `paths` and takes the rest as the last scan saw it (see
+    /// [`StatCache::scan_only`]): only for the automatic ones.
+    pub(crate) fn photo_of(&mut self, reason: &str, paths: &[RelPath]) -> Result<Photo> {
+        Ok(self.photo_looking(reason, Some(paths))?.owned())
+    }
+
+    fn photo_looking(&mut self, reason: &str, only: Option<&[RelPath]>) -> Result<SharedPhoto> {
+        let mut photo = self.scan_looking(only)?;
         photo.id = self.record_photo(photo.hash, reason, photo.manifest.len())?;
         Ok(photo)
     }
@@ -1674,6 +1694,7 @@ mod tests {
             slot: 1,
             photos: Vec::new(),
             next_photo: 1,
+            landed_tx: 0,
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,
@@ -1733,6 +1754,38 @@ mod tests {
             written() != third,
             "a server that stops writes what is left"
         );
+    }
+
+    #[test]
+    fn a_photo_of_some_paths_leaves_the_rest_for_status_and_land_to_see() {
+        let (_h, _w, project, id) = project_with_folder();
+        let listed = RelPath::new("a.txt").unwrap();
+        let unlisted = RelPath::new("b.txt").unwrap();
+        project
+            .with_folder(&id, |ctx| {
+                let dir = ctx.path();
+                std::fs::write(dir.join("a.txt"), "1\n")?;
+                std::fs::write(dir.join("b.txt"), "1\n")?;
+                ctx.card.state = FolderState::Busy;
+                ctx.card.task = Some("t".into());
+                ctx.save()?;
+                std::thread::sleep(Duration::from_millis(200));
+                ctx.photo("t")?;
+                std::fs::write(dir.join("a.txt"), "second\n")?;
+                std::fs::write(dir.join("b.txt"), "second\n")?;
+                let photo = ctx.photo_of("t", std::slice::from_ref(&listed))?.manifest;
+                assert_eq!(photo.get(&listed).unwrap().hash, Hash::of(b"second\n"));
+                assert_eq!(photo.get(&unlisted).unwrap().hash, Hash::of(b"1\n"));
+                Ok(())
+            })
+            .unwrap();
+        let status = project.status(&id, None, true).unwrap();
+        assert_eq!(status["draft"]["total"], 2, "{status}");
+        project
+            .land("r1", &id, None, "all of it", false, false)
+            .unwrap();
+        let tip = project.store.tip_manifest().unwrap().1;
+        assert_eq!(tip.get(&unlisted).unwrap().hash, Hash::of(b"second\n"));
     }
 
     #[test]

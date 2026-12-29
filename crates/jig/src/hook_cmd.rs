@@ -272,16 +272,35 @@ fn shared_claim(
     )?;
     let first = checked["foreign"].as_array()?.first()?;
     let owner = first["owner"].as_str().unwrap_or("?");
-    let text = tr!(
-        es: "jig: {rel} ya lo tocó {owner} en esta carpeta compartida. Si sigues, tu cambio y el suyo irán juntos en ese archivo: usa `jig land --mine --with-shared` para entrarlos, o edita otro archivo.",
-        en: "jig: {rel} was already touched by {owner} in this shared folder. If you go on, your change and theirs share that file: use `jig land --mine --with-shared` to enter them, or edit another file."
-    );
+    let step =
+        answer_for_denial(folder, deadline).and_then(|a| jig_types::refusal::propose_step(&a));
+    let text = match step {
+        None => tr!(
+            es: "jig: {rel} ya lo tocó {owner} en esta carpeta compartida. Si sigues, tu cambio y el suyo irán juntos en ese archivo: usa `jig land --mine --with-shared` para entrarlos, o edita otro archivo.",
+            en: "jig: {rel} was already touched by {owner} in this shared folder. If you go on, your change and theirs share that file: use `jig land --mine --with-shared` to enter them, or edit another file."
+        ),
+        Some(step) => tr!(
+            es: "jig: {rel} ya lo tocó {owner} en esta carpeta compartida. Si sigues, tu cambio y el suyo irán juntos en ese archivo; si no, edita otro archivo. Cuando termines, {step}",
+            en: "jig: {rel} was already touched by {owner} in this shared folder. If you go on, your change and theirs share that file; otherwise edit another file. When you finish, {step}"
+        ),
+    };
     if sub.on_foreign_edit == "block" {
         return Some(hooks::deny_output(&text));
     }
     Some(
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}})
             .to_string(),
+    )
+}
+
+/// What `jigd` says of `folder`, asked only to word a denial: `None` when it does not answer before
+/// `deadline`, and the denial is said in its usual words.
+fn answer_for_denial(folder: &FolderInfo, deadline: Instant) -> Option<Value> {
+    ask(
+        folder,
+        "status",
+        json!({"folder": folder.folder, "no_photo": true}),
+        deadline,
     )
 }
 
@@ -359,7 +378,7 @@ fn isolation(
         };
         if let Some(foreign) = foreign {
             return Some(hooks::deny_output(&scope::deny_reason(
-                lang, &own_root, &foreign, &agent,
+                lang, &own_root, &foreign, &agent, &own,
             )));
         }
         // A closing `2>&1` moves nothing: the line is read without it and keeps it.
@@ -582,11 +601,14 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 && input["tool_name"].as_str().is_none_or(|t| t == "Bash")
             {
                 let is_jig = |p: &Path| find_folder(p).is_some();
+                let answer_in =
+                    |p: &Path| trusted_folder(p).and_then(|f| answer_for_denial(&f, deadline));
                 let ctx = PreCtx {
                     lang,
                     test_patterns: &patterns,
                     is_jig_dir: &is_jig,
                     home: home.as_deref(),
+                    answer_in: &answer_in,
                 };
                 if let Some(r) = hooks::pre_reason(command, &cwd, &ctx) {
                     return Some(hooks::deny_output(&r));
@@ -639,10 +661,19 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 // Shared mode: one folder for everyone; what each agent edits is recorded, and each lands its own.
                 let path = agent_path_of(&input, &folder, agent_type, agent_id, deadline);
                 let root = folder.root.display();
-                let text = tr!(
+                // Without a photo: all that is asked is whether anything can land from here.
+                let asked = json!({"folder": folder.folder, "no_photo": true});
+                let status = ask(&folder, "status", asked, deadline).unwrap_or_default();
+                let text = match jig_types::refusal::propose_step(&status) {
+                    Some(step) => tr!(
+                        es: "jig (carpeta compartida): trabajas en {root} junto con otros agentes. Tu identidad es {path}. Lo que editas con Edit/Write queda anotado a tu nombre. Cuando termines, {step}",
+                        en: "jig (shared folder): you work in {root} together with other agents. Your identity is {path}. What you edit with Edit/Write is recorded under your name. When you finish, {step}"
+                    ),
+                    None => tr!(
                     es: "jig (carpeta compartida): trabajas en {root} junto con otros agentes. Tu identidad es {path}. Lo que editas con Edit/Write queda anotado a tu nombre. Cuando termines: `cd {root} && jig land --mine --as {path} \"por qué\"` (entra solo lo tuyo; `--dry-run` muestra qué entraría). Lo que escribas con comandos Bash no se atribuye: pásalo con `jig land --paths <ruta>`.",
                     en: "jig (shared folder): you work in {root} together with other agents. Your identity is {path}. What you edit with Edit/Write is recorded under your name. When you finish: `cd {root} && jig land --mine --as {path} \"why\"` (only your files enter; `--dry-run` shows what would). What Bash commands write is not attributed: enter it with `jig land --paths <path>`."
-                );
+                    ),
+                };
                 return Some(
                     json!({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}})
                         .to_string(),
@@ -656,6 +687,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 started["agent"].as_str()?,
                 started["task"].as_str().unwrap_or(""),
                 started["baseline"] == true,
+                &started,
             );
             Some(
                 json!({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}})
@@ -686,8 +718,8 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 if input["stop_hook_active"] == true {
                     return None;
                 }
-                let reason =
-                    scope::stop_reason(lang, Path::new(found["path"].as_str()?), draft as usize);
+                let own = Path::new(found["path"].as_str()?);
+                let reason = scope::stop_reason(lang, own, draft as usize, &found);
                 return Some(json!({"decision": "block", "reason": reason}).to_string());
             }
             ask(

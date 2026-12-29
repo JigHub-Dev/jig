@@ -151,7 +151,7 @@ fn crash_point(name: &str) {
 
 /// Starts the verifier of every open project (the server is about to accept connections).
 pub(crate) fn start_all(server: &Server) {
-    for project in server.all_instances() {
+    for project in server.opened_instances() {
         start_if_serving(&project);
     }
 }

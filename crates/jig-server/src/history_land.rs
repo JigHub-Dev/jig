@@ -53,10 +53,7 @@ impl Watched {
     /// `next` is the tree before with `files` applied: fails if one of them left a path both a file
     /// and a directory.
     pub(crate) fn check_clashes(next: &Manifest, files: &[InlineFile]) -> Result<()> {
-        match next.clashes_at(files.iter().map(|f| &f.path)) {
-            true => next.validate(),
-            false => Ok(()),
-        }
+        crate::inline_land::check_clashes(next, files)
     }
 
     /// [`Manifest::check_new_names`] of `next` after `old`, which differ in `mine`.

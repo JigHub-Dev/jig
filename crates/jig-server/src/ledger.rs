@@ -14,6 +14,14 @@ use crate::util::Result;
 /// How long a remembered response is kept: a client retries within seconds, not days.
 pub const LEDGER_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// How long the answer of a `land` is kept: a copy that lost its connection sends the same request
+/// again when it is back, which may be weeks later, and it must not enter twice.
+pub const LAND_TTL: Duration = Duration::from_secs(jig_types::LAND_ANSWERS_KEPT_DAYS * 24 * 3600);
+/// What the answers of `land` older than [`LEDGER_TTL`] may take on disk; past it the oldest go.
+/// An answer takes one 4 KiB block, two when its lists are long: 4 to 8 MiB per thousand lands.
+pub const LAND_MAX_BYTES: u64 = 256 << 20;
+const DISK_BLOCK: u64 = 4096;
+
 /// How long the answer of a `start` or a `sync` is kept: they are two thirds of the bytes, and their
 /// client gives up retrying after minutes (`land` and the rest may be asked for days later).
 const SHORT_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -86,26 +94,44 @@ pub fn forget(home: &Path, request_id: &str) {
     let _ = std::fs::remove_file(entry_path(home, request_id));
 }
 
-/// Whether the answer at `path` is one that goes early. `op` is the first field written.
-fn short_lived(path: &Path) -> bool {
+/// Whether the answer at `path` is of one of `ops`. `op` is the first field written.
+fn answers(path: &Path, ops: &[&[u8]]) -> bool {
     let mut head = [0u8; 16];
     let read = std::fs::File::open(path).and_then(|mut f| f.read(&mut head));
     let head = &head[..read.unwrap_or(0)];
-    head.starts_with(br#"{"op":"sync","#) || head.starts_with(br#"{"op":"start","#)
+    ops.iter().any(|op| head.starts_with(op))
 }
 
-/// Deletes the entries older than `ttl`, those of `start` and `sync` older than a day, and the oldest
-/// of those two while everything takes more than `max_bytes`; returns how many.
+/// Whether the answer at `path` is one that goes early.
+fn short_lived(path: &Path) -> bool {
+    answers(path, &[br#"{"op":"sync","#, br#"{"op":"start","#])
+}
+
+/// Deletes the entries older than `ttl` (those of `land` last [`LAND_TTL`], up to
+/// [`LAND_MAX_BYTES`]), those of `start` and `sync` older than a day, and the oldest of those two
+/// while the rest takes more than `max_bytes`; returns how many.
 ///
 /// `since_last` is the time since the previous call of this process: only the entries that turned a
 /// day old meanwhile are opened. `None` looks at all of them.
 pub fn prune(home: &Path, ttl: Duration, max_bytes: u64, since_last: Option<Duration>) -> usize {
+    prune_within(home, ttl, max_bytes, LAND_MAX_BYTES, since_last)
+}
+
+fn prune_within(
+    home: &Path,
+    ttl: Duration,
+    max_bytes: u64,
+    land_max_bytes: u64,
+    since_last: Option<Duration>,
+) -> usize {
     let Ok(shards) = std::fs::read_dir(home.join("requests")) else {
         return 0;
     };
     let mut removed = 0;
     let mut total = 0;
     let mut kept: Vec<(Duration, u64, PathBuf)> = Vec::new();
+    // The `land`s kept past `ttl`, counted apart: they never push the rest out.
+    let mut lands: Vec<(Duration, u64, PathBuf)> = Vec::new();
     for shard in shards.flatten() {
         let Ok(files) = std::fs::read_dir(shard.path()) else {
             continue;
@@ -119,6 +145,11 @@ pub fn prune(home: &Path, ttl: Duration, max_bytes: u64, since_last: Option<Dura
             };
             let age = modified.elapsed().unwrap_or_default();
             let path = file.path();
+            if age > ttl && age <= LAND_TTL && answers(&path, &[br#"{"op":"land","#]) {
+                let on_disk = meta.len().div_ceil(DISK_BLOCK) * DISK_BLOCK;
+                lands.push((age, on_disk, path));
+                continue;
+            }
             let turned = since_last.is_none_or(|since| age <= SHORT_TTL + since);
             let gone = age > ttl || (age > SHORT_TTL && turned && short_lived(&path));
             if gone && std::fs::remove_file(&path).is_ok() {
@@ -139,6 +170,19 @@ pub fn prune(home: &Path, ttl: Duration, max_bytes: u64, since_last: Option<Dura
             }
             if short_lived(&path) && std::fs::remove_file(&path).is_ok() {
                 total -= len;
+                removed += 1;
+            }
+        }
+    }
+    let mut held: u64 = lands.iter().map(|(_, len, _)| len).sum();
+    if held > land_max_bytes {
+        lands.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, len, path) in lands {
+            if held <= land_max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                held -= len;
                 removed += 1;
             }
         }
@@ -220,6 +264,30 @@ mod tests {
         aged(home.path(), "older", "sync", 90);
         assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, hour), 0);
         assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, None), 1);
+    }
+
+    #[test]
+    fn the_answer_of_a_land_outlives_the_rest_up_to_its_own_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let day = 24;
+        aged(home.path(), "resolve", "resolve", 8 * day);
+        aged(home.path(), "land-8", "land", 8 * day);
+        aged(home.path(), "land-89", "land", 89 * day);
+        aged(home.path(), "land-91", "land", 91 * day);
+        assert_eq!(prune(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, None), 2);
+        for id in ["land-8", "land-89"] {
+            assert!(lookup(home.path(), id).unwrap().is_some(), "{id}");
+        }
+        // Room for one: the oldest goes, and a young one is not counted.
+        aged(home.path(), "young", "land", 1);
+        assert_eq!(
+            prune_within(home.path(), LEDGER_TTL, LEDGER_MAX_BYTES, DISK_BLOCK, None),
+            1
+        );
+        assert!(lookup(home.path(), "land-89").unwrap().is_none());
+        for id in ["land-8", "young"] {
+            assert!(lookup(home.path(), id).unwrap().is_some(), "{id}");
+        }
     }
 
     #[test]

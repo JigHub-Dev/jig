@@ -155,6 +155,41 @@ fn an_import_keeps_the_sha_of_every_commit_and_answers_both_ways() {
     assert_eq!(found["matches"][0]["tx"], 1, "{found}");
 }
 
+/// The tree an import without history compares with is that of the repository's format.
+#[test]
+fn a_sha256_repository_is_imported_with_and_without_history() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = git(Some(repo.path()));
+        cmd.args(["-c", "user.name=a", "-c", "user.email=a@e"])
+            .args(args);
+        run_git(cmd, "test").unwrap().trim().to_string()
+    };
+    run(&["init", "-q", "-b", "main", "--object-format=sha256"]);
+    std::fs::write(repo.path().join("uno"), "uno").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "uno"]);
+    let head = run(&["rev-parse", "HEAD"]);
+    assert_eq!(head.len(), 64);
+
+    let server = crate::server::Server::open(home.path(), work.path()).unwrap();
+    let call = |op: &str, args: Value| {
+        let reply = server.handle_value(json!({"id": "", "op": op, "args": args}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    };
+    for (project, history) in [("with", true), ("without", false)] {
+        call(
+            "git_import",
+            json!({"project": project, "repo": repo.path(), "history": history}),
+        );
+        let shown = call("show", json!({"project": project, "tx": 1}));
+        assert_eq!(shown["origin_commit"], json!(head), "{project}");
+    }
+}
+
 #[test]
 fn a_pushed_tree_never_writes_outside_the_folder() {
     let tmp = tempfile::tempdir().unwrap();

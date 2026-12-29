@@ -6,18 +6,21 @@
 //! `git-remote-jig`), so it needs nothing else installed.
 //!
 //! * `list`: asks `jigd` to bring its bare Git mirror of the trunk up to date (`git_mirror`) and
-//!   advertises its `main`.
+//!   advertises its `main`. The mirror has SHA-1 names: for a repository with SHA-256 ones it is
+//!   first written again with those (`to_sha256`, kept in the home and brought up to date).
 //! * `fetch`: `git fetch` from that mirror into the repository Git is working in; the mirror is
 //!   deterministic, so what comes back is the same commits every time and fetches are incremental.
 //! * `push`: only `main`, only fast-forwards over the head `list` showed. `jigd` replays the new
 //!   commits as `land`s (`git_push`); a refusal travels back as the reason Git prints.
 
 use crate::Fail;
-use crate::git_remote_export::patient;
+use crate::git_remote_export::{patient, to_sha256};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use jig_git::ObjectFormat;
 use serde_json::{Value, json};
 
 use crate::client::{Client, new_request_id};
@@ -31,6 +34,15 @@ struct Helper {
     project: String,
     /// What `list` showed: the mirror's path and head.
     mirror: Option<(PathBuf, String)>,
+    /// Git asked to be told the object format of the references.
+    tell_format: bool,
+}
+
+/// The object format of the repository Git is working in; SHA-1 outside of one.
+fn local_format() -> ObjectFormat {
+    let mut cmd = Command::new("git");
+    cmd.stdin(Stdio::null());
+    jig_git::object_format(cmd).unwrap_or_default()
 }
 
 fn say(text: &str) {
@@ -100,13 +112,28 @@ impl Helper {
                 .ok_or(msg!(es: "jigd no dijo dónde está el espejo", en: "jigd did not say where the mirror is").get())?,
         );
         let head = r["head_commit"].as_str().unwrap_or("").to_string();
+        let (path, head) = match local_format() {
+            ObjectFormat::Sha1 => (path, head),
+            ObjectFormat::Sha256 => {
+                let mut key = DefaultHasher::new();
+                self.project.hash(&mut key);
+                let turned = (self.client.home.join("git-remote"))
+                    .join(format!("{:016x}-sha256.git", key.finish()));
+                let head = to_sha256(&path, &turned)?;
+                (turned, head)
+            }
+        };
         self.mirror = Some((path.clone(), head.clone()));
         Ok((path, head))
     }
 
     fn list(&mut self) -> Result<(), String> {
         let (_, head) = self.mirror()?;
-        say(&format!("{head} {MAIN}\n@{MAIN} HEAD\n\n"));
+        let format = match self.tell_format {
+            true => format!(":object-format {}\n", ObjectFormat::of_id(&head).name()),
+            false => String::new(),
+        };
+        say(&format!("{format}{head} {MAIN}\n@{MAIN} HEAD\n\n"));
         Ok(())
     }
 
@@ -240,6 +267,7 @@ pub fn run(args: &[String]) -> u8 {
         },
         project,
         mirror: None,
+        tell_format: false,
     };
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -250,7 +278,12 @@ pub fn run(args: &[String]) -> u8 {
         }
         let (cmd, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         match cmd {
-            "capabilities" => say("fetch\npush\n\n"),
+            "capabilities" => say("fetch\npush\noption\nobject-format\n\n"),
+            "option" if rest.split(' ').next() == Some("object-format") => {
+                helper.tell_format = true;
+                say("ok\n");
+            }
+            "option" => say("unsupported\n"),
             "list" => {
                 if let Err(e) = helper.list() {
                     complain(&e);

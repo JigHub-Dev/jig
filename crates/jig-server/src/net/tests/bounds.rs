@@ -809,6 +809,57 @@ fn a_server_that_only_hosts_takes_a_push_from_the_roots_from_its_administrator_o
     });
 }
 
+/// The two `extensions` keys of such a repository are harmless, and its commit names are 64 long.
+#[test]
+fn a_sha256_reftable_repository_in_the_roots_is_imported_and_pushed_from() {
+    let root = tempfile::tempdir().unwrap();
+    let git = |at: &std::path::Path, args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(args)
+            .current_dir(at)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).trim().to_string();
+        (done.status.success(), said)
+    };
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let init = [
+        "init",
+        "-q",
+        "-b",
+        "main",
+        "--object-format=sha256",
+        "--ref-format=reftable",
+    ];
+    if !git(&repo, &init).0 {
+        eprintln!("AVISO: este git no hace repositorios SHA-256 con reftable; se salta la prueba");
+        return;
+    }
+    let commit = |name: &str| {
+        std::fs::write(repo.join(name), name).unwrap();
+        assert!(git(&repo, &["add", "."]).0);
+        assert!(git(&repo, &["commit", "-qm", name]).0);
+        git(&repo, &["rev-parse", "HEAD"]).1
+    };
+    let base = commit("uno");
+    let fx = hosting(root.path());
+    let admin = Client::new("all:admin");
+    runtime().block_on(async {
+        let args = json!({"project": "long", "repo": repo});
+        let r = fx.call(&admin, true, "git_import", args).await;
+        assert_eq!(r.json()["ok"], true, "{:?}", r.json());
+        // The mirror writes the imported commit back with the same name: it is the base.
+        let sha = commit("dos");
+        let args = json!({"project": "long", "gitdir": repo, "sha": sha, "base": base});
+        let r = fx.call(&admin, true, "git_push", args).await;
+        assert_eq!(r.json()["ok"], true, "{:?}", r.json());
+        assert_eq!(r.json()["result"]["commits"], 1);
+        assert_eq!(r.json()["result"]["head"], json!(sha));
+    });
+}
+
 #[test]
 fn a_push_through_a_link_out_of_the_import_roots_is_refused() {
     let root = tempfile::tempdir().unwrap();

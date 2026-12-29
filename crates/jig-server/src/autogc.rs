@@ -182,7 +182,9 @@ impl Server {
                 continue;
             }
             rounds.last.insert(project.name.clone(), Instant::now());
-            match project.gc(&cfg.options(usage)) {
+            // A land of any project: they share the machine.
+            let landing = || self.opened_projects().iter().any(|p| p.batcher.landing());
+            match project.gc_giving_way(&cfg.options(usage), &landing) {
                 Ok(done) => {
                     collected += 1;
                     self.log_event(json!({
@@ -305,6 +307,30 @@ mod tests {
         assert_eq!(after["recoverable_bytes"], 0, "{after}");
     }
 
+    /// A land that never ends does not keep a collection from ending, nor from packing it all.
+    #[test]
+    fn a_collection_stands_aside_for_the_lands_and_still_ends() {
+        let (server, _dirs) = fixture(1500);
+        let project = server.all_projects().remove(0);
+        let looks = std::cell::Cell::new(0);
+        let landing = || {
+            looks.set(looks.get() + 1);
+            true
+        };
+        let options = GcOptions {
+            repack: true,
+            grace: Duration::ZERO,
+            ..GcOptions::default()
+        };
+        let done = project.gc_giving_way(&options, &landing).unwrap();
+        assert!(looks.get() > 1, "it never looked at who waits");
+        assert!(
+            done["repack"]["objects"].as_u64().unwrap() >= 1500,
+            "{done}"
+        );
+        assert_eq!(loose_files(&project), 0);
+    }
+
     /// Loose files in the store of the only project of `server`.
     fn loose_files(project: &Project) -> usize {
         std::fs::read_dir(project.store.root_dir().join("blobs"))
@@ -340,9 +366,76 @@ mod tests {
         }
     }
 
+    /// What a folder remembers of its files (that their contents are stored) does not outlive a
+    /// collection that takes one of those contents away: the land that follows stores it again.
+    #[test]
+    fn a_folder_looks_again_for_what_a_collection_took_away() {
+        let (server, _dirs) = fixture(20);
+        let project = server.all_projects().remove(0);
+        let task = json!({"project": "demo", "task": "t", "agent": "a"});
+        let started = call(&server, "start", task);
+        let id = started["folder"].as_str().unwrap();
+        let path = std::path::PathBuf::from(started["path"].as_str().unwrap());
+        std::fs::write(path.join("mine.txt"), "only here\n").unwrap();
+        // Old enough for its date to vouch for it.
+        std::thread::sleep(Duration::from_millis(200));
+        let remembered = project.with_folder(id, |ctx| {
+            ctx.photo("land")?;
+            ctx.card.photos.clear();
+            ctx.save()
+        });
+        remembered.unwrap();
+        let hash = jig_types::Hash::of(b"only here\n");
+        assert!(project.store.blobs().contains(&hash));
+        let _ = std::fs::remove_file(project.store.dir().join("cache").join(format!("{id}.json")));
+        let options = GcOptions {
+            grace: Duration::ZERO,
+            ..GcOptions::default()
+        };
+        project.gc(&options).unwrap();
+        assert!(!project.store.blobs().contains(&hash), "still stored");
+        let args = json!({"folder": id, "agent": "a", "motive": "m"});
+        assert_eq!(call(&server, "land", args)["landed"], true);
+        assert_eq!(project.store.read(&hash).unwrap(), b"only here\n");
+    }
+
+    /// Deleted while its collection goes on, and its name taken by another project with the same
+    /// contents at the same paths: the collection of the first touches nothing of the second.
+    #[test]
+    fn a_collection_of_a_deleted_project_leaves_the_next_of_its_name_alone() {
+        let (server, dirs) = fixture(100);
+        let server = Arc::new(server);
+        let project = server.all_projects().remove(0);
+        let (deleter, src) = (Arc::clone(&server), dirs[2].path().to_path_buf());
+        let mut once = true;
+        PROBE.with(|p| {
+            *p.borrow_mut() = Some(Box::new(move |stage| {
+                if matches!(stage, Stage::Removed) && std::mem::take(&mut once) {
+                    let args = json!({"project": "demo", "confirm": "demo"});
+                    call(&deleter, "project_delete", args);
+                    call(&deleter, "import", json!({"project": "demo", "dir": src}));
+                }
+            }));
+        });
+        let options = GcOptions {
+            repack: true,
+            grace: Duration::ZERO,
+            ..GcOptions::default()
+        };
+        let ended = project.gc(&options);
+        PROBE.with(|p| p.borrow_mut().take());
+        assert_eq!(ended.unwrap_err().code, jig_types::ErrorCode::NotFound);
+        let out = dirs[1].path().join("out");
+        call(&server, "export", json!({"project": "demo", "dest": out}));
+        for i in 0..100 {
+            let text = std::fs::read_to_string(out.join(format!("f{i}.txt"))).unwrap();
+            assert_eq!(text, format!("contenido {i}\n"));
+        }
+    }
+
     /// The bound of the brake, told by what happens and not by the clock of a busy machine: the pack
-    /// is written with the gate open, each closing does a bounded amount of work, and agents land
-    /// before the first one and between them.
+    /// is written and what it made redundant removed with the gate open, each closing does a bounded
+    /// amount of work, and agents land all along.
     #[test]
     fn a_collection_holds_the_lands_of_its_project_only_for_a_moment() {
         let (server, dirs) = fixture(1500);
@@ -363,6 +456,8 @@ mod tests {
         let landed = std::rc::Rc::new(std::cell::Cell::new(0));
         let (seen, count, watched) = (holds.clone(), landed.clone(), project.clone());
         let mut closing = (0, Duration::ZERO);
+        let removals = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+        let steps = removals.clone();
         PROBE.with(|p| {
             *p.borrow_mut() = Some(Box::new(move |stage| match stage {
                 Stage::Packed | Stage::Opened => {
@@ -372,6 +467,15 @@ mod tests {
                     );
                     land();
                     count.set(count.get() + 1);
+                }
+                Stage::Removed => {
+                    assert!(!watched.ext.gate.is_closed(), "the gate is closed");
+                    // One in ten: each land is a whole one.
+                    if steps.get().is_multiple_of(10) {
+                        land();
+                        count.set(count.get() + 1);
+                    }
+                    steps.set(steps.get() + 1);
                 }
                 Stage::Closed => closing = (loose_files(&watched), cpu_time()),
                 Stage::Opening => seen.borrow_mut().push((
@@ -388,11 +492,12 @@ mod tests {
         PROBE.with(|p| p.borrow_mut().take());
         let holds = holds.borrow();
         assert_eq!(done["holds"].as_u64(), Some(holds.len() as u64), "{done}");
-        assert!(holds.len() >= 3, "{holds:?}");
-        assert_eq!(landed.get(), holds.len() + 1);
+        let removals = removals.get();
+        assert!(removals >= 1500 / 16, "{removals}");
+        assert_eq!(landed.get(), holds.len() + 1 + removals.div_ceil(10));
         assert!(
-            holds.iter().map(|h| h.0).sum::<usize>() >= 1500,
-            "{holds:?}"
+            done["repack"]["loose_removed"].as_u64().unwrap() >= 1500,
+            "{done}"
         );
         for (files, cpu) in holds.iter() {
             assert!(*files <= 1000, "one closing deleted {files} files");

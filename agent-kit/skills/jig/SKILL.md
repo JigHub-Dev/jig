@@ -9,7 +9,8 @@ when_to_use: Choques al entrar (Conflict), jig sync o jig resolve, un cambio rev
 El ciclo normal está en el bloque de instrucciones: `jig start "tarea"` → editar → `jig land "por qué"`.
 Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que ya entró.
 Esta skill cubre lo demás. Todo comando acepta `--json`. La salida de cada comando termina con el siguiente paso
-posible: léela antes de probar otra cosa. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta; `jig land "por qué" --release` entra y la libera).
+posible: léela antes de probar otra cosa. En una copia de un servidor, `jig land` deja lo que entraron otros para
+`jig sync`. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta; `jig land "por qué" --release` entra y la libera).
 
 La tarea de `jig start` dice en pocas palabras qué cambia para quien usa el producto, sin nombres de archivos ni de funciones (mal: «aprobaciones: el motivo también cuenta en lo retenido»; bien: «Ver juntos todos los cambios de un encargo»), así se entiende al leer `jig log`.
 Los subagentes llevan delante el nombre del agente principal, `JIG_AGENT=<principal>/<nombre>`, para que su trabajo se vea junto.

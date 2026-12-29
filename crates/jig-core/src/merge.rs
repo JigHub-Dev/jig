@@ -388,6 +388,16 @@ fn merge_paths(
     }
 }
 
+/// Whether `merged` has a path `mine` has not: both are in order, so they are walked side by side
+/// instead of looking each path up.
+fn brings_a_path(merged: &BTreeMap<RelPath, Entry>, mine: &Manifest) -> bool {
+    let mut held = mine.entries.keys().peekable();
+    merged.keys().any(|path| {
+        while held.next_if(|had| *had < path).is_some() {}
+        held.next_if_eq(&path).is_none()
+    })
+}
+
 /// Reverts to `mine` every clashing path that would change the folder, recording a conflict.
 fn resolve_clashes(
     base: &Manifest,
@@ -398,7 +408,7 @@ fn resolve_clashes(
 ) {
     loop {
         // Mine is valid, so a clash needs at least one path that is new in `merged`.
-        if !merged.keys().any(|p| mine.get(p).is_none()) {
+        if !brings_a_path(merged, mine) {
             return;
         }
         let clashes = find_clashes(merged, theirs);
@@ -429,5 +439,47 @@ fn resolve_clashes(
         if reverted.is_empty() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`brings_a_path`] against looking each path up, over invented trees.
+    #[test]
+    fn a_new_path_is_found_side_by_side_as_looking_each_one_up() {
+        let names = [
+            "a", "A", "a-b", "a.b", "a/b", "a/b/c", "ab", "b", "b/a", "c", "z", "\u{e9}",
+        ];
+        let mut seed = 31u64;
+        let mut roll = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut brought, mut kept) = (0, 0);
+        for _ in 0..6000 {
+            let mut mine = Manifest::new();
+            for _ in 0..roll(8) {
+                let path = RelPath::new(names[roll(names.len())]).unwrap();
+                mine.insert(path, Entry::empty_dir());
+            }
+            let mut merged = mine.entries.clone();
+            for _ in 0..roll(4) {
+                let path = RelPath::new(names[roll(names.len())]).unwrap();
+                if roll(3) == 0 {
+                    merged.insert(path, Entry::empty_dir());
+                } else {
+                    merged.remove(&path);
+                }
+            }
+            let want = merged.keys().any(|p| mine.get(p).is_none());
+            assert_eq!(brings_a_path(&merged, &mine), want, "{mine:?} {merged:?}");
+            brought += usize::from(want);
+            kept += usize::from(!want);
+        }
+        assert!(brought > 500 && kept > 500, "{brought} {kept}");
     }
 }

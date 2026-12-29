@@ -3,7 +3,6 @@
 
 // lang:file
 
-pub(crate) mod blame;
 pub(crate) mod logq;
 pub mod post;
 
@@ -26,6 +25,7 @@ use crate::read::{Hidden, Privacy};
 use crate::util::{Result, lock, now_ms, op_name};
 use post::PostNotes;
 
+pub(crate) use jig_core::blame::{self, brief};
 pub(crate) use jig_types::limits::NOTES_MAX_BYTES;
 /// The most links a change may declare.
 pub const LINKS_MAX: usize = 32;
@@ -35,8 +35,6 @@ const LIST_CAP: usize = 200;
 const BLAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How much of the notes the resolver's package carries.
 const PACKAGE_NOTES_BYTES: usize = 4096;
-/// How many characters of the notes a short mention carries.
-const BRIEF_CHARS: usize = 160;
 
 /// What a `land` request carries for the card.
 #[derive(Debug, Clone, Default)]
@@ -239,23 +237,6 @@ impl DossierState {
 
     pub(crate) fn clear_extras(&self, folder: &str) {
         lock(&self.extras).remove(folder);
-    }
-}
-
-/// The first line of a text, cut to `BRIEF_CHARS`: what a conflict report says about a change.
-pub(crate) fn brief(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or("");
-    let flat: String = line.chars().filter(|c| !c.is_control()).collect();
-    if flat.chars().count() > BRIEF_CHARS {
-        let cut: String = flat.chars().take(BRIEF_CHARS).collect();
-        format!("{cut}…")
-    } else {
-        flat
     }
 }
 
@@ -1279,15 +1260,6 @@ fn line_in_base(base: &[u8], draft: &[u8], at: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn brief_takes_the_first_real_line_and_cuts_it() {
-        assert_eq!(brief("\n# Título\n\nPorque sí.\nmás"), "Porque sí.");
-        assert_eq!(brief("# solo título"), "# solo título");
-        assert_eq!(brief("a\u{1b}[2Jb"), "a[2Jb");
-        assert!(brief(&"x".repeat(500)).chars().count() <= BRIEF_CHARS + 1);
-        assert_eq!(brief(""), "");
-    }
 
     #[test]
     fn under_a_tiny_ceiling_history_answers_the_same_and_is_read_once() {

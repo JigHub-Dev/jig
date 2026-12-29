@@ -713,7 +713,7 @@ fn copy_blobs(src: &Path, dst: &Path, only_missing: bool, c: &mut Counts) -> Res
 /// must rebuild, the ones no pinned record names included.
 fn complete_bases(src: &Path, dst: &Path, c: &mut Counts) -> Result<()> {
     let mut view = BlobView::open(dst);
-    let mut next: Vec<Hash> = manifests::list_records_in(dst)
+    let mut next: Vec<Hash> = manifests::list_records_in(dst, &|| {})
         .into_iter()
         .map(|(hash, ..)| hash)
         .collect();
@@ -1663,7 +1663,7 @@ fn verify_project(
         let order: HashMap<Hash, usize> = (all_records.iter().enumerate())
             .map(|(at, r)| (r.manifest, at))
             .collect();
-        let mut records = manifests::list_records_in(&blobs_root);
+        let mut records = manifests::list_records_in(&blobs_root, &|| {});
         records.sort_by_key(|(hash, ..)| order.get(hash).copied().unwrap_or(usize::MAX));
         let mut unproven = Vec::new();
         for (hash, path, _, _) in records {

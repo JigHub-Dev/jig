@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jig_runner::remote::{Remote, forget_local_reasons, has_session, server_url};
+use jig_runner::remote::{
+    Remote, SILENT_LIMIT, answered_lately, forget_local_reasons, has_session, server_url,
+};
 use jig_store::Store;
 use jig_types::{
     Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, Hash, JigError, LinkKind,
@@ -243,7 +245,7 @@ fn not_public(replica: &Replica) -> JigError {
 fn offline(replica: &Replica, why: &str) -> JigError {
     JigError::new(
         ErrorCode::Io,
-        tr!(es: "sin respuesta de {}: {why}; tu trabajo sigue en este equipo, repite cuando haya conexión", en: "no answer from {}: {why}; your work stays on this computer, retry when there is a connection", replica.url),
+        tr!(es: "sin respuesta de {}: {why}. Esto necesita conexión; tu trabajo sigue en este equipo, repite cuando la haya", en: "no answer from {}: {why}. This needs a connection; your work stays on this computer, retry when there is one", replica.url),
     )
     .with_details(json!({"reason": "offline", "server": replica.url}))
 }
@@ -509,7 +511,7 @@ fn repair_once(source: &Source<'_>, store: &Store) -> Result<()> {
         return Ok(());
     }
     let damaged: BTreeMap<String, u64> = store
-        .manifest(TxId(tip))?
+        .manifest_at(TxId(tip))?
         .entries
         .values()
         .filter(|e| e.kind != EntryKind::Dir && store.read(&e.hash).is_err())
@@ -780,7 +782,8 @@ fn catch_up_once(source: &Source<'_>, store: &Store) -> Result<()> {
     let Some(last) = records.last().map(|r| r.id.0) else {
         return Ok(());
     };
-    let mut tree = store.manifest(TxId(have))?;
+    // The tree this copy holds in memory, not one built again from its records.
+    let mut tree = Arc::unwrap_or_clone(store.manifest_at(TxId(have))?);
     // The contents of the tip this copy had came with it: only what the records bring can be missing.
     // A tree fetched whole is looked at whole.
     let mut whole = false;
@@ -807,6 +810,10 @@ fn catch_up_once(source: &Source<'_>, store: &Store) -> Result<()> {
         fetch_blobs(source, store, last, &Manifest { entries: brought })?;
     }
     store.sync_blobs()?;
+    // Stored under the name of the last record: whoever reads the new tip need not rebuild it.
+    if let Some(record) = records.last() {
+        store.remember_manifest(&record.manifest, Arc::new(tree));
+    }
     for record in &records {
         store.append_unsynced(record)?;
     }
@@ -928,19 +935,6 @@ impl Project {
         })
     }
 
-    /// Sends the `land` and, at the same time, brings what the others landed before it, which would
-    /// otherwise be a second round trip after the answer. It is only an advance to the copy of the
-    /// trunk, like that of the tick: no folder is touched, its failure is nobody's, and what the
-    /// `land` answers decides what is done next.
-    fn land_asking_ahead(&self, replica: &Replica, pending: &Pending) -> Result<Value> {
-        std::thread::scope(|scope| {
-            let _ = std::thread::Builder::new()
-                .name("jig-ahead".into())
-                .spawn_scoped(scope, || drop(self.pull()));
-            ask(&self.home, replica, &pending.id, "land", &pending.args)
-        })
-    }
-
     /// [`Project::pull`], asking at the same time for the health of the trunk that the answer to
     /// `sync` carries: it waits one round trip and not two.
     fn pull_asking_health(&self, replica: &Replica) -> Result<()> {
@@ -998,7 +992,7 @@ impl Project {
             // Already here, brought by a pull that came after it entered.
             return Ok(tip.0 >= tx && self.store.record(TxId(tx))?.manifest == manifest);
         }
-        let before = self.store.manifest(tip)?;
+        let before = self.store.manifest_at(tip)?;
         // The server is sent no mode: a file keeps the one the trunk has for it, as in
         // [`crate::inline_land::applied`]. A trunk brought from a machine with a umask of 002 has one
         // for every file.
@@ -1009,18 +1003,18 @@ impl Project {
                 e.mode = old.and_then(|old| old.mode);
             }
         }
-        let after = applied(before.clone(), &sent);
-        if after.hash() != manifest {
-            return Ok(false);
-        }
+        let after = applied((*before).clone(), &sent);
         // As in a pull: the tree first, and then the record that names it. Cut in between, the copy is
         // still at its tip and the next pull brings the change.
-        let stored = self.store.put_manifest(&after)?;
+        if !self.store.put_manifest_named(&after, &manifest)? {
+            return Ok(false);
+        }
         self.store.sync_blobs()?;
         crate::util::crash_point("copy_tree_kept");
         let said = |key: &str| pending.args[key].as_str().map(str::to_string);
-        let mut record = placeholder(tx, stored);
+        let mut record = placeholder(tx, manifest);
         record.changes = jig_core::diff(&before, &after);
+        self.store.remember_manifest(&manifest, Arc::new(after));
         record.motive = said("motive").unwrap_or_default();
         record.task = said("task").unwrap_or_default();
         record.author.agent = said("agent").unwrap_or_else(|| "agent".into());
@@ -1036,8 +1030,14 @@ impl Project {
     /// [`Project::pull`] when the server says its tip is not the copy's: one small request, so it can
     /// be asked often. Without an answer it fails at once (`details.reason = "offline"`).
     pub(crate) fn pull_if_moved(&self) -> Result<()> {
+        self.pull_if_moved_within(ASK_LIMIT).map(drop)
+    }
+
+    /// [`Project::pull_if_moved`] waiting `limit` for the answer about the tip; `true` when it was
+    /// the copy's and nothing was pulled.
+    fn pull_if_moved_within(&self, limit: Duration) -> Result<bool> {
         let Some(replica) = self.replica() else {
-            return Ok(());
+            return Ok(true);
         };
         let path = format!(
             "/v1/tip?project={}&trunk={}",
@@ -1049,16 +1049,26 @@ impl Project {
         );
         let etag = format!("\"tip-{}\"", self.store.tip().0);
         let asked = Remote::open_reader(&self.home, &replica.url)
-            .and_then(|remote| remote.get_if(&path, Some(&etag), ASK_LIMIT));
+            .and_then(|remote| remote.get_if(&path, Some(&etag), limit));
         match asked {
-            Ok((304, _)) => Ok(()),
+            Ok((304, _)) => Ok(true),
             // Anything else, a refusal included, is for `pull` to read and say.
-            Ok(_) => self.pull(),
+            Ok(_) => self.pull().map(|()| false),
             Err(e) if e.details["reason"] == "login_revoked" || e.code == ErrorCode::Forbidden => {
                 Err(refused(&replica, &e.message))
             }
             Err(e) => Err(offline(&replica, &e.message)),
         }
+    }
+
+    /// The repair a [`Project::pull`] makes, asking for nothing else.
+    fn repair_tip(&self) -> Result<()> {
+        let Some(replica) = self.replica() else {
+            return Ok(());
+        };
+        let writers = Writers::of(self.store.dir());
+        let _turn = writers.turn();
+        repair_once(&Source::new(&self.home, &replica), &self.store)
     }
 
     /// For the answers of a copy nothing can land from, with no session or with one its server
@@ -1326,6 +1336,8 @@ pub(crate) struct Outgoing<'a> {
     pub clobber_guard: bool,
     /// `land --review`, as `LandExtras::review`: the server holds the change.
     pub review: Option<String>,
+    /// `land --author`: the server says whether this session may declare them.
+    pub author: Option<&'a str>,
     pub expect: &'a [(jig_types::RelPath, u64)],
     pub dossier: &'a Dossier,
 }
@@ -1417,6 +1429,10 @@ impl FolderCtx<'_> {
         if out.clobber_guard {
             pending.args["clobber_guard"] = json!(true);
         }
+        // Only when declared: a request without an author is written as before.
+        if let Some(author) = out.author {
+            pending.args["author"] = json!(author);
+        }
         let file = self.pending_file();
         let durable = jig_fs::WriteOptions {
             mode: 0o644,
@@ -1441,21 +1457,50 @@ impl FolderCtx<'_> {
     ///
     /// With `guarded` it is declared on the old request too: one that entered is answered as before,
     /// and one that never did (a `jig` that did not know the brake left it) is not a way around it.
+    ///
+    /// `author` is the one asked for now. The request goes again as it was written (with another
+    /// author the server would take it for a new one), so one that does not carry that author is
+    /// not sent.
+    ///
+    /// The answer comes with the reason the request was written with.
     pub(crate) fn resume_land(
         &mut self,
         replica: &Replica,
         guarded: bool,
-    ) -> Result<Option<Value>> {
+        author: Option<&str>,
+    ) -> Result<Option<(String, Value)>> {
         let bytes = match std::fs::read(self.pending_file()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let mut pending: Pending = serde_json::from_slice(&bytes)?;
+        if let Some(author) = author
+            && pending.args["author"].as_str() != Some(author)
+        {
+            return Err(JigError::invalid(tr!(es: "un land anterior sigue esperando la respuesta del servidor y no declara al autor «{author}»: no se ha enviado nada. Ejecuta jig land sin --author para enviarlo tal como estaba", en: "an earlier land is still waiting for the server’s answer and it does not declare the author “{author}”: nothing was sent. Run jig land without --author to send it as it was"
+            ))
+            .with_details(json!({"reason": "pending_author"}))
+            .with_next("jig land"));
+        }
         if guarded {
             pending.args["clobber_guard"] = json!(true);
         }
-        self.send(replica, &pending).map(Some)
+        let reason = pending.args["motive"].as_str().unwrap_or_default();
+        let answer = self.send(replica, &pending)?;
+        Ok(Some((reason.to_string(), answer)))
+    }
+
+    /// The reason of the saved `land`, when there is one. Only read.
+    pub(crate) fn waiting_reason(&self) -> Result<Option<String>> {
+        let bytes = match std::fs::read(self.pending_file()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let pending: Pending = serde_json::from_slice(&bytes)?;
+        let reason = pending.args["motive"].as_str().unwrap_or_default();
+        Ok(Some(reason.to_string()))
     }
 
     /// Drops the saved `land`: it was answered, or its folder is being given back.
@@ -1463,11 +1508,27 @@ impl FolderCtx<'_> {
         let _ = std::fs::remove_file(self.pending_file());
     }
 
+    /// The end of a `land` whose files entered as they were sent: nothing is brought into the
+    /// folder. `here` says the copy took the change in right after its tip; if that tree is the
+    /// folder's base, only the number of the base moves. Otherwise the folder stays where it was
+    /// and the answer says at which `@N`.
+    pub(crate) fn stay_after_land(&mut self, here: bool, response: &mut Value) -> Result<()> {
+        if here {
+            let tip = self.p.store.tip();
+            if self.p.store.record_head(tip)?.manifest == self.card.base {
+                self.card.base_tx = tip.0;
+                return self.save();
+            }
+        }
+        response["base_tx"] = json!(self.card.base_tx);
+        Ok(())
+    }
+
     // lang:begin
     fn send(&mut self, replica: &Replica, pending: &Pending) -> Result<Value> {
         // Uploaded again if the server dropped them while the `land` went unanswered.
         let answer = upload(&self.p.home, replica, &self.p.store, &pending.args)
-            .and_then(|()| self.p.land_asking_ahead(replica, pending));
+            .and_then(|()| ask(&self.p.home, replica, &pending.id, "land", &pending.args));
         // Only `read_only` says which permission was missing.
         if let Err(e) = &answer
             && e.details["reason"] == "access"
@@ -1550,21 +1611,30 @@ impl FolderCtx<'_> {
         }
         let base = applied(current, &still);
         self.set_base(&base, TxId(self.card.base_tx))?;
+        // Saved with the base: from here on no `sync` joins with a copy that does not hold it yet.
+        let tx = response["tx"].as_u64().unwrap_or(0);
+        self.card.landed_tx = tx;
         self.save()?;
         self.forget_pending();
         self.p.clear_reapply_intent(&self.card.id);
         self.p.own_client_config(&pending.sent)?;
-        let brought = match self.p.take_in(&response, pending) {
-            Ok(true) => Ok(()),
-            _ => self.p.pull(),
+        let taken = self.p.take_in(&response, pending);
+        // The copy was right behind it and the tree still differs: the server made something else
+        // of what it was sent.
+        let differs = matches!(taken, Ok(false)) && self.p.store.tip().0 + 1 == tx;
+        let brought = if entered_as_sent(&response, &pending.sent) && !differs {
+            self.stay_after_land(matches!(taken, Ok(true)), &mut response)
+        } else {
+            let pulled = match taken {
+                Ok(true) => Ok(()),
+                _ => self.p.pull(),
+            };
+            pulled.and_then(|()| self.sync_inner("land").map(drop))
         };
-        match brought.and_then(|()| self.sync_inner("land")) {
-            Ok(_) => {}
-            Err(e) => {
-                response["sync_failed"] = json!(
-                    tr!(es: "el cambio entró; no se pudo traer el tronco ({}): jig sync", en: "the change landed; the trunk could not be fetched ({}): jig sync", e.message)
-                );
-            }
+        if let Err(e) = brought {
+            response["sync_failed"] = json!(
+                tr!(es: "el cambio entró; no se pudo traer el tronco ({}): jig sync", en: "the change landed; the trunk could not be fetched ({}): jig sync", e.message)
+            );
         }
         Ok(response)
     }
@@ -1639,6 +1709,27 @@ impl FolderCtx<'_> {
     // lang:end
 }
 
+/// Whether the server entered the files of a `land` as they were sent: it neither joined,
+/// renumbered, regenerated nor moved any, so what the folder holds of them is what the trunk has.
+/// Each of the five has to be said: a server before `moved` cannot say that it moved nothing.
+fn entered_as_sent(answer: &Value, sent: &[Change]) -> bool {
+    let touched = [
+        "joined",
+        "renumbered",
+        "regenerated",
+        "regenerate_pending",
+        "moved",
+    ];
+    let untouched = (touched.iter()).all(|key| answer[*key].as_array().is_some_and(Vec::is_empty));
+    let sent: BTreeSet<&str> = sent.iter().map(|c| c.path.as_str()).collect();
+    let changes = &answer["changes"];
+    untouched
+        && changes["total"].as_u64() == Some(sent.len() as u64)
+        && changes["changes"].as_array().is_some_and(|listed| {
+            (listed.iter()).all(|c| c["path"].as_str().is_some_and(|p| sent.contains(p)))
+        })
+}
+
 /// What a replica never does by itself: writing its trunk or judging it is the server's business.
 const SERVER_ONLY: [&str; 29] = [
     // The queue its runners take work from is the server's.
@@ -1690,7 +1781,18 @@ const FORWARDED: [&str; 9] = [
 ];
 
 /// The reads of history, answered by the server when they name the project and no folder.
-const HISTORY: [&str; 7] = ["log", "show", "diff", "cat", "tree", "blame", "why"];
+const HISTORY: [&str; 10] = [
+    "log",
+    "show",
+    "diff",
+    "cat",
+    "tree",
+    "blame",
+    "why",
+    "trunk_tree",
+    "trunk_records",
+    "trunk_blobs",
+];
 
 impl Server {
     // lang:begin
@@ -1845,7 +1947,17 @@ impl Server {
     // lang:begin
     /// `start` on a replica takes the server's tip; offline it starts from what there is and says so.
     pub(crate) fn pull_for_start(&self, project: &Project) -> Result<Option<Value>> {
-        match project.pull() {
+        // A server not heard from is asked for its tip first, which it answers at once: a mute one
+        // is told apart there, and the records, which may wait a turn, are not asked of it.
+        let heard = (project.replica()).is_none_or(|replica| answered_lately(&replica.url));
+        let brought = match heard {
+            true => project.pull(),
+            false => (project.pull_if_moved_within(SILENT_LIMIT)).and_then(|same| match same {
+                true => project.repair_tip(),
+                false => Ok(()),
+            }),
+        };
+        match brought {
             Ok(()) => Ok(None),
             Err(e) if e.details["reason"] == "offline" || not_offered(&e) => Ok(Some(
                 json!({"code": "offline", "message": e.message, "next": tr!(es: "jig sync cuando haya red", en: "jig sync when there is network")}),
@@ -2060,5 +2172,14 @@ mod tests {
             &json!({"code": "Conflict", "message": "x", "details": {"reason": "merge"}}),
         );
         assert_eq!(e.details["reason"], "merge");
+    }
+
+    #[test]
+    fn an_answer_without_moved_brings_the_trunk_as_before() {
+        let mut answer = json!({"joined": [], "renumbered": [], "regenerated": [],
+            "regenerate_pending": [], "moved": [], "changes": {"total": 0, "changes": []}});
+        assert!(entered_as_sent(&answer, &[]));
+        answer.as_object_mut().unwrap().remove("moved");
+        assert!(!entered_as_sent(&answer, &[]));
     }
 }

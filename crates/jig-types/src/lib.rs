@@ -35,5 +35,14 @@ pub use path::{
 };
 pub use secrets::secret_like;
 
+/// How many days a server remembers what a `land` answered: a copy without a connection may send
+/// that very request again that long after. An older one is not sent without asking a person.
+pub const LAND_ANSWERS_KEPT_DAYS: u64 = 90;
+
+/// Whether a `land` saved this long ago may no longer be remembered by its server (a day early).
+pub fn land_answer_forgotten(waited: std::time::Duration) -> bool {
+    waited.as_secs() >= (LAND_ANSWERS_KEPT_DAYS - 1) * 24 * 3600
+}
+
 /// Result alias used across jig crates.
 pub type Result<T, E = JigError> = std::result::Result<T, E>;

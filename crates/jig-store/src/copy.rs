@@ -24,6 +24,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -257,7 +258,7 @@ struct Step {
 /// nothing that is in none of them.
 ///
 /// With `verify`, the canonical JSON of each link is put together from the piece of each entry and
-/// hashed, which checks what rebuilding the tree checks. It holds one tree and the last
+/// hashed, and no path may be a file and a directory: what rebuilding the tree checks. It holds one tree and the last
 /// [`UNDO_STEPS`] changes, for as long as the walk lasts.
 pub(crate) struct Trees<R, W> {
     /// The record of a manifest; `None` when it is kept whole.
@@ -421,6 +422,9 @@ where
             if self.undo.len() >= UNDO_STEPS {
                 self.undo.drain(..UNDO_STEPS / 2);
             }
+            if self.verify {
+                self.no_clash(&before)?;
+            }
             let from = self.at;
             self.undo.push(Step { from, before });
             self.at = Some(name);
@@ -442,6 +446,36 @@ where
                 )));
             }
             proven(hash, size);
+        }
+        Ok(())
+    }
+
+    /// Refuses a path among the `touched` that is a file and also a directory of another.
+    fn no_clash(&self, touched: &[(RelPath, Option<Entry>)]) -> Result<()> {
+        let file = |at: &str| {
+            let found = self.entries.get(at);
+            found.is_some_and(|e| e.kind != EntryKind::Dir)
+        };
+        for (path, before) in touched {
+            let path = path.as_str();
+            if !self.entries.contains_key(path) {
+                continue;
+            }
+            // Where there was one already, only becoming a file can clash.
+            let new = before.is_none();
+            let above = new && path.match_indices('/').any(|(i, _)| file(&path[..i]));
+            let below = || {
+                let under = format!("{path}/");
+                let from = (Bound::Included(under.as_str()), Bound::Unbounded);
+                let mut from = self.entries.range::<str, _>(from);
+                from.next()
+                    .is_some_and(|(p, _)| p.as_str().starts_with(&under))
+            };
+            if above || (file(path) && below()) {
+                return Err(JigError::corrupt(format!(
+                    "{path} is both a file and a directory"
+                )));
+            }
         }
         Ok(())
     }
@@ -737,8 +771,9 @@ impl Store {
         job: &Job,
         Done { report, sync }: &mut Done,
     ) -> Result<()> {
+        let (Job::Content(hash) | Job::Record(hash)) = job;
         let (from, to) = match job {
-            Job::Content(hash) => {
+            Job::Content(_) => {
                 if !whole_packs && dest.blobs().packed_contains(hash) {
                     return Ok(());
                 }
@@ -765,7 +800,7 @@ impl Store {
                     return Ok(());
                 }
             }
-            Job::Record(hash) => (
+            Job::Record(_) => (
                 crate::manifests::record_path(&self.blobs().root, hash),
                 crate::manifests::record_path(&dest.blobs().root, hash),
             ),
@@ -773,7 +808,14 @@ impl Store {
         if let Some(parent) = to.parent() {
             sync.dir(parent)?;
         }
-        let (shared, bytes) = put(&from, &to, share, sync)?;
+        crate::pack::looked(&from);
+        let (shared, bytes) = match put(&from, &to, share, sync) {
+            // Taken away since it was looked at: the pack that made it redundant went whole.
+            Err(_) if crate::pack::is_gone(&from) && dest.blobs().packed_contains(hash) => {
+                return Ok(());
+            }
+            done => done?,
+        };
         report.blobs += 1;
         report.bytes_copied += bytes;
         if shared {

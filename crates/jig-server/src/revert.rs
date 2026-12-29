@@ -60,7 +60,7 @@ impl Server {
             return Ok(entry.response);
         }
         project.ensure_open()?;
-        let extras = land_extras(args)?;
+        let extras = land_extras(args, false)?;
         if extras.review.is_some() {
             return Err(JigError::invalid(
                 msg!(es: "revert no pide revisión: 'review' va con land y graft", en: "revert does not ask for review: 'review' goes with land and graft").get(),

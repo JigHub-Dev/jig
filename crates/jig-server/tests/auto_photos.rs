@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{Daemon, read, send_and_forget, synthetic_project, wait_until, warm_up, write};
@@ -480,4 +480,106 @@ fn a_land_short_of_room_for_one_photo_drops_one_and_keeps_the_rest() {
     let mut expected = before;
     expected.retain(|id| *id != first);
     assert_eq!(ids(&d), expected);
+}
+
+#[test]
+fn photos_of_what_changed_hold_what_the_folder_holds() {
+    let d = server(QUIET);
+    let (f, path) = d.start("demo", "t", "a1");
+    write(&path, "one/a.txt", "1\n");
+    let mut last = next_auto(&d, &f, 0);
+    let steps: [&dyn Fn(); 7] = [
+        &|| write(&path, "one/a.txt", "changed\n"),
+        &|| write(&path, "new/deep/er/b.txt", "2\n"),
+        &|| write(&path, "new/deep/er/c.txt", "3\n"),
+        &|| std::fs::rename(path.join("new"), path.join("moved")).unwrap(),
+        &|| std::fs::remove_dir_all(path.join("moved/deep")).unwrap(),
+        &|| {
+            std::fs::remove_dir_all(path.join("one")).unwrap();
+            write(&path, "one", "a file now\n");
+        },
+        &|| {
+            write(&path, "tmp", "saved by renaming\n");
+            std::fs::rename(path.join("tmp"), path.join("a.txt")).unwrap();
+        },
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        step();
+        last = next_auto(&d, &f, last);
+        // A photo that looks at the whole folder and finds the same is the same photo.
+        let whole = d.ok("photo", json!({"folder": f, "reason": "whole"}));
+        assert_eq!(whole["photo"], last, "step {i}: {whole}");
+    }
+}
+
+const CHECK: Duration = Duration::from_secs(4);
+
+/// A folder with `apart/x.txt` in a photo, and another name of that file outside: what is written by it
+/// changes `apart/x.txt` and the watcher of the folder is told nothing. In a directory of its own: one
+/// where files come and go is read whole.
+fn with_a_name_outside(d: &Daemon) -> (String, PathBuf, PathBuf, u64) {
+    let (f, path) = d.start("demo", "t", "a1");
+    write(&path, "apart/x.txt", "first\n");
+    let outside = d.work.path().join("outside.txt");
+    std::fs::hard_link(path.join("apart/x.txt"), &outside).unwrap();
+    let first = next_auto(d, &f, 0);
+    std::thread::sleep(SETTLED);
+    // What was written just before a photo is read again by the next one: `apart/x.txt` no longer is.
+    write(&path, "z.txt", "later\n");
+    let last = next_auto(d, &f, first);
+    std::thread::sleep(SETTLED);
+    (f, path, outside, last)
+}
+
+fn checked_often() -> Daemon {
+    server(&format!("{QUIET}whole_ms = {}\n", CHECK.as_millis()))
+}
+
+#[test]
+fn a_change_no_watcher_tells_is_kept_once() {
+    // Only a folder where something was done since is looked at whole: it must not be before the
+    // change is made.
+    let every = Duration::from_secs(12);
+    let d = server(&format!("{QUIET}whole_ms = {}\n", every.as_millis()));
+    let (f, path, outside, last) = with_a_name_outside(&d);
+    std::fs::write(&outside, "untold\n").unwrap();
+    let kept = next_auto(&d, &f, last);
+    std::thread::sleep(every * 2);
+    assert_eq!(autos(&d, &f).last().unwrap()["photo"], kept, "only once");
+    write(&path, "apart/x.txt", "ruined\n");
+    undo(&d, &f, kept);
+    assert_eq!(read(&path, "apart/x.txt"), "untold\n");
+}
+
+#[test]
+fn a_change_the_watcher_lost_among_others_is_kept() {
+    let d = checked_often();
+    let (f, path, outside, last) = with_a_name_outside(&d);
+    std::fs::write(&outside, "lost\n").unwrap();
+    write(&path, "y.txt", "told\n");
+    next_auto(&d, &f, last);
+    std::thread::sleep(CHECK * 2);
+    let kept = autos(&d, &f).last().unwrap()["photo"].as_u64().unwrap();
+    write(&path, "apart/x.txt", "ruined\n");
+    undo(&d, &f, kept);
+    assert_eq!(read(&path, "apart/x.txt"), "lost\n");
+    assert_eq!(read(&path, "y.txt"), "told\n");
+}
+
+#[test]
+fn a_change_the_watcher_lost_is_kept_while_the_work_goes_on() {
+    let d = checked_often();
+    let (f, path, outside, mut last) = with_a_name_outside(&d);
+    std::fs::write(&outside, "lost\n").unwrap();
+    let started = Instant::now();
+    for i in 0.. {
+        write(&path, "y.txt", &format!("{i}\n"));
+        last = next_auto(&d, &f, last);
+        if started.elapsed() > CHECK * 2 {
+            break;
+        }
+    }
+    write(&path, "apart/x.txt", "ruined\n");
+    undo(&d, &f, last);
+    assert_eq!(read(&path, "apart/x.txt"), "lost\n");
 }

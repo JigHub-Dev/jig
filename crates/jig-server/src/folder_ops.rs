@@ -63,6 +63,38 @@ fn lost(held: &[&jig_types::Change]) -> String {
     tr!(es: "no quedaba sitio en el disco: la carpeta se borró, y su borrador no se pudo guardar en una foto y ya no está (archivos: {count}; {names})", en: "the disk was full: the folder was deleted, and its draft could not be kept in a snapshot and is gone (files: {count}; {names})")
 }
 
+/// The reason and the paths of the `land` a folder of a copy saved for its server and has no answer
+/// for.
+fn waiting_land(folder: &std::path::Path) -> Option<(String, Vec<String>)> {
+    let bytes = std::fs::read(folder.join(".jig/pending.json")).ok()?;
+    let saved: Value = serde_json::from_slice(&bytes).ok()?;
+    let motive = saved["args"]["motive"].as_str().unwrap_or_default();
+    let motive = motive.lines().next().unwrap_or_default().to_string();
+    let files = (saved["args"]["files"].as_array().into_iter().flatten())
+        .filter_map(|f| f["path"].as_str().map(str::to_string))
+        .collect();
+    Some((motive, files))
+}
+
+/// `release` of a folder with a `land` still unanswered: letting go would forget it.
+fn would_drop(folder: &str, motive: &str, files: &[String]) -> JigError {
+    let count = files.len();
+    let named: Vec<&str> = (files.iter().take(UNLANDED_NAMED))
+        .map(String::as_str)
+        .collect();
+    let more = match count - named.len() {
+        0 => String::new(),
+        n => tr!(es: " y {n} más", en: " and {n} more"),
+    };
+    let names = format!("{}{more}", named.join(", "));
+    JigError::new(
+        ErrorCode::Unlanded,
+        tr!(es: "no se soltó {folder}: tiene un envío pendiente sin respuesta «{motive}» (archivos: {count}; {names}). Soltarla lo olvidaría sin saber si entró. Con conexión, jig land \"por qué\" lo cierra; si de verdad quieres perderlo, jig release --discard --drop-pending", en: "{folder} was not released: a land is still waiting for its answer “{motive}” (files: {count}; {names}). Releasing would forget it without knowing whether it landed. With a connection, jig land \"why\" closes it; if you really want to lose it, jig release --discard --drop-pending"),
+    )
+    .with_details(json!({"reason": "pending_land", "motive": motive, "files": files,
+        "next": "jig land"}))
+}
+
 /// Not even the card of a released folder could be written.
 fn still_full(folder: &str, deleted: bool, discard: bool) -> JigError {
     let message = match (deleted, discard) {
@@ -84,7 +116,20 @@ fn unlanded(
     photo: u64,
     held: &[&jig_types::Change],
     draft: &[jig_types::Change],
+    no_land: Option<Value>,
 ) -> JigError {
+    // Where nothing can land, what is offered is to propose it.
+    let said = json!({ "no_land": no_land });
+    let propose = jig_types::refusal::propose_step(&said);
+    let then = match &propose {
+        Some(step) => tr!(es: "Si ya no los quieres, jig release --discard; si no, {step}", en: "If you no longer want them, jig release --discard; otherwise {step}"),
+        None => msg!(es: "Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard", en: "Land them with jig land \"why\" or, if you no longer want them, jig release --discard").get().to_string(),
+    };
+    let next = propose.unwrap_or_else(|| {
+        msg!(es: "jig land \"por qué\" o jig release --discard", en: "jig land \"why\" or jig release --discard")
+            .get()
+            .to_string()
+    });
     let named: Vec<&str> = held
         .iter()
         .take(UNLANDED_NAMED)
@@ -96,7 +141,7 @@ fn unlanded(
     };
     JigError::new(
         ErrorCode::Unlanded,
-        tr!(es: "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). Éntralos con jig land \"por qué\" o, si ya no los quieres, jig release --discard", en: "{folder} was not released: it has {} not landed ({}{more}; kept in snapshot {photo}). Land them with jig land \"why\" or, if you no longer want them, jig release --discard",
+        tr!(es: "no se soltó {folder}: tiene {} sin entrar ({}{more}; guardados en la foto {photo}). {then}", en: "{folder} was not released: it has {} not landed ({}{more}; kept in snapshot {photo}). {then}",
             match held.len() {
                 1 => msg!(es: "1 archivo", en: "1 file").get().to_string(),
                 n => tr!(es: "{n} archivos", en: "{n} files"),
@@ -109,7 +154,8 @@ fn unlanded(
         "folder": folder,
         "photo": photo,
         "unlanded": change_summary(draft, LIST_CAP),
-        "next": msg!(es: "jig land \"por qué\" o jig release --discard", en: "jig land \"why\" or jig release --discard").get(),
+        "next": next,
+        "no_land": said["no_land"],
     }))
 }
 
@@ -312,6 +358,7 @@ impl FolderCtx<'_> {
 
     pub(crate) fn assign(&mut self) {
         self.card.state = FolderState::Busy;
+        self.card.landed_tx = 0;
     }
 
     /// Safety photo, then brings the folder to the trunk tip; the task was reserved in the card.
@@ -675,9 +722,17 @@ impl FolderCtx<'_> {
     /// photo to mark the conflicts this returns).
     pub(crate) fn sync_at(&mut self, reason: &str, snap: &TipState) -> Result<Value> {
         self.require_busy()?;
+        let (tip, tip_manifest) = (snap.0, &snap.1);
+        // What the folder landed without being brought to the tip is not in an older copy: joining
+        // with that one would take it out of the folder.
+        if self.card.landed_tx > tip.0 {
+            return Err(JigError::new(
+                ErrorCode::Unavailable,
+                tr!(es: "esta máquina aún no tiene el @{} del tronco, con lo que entraste: repite cuando el servidor responda", en: "this machine does not have the trunk's @{} yet, with what you landed: try again once the server answers", self.card.landed_tx),
+            ));
+        }
         let photo = self.photo(reason)?;
         let base = self.base()?;
-        let (tip, tip_manifest) = (snap.0, &snap.1);
         self.check_respelling(&base, tip_manifest)?;
         let cfg = &draft_config(&self.p.store, &base, &photo.manifest, tip_manifest, &snap.2)?;
         let kit = MergeKit::new(&self.p.store, cfg)?
@@ -840,7 +895,7 @@ impl Project {
         if let Some(known) = lock(&self.drafts).get(&key) {
             return Ok(known.to_vec());
         }
-        let base = self.store.read_manifest(&card.base)?;
+        let base = self.store.manifest_shared(&card.base)?;
         let photo = self.store.read_manifest(&last.manifest)?;
         // A scratch notes file (`nota.md`) is not work another agent could clash with: two agents
         // that both keep one at the root must not be told they are changing the same file.
@@ -1179,6 +1234,7 @@ impl Project {
             slot,
             photos: Vec::new(),
             next_photo: 1,
+            landed_tx: 0,
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
@@ -1545,12 +1601,14 @@ impl Project {
     /// was released and given to another agent, and the request came again) changes nothing and
     /// answers that the caller's hold is over.
     pub fn release(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
-        self.release_as(folder, caller, false, false)
+        self.release_as(folder, caller, false, false, true)
     }
 
     /// `release` of a folder whose draft is not wanted any more: its photo stays in the card.
+    /// For the server's own folders and those of sub-agents: whatever the folder still waits for
+    /// goes with it.
     pub(crate) fn release_discarding(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
-        self.release_with(folder, caller, true)
+        self.release_as(folder, caller, false, true, false)
     }
 
     /// The `release` operation: `discard` says the draft is not wanted.
@@ -1560,13 +1618,13 @@ impl Project {
         caller: Option<&str>,
         discard: bool,
     ) -> Result<Value> {
-        self.release_as(folder, caller, false, discard)
+        self.release_as(folder, caller, false, discard, true)
     }
 
     /// `release` of a folder the server took for a request's own files (`land` with files, git
     /// push): nothing in it is anybody's work, so nothing keeps it busy.
     pub(crate) fn release_scratch(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
-        self.release_as(folder, caller, true, true)
+        self.release_as(folder, caller, true, true, false)
     }
 
     fn release_as(
@@ -1575,6 +1633,7 @@ impl Project {
         caller: Option<&str>,
         scratch: bool,
         discard: bool,
+        keeps_pending: bool,
     ) -> Result<Value> {
         let trial = jig_store::Trial::new(false);
         let mut unsaved = false;
@@ -1619,6 +1678,13 @@ impl Project {
                 .iter()
                 .filter(|c| !is_scratch_notes(c.path.as_str()))
                 .collect();
+            // Without `discard`, a draft is refused below with what to do with it.
+            if keeps_pending
+                && (discard || held.is_empty())
+                && let Some((motive, files)) = waiting_land(&ctx.path())
+            {
+                return Err(would_drop(&ctx.card.id, &motive, &files));
+            }
             if full && !discard && !held.is_empty() {
                 return Err(unkept(&ctx.card.id, &held));
             }
@@ -1626,7 +1692,13 @@ impl Project {
                 && !discard
                 && !held.is_empty()
             {
-                return Err(unlanded(&ctx.card.id, photo.id.0, &held, &pending));
+                return Err(unlanded(
+                    &ctx.card.id,
+                    photo.id.0,
+                    &held,
+                    &pending,
+                    self.no_land(),
+                ));
             }
             // The card needs room to be written, and what was asked to be thrown away gives it.
             if full && discard {
@@ -2108,6 +2180,40 @@ pub(crate) mod tests {
         assert_eq!(s.project.folders().unwrap()["folders"][0]["draft_total"], 2);
     }
 
+    /// A `land` that entered as sent never writes into the folder: a trunk whose tree is the
+    /// folder's base moves the number of the base, anything else in it leaves the folder where it
+    /// was, and until the copy holds what was landed no `sync` joins with it.
+    #[test]
+    fn a_land_that_entered_as_sent_leaves_the_folder_as_it_is() {
+        let s = setup();
+        let rebases = || crate::project::REBASES.with(std::cell::Cell::get);
+        let after_land = |tx: u64| {
+            s.project
+                .with_folder(&s.folder, |ctx| {
+                    let mut said = json!({});
+                    ctx.card.landed_tx = tx;
+                    ctx.stay_after_land(true, &mut said)?;
+                    ctx.save()?;
+                    Ok((ctx.card.base_tx, said["base_tx"].as_u64()))
+                })
+                .unwrap()
+        };
+        trunk_goes_to(&s.project, 2, &[("doc.txt", NINE)]);
+        let before = rebases();
+        assert_eq!(after_land(2), (2, None));
+        trunk_goes_to(&s.project, 3, &[("doc.txt", NINE), ("otro.txt", "x\n")]);
+        assert_eq!(after_land(4), (2, Some(2)));
+        assert_eq!(rebases(), before);
+        assert!(!s.dir.join("otro.txt").exists());
+        assert!(s.project.sync(&s.folder, Some("a1"), false).is_err());
+        trunk_goes_to(&s.project, 4, &[("doc.txt", NINE), ("otro.txt", "x\n")]);
+        assert_eq!(
+            s.project.sync(&s.folder, Some("a1"), false).unwrap()["base_tx"],
+            4
+        );
+        assert!(s.dir.join("otro.txt").exists());
+    }
+
     #[test]
     fn a_sync_writes_only_when_the_trunk_has_something_new() {
         let s = setup();
@@ -2151,6 +2257,25 @@ pub(crate) mod tests {
         let gone = s.project.release_discarding(&s.folder, Some("a1")).unwrap();
         assert_eq!(gone["unlanded"]["total"], 1);
         assert_eq!(s.project.folders().unwrap()["folders"][0]["state"], "free");
+    }
+
+    #[test]
+    fn release_does_not_drop_a_land_that_waits_for_its_answer() {
+        let s = setup();
+        std::fs::create_dir_all(s.dir.join(".jig")).unwrap();
+        let waiting = s.dir.join(".jig/pending.json");
+        let saved = json!({"id": "r1", "sent": [],
+            "args": {"motive": "kept", "files": [{"path": "doc.txt"}]}});
+        std::fs::write(&waiting, saved.to_string()).unwrap();
+        let refused = (s.project.release_with(&s.folder, Some("a1"), true)).unwrap_err();
+        assert_eq!(refused.details["reason"], "pending_land");
+        for part in ["kept", "doc.txt", "--drop-pending"] {
+            assert!(refused.message.contains(part), "{}", refused.message);
+        }
+        assert!(waiting.is_file());
+        std::fs::remove_file(&waiting).unwrap();
+        let gone = s.project.release_with(&s.folder, Some("a1"), true).unwrap();
+        assert_eq!(gone["folder"], s.folder.as_str());
     }
 
     #[test]

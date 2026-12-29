@@ -121,6 +121,7 @@ fn pack_with(store: &Store, hints: &HashMap<Hash, Hash>) {
             keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
+            pause: &|| {},
         })
         .unwrap();
     store.mark_packs_allowed().unwrap();
@@ -1116,5 +1117,28 @@ fn bench_walk() {
                 old / new
             );
         }
+    }
+}
+
+/// A collection takes away the loose copies of what it packed while the project is copied.
+#[test]
+fn a_copy_of_a_project_whose_loose_copies_go_meanwhile_is_whole() {
+    for share in [ShareMode::Clone, ShareMode::Link, ShareMode::None] {
+        let home = tempfile::tempdir().unwrap();
+        let (src, _) = project(home.path(), "src", 6);
+        pack_all(&src);
+        let going: Vec<_> = (1..=6)
+            .map(|n| {
+                let bytes = content(n);
+                let hash = Hash::of(&bytes);
+                src.blobs().cache_loose(&hash, &bytes, 0).unwrap();
+                src.blobs().get_path(&hash)
+            })
+            .collect();
+        crate::pack::GOING.lock().unwrap().extend(going.clone());
+        let (dst, _) = copy(home.path(), &src, "dst", &opts(share));
+        assert!(going.iter().all(|path| !path.exists()));
+        all_blobs_read(&dst);
+        assert!(dst.blobs().verify_all().problems.is_empty());
     }
 }

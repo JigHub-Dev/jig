@@ -49,6 +49,12 @@ fn a_restart_releases_the_folder_of_a_killed_inline_land_and_no_other() {
     })["id"]
         .clone();
     d.crash_and_restart();
+    // The server answers before it has opened every project.
+    wait_until(Duration::from_secs(30), || {
+        cards(&d)
+            .iter()
+            .any(|c| c["id"] == held && c["state"] == "free")
+    });
 
     let all = cards(&d);
     let card = |id: &Value| all.iter().find(|c| c["id"] == *id).unwrap();

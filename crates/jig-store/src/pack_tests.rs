@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use jig_types::{ErrorCode, Hash};
 
-use crate::pack::{Entry, PACK_MAGIC, PACK_MAGIC_V1, encode_idx};
+use crate::pack::{Entry, GOING, PACK_MAGIC, PACK_MAGIC_V1, STEPS, encode_idx};
 use crate::{BlobStore, RepackOptions};
 
 fn lcg(seed: &mut u64) -> u8 {
@@ -48,6 +48,7 @@ fn opts<'a>(
         keep_loose: &|_| false,
         keep_old_packs: false,
         cache_bytes: usize::MAX,
+        pause: &|| {},
     }
 }
 
@@ -435,6 +436,7 @@ fn a_batched_repack_keeps_the_old_packs_and_takes_the_oldest_first() {
         keep_loose: &|_| false,
         keep_old_packs: true,
         cache_bytes: 1 << 20,
+        pause: &|| {},
     };
     assert_eq!(store.usage().loose_count, 4);
     let one = store.repack(&o).unwrap();
@@ -473,6 +475,7 @@ fn a_prepared_repack_removes_nothing_until_it_is_swapped_in() {
         keep_loose: &|_| false,
         keep_old_packs: false,
         cache_bytes: 1 << 20,
+        pause: &|| {},
     };
     store.start_barrier();
     let mut prepared = store.repack_prepare(&o).unwrap();
@@ -481,10 +484,92 @@ fn a_prepared_repack_removes_nothing_until_it_is_swapped_in() {
     assert!(store.has_content(&hash, 4000));
     assert!(store.barrier_holds(&hash));
     store.repack_swap(&mut prepared, false).unwrap();
-    assert!(store.repack_remove(&mut prepared, 1).unwrap());
+    assert!(store.repack_remove(&mut prepared, 1));
     store.repack_retire(&mut prepared);
     store.stop_barrier();
     assert!(!store.get_path(&hash).is_file());
+    assert_eq!(store.read(&hash).unwrap(), [7; 4000]);
+}
+
+/// The copies a pack made redundant go while others read: whoever saw one and finds it gone has the
+/// pack. It is taken away right between the look and the copy, twice where a cache is written.
+#[test]
+fn a_loose_copy_taken_away_while_it_is_copied_is_read_from_its_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let hints = HashMap::new();
+    let live = |_: &Hash| true;
+    for (n, stamped) in [(1, true), (2, false)] {
+        let content = random(5000, n);
+        let hash = store.put_bytes(&content).unwrap();
+        let mut prepared = store.repack_prepare(&opts(&hints, &live, 50)).unwrap();
+        store.repack_swap(&mut prepared, true).unwrap();
+        let loose = store.get_path(&hash);
+        GOING.lock().unwrap().extend([loose.clone(), loose.clone()]);
+        let dest = dir.path().join(format!("copy-{n}"));
+        let done = match stamped {
+            true => store.copy_to(&hash, &dest),
+            false => store.copy_content_to(&hash, &dest),
+        };
+        done.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), content);
+        let left = |p: &std::path::PathBuf| *p == loose;
+        assert!(GOING.lock().unwrap().iter().filter(|p| left(p)).count() < 2);
+        GOING.lock().unwrap().retain(|p| !left(p));
+        store.repack_remove(&mut prepared, 9);
+    }
+}
+
+/// A look that had the old packs at hand and found the loose file gone is made again.
+#[test]
+fn a_look_that_began_before_the_swap_finds_what_went_to_the_new_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let hash = store.put_bytes(&[7; 4000]).unwrap();
+    let hints = HashMap::new();
+    let live = |_: &Hash| true;
+    let prepared = store.repack_prepare(&opts(&hints, &live, 50)).unwrap();
+    let prepared = std::cell::RefCell::new(Some(prepared));
+    let found = store.with_packs(|set| {
+        if let Some(mut p) = prepared.borrow_mut().take() {
+            store.repack_swap(&mut p, false)?;
+            assert!(store.repack_remove(&mut p, 9));
+        }
+        match std::fs::read(store.get_path(&hash)) {
+            Ok(bytes) => Ok(Some(bytes.len() as u64)),
+            Err(_) => Ok(set.find(&hash)?.map(|(_, e)| e.size)),
+        }
+    });
+    assert_eq!(found.unwrap(), Some(4000));
+}
+
+/// A power cut at any moment finds each content loose or in a pack that is on the disk.
+#[test]
+fn a_loose_copy_goes_only_when_its_pack_and_the_index_are_on_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    store.put_bytes(&[7; 4000]).unwrap();
+    let hints = HashMap::new();
+    let live = |_: &Hash| true;
+    STEPS.take();
+    store.repack(&opts(&hints, &live, 50)).unwrap();
+    assert_eq!(STEPS.take(), ["pack", "name", "index", "copy removed"]);
+}
+
+/// The pack left the ones in use, damaged or dropped, before the copies went: they are the good ones.
+#[test]
+fn a_loose_copy_no_pack_in_use_has_is_not_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let hash = store.put_bytes(&[7; 4000]).unwrap();
+    let hints = HashMap::new();
+    let live = |_: &Hash| true;
+    let mut prepared = store.repack_prepare(&opts(&hints, &live, 50)).unwrap();
+    let name = prepared.report.pack.clone();
+    store.repack_swap(&mut prepared, false).unwrap();
+    store.drop_pack(&name).unwrap();
+    assert!(store.repack_remove(&mut prepared, 9));
+    assert_eq!(prepared.report.loose_removed, 0);
     assert_eq!(store.read(&hash).unwrap(), [7; 4000]);
 }
 

@@ -410,6 +410,8 @@ pub struct Cli {
     pub no_photo: bool,
     /// `release --discard`: let go of a folder whose draft has not entered.
     pub discard: bool,
+    /// `release --drop-pending`: also forget a `land` still waiting for its server's answer.
+    pub drop_pending: bool,
     /// `--detail`: print every notice about other agents instead of the one-line summary.
     pub detail: bool,
     /// `--review` of `jig land` and `jig graft`: hold the change until a person approves it.
@@ -685,6 +687,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut base_flag = false;
     let mut no_photo = false;
     let mut discard_flag = false;
+    let mut drop_pending_flag = false;
     let mut release_flag = false;
     let mut stat_flag = false;
     let mut dry_run = false;
@@ -939,6 +942,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--base" => base_flag = true,
             "--no-photo" => no_photo = true,
             "--discard" => discard_flag = true,
+            "--drop-pending" => drop_pending_flag = true,
             "--release" => release_flag = true,
             "--stat" => stat_flag = true,
             "--now" => now = true,
@@ -1673,6 +1677,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if discard_flag && command != (Command::Release { folder: None }) {
         return Err(msg!(es: "--discard solo va con jig release", en: "--discard only goes with jig release").get().into());
     }
+    if drop_pending_flag && command != (Command::Release { folder: None }) {
+        return Err(msg!(es: "--drop-pending solo va con jig release desde dentro de la carpeta", en: "--drop-pending only goes with jig release from inside the folder").get().into());
+    }
     if release_flag && !matches!(command, Command::Land { .. }) {
         return Err(
             msg!(es: "--release solo va con jig land", en: "--release only goes with jig land")
@@ -1726,6 +1733,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         with_shared: with_shared_flag,
         no_photo,
         discard: discard_flag,
+        drop_pending: drop_pending_flag,
         detail: detail_flag,
         review: review_flag,
         review_reason: review_reason_flag,
@@ -2077,6 +2085,12 @@ mod tests {
             }
         );
         assert!(p(&["release", "demo-02", "--discard"]).is_err());
+        assert!(p(&["release", "demo-02", "--drop-pending"]).is_err());
+        assert!(
+            p(&["release", "--discard", "--drop-pending"])
+                .unwrap()
+                .drop_pending
+        );
         assert!(p(&["release", "a", "b"]).is_err());
         assert!(matches!(
             p(&["land", "x", "--release"]).unwrap().command,

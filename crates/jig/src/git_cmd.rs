@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use jig_git::in_repo;
+use jig_git::{ObjectFormat, init_args};
 use serde_json::{Value, json};
 
 use crate::push_cmd::{Scan, env_named, taken_by, warnings_said};
@@ -29,9 +31,9 @@ const CHECK_REMOTE: &str = "jig-check";
 
 /// The person's `git` in `dir`: never a command-running protocol, never a prompt that would hang.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Process::new("git")
-        .arg("-C")
-        .arg(dir)
+    let mut cmd = Process::new("git");
+    in_repo(&mut cmd, dir);
+    let out = cmd
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -62,9 +64,9 @@ fn recommit(dir: &Path, commit: &str, parent: &str) -> Result<String, String> {
             tr!(es: "no se pudo leer la confirmación {commit}", en: "could not read commit {commit}"),
         );
     };
-    let object = Process::new("git")
-        .arg("-C")
-        .arg(dir)
+    let mut read = Process::new("git");
+    in_repo(&mut read, dir);
+    let object = read
         .args(["cat-file", "commit", commit])
         .stdin(Stdio::null())
         .output()
@@ -75,9 +77,9 @@ fn recommit(dir: &Path, commit: &str, parent: &str) -> Result<String, String> {
         .windows(2)
         .position(|w| w == b"\n\n")
         .ok_or_else(|| tr!(es: "no se pudo leer la confirmación {commit}", en: "could not read commit {commit}"))?;
-    let mut child = Process::new("git")
-        .arg("-C")
-        .arg(dir)
+    let mut write = Process::new("git");
+    in_repo(&mut write, dir);
+    let mut child = write
         .args(["commit-tree", &format!("{commit}^{{tree}}"), "-p", parent])
         .envs([
             ("GIT_AUTHOR_NAME", an),
@@ -105,15 +107,45 @@ fn recommit(dir: &Path, commit: &str, parent: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `dir` as a bare repository, made if it is not there.
-fn bare_repo(dir: &Path) -> Result<(), String> {
+/// `dir` as a bare repository, made of `format` if it is not there. One that is keeps its own.
+pub(crate) fn bare_repo(dir: &Path, format: ObjectFormat) -> Result<(), String> {
     if dir.join("HEAD").is_file() {
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    git(dir, &["init", "-q", "--bare"])?;
+    let mut init = Process::new("git");
+    in_repo(&mut init, dir);
+    init_args(&mut init, format, true);
+    let out = init
+        .arg(".")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| tr!(es: "no se pudo ejecutar git ({e}); ¿está instalado?", en: "could not run git ({e}); is it installed?"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
     git(dir, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
     Ok(())
+}
+
+/// The object format of the repository at `remote`.
+pub(crate) fn format_of(remote: &str) -> Result<ObjectFormat, String> {
+    let make = |dir: Option<&Path>| {
+        let mut cmd = Process::new("git");
+        if let Some(dir) = dir {
+            in_repo(&mut cmd, dir);
+        }
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "file:git:ssh:http:https")
+            .stdin(Stdio::null());
+        cmd
+    };
+    jig_git::remote_format(&make, remote).map_err(|e| e.message)
 }
 
 /// The remote as Git will be given it: a local path made absolute, or a URL.
@@ -1833,13 +1865,19 @@ impl App {
             let url = remote_url(remote)?;
             let mut key = DefaultHasher::new();
             url.hash(&mut key);
+            // A cache of the remote's own format: git does not fetch between the two.
+            let format = format_of(&url)?;
+            let kind = match format {
+                ObjectFormat::Sha1 => String::new(),
+                ObjectFormat::Sha256 => format!("-{}", format.name()),
+            };
             let cache = self
                 .client
                 .home
                 .join("git-pull")
                 .join(&project)
-                .join(format!("{:016x}.git", key.finish()));
-            bare_repo(&cache)?;
+                .join(format!("{:016x}{kind}.git", key.finish()));
+            bare_repo(&cache, format)?;
             let source = match branch {
                 Some(b) => format!("refs/heads/{b}"),
                 None => "HEAD".into(),
@@ -1900,7 +1938,7 @@ impl App {
         let (config, repo) = self.mirror_files(&project);
         let checked = (|| -> Result<(String, String), String> {
             let url = remote_url(remote)?;
-            bare_repo(&repo)?;
+            bare_repo(&repo, ObjectFormat::Sha1)?;
             git(
                 &repo,
                 &["check-ref-format", &format!("refs/heads/{branch}")],
@@ -1938,7 +1976,7 @@ impl App {
         let saved = (|| -> Result<(), String> {
             // The cache may be further than what the new setting pushes: it only moves forward.
             std::fs::remove_dir_all(&repo).map_err(|e| e.to_string())?;
-            bare_repo(&repo)?;
+            bare_repo(&repo, ObjectFormat::Sha1)?;
             git(&repo, &["remote", "add", "--", MIRROR_REMOTE, &url])?;
             let value = json!({"remote": url, "target": target, "branch": branch, "when": when});
             write_private(&config, &value)
@@ -2025,6 +2063,13 @@ impl App {
             return self
                 .git_refuse(msg!(es: "la configuración del espejo está incompleta: vuelve a usar set", en: "the mirror configuration is incomplete: use set again").get());
         };
+        // Until something was pushed there, the cache is not yet the mirror of that destination:
+        // it is made of the destination's format. One that was pushed from keeps its own.
+        if c["last_tx"].is_null()
+            && let Err(e) = like_destination(&repo, &target, c["remote"].as_str())
+        {
+            return self.git_refuse(&e);
+        }
         let now = git(
             &repo,
             &["remote", "get-url", "--push", "--all", MIRROR_REMOTE],
@@ -2146,6 +2191,23 @@ impl App {
             .try_fold(theirs, |parent, commit| recommit(repo, commit, &parent))?;
         Ok((top, tx))
     }
+}
+
+/// Makes the mirror's cache `repo` of the object format of `target`, when it is of the other.
+fn like_destination(repo: &Path, target: &str, remote: Option<&str>) -> Result<(), String> {
+    let Some(remote) = remote else {
+        return Ok(());
+    };
+    let wanted = format_of(target)?;
+    let mut ask = Process::new("git");
+    in_repo(&mut ask, repo);
+    if jig_git::object_format(ask).map_err(|e| e.message)? == wanted {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+    bare_repo(repo, wanted)?;
+    git(repo, &["remote", "add", "--", MIRROR_REMOTE, remote])?;
+    Ok(())
 }
 
 fn mirror_head(rest: &str) -> String {

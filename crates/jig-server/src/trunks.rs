@@ -103,6 +103,9 @@ pub struct Family {
     pub(crate) alloc: std::sync::Mutex<()>,
     /// Held by the one collection (`gc`) of the project at a time: its trunks share the contents.
     pub(crate) collecting: std::sync::Mutex<crate::gc::Memory>,
+    /// Held for each few files a collection removes. Who deletes the project waits for it once: from
+    /// then on the paths may be those of a new project of the same name.
+    pub(crate) removing: std::sync::Mutex<()>,
     /// What queued changes of any trunk rely on, which `gc` must not delete.
     pub(crate) pins: crate::gc::Pins,
     members: RwLock<BTreeMap<String, Weak<Project>>>,
@@ -114,6 +117,7 @@ impl Family {
             name: name.to_string(),
             alloc: std::sync::Mutex::new(()),
             collecting: Default::default(),
+            removing: std::sync::Mutex::new(()),
             pins: crate::gc::Pins::default(),
             members: RwLock::new(BTreeMap::new()),
         }
@@ -427,8 +431,14 @@ impl Project {
 }
 
 impl Server {
-    /// Every trunk instance of every project (not only `principal`).
+    /// Every trunk instance of every project (not only `principal`), opening those still to open.
     pub fn all_instances(&self) -> Vec<Arc<Project>> {
+        self.open_all();
+        self.opened_instances()
+    }
+
+    /// The instances already open (see [`Server::opened_projects`]).
+    pub(crate) fn opened_instances(&self) -> Vec<Arc<Project>> {
         let mut v: Vec<Arc<Project>> = self
             .projects
             .read()
@@ -793,7 +803,7 @@ impl Server {
         // Closed by the server: never with the identity of whoever's request came along.
         let _daemon = crate::writer::Writer::default().enter();
         let mut closed = Vec::new();
-        for root in self.all_projects() {
+        for root in self.opened_projects() {
             let Ok(metas) = root.store.trunk_metas() else {
                 continue;
             };

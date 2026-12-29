@@ -441,6 +441,9 @@ pub struct Server {
     work_default: PathBuf,
     pub(crate) projects: RwLock<HashMap<String, Arc<Project>>>,
     pub(crate) broken: Mutex<HashMap<String, JigError>>,
+    /// The projects found at startup that are not open yet, each with the lock held while it opens.
+    /// A project leaves only once it is in `projects` (with its trunks) or in `broken`.
+    pub(crate) unopened: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) activity: Arc<ActivityLog>,
     /// One lock per request id being served, so the same id arriving twice runs once.
     inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -634,6 +637,7 @@ impl Server {
             work_default: work_default.to_path_buf(),
             projects: RwLock::new(HashMap::new()),
             broken: Mutex::new(HashMap::new()),
+            unopened: Default::default(),
             activity,
             inflight: Mutex::new(HashMap::new()),
             names: Default::default(),
@@ -702,77 +706,110 @@ impl Server {
         );
         server.migrate_server_exec()?;
         server.migrate_groups()?;
+        // Each project is opened by whoever asks for it first, and by [`Server::start`] behind the
+        // requests: none waits for the others.
         for name in list_projects(home)? {
-            match Project::open(home, work_default, &name) {
-                Ok(mut project) => {
-                    server.apply_policy(&mut project);
-                    // One project that cannot recover is flagged; the others are served.
-                    let (killed, abandoned, released) = match server.recover_folders(&project) {
-                        Ok(done) => done,
-                        Err(e) => {
-                            server.log_event(json!({
-                                "event": "project_failed",
-                                "project": name,
-                                "code": e.code,
-                            }));
-                            lock(&server.broken).insert(name, e);
-                            continue;
-                        }
-                    };
-                    server.log_event(json!({
-                        "event": "recovery",
-                        "project": name,
-                        "tip": project.store.tip().0,
-                        "truncated_bytes": project.store.recovery().truncated_bytes,
-                        "abandoned_folders": abandoned,
-                        "released_reservations": released,
-                        "killed_command_groups": killed,
-                    }));
-                    project.ext.set_activity(Arc::clone(&server.activity));
-                    let _ = project.ext.runners.set(Arc::clone(&server.runners));
-                    let project = Arc::new(project);
-                    project
-                        .family
-                        .register(crate::trunks::PRINCIPAL_NAME, &project);
-                    server
-                        .projects
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(name.clone(), Arc::clone(&project));
-                    // The other trunks of the project (P1): each is served by an instance of its own.
-                    for meta in project.store.trunk_metas().unwrap_or_default() {
-                        if let Err(e) = server.attach_trunk(&project, &meta.name) {
-                            server.log_event(json!({
-                                "event": "trunk_failed",
-                                "project": name,
-                                "trunk": meta.name,
-                                "code": e.code,
-                            }));
-                            lock(&server.broken)
-                                .insert(crate::trunks::instance_key(&name, &meta.name), e);
-                        }
-                    }
-                }
+            lock(&server.unopened).insert(name, Default::default());
+        }
+        Ok(server)
+    }
+
+    /// Opens the listed projects that `name` can mean and are not open yet. Whoever asks for one
+    /// while it opens waits for it; whoever asks for another does not.
+    fn open_listed(&self, name: &str) {
+        let listed: Vec<(String, Arc<Mutex<()>>)> = lock(&self.unopened)
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(k, slot)| (k.clone(), Arc::clone(slot)))
+            .collect();
+        for (name, slot) in listed {
+            let _opening = lock(&slot);
+            // Whoever held the lock before may have opened it.
+            if !lock(&self.unopened).contains_key(&name) {
+                continue;
+            }
+            self.open_one(&name);
+            lock(&self.unopened).remove(&name);
+        }
+    }
+
+    /// The names still to open, sorted.
+    fn unopened_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.unopened).keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Opens every project still to open: what asks about all of them needs all of them.
+    pub(crate) fn open_all(&self) {
+        for name in self.unopened_names() {
+            self.open_listed(&name);
+        }
+    }
+
+    /// Opens a project and its trunks, recovers them and serves them; one that cannot goes to
+    /// `broken`. Only [`Server::open_listed`] calls it, and nothing here may ask for a project by name.
+    fn open_one(&self, name: &str) {
+        let failed = |e: JigError| {
+            self.log_event(json!({
+                "event": "project_failed",
+                "project": name,
+                "code": e.code,
+            }));
+            lock(&self.broken).insert(name.to_string(), e);
+        };
+        let mut project = match Project::open(&self.home, &self.work_default, name) {
+            Ok(project) => project,
+            Err(e) => return failed(e),
+        };
+        self.apply_policy(&mut project);
+        project
+            .replan_limit
+            .store(self.replan_limit, Ordering::Relaxed);
+        // One project that cannot recover is flagged; the others are served.
+        let (killed, abandoned, released) = match self.recover_folders(&project) {
+            Ok(done) => done,
+            Err(e) => return failed(e),
+        };
+        self.log_event(json!({
+            "event": "recovery",
+            "project": name,
+            "tip": project.store.tip().0,
+            "truncated_bytes": project.store.recovery().truncated_bytes,
+            "abandoned_folders": abandoned,
+            "released_reservations": released,
+            "killed_command_groups": killed,
+        }));
+        project.ext.set_activity(Arc::clone(&self.activity));
+        let _ = project.ext.runners.set(Arc::clone(&self.runners));
+        let project = Arc::new(project);
+        project
+            .family
+            .register(crate::trunks::PRINCIPAL_NAME, &project);
+        self.projects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), Arc::clone(&project));
+        crate::verify::start_if_serving(&project);
+        crate::search::start_if_serving(&project);
+        let mut instances = vec![Arc::clone(&project)];
+        // The other trunks of the project (P1): each is served by an instance of its own.
+        for meta in project.store.trunk_metas().unwrap_or_default() {
+            match self.attach_trunk(&project, &meta.name) {
+                Ok(instance) => instances.push(instance),
                 Err(e) => {
-                    server.log_event(json!({
-                        "event": "project_failed",
+                    self.log_event(json!({
+                        "event": "trunk_failed",
                         "project": name,
+                        "trunk": meta.name,
                         "code": e.code,
                     }));
-                    lock(&server.broken).insert(name, e);
+                    lock(&self.broken).insert(crate::trunks::instance_key(name, &meta.name), e);
                 }
             }
         }
-        // Opening parsed every tip once; what that left behind goes back to the system.
-        jig_fs::trim_heap();
         // Changes a person approved that a crash left half-way enter now, once (same request id).
-        for project in server
-            .projects
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-        {
-            let project = Arc::clone(project);
+        for project in instances {
             crate::background::spawn(
                 crate::background::Lane::Approvals,
                 0,
@@ -783,7 +820,27 @@ impl Server {
                 },
             );
         }
-        Ok(server)
+    }
+
+    /// Opens, one at a time and on a thread of its own, the projects nobody has asked for yet.
+    fn start_opening(self: &Arc<Self>) {
+        let names = self.unopened_names();
+        if names.is_empty() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("jig-open".into())
+            .spawn(move || {
+                for name in names {
+                    let Some(server) = weak.upgrade().filter(|s| !s.stopping()) else {
+                        return;
+                    };
+                    server.open_listed(&name);
+                }
+                // Opening parsed every tip once; what that left behind goes back to the system.
+                jig_fs::trim_heap();
+            });
     }
 
     /// Sets the unreadable folder cards aside, saying so in the log, then recovers the folders.
@@ -1091,9 +1148,10 @@ impl Server {
         self.start_idle_release();
         self.start_auto_gc(self.auto_gc.clone());
         self.start_auto_photos();
-        for project in self.all_instances() {
+        for project in self.opened_instances() {
             crate::search::start_if_serving(&project);
         }
+        self.start_opening();
         // The build id is a hash of the binary: take it now, not in the middle of the first error.
         let _ = std::thread::Builder::new()
             .name("jig-build-id".into())
@@ -1223,8 +1281,9 @@ impl Server {
                 self.connections.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        for project in self.all_instances() {
+        for project in self.opened_instances() {
             project.save_folder_caches();
+            project.store.blobs().save_usage();
         }
         // Whoever comes next finds no socket and starts another server.
         if self.draining() {
@@ -1318,7 +1377,7 @@ impl Server {
                         server.sweep_search_indexes();
                     }
                     server.cuts.flush();
-                    for project in server.all_instances() {
+                    for project in server.opened_instances() {
                         project.markers_tick();
                         project.follow_tick();
                     }
@@ -1681,7 +1740,7 @@ impl Server {
         let Some(Ok(project)) = named("project").or_else(of_folder).map(|n| self.project(n)) else {
             return false;
         };
-        let trunks: Vec<_> = (self.all_instances().into_iter())
+        let trunks: Vec<_> = (self.opened_instances().into_iter())
             .filter(|p| p.base_name() == project.base_name())
             .collect();
         photos.make_room(&trunks, short)
@@ -1749,6 +1808,10 @@ impl Server {
         };
         // What `log` reads of each record, for `annotate_git` below.
         let mut seen = crate::gitindex::Origins::new();
+        // Asked for by hand: a server that could not be reached a moment ago is tried again.
+        if matches!(op, "sync" | "remote_clone") {
+            jig_runner::remote::forget_unreachable();
+        }
         // Before anything: what a copy must not do by itself includes what the verifier answers.
         let answered = match self.replica_gate(op, &args) {
             Ok(Some(answer)) => Ok(answer),
@@ -1763,6 +1826,22 @@ impl Server {
                     _ => done,
                 }
             }),
+            // The current version is in the copy: without a connection it is read from there.
+            Err(e)
+                if matches!(op, "cat" | "tree")
+                    && e.details["reason"] == "offline"
+                    && args.0.get("tx").is_none_or(Value::is_null) =>
+            {
+                self.dispatch_core(request_id, op, &args, &mut seen)
+                    .map(|mut answer| {
+                        let tx = answer["tx"].as_u64().unwrap_or(0);
+                        jig_types::lang::add_notice(
+                            &mut answer,
+                            &tr!(es: "sin conexión: esto sale de la copia de este equipo (@{tx}), que puede ir detrás del servidor", en: "no connection: this comes from the copy on this computer (@{tx}), which may be behind the server"),
+                        );
+                        answer
+                    })
+            }
             Err(e) => Err(e),
         };
         // A `land` that stops at a conflict has already left the server's tree in the folder.
@@ -2052,7 +2131,8 @@ impl Server {
             "land" => {
                 let folder = args.str("folder")?;
                 let project = self.folder_project(folder)?;
-                self.land_folder(request_id, args, folder, land_extras(args)?)
+                let extras = land_extras(args, project.replica().is_some())?;
+                self.land_folder(request_id, args, folder, extras)
                     .map(|answer| project.say_move(folder, answer))
             }
             "child" => {
@@ -2433,20 +2513,26 @@ impl Server {
         Ok(shown)
     }
 
+    /// Every project served, open or still to open.
     pub fn project_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .projects
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .filter(|k| !k.contains('~'))
-            .cloned()
-            .collect();
+        // Those still to open first: one that opens in between is then in the second look.
+        let mut names = self.unopened_names();
+        names.retain(|n| !lock(&self.broken).contains_key(n));
+        names.extend(
+            self.projects
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .filter(|k| !k.contains('~'))
+                .cloned(),
+        );
         names.sort();
+        names.dedup();
         names
     }
 
     pub fn project(&self, name: &str) -> Result<Arc<Project>> {
+        self.open_listed(crate::trunks::base_of(name));
         if let Some(p) = self
             .projects
             .read()
@@ -2999,6 +3085,13 @@ impl Server {
 
     /// Every open project (its first trunk; see [`Server::all_instances`] for every trunk).
     pub(crate) fn all_projects(&self) -> Vec<Arc<Project>> {
+        self.open_all();
+        self.opened_projects()
+    }
+
+    /// [`Server::all_projects`] without opening any: for what only matters where something is in
+    /// memory, and for the paths a request takes, which must not wait for other projects.
+    pub(crate) fn opened_projects(&self) -> Vec<Arc<Project>> {
         self.projects
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -3010,7 +3103,7 @@ impl Server {
 
     /// How many whole trunk records have been parsed, over all projects (tests).
     pub fn record_reads(&self) -> u64 {
-        let all = self.all_instances();
+        let all = self.opened_instances();
         all.iter().map(|p| p.store.record_reads()).sum()
     }
 
@@ -3048,7 +3141,7 @@ impl Server {
                     let first = resting && rested != Some(last);
                     if first {
                         rested = Some(last);
-                        for project in server.all_instances() {
+                        for project in server.opened_instances() {
                             project.release_folder_caches();
                         }
                     }
@@ -3080,7 +3173,7 @@ impl Server {
         freed |= crate::feed::release_unused(after);
         freed |= crate::gitindex::release_unused(after);
         freed |= crate::stats::release_unused(after);
-        for project in self.all_instances() {
+        for project in self.opened_instances() {
             freed |= project.dossier.release_unused(after);
             freed |= project.release_events(after);
         }
@@ -3089,7 +3182,7 @@ impl Server {
 
     /// How many folders have their last scan in memory.
     pub fn folder_caches_held(&self) -> usize {
-        let all = self.all_instances();
+        let all = self.opened_instances();
         all.iter().map(|p| p.folder_caches_held()).sum()
     }
 
@@ -3259,7 +3352,8 @@ fn enforce_permissions(home: &Path) -> Result<()> {
 }
 
 /// The notes and links a `land` request carries for the change's card.
-pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras> {
+/// `copy`: the change goes on to a server, which is the one that judges a declared author.
+pub(crate) fn land_extras(args: &Args<'_>, copy: bool) -> Result<crate::dossier::LandExtras> {
     let mut links = Vec::new();
     for l in args
         .0
@@ -3276,7 +3370,7 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
         })?;
         links.push((kind.to_string(), to));
     }
-    let delegated = crate::caller::delegated_author(args)?;
+    let (author, merged_by) = crate::caller::land_author(args, copy)?;
     Ok(crate::dossier::LandExtras {
         // Sent by a copy, which alone knows them (`replica.rs`).
         reapplies: args.opt_u64("reapplies")?,
@@ -3290,8 +3384,8 @@ pub(crate) fn land_extras(args: &Args<'_>) -> Result<crate::dossier::LandExtras>
             .take(crate::dossier::LINKS_MAX)
             .collect(),
         graft: None,
-        author: delegated.as_ref().map(|(a, _)| a.clone()),
-        merged_by: delegated.map(|(_, by)| by),
+        author,
+        merged_by,
         notes: args.opt_str("notes")?.map(str::to_string),
         links,
         notes_file: args.opt_str("notes_file")?.map(str::to_string),
@@ -3629,5 +3723,78 @@ mod descriptor_tests {
             4
         )));
         assert!(!is_out_of_descriptors(&std::io::Error::other("otra cosa")));
+    }
+
+    /// Two projects with one file each, in a home no server holds.
+    fn two_projects(dir: &Path) -> (PathBuf, PathBuf) {
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.txt"), "a\n").unwrap();
+        let (home, work) = (dir.join("home"), dir.join("work"));
+        let server = Server::open(&home, &work).unwrap();
+        for name in ["fast", "slow"] {
+            let request =
+                json!({"id": name, "op": "import", "args": {"project": name, "dir": source}});
+            assert_eq!(server.handle_value(request)["ok"], true);
+        }
+        (home, work)
+    }
+
+    #[test]
+    fn a_land_does_not_wait_for_another_project_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, work) = two_projects(dir.path());
+        let server = Arc::new(Server::open(&home, &work).unwrap());
+        assert_eq!(server.unopened_names(), ["fast", "slow"]);
+        assert_eq!(server.project_names(), ["fast", "slow"]);
+        let slot = lock(&server.unopened).get("slow").cloned().unwrap();
+        // `slow` is opening for as long as this is held.
+        let held = lock(&slot);
+        let (said, heard) = std::sync::mpsc::channel();
+        let lander = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let files = json!([{"path": "b.txt", "content": "b\n"}]);
+            let args = json!({"project": "fast", "motive": "m", "agent": "a", "files": files});
+            let _ = said.send(lander.handle_value(json!({"id": "l", "op": "land", "args": args})));
+        });
+        let answer = heard.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(server.unopened_names(), ["slow"]);
+        drop(held);
+        server.project("slow").unwrap();
+        assert!(server.unopened_names().is_empty());
+    }
+
+    #[test]
+    fn a_project_with_a_missing_manifest_still_says_so_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, work) = two_projects(dir.path());
+        let manifest = {
+            let server = Server::open(&home, &work).unwrap();
+            let project = server.project("slow").unwrap();
+            project.store.record_head(TxId(1)).unwrap().manifest
+        };
+        let blobs = home.join("projects/slow/blobs");
+        let hex = manifest.to_hex();
+        let mut removed = 0;
+        for base in [blobs.clone(), blobs.join("manifests")] {
+            removed +=
+                usize::from(std::fs::remove_file(base.join(&hex[..2]).join(&hex[2..])).is_ok());
+        }
+        assert!(removed > 0, "the manifest is loose");
+        let server = Server::open(&home, &work).unwrap();
+        let error = server.project("slow").err().unwrap();
+        assert_eq!(
+            error.details["reason"], "project_failed",
+            "{}",
+            error.message
+        );
+        assert_ne!(error.code, ErrorCode::NotFound);
+        let health = server.handle_value(json!({"id": "h", "op": "health", "args": {}}));
+        assert!(
+            health["result"]["problems"].to_string().contains("slow"),
+            "{health}"
+        );
+        server.project("fast").unwrap();
     }
 }

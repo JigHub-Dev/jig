@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use jig_types::{Entry, EntryKind, Hash, Manifest, RelPath, TxId};
 
-use crate::manifests::record_path;
+use crate::manifests::{base_first, record_path};
 use crate::mlist;
 use crate::tests_support::{record_for, setup};
 use crate::{FULL_EVERY, RepackOptions, Store};
@@ -64,6 +64,57 @@ fn append(store: &Store, manifest: Hash) {
 fn header(store: &Store, hash: &Hash) -> mlist::Header {
     let record = store.blobs().manifest_record(hash).unwrap().unwrap();
     mlist::header(&record).unwrap()
+}
+
+/// [`crate::manifest_name`] hashes a tree a piece at a time: it must say what [`Manifest`] says, and
+/// `serde_json`, wherever the pieces end.
+#[test]
+fn the_name_of_a_manifest_is_that_of_its_canonical_json() {
+    let names = [
+        "plain",
+        "a \"quoted\" one",
+        "back\\slash",
+        "\u{e9}\u{1f600}\u{2028}",
+        "new\nline\u{1}",
+    ];
+    let entry = |n: usize| Entry {
+        kind: match n % 4 {
+            0 => EntryKind::File { executable: false },
+            1 => EntryKind::File { executable: true },
+            2 => EntryKind::Symlink,
+            _ => EntryKind::Dir,
+        },
+        mode: n.is_multiple_of(7).then_some(0o600),
+        hash: Hash::of(&n.to_le_bytes()),
+        size: n as u64 * 977,
+    };
+    // Empty, a handful, several pieces long, and one name longer than two pieces.
+    let mut trees = vec![Manifest::new()];
+    for count in [1, 7, 300, 2000, 2001] {
+        let mut tree = Manifest::new();
+        for n in 0..count {
+            let name = names[n % names.len()];
+            let long = "x".repeat(n * 13 % 90);
+            tree.insert(path(&format!("{name}/{n}{long}")), entry(n));
+        }
+        // A directory that holds something is left out of the name.
+        tree.insert(path(names[0]), Entry::empty_dir());
+        trees.push(tree);
+    }
+    let mut tree = base_tree();
+    tree.insert(path(&"long".repeat(40_000)), entry(1));
+    trees.push(tree);
+    for tree in &trees {
+        let json = serde_json::to_vec(tree).unwrap();
+        assert_eq!(json, tree.canonical_bytes());
+        let name = crate::manifest_name(tree).unwrap();
+        assert_eq!(
+            name,
+            (tree.hash(), json.len() as u64),
+            "{} entries",
+            tree.len()
+        );
+    }
 }
 
 #[test]
@@ -165,33 +216,220 @@ fn a_sender_that_comes_back_to_a_tree_goes_on_from_its_own_depth() {
     assert_eq!(header(&store, &sent[3].0).depth, 1);
 }
 
+fn pack_all(
+    store: &Store,
+    dry_run: bool,
+    pause: &dyn Fn(),
+) -> Result<crate::RepackReport, jig_types::JigError> {
+    repack_with(store, true, dry_run, pause)
+}
+
 fn repack(store: &Store, merge: bool) -> Result<crate::RepackReport, jig_types::JigError> {
+    repack_with(store, merge, false, &|| {})
+}
+
+fn repack_with(
+    store: &Store,
+    merge: bool,
+    dry_run: bool,
+    pause: &dyn Fn(),
+) -> Result<crate::RepackReport, jig_types::JigError> {
     store.sync_blobs().unwrap();
     store.blobs().repack(&RepackOptions {
         grace: Duration::ZERO,
         max_depth: 50,
         is_live: &|_| true,
         hints: &HashMap::new(),
-        dry_run: false,
+        dry_run,
         max_loose_bytes: None,
         keep_loose: &|_| false,
         keep_old_packs: !merge,
         cache_bytes: 1 << 20,
+        pause,
     })
+}
+
+fn pack_file(store: &Store, extension: &str) -> PathBuf {
+    let dir = store.root_dir().join("blobs/packs");
+    let mut files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    files
+        .find(|f| f.extension().is_some_and(|e| e == extension))
+        .unwrap()
+}
+
+/// Puts `bytes` over what `file` holds from `at` on.
+fn overwrite(file: &std::path::Path, at: usize, bytes: &[u8]) {
+    let mut held = fs::read(file).unwrap();
+    held[at..at + bytes.len()].copy_from_slice(bytes);
+    jig_fs::os::set_mode(file, 0o644).unwrap();
+    // In place: who has it open reads the damage.
+    fs::write(file, held).unwrap();
+}
+
+/// A history longer than a chain, with a side branch every ten changes.
+fn branched(store: &Store) -> (Vec<Hash>, Vec<Hash>) {
+    let (mut line, mut sides) = (Vec::new(), Vec::new());
+    for n in 1..=u64::from(FULL_EVERY) + 40 {
+        let kept = match line.last() {
+            Some(last) => store.put_manifest_after(last, &tree(n)).unwrap(),
+            None => store.put_manifest(&tree(n)).unwrap(),
+        };
+        if n % 10 == 0 {
+            for side in 0..3 {
+                let mut other = tree(n);
+                other.insert(path("side.txt"), file(side));
+                sides.push(store.put_manifest_after(&kept, &other).unwrap());
+            }
+        }
+        line.push(kept);
+    }
+    (line, sides)
+}
+
+#[test]
+fn a_damaged_record_in_a_pack_is_told_with_all_that_rests_on_it_and_nothing_else() {
+    let (_home, store) = fixture();
+    let (line, sides) = branched(&store);
+    let victim = store.blobs().manifest_record(&line[29]).unwrap().unwrap();
+    // Sound by itself, but it is not the change its name says.
+    let base = mlist::header(&victim).unwrap().base;
+    let mut changes = mlist::changes(&victim).unwrap();
+    // The file it adds, which no later change touches.
+    let added = changes.last_mut().unwrap();
+    added.1 = added.1.map(|e| Entry { size: 7, ..e });
+    let changes: Vec<_> = (changes.into_iter())
+        .map(|(path, entry)| jig_types::Change {
+            path,
+            op: jig_types::ChangeOp::Add(entry.unwrap()),
+        })
+        .collect();
+    let size = tree(30).canonical_bytes().len() as u64;
+    let depth = header(&store, &line[29]).depth;
+    let lie =
+        mlist::encode_changes(&tree(30), size, base.map(|b| (b, depth - 1)), &changes).unwrap();
+    assert_eq!(lie.len(), victim.len());
+
+    pack_all(&store, false, &|| {}).unwrap();
+    let sound = store.blobs().verify_packs();
+    assert!(sound.problems.is_empty(), "{sound:?}");
+    let pack = pack_file(&store, "pack");
+    let held = fs::read(&pack).unwrap();
+    let at = held
+        .windows(victim.len())
+        .position(|w| w == victim)
+        .unwrap();
+    // A good loose copy does not hide it.
+    let loose = record_path(&store.root_dir().join("blobs"), &line[29]);
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    fs::write(&loose, &victim).unwrap();
+    overwrite(&pack, at, &lie);
+    let told = store.blobs().verify_packs();
+    // The pack itself, by its own hash, and the record.
+    assert_eq!(told.problems.len(), 2, "{told:?}");
+    assert!(told.problems[1].contains(&line[29].to_hex()), "{told:?}");
+
+    // Without that copy, also what rests on it: up to the next whole one, and their sides
+    // (those of the last link are whole).
+    fs::remove_file(&loose).unwrap();
+    let told = store.blobs().verify_packs();
+    let whole = usize::from(FULL_EVERY);
+    let hurt = (line[29..whole].iter()).chain(&sides[2 * 3..(whole / 10 - 1) * 3]);
+    let mut expected: Vec<String> = hurt.map(|h| h.to_hex()).collect();
+    let mut found: Vec<String> = (told.problems[1..].iter())
+        .map(|p| p.split(':').next().unwrap().to_string())
+        .collect();
+    expected.sort();
+    found.sort();
+    assert_eq!(found, expected);
+}
+
+/// The disk may keep something else than what was written: the loose copies go only after the pack
+/// itself was read.
+#[test]
+fn a_record_that_reached_the_new_pack_damaged_stops_the_repack() {
+    let (_home, store) = fixture();
+    let (line, _) = branched(&store);
+    let last = store.blobs().manifest_record(&line[9]).unwrap().unwrap();
+    let written = pack_all(&store, true, &|| {}).unwrap().loose_packed;
+    let turn = std::cell::Cell::new(0);
+    let packs = store.root_dir().join("blobs/packs");
+    let writing = || {
+        let files = fs::read_dir(&packs).into_iter().flatten().flatten();
+        files
+            .map(|f| f.path())
+            .any(|f| f.extension().is_some_and(|e| e == "tmp"))
+    };
+    let damage = || {
+        // While what is loose is listed there is no pack yet.
+        if !writing() {
+            return;
+        }
+        turn.set(turn.get() + 1);
+        // Once for each blob written; the next is the first look of the check.
+        if turn.get() == written + 1 {
+            let tmp = pack_file(&store, "tmp");
+            let held = fs::read(&tmp).unwrap();
+            let at = held.windows(last.len()).position(|w| w == last).unwrap();
+            overwrite(&tmp, at + last.len() - 1, &[last[last.len() - 1] ^ 0x55]);
+        }
+    };
+    let error = pack_all(&store, false, &damage).unwrap_err();
+    assert_eq!(error.code, jig_types::ErrorCode::Corrupt);
+    assert!(turn.get() > written, "{} {written}", turn.get());
+    for hash in &line {
+        assert!(record_path(&store.root_dir().join("blobs"), hash).is_file());
+    }
+    pack_all(&store, false, &|| {}).unwrap();
+}
+
+#[test]
+fn a_record_that_makes_a_path_a_file_and_a_directory_is_told_though_its_name_is_right() {
+    for (first, then) in [("dir/a", "dir/a/b"), ("dir/a/b", "dir/a")] {
+        let (_home, store) = fixture();
+        let mut before = base_tree();
+        before.insert(path(first), file(1));
+        let base = store.put_manifest(&before).unwrap();
+        let mut clash = before.clone();
+        clash.entries.insert(path(then), file(2));
+        let (name, size) = crate::manifest_name(&clash).unwrap();
+        let record = mlist::encode(&clash, size, Some((base, &before, 0))).unwrap();
+        let kept = record_path(&store.root_dir().join("blobs"), &name);
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::write(&kept, record).unwrap();
+        let told = store.blobs().verify_all();
+        assert_eq!(told.problems.len(), 1, "{told:?}");
+        assert!(
+            told.problems[0].contains("both a file and a directory"),
+            "{told:?}"
+        );
+    }
+}
+
+#[test]
+fn records_are_taken_after_their_base_and_a_circle_ends() {
+    let h = |n: u8| Hash([n; 32]);
+    let listed = [
+        (h(3), Some(h(2))),
+        (h(1), None),
+        (h(2), Some(h(1))),
+        (h(5), Some(h(1))),
+        (h(4), Some(h(3))),
+        (h(6), Some(h(99))),
+        (h(7), Some(h(8))),
+        (h(8), Some(h(7))),
+    ];
+    let names: Vec<u8> = (base_first(&listed).into_iter())
+        .map(|i| listed[i as usize].0.0[0])
+        .collect();
+    assert_eq!(names, [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 /// A history in one pack where what is kept of `victim` is damaged, with a good loose copy of it.
 fn damaged_pack(store: &Store, victim: &Hash, kept: &[u8], loose: PathBuf) -> PathBuf {
-    let dir = store.root_dir().join("blobs/packs");
-    let pack = (fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()))
-        .find(|f| f.extension().is_some_and(|e| e == "pack"))
-        .unwrap();
-    let mut held = fs::read(&pack).unwrap();
+    let pack = pack_file(store, "pack");
+    let held = fs::read(&pack).unwrap();
     let at = held.windows(kept.len()).position(|w| w == kept).unwrap();
-    held[at + kept.len() - 1] ^= 0x55;
-    jig_fs::os::set_mode(&pack, 0o644).unwrap();
-    // In place: the store that has it open reads the damage.
-    fs::write(&pack, held).unwrap();
+    overwrite(&pack, at + kept.len() - 1, &[kept[kept.len() - 1] ^ 0x55]);
     let told = store.blobs().verify_packs();
     assert!(
         told.problems.iter().any(|p| p.contains(&victim.to_hex())),
@@ -462,4 +700,57 @@ fn measure_concurrent_lands() {
             written as f64 / lands as f64
         );
     }
+}
+
+/// A collection asks the barrier, with the gate closed, for the records its first list did not have.
+#[test]
+fn a_record_that_can_be_found_is_in_the_barrier() {
+    let (_home, store) = fixture();
+    let blobs = store.blobs();
+    let tree = |n: u64| {
+        let mut tree = Manifest::new();
+        tree.entries.insert(path("a"), file(n));
+        tree
+    };
+    let before = store.put_manifest(&tree(0)).unwrap();
+    blobs.start_barrier();
+    let listed = blobs.list_records(Duration::ZERO);
+    let found = |known: &[Hash]| -> Vec<Hash> {
+        (blobs.list_records(Duration::ZERO).into_iter())
+            .map(|record| record.0)
+            .filter(|h| !known.contains(h) && !listed.iter().any(|l| l.0 == *h))
+            .collect()
+    };
+    assert!(listed.iter().any(|l| l.0 == before));
+
+    // Its file is there and whoever wrote it did not get to tell.
+    let (tell, placed) = std::sync::mpsc::channel();
+    let first = std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            crate::blobs::PLACED.with(|p| {
+                *p.borrow_mut() = Some(Box::new(move || {
+                    tell.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                }));
+            });
+            store.put_manifest(&tree(1)).unwrap()
+        });
+        placed.recv().unwrap();
+        assert_eq!(found(&[]).len(), 1);
+        assert_eq!(blobs.records_placed(0), found(&[]));
+        writer.join().unwrap()
+    });
+
+    // The clock says nothing: these three are from before the first list, all at the same instant.
+    let rest: Vec<Hash> = (2..5)
+        .map(|n| store.put_manifest(&tree(n)).unwrap())
+        .collect();
+    for hash in &rest {
+        let record = fs::File::open(record_path(&blobs.root, hash)).unwrap();
+        record.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    assert_eq!(blobs.records_placed(1), rest);
+    assert_eq!(found(&[first]).len(), 3);
+    blobs.stop_barrier();
+    assert!(blobs.records_placed(0).is_empty());
 }

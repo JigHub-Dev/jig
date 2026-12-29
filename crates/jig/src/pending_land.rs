@@ -24,6 +24,8 @@ pub(crate) fn land(
     args: Value,
     mut send: impl FnMut(&str, Value) -> Result<Value, Fail>,
 ) -> Result<Value, Fail> {
+    let reason_of = |args: &Value| args["motive"].as_str().unwrap_or_default().to_string();
+    let waiting = read(file).map(|(_, args)| reason_of(&args));
     let earlier = resume(file, &mut send)?;
     if let Some(earlier) = &earlier
         && earlier["result"]["pending"] == true
@@ -48,16 +50,47 @@ pub(crate) fn land(
             ),
         ));
     }
-    let answer = send(id, args);
+    let given = reason_of(&args);
+    let mut answer = send(id, args);
     settle(file, &answer);
-    match (earlier, answer) {
-        // Nothing was left to enter: the answer is the one that never arrived.
-        (Some(earlier), Ok(now)) if now["result"]["nothing_to_land"] == true => Ok(earlier),
-        (Some(earlier), answer) => {
-            say_entered(&earlier);
-            answer
+    let Some(earlier) = earlier else {
+        return answer;
+    };
+    // Nothing was left to enter: the answer is the one that never arrived.
+    if matches!(&answer, Ok(now) if now["result"]["nothing_to_land"] == true) {
+        return Ok(earlier);
+    }
+    // The earlier one is in: whatever became of this one, the answer names it, also with `--json`.
+    if let Some(tx) = earlier["result"]["tx"].as_u64() {
+        let ours = answer.as_ref().ok().map(|now| &now["result"]);
+        let ours = ours.filter(|r| r["landed"] == true);
+        let ours = ours
+            .and_then(|r| r["tx"].as_u64())
+            .map(|tx| (tx, given.as_str()));
+        let first = (tx, waiting.as_deref().unwrap_or_default());
+        let said = jig_types::lang::waiting_landed(first, ours);
+        also_say(&mut answer, &said);
+    }
+    answer
+}
+
+/// A dry run sends nothing that is waiting: its answer, or its refusal, only says there is one.
+pub(crate) fn say_waiting(file: &Path, answer: &mut Result<Value, Fail>) {
+    if let Some((_, args)) = read(file) {
+        let reason = args["motive"].as_str().unwrap_or_default();
+        also_say(answer, &jig_types::lang::waiting_unsent(reason));
+    }
+}
+
+/// Adds `said` to an answer, whatever it is: among the notices of what it did, or of why it did not.
+pub(crate) fn also_say(answer: &mut Result<Value, Fail>, said: &str) {
+    match answer {
+        Ok(response) => jig_types::lang::add_notice(&mut response["result"], said),
+        Err(Fail::Server { error, response }) => {
+            jig_types::lang::add_notice(&mut error["details"], said);
+            response["error"] = error.clone();
         }
-        (None, answer) => answer,
+        Err(Fail::Down(message)) => *message = format!("{message} · {said}"),
     }
 }
 
@@ -89,12 +122,40 @@ pub(crate) fn resume(file: &Path, send: &mut SendLand<'_>) -> Result<Option<Valu
     }
 }
 
+/// The reasons of the `land`s of a folder still without an answer: the request kept in `file`, and
+/// beside it the one a copy keeps for its server. Only read.
+pub(crate) fn waiting_reasons(file: &Path) -> Vec<String> {
+    [file.to_path_buf(), file.with_file_name("pending.json")]
+        .iter()
+        .filter_map(|kept| read(kept))
+        .filter_map(|(_, args)| args["motive"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether `recorded` is the reason of one of the `waiting` requests and not the one `given` now. A
+/// record may carry more lines after the reason it was sent with.
+pub(crate) fn is_waiting_reason(recorded: &str, waiting: &[String], given: &str) -> bool {
+    let is = |reason: &str| {
+        let rest = recorded.strip_prefix(reason.trim());
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+    };
+    !is(given) && waiting.iter().any(|reason| is(reason))
+}
+
 /// Says that the earlier `land` had entered.
 pub(crate) fn say_entered(earlier: &Value) {
     if let Some(tx) = earlier["result"]["tx"].as_u64() {
+        let folder = match earlier["result"]["base_tx"].as_u64() {
+            Some(base) => {
+                tr!(es: "tu carpeta sigue en @{base}; `jig sync` trae lo de los demás", en: "your folder is still at @{base}; `jig sync` brings the others' changes")
+            }
+            None => msg!(es: "la carpeta está al día", en: "the folder is up to date")
+                .get()
+                .to_string(),
+        };
         crate::err(&style::head(
             style::good(&tr!(es: "Ya había entrado @{tx}", en: "Already landed @{tx}")),
-            msg!(es: "tu jig land anterior (la respuesta no llegó); la carpeta está al día", en: "your previous jig land (the answer did not arrive); the folder is up to date").get(),
+            &tr!(es: "tu jig land anterior (la respuesta no llegó); {folder}", en: "your previous jig land (the answer did not arrive); {folder}"),
         ));
     }
 }
@@ -167,6 +228,29 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_of_a_waiting_request_is_told_apart_from_the_given_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("land-request.json");
+        assert!(waiting_reasons(&file).is_empty());
+        write(&file, "a", &json!({"motive": "kept here"})).unwrap();
+        let copy = r#"{"id":"b","args":{"motive":"kept by the copy"},"sent":[]}"#;
+        std::fs::write(dir.path().join("pending.json"), copy).unwrap();
+        let waiting = waiting_reasons(&file);
+        assert_eq!(waiting, ["kept here", "kept by the copy"]);
+
+        assert!(is_waiting_reason("kept here", &waiting, "now"));
+        assert!(is_waiting_reason(
+            "kept by the copy\na note",
+            &waiting,
+            "now"
+        ));
+        assert!(!is_waiting_reason("now", &waiting, "now"));
+        assert!(!is_waiting_reason("now\na note", &waiting, "now"));
+        assert!(!is_waiting_reason("kept here and more", &waiting, "now"));
+        assert!(!is_waiting_reason("kept here", &waiting, "kept here"));
+    }
+
+    #[test]
     fn an_unanswered_land_is_asked_about_with_its_own_id_and_args() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("x").join("r.json");
@@ -196,6 +280,60 @@ mod tests {
         assert_ne!(sent[1].0, "a");
         assert_eq!(sent[1].1["motive"], "dos");
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_land_that_follows_an_unanswered_one_names_both_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        assert!(land(&file, "a", args(), |_, _| Err(down())).is_err());
+        let answer = land(
+            &file,
+            "b",
+            json!({"folder": "p-01", "motive": "dos"}),
+            |_, args| {
+                let tx = if args["resume_only"] == true { 7 } else { 8 };
+                ok(json!({"tx": tx, "landed": true}))
+            },
+        );
+        let Ok(answer) = answer else {
+            panic!("no answer")
+        };
+        assert_eq!(answer["result"]["tx"], 8);
+        let said = answer["result"]["notices"].to_string();
+        assert!(said.contains("@7 «uno»"), "{said}");
+        assert!(said.contains("@8 «dos»"), "{said}");
+    }
+
+    #[test]
+    fn the_earlier_land_is_named_when_the_new_one_does_not_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        for refused in [true, false] {
+            assert!(land(&file, "a", args(), |_, _| Err(down())).is_err());
+            let next = json!({"folder": "p-01", "motive": "dos"});
+            let answer = land(&file, "b", next, |_, args| {
+                match args["resume_only"] == true {
+                    true => ok(json!({"tx": 7, "landed": true})),
+                    false if refused => Err(Fail::Server {
+                        error: json!({"code": "CheckFailed", "details": null}),
+                        response: json!({"ok": false}),
+                    }),
+                    false => ok(json!({"pending": true, "approval": "A1"})),
+                }
+            });
+            let said = match &answer {
+                Ok(held) => held["result"]["notices"].to_string(),
+                Err(Fail::Server { response, .. }) => {
+                    assert_eq!(response["error"]["code"], "CheckFailed");
+                    response["error"]["details"]["notices"].to_string()
+                }
+                Err(Fail::Down(message)) => panic!("{message}"),
+            };
+            assert_eq!(answer.is_err(), refused);
+            assert!(said.contains("@7 «uno»"), "{said}");
+            forget(&file);
+        }
     }
 
     #[test]

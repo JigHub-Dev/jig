@@ -79,6 +79,52 @@ macro_rules! tr {
     };
 }
 
+/// The first line of a reason, cut to fit a notice.
+fn short(reason: &str) -> String {
+    let line = reason.trim().lines().next().unwrap_or("");
+    let mut kept: String = line.chars().filter(|c| !c.is_control()).collect();
+    if let Some((at, _)) = kept.char_indices().nth(60) {
+        kept.truncate(at);
+        kept.push('…');
+    }
+    kept
+}
+
+/// What a dry run says of a `land` still waiting: it was not sent.
+pub fn waiting_unsent(reason: &str) -> String {
+    let reason = short(reason);
+    tr!(es: "hay un envío pendiente «{reason}» y este ensayo no lo ha enviado: un jig land sin --dry-run lo envía primero", en: "a land is still waiting “{reason}” and this dry run did not send it: a jig land without --dry-run sends it first")
+}
+
+/// What a `land` says when one still waiting entered before it: that change and, when this one
+/// entered too, both, each with the first line of its reason. Here because the server of a copy and
+/// the command say it alike.
+pub fn waiting_landed(waiting: (u64, &str), ours: Option<(u64, &str)>) -> String {
+    let (a, ra) = (waiting.0, short(waiting.1));
+    match ours {
+        Some((b, reason)) => {
+            let rb = short(reason);
+            tr!(es: "entraron dos cambios: @{a} «{ra}» (el envío que estaba pendiente) y @{b} «{rb}» (el de esta orden)", en: "two changes landed: @{a} “{ra}” (the land that was waiting) and @{b} “{rb}” (this command’s)")
+        }
+        None => {
+            tr!(es: "@{a} «{ra}» (el envío que estaba pendiente) sí entró; lo demás es sobre el cambio de esta orden", en: "@{a} “{ra}” (the land that was waiting) did land; the rest is about this command’s change")
+        }
+    }
+}
+
+/// Adds `said` to the `notices` of `holder`: an answer, or the details of a refusal.
+pub fn add_notice(holder: &mut Value, said: &str) {
+    if !(holder.is_object() || holder.is_null()) {
+        return;
+    }
+    match holder["notices"].as_array_mut() {
+        // The command and `jigd` may both say the same.
+        Some(list) if list.iter().any(|old| old == said) => {}
+        Some(list) => list.push(Value::from(said)),
+        None => holder["notices"] = Value::from(vec![said]),
+    }
+}
+
 static PROCESS_ENGLISH: AtomicBool = AtomicBool::new(false);
 
 thread_local! {

@@ -506,10 +506,11 @@ pub fn why(r: &Value) -> String {
                     es: "la introdujo @{} · {} · {}",
                     en: "introduced by @{} · {} · {}",
                     n(line, "tx"),
-                    flat(s(line, "agent")),
+                    flat(author_of(line)),
                     format_time(n(line, "time_unix_ms"))
                 ),
             );
+            card.push_str(&accepted_line(line, ""));
             card.push_str(&style::plain(&flat(s(line, "text"))));
             card.push_str(&style::plain(
                 &tr!(es: "«{}»", en: "“{}”", flat(s(line, "motive"))),
@@ -544,7 +545,7 @@ pub fn why(r: &Value) -> String {
             en: "@{}  {}  {}  {} “{}”",
             n(c, "tx"),
             format_time(n(c, "time_unix_ms")),
-            flat(s(c, "agent")),
+            flat(author_of(c)),
             match s(c, "op") {
                 "add" => msg!(es: "creó", en: "created").get(),
                 "delete" => msg!(es: "borró", en: "deleted").get(),
@@ -552,6 +553,7 @@ pub fn why(r: &Value) -> String {
             },
             flat(s(c, "motive"))
         )));
+        out.push_str(&accepted_line(c, "    "));
         let said = crate::render::according_to_git(c);
         if !said.is_empty() {
             out.push_str(&format!("     {}\n", said.trim()));
@@ -568,6 +570,22 @@ pub fn why(r: &Value) -> String {
         out.push_str(&style::next(&command));
     }
     out
+}
+
+/// Who a line of `why` names: the author of a delegated change, else the agent.
+fn author_of(c: &Value) -> &str {
+    crate::render::delegated(c).map_or(s(c, "agent"), |(author, _)| author)
+}
+
+/// `indent` sets it under an entry of the list, as its note.
+fn accepted_line(c: &Value, indent: &str) -> String {
+    match crate::render::delegated(c) {
+        Some((_, by)) => {
+            let said = style::detail(&crate::render::accepted_by(&flat(&by)));
+            format!("{indent}{said}")
+        }
+        None => String::new(),
+    }
 }
 
 fn links_text(c: &Value) -> String {
@@ -650,6 +668,26 @@ mod tests {
                            "verified": null, "reverted_by": 20},
             "post_notes": [{"id": "N1", "kind": "review-concern", "agent": "rev", "time_unix_ms": 0, "text": "falta X", "closed_by": null}],
         })
+    }
+
+    /// Who proposed is the author only when the server says somebody else accepted it: a `human`
+    /// anybody can declare must not take the place of the agent.
+    #[test]
+    fn log_and_why_name_the_author_only_when_somebody_else_accepted_it() {
+        let delegated = json!({"tx": 3, "agent": "carmen", "human": "ana", "merged_by": "carmen",
+            "op": "modify", "motive": "m", "time_unix_ms": 0});
+        let declared = json!({"tx": 2, "agent": "bot", "human": "zoe", "merged_by": null,
+            "op": "modify", "motive": "m", "time_unix_ms": 0});
+        let log = crate::render::log(
+            &json!({"project": "p", "tip": 3, "records": [delegated, declared]}),
+        );
+        let why = why(&json!({"path": "a.rs", "tip": 3, "touched_by": 2,
+            "changes": [delegated, declared]}));
+        for text in [log, why] {
+            assert!(text.contains("ana") && text.contains("bot"), "{text}");
+            assert_eq!(text.matches("carmen").count(), 1, "{text}");
+            assert!(!text.contains("zoe"), "{text}");
+        }
     }
 
     #[test]

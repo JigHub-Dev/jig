@@ -201,6 +201,9 @@ pub struct PreCtx<'a> {
     pub is_jig_dir: &'a dyn Fn(&Path) -> bool,
     /// The user's home, for `~`.
     pub home: Option<&'a Path>,
+    /// What `jigd` says of the folder of a directory, asked only to word a denial that would name a
+    /// `land`; `None` when it does not answer.
+    pub answer_in: &'a dyn Fn(&Path) -> Option<Value>,
 }
 
 /// The reason to deny `command`, when it must be denied.
@@ -216,11 +219,32 @@ pub fn pre_reason(command: &str, cwd: &Path, ctx: &PreCtx<'_>) -> Option<String>
         if !(ctx.is_jig_dir)(&dir) {
             continue;
         }
-        if let Verdict::Deny(text) = verdict(&g) {
+        if let Verdict::Deny(mut text) = verdict(&g, true) {
+            // Some Spanish reasons name no `land`; the English one always does.
+            let step = (ctx.lang == Lang::En || text.contains("jig land"))
+                .then(|| (ctx.answer_in)(&dir))
+                .flatten()
+                .and_then(|answer| propose(&answer, ctx.lang));
+            let (land, then) = match step {
+                None => ("`jig land \"why\"`, ", String::new()),
+                Some(step) => {
+                    if let Verdict::Deny(without) = verdict(&g, false) {
+                        text = without;
+                    }
+                    let when = match ctx.lang {
+                        Lang::Es => "Cuando termines,",
+                        Lang::En => "When you finish,",
+                    };
+                    ("", format!(" {when} {step}"))
+                }
+            };
             return Some(match ctx.lang {
-                Lang::Es => format!("Bloqueado por jig (git {}): {text} Más: jig help.", g.sub),
+                Lang::Es => format!(
+                    "Bloqueado por jig (git {}): {text} Más: jig help.{then}",
+                    g.sub
+                ),
                 Lang::En => format!(
-                    "Blocked by jig (git {}): this folder has no Git repository. Use jig: `jig status`, `jig log`, `jig why <path>[:line]`, `jig land \"why\"`, `jig sync`, `jig undo <photo>`. More: jig help.",
+                    "Blocked by jig (git {}): this folder has no Git repository. Use jig: `jig status`, `jig log`, `jig why <path>[:line]`, {land}`jig sync`, `jig undo <photo>`. More: jig help.{then}",
                     g.sub
                 ),
             });
@@ -229,12 +253,19 @@ pub fn pre_reason(command: &str, cwd: &Path, ctx: &PreCtx<'_>) -> Option<String>
     if !ctx.test_patterns.is_empty() && (ctx.is_jig_dir)(cwd) {
         let hit = matched_test_patterns(command, ctx.test_patterns);
         if let Some(p) = hit.first() {
-            return Some(match ctx.lang {
-                Lang::Es => format!(
+            let step = (ctx.answer_in)(cwd).and_then(|answer| propose(&answer, ctx.lang));
+            return Some(match (ctx.lang, step) {
+                (Lang::Es, None) => format!(
                     "Bloqueado por el proyecto ({p}): los agentes no corren la batería completa. Entra con jig land \"por qué\"."
                 ),
-                Lang::En => format!(
+                (Lang::En, None) => format!(
                     "Blocked by the project ({p}): agents do not run the full battery. Run only the specific test of what you write and enter with jig land \"why\"."
+                ),
+                (Lang::Es, Some(step)) => format!(
+                    "Bloqueado por el proyecto ({p}): los agentes no corren la batería completa. Corre solo la prueba concreta de lo que escribes. Cuando termines, {step}"
+                ),
+                (Lang::En, Some(step)) => format!(
+                    "Blocked by the project ({p}): agents do not run the full battery. Run only the specific test of what you write. When you finish, {step}"
                 ),
             });
         }
@@ -285,20 +316,40 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
+/// [`jig_types::refusal::propose_step`] in the language of a hook: `Some` where the `answer` of
+/// `jigd` says nothing can land from the copy.
+pub(crate) fn propose(answer: &Value, lang: Lang) -> Option<String> {
+    let lang = match lang {
+        Lang::Es => jig_types::lang::Lang::Es,
+        Lang::En => jig_types::lang::Lang::En,
+    };
+    let _spoken = jig_types::lang::enter(Some(lang));
+    jig_types::refusal::propose_step(answer)
+}
+
 /// The facts the `SessionStart` hook gives the agent, from the `status` answer (contract F6 §1.3).
 pub fn session_context(status: &Value, lang: Lang) -> String {
     let es = lang == Lang::Es;
     let mut out = Vec::new();
     let task = status["task"].as_str().unwrap_or("");
+    let step = propose(status, lang);
+    // Where nothing can land the cycle ends otherwise, and no land of this copy is ever tested.
+    let will_verify = status["will_verify"].as_bool().filter(|_| step.is_none());
+    let end = match (&step, es) {
+        (None, true) => "jig land \"por qué\"",
+        (None, false) => "jig land \"why\"",
+        (Some(_), true) => "proponer el cambio",
+        (Some(_), false) => "propose the change",
+    };
     out.push(if es {
         format!(
-            "Estás en la carpeta de jig {} (proyecto {}). Tarea asignada: \"{}\". Base @{}, tronco @{}. Aquí no hay Git: el ciclo es jig start / editar / jig land \"por qué\".{}",
+            "Estás en la carpeta de jig {} (proyecto {}). Tarea asignada: \"{}\". Base @{}, tronco @{}. Aquí no hay Git: el ciclo es jig start / editar / {end}.{}",
             s(status, "folder"),
             s(status, "project"),
             one_line(task, 200),
             n(status, "base_tx"),
             n(status, "tip"),
-            match status["will_verify"].as_bool() {
+            match will_verify {
                 Some(true) => " El servidor prueba después, según el modo del proyecto.",
                 Some(false) => " Este proyecto no tiene pruebas automáticas.",
                 None => "",
@@ -306,19 +357,26 @@ pub fn session_context(status: &Value, lang: Lang) -> String {
         )
     } else {
         format!(
-            "You are in jig folder {} (project {}). Assigned task: \"{}\". Base @{}, trunk @{}. There is no Git here: the cycle is jig start / edit / jig land \"why\".{}",
+            "You are in jig folder {} (project {}). Assigned task: \"{}\". Base @{}, trunk @{}. There is no Git here: the cycle is jig start / edit / {end}.{}",
             s(status, "folder"),
             s(status, "project"),
             one_line(task, 200),
             n(status, "base_tx"),
             n(status, "tip"),
-            match status["will_verify"].as_bool() {
+            match will_verify {
                 Some(true) => " The server tests afterwards, according to the project's mode.",
                 Some(false) => " This project has no automatic tests.",
                 None => "",
             },
         )
     });
+    if let Some(step) = &step {
+        out.push(if es {
+            format!("Cuando el trabajo esté listo: {step}")
+        } else {
+            format!("When the work is ready: {step}")
+        });
+    }
     let draft = n(&status["draft"], "total");
     out.push(if es {
         format!("Borrador: {draft} archivos sin entrar.")
@@ -471,14 +529,17 @@ pub fn stop_message(status: &Value, lang: Lang) -> Option<String> {
     if draft == 0 || status["state"].as_str() == Some("free") {
         return None;
     }
+    // No full stop after a step that ends in an address.
+    let step = propose(status, lang);
+    let folder = s(status, "folder");
     Some(match lang {
         Lang::Es => format!(
-            "jig: quedan {draft} archivos sin entrar en {}. Cuando el trabajo esté listo: jig land \"por qué\".",
-            s(status, "folder")
+            "jig: quedan {draft} archivos sin entrar en {folder}. Cuando el trabajo esté listo: {}",
+            step.as_deref().unwrap_or("jig land \"por qué\".")
         ),
         Lang::En => format!(
-            "jig: {draft} files are not entered in {}. When the work is ready: jig land \"why\".",
-            s(status, "folder")
+            "jig: {draft} files are not entered in {folder}. When the work is ready: {}",
+            step.as_deref().unwrap_or("jig land \"why\".")
         ),
     })
 }
@@ -531,6 +592,7 @@ mod tests {
             test_patterns: patterns,
             is_jig_dir: jig,
             home: Some(Path::new("/home/u")),
+            answer_in: &|_| None,
         }
     }
 
@@ -680,5 +742,54 @@ mod tests {
                 .contains("jig land")
         );
         assert!(stop_message(&json!({"draft": {"total": 0}}), Lang::Es).is_none());
+    }
+
+    #[test]
+    fn where_nothing_can_land_the_hooks_ask_to_propose_the_change() {
+        let url = "https://a.dev";
+        let answer = |session: bool| {
+            json!({
+                "folder": "jig-02", "project": "jig", "draft": {"total": 2}, "will_verify": true,
+                "no_land": {"server": url, "session": session},
+            })
+        };
+        let own = Path::new("/work/jig-03");
+        for (lang, step, with_account) in [
+            (
+                Lang::Es,
+                "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con permiso de escritura: jig login https://a.dev",
+                "con una cuenta que tenga permiso de escritura: jig login https://a.dev",
+            ),
+            (
+                Lang::En,
+                "propose your change to whoever runs the project (jig diff shows it); with write permission: jig login https://a.dev",
+                "with an account that has write permission: jig login https://a.dev",
+            ),
+        ] {
+            let status = answer(false);
+            let said = [
+                session_context(&status, lang),
+                stop_message(&status, lang).unwrap(),
+                crate::scope::subagent_context(lang, own, "a", "t", false, &status),
+                crate::scope::stop_reason(lang, own, 2, &status),
+            ];
+            for text in &said {
+                assert!(text.contains(step), "{text}");
+                assert!(!text.contains("jig land"), "{text}");
+            }
+            assert!(!said[0].contains("servidor prueba") && !said[0].contains("server tests"));
+            let text = stop_message(&answer(true), lang).unwrap();
+            assert!(text.ends_with(with_account), "{text}");
+        }
+        for lang in [Lang::Es, Lang::En] {
+            let may = json!({"folder": "jig-02", "draft": {"total": 2}});
+            for text in [
+                stop_message(&may, lang).unwrap(),
+                crate::scope::subagent_context(lang, own, "a", "t", false, &may),
+                crate::scope::stop_reason(lang, own, 2, &may),
+            ] {
+                assert!(text.contains("jig land"), "{text}");
+            }
+        }
     }
 }

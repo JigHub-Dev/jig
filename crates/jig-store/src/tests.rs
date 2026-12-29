@@ -1017,3 +1017,138 @@ fn opening_the_log_looks_into_the_newest_manifests_only() {
     std::fs::remove_file(&record).unwrap();
     assert!(!blobs.logged(&old, false));
 }
+
+/// [`Store::put_manifest_named`] stores what [`Store::put_manifest`] would, and only under the name
+/// given: another tree, valid or not, writes nothing.
+#[test]
+fn a_tree_is_stored_by_name_only_under_its_own() {
+    let (_home, store) = setup();
+    append_n(&store, 1);
+    let next = manifest_with(3);
+    let name = next.hash();
+    let other = manifest_with(4).hash();
+    assert!(!store.put_manifest_named(&next, &other).unwrap());
+    assert!(!store.contains(&name));
+
+    let mut clash = next.clone();
+    clash.insert(p("dir/file1.txt/below"), entry(1));
+    assert!(!store.put_manifest_named(&clash, &name).unwrap());
+    assert!(store.put_manifest_named(&clash, &clash.hash()).is_err());
+    assert!(!store.contains(&clash.hash()));
+
+    assert!(store.put_manifest_named(&next, &name).unwrap());
+    assert_eq!(store.read_manifest(&name).unwrap(), next);
+    assert_eq!(store.put_manifest(&next).unwrap(), name);
+}
+
+#[test]
+fn opening_lists_each_directory_once_instead_of_looking_for_each_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = crate::BlobStore::open(dir.path()).unwrap();
+    let hashes: Vec<_> = (0..600u32)
+        .map(|i| {
+            let hash = jig_types::Hash::of(&i.to_le_bytes());
+            let path = blobs.get_path(&hash);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            hash
+        })
+        .collect();
+    let listed = crate::pack::Listed::default();
+    for hash in &hashes {
+        assert!(blobs.logged_listed(hash, false, &listed));
+    }
+    assert!(listed.listings() <= 256, "{}", listed.listings());
+    let missing = jig_types::Hash::of(b"never written");
+    assert!(!blobs.logged_listed(&missing, false, &listed));
+}
+
+/// What a walk of the whole store counts.
+fn walked(blobs: &crate::BlobStore) -> (u64, u64) {
+    blobs
+        .list_loose(std::time::Duration::ZERO, &|| {})
+        .iter()
+        .chain(&blobs.list_records(std::time::Duration::ZERO))
+        .fold((0, 0), |(n, bytes), (_, _, size, _)| (n + 1, bytes + size))
+}
+
+fn counted(blobs: &crate::BlobStore) -> (u64, u64) {
+    let usage = blobs.usage();
+    (usage.loose_count, usage.loose_bytes)
+}
+
+#[test]
+fn the_loose_figures_follow_writes_removals_and_packing() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = crate::BlobStore::open(dir.path()).unwrap();
+    let hashes: Vec<_> = (0..80u32)
+        .map(|i| blobs.put_bytes(&vec![i as u8; 100 + i as usize]).unwrap())
+        .collect();
+    assert_eq!(counted(&blobs), walked(&blobs));
+    blobs.put_bytes(b"one more").unwrap();
+    blobs.remove_loose(&hashes[0]).unwrap();
+    assert_eq!(counted(&blobs), walked(&blobs));
+    // Enough of them to become a pack, which takes their loose copies away.
+    let mut series = blobs.series().unwrap();
+    for i in 1..80u32 {
+        series.add(vec![i as u8; 100 + i as usize]).unwrap();
+    }
+    series.publish().unwrap();
+    assert_eq!(counted(&blobs), walked(&blobs));
+    assert!(counted(&blobs).0 < 5);
+    blobs.save_usage();
+    let note = dir.path().join(crate::tally::NOTE);
+    assert!(note.exists());
+    let again = crate::BlobStore::open(dir.path()).unwrap();
+    again.reset_tmp().unwrap();
+    assert!(!note.exists(), "an open takes the note away");
+    assert_eq!(counted(&again), walked(&again));
+}
+
+#[test]
+fn a_note_counts_only_from_the_build_that_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join(crate::tally::NOTE);
+    crate::BlobStore::open(dir.path())
+        .unwrap()
+        .put_bytes(&[1; 100])
+        .unwrap();
+    for (build, trusted) in [(crate::tally::build(), true), ("0.0.0 1".into(), false)] {
+        // A figure no walk would give.
+        std::fs::write(&note, format!("{build} 7 700\n")).unwrap();
+        let blobs = crate::BlobStore::open(dir.path()).unwrap();
+        blobs.reset_tmp().unwrap();
+        assert!(!note.exists());
+        let expected = if trusted { (7, 700) } else { walked(&blobs) };
+        assert_eq!(counted(&blobs), expected, "{build}");
+    }
+}
+
+#[test]
+fn after_a_cut_the_count_runs_behind_and_a_write_without_a_ceiling_does_not_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = crate::BlobStore::open(dir.path()).unwrap();
+    before.put_bytes(&[1; 1000]).unwrap();
+    // No `save_usage`: the process was cut.
+    drop(before);
+    let blobs = crate::BlobStore::open(dir.path()).unwrap();
+    blobs.reset_tmp().unwrap();
+    let held = blobs.tally.walking.lock().unwrap();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| counted(&blobs));
+        while !blobs.tally.is_counting() {
+            std::thread::yield_now();
+        }
+        // These come back with the count stopped.
+        blobs.put_bytes(&[2; 500]).unwrap();
+        blobs.put_bytes(&[3; 500]).unwrap();
+        drop(held);
+        assert_eq!(asked.join().unwrap(), (3, 2000));
+    });
+    assert_eq!(counted(&blobs), walked(&blobs));
+    blobs.set_ceiling(Some(2100));
+    let refused = blobs.put_bytes(&[4; 500]).unwrap_err();
+    assert_eq!(refused.code, jig_types::ErrorCode::QuotaExceeded);
+    blobs.put_bytes(&[5; 100]).unwrap();
+    assert!(blobs.put_bytes(&[6; 1]).is_err());
+}

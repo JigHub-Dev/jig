@@ -3,12 +3,14 @@
 //! reading of a Git repository and the trailers of a commit message. It only needs the `git` binary.
 
 mod confine;
+mod format;
 mod message;
 mod mirror;
 mod repo;
 mod stop;
 
 pub use confine::{Confinement, confined, limits_config};
+pub use format::{ObjectFormat, in_repo, init_args, object_format, remote_format};
 pub use message::{Parsed, parse_message};
 pub use mirror::{
     CommitHead, MirrorOpts, commit_head, commit_message, export, export_to, git, git_err,

@@ -20,8 +20,8 @@ use crate::rules::{
     RULE_FILES, RuleSet, is_apply_temp_name, is_blocked_path, is_builtin_ignored_name,
 };
 use crate::warm::{
-    Checked, DirRec, DirSig, FileSig, Verdict, WFile, Warm, epoch, generated_sig, is_racy, join,
-    now_ns, par_collect, par_collect_min, parent_of,
+    Checked, DirRec, DirSig, FileSig, Only, Verdict, WFile, Warm, epoch, generated_sig, is_racy,
+    join, now_ns, par_collect, par_collect_min, parent_of,
 };
 
 /// How many times a file that keeps changing while it is read is retried before giving up with `Busy`.
@@ -132,7 +132,7 @@ const MAX_RELISTED_DIRS: usize = 256;
 /// changed is looked at again: the content of files whose signature changed and, with `readdir`,
 /// the directories whose signature changed. The full walk is the fallback.
 pub fn scan(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<ScanOutcome> {
-    let out = scan_arc(folder, store, cache)?;
+    let out = scan_arc(folder, store, cache, None)?;
     Ok(ScanOutcome {
         manifest: Arc::unwrap_or_clone(out.manifest),
         new_blobs: out.new_blobs,
@@ -148,7 +148,21 @@ impl StatCache {
         folder: &Path,
         store: &Store,
     ) -> Result<ScanOutcome<Arc<Manifest>>> {
-        scan_arc(folder, store, self)
+        scan_arc(folder, store, self, None)
+    }
+
+    /// [`StatCache::scan_shared`] looking only at `paths` (files or directories, there or not; a
+    /// directory with all it holds), the directories above them, what was too recent to trust and
+    /// the rule files: the rest is taken as the last scan saw it. So it is only for an automatic
+    /// photo: `status`, `diff`, `land` and `sync` need the whole folder. Without a remembered
+    /// scan, or when a rule changed, it looks at everything.
+    pub fn scan_only(
+        &mut self,
+        folder: &Path,
+        store: &Store,
+        paths: &[RelPath],
+    ) -> Result<ScanOutcome<Arc<Manifest>>> {
+        scan_arc(folder, store, self, Some(&Only::new(paths)))
     }
 
     /// [`add_versioned`] on a shared manifest, which is copied only if something is added.
@@ -175,6 +189,7 @@ fn scan_arc(
     folder: &Path,
     store: &Store,
     cache: &mut StatCache,
+    only: Option<&Only<'_>>,
 ) -> Result<ScanOutcome<Arc<Manifest>>> {
     let walk_start = now_ns();
     let root = lstat(folder)?;
@@ -185,7 +200,7 @@ fn scan_arc(
         );
     }
 
-    let old = match scan_warm(folder, store, cache)? {
+    let old = match scan_warm(folder, store, cache, only)? {
         Warmth::Done(out) => return Ok(out),
         Warmth::Full(old) => old,
     };
@@ -1110,11 +1125,16 @@ fn relist(
 }
 
 /// The scan of a folder the cache remembers (see `warm`).
-fn scan_warm(folder: &Path, store: &Store, cache: &mut StatCache) -> Result<Warmth> {
+fn scan_warm(
+    folder: &Path,
+    store: &Store,
+    cache: &mut StatCache,
+    only: Option<&Only<'_>>,
+) -> Result<Warmth> {
     let Some(mut warm) = cache.warm.0.take() else {
         return Ok(Warmth::Full(None));
     };
-    let Some(checked) = warm.check(folder, store.dir()) else {
+    let Some(checked) = warm.check(folder, store.dir(), only) else {
         return Ok(Warmth::Full(Some(warm)));
     };
     let mut acc = Acc::new(cache);

@@ -581,6 +581,8 @@ impl Server {
             self.forget_runner_exceptions(id)?;
         }
         set_retired(true);
+        // A collection that is removing files looks at the mark before each few.
+        drop(lock(&root.family.removing));
         let removed = self.back_up_and_remove(name, &instances);
         let (backup, created_ms, trash) = match removed {
             Ok(done) => done,
@@ -608,6 +610,9 @@ impl Server {
         }
         for (key, p) in &instances {
             note(remove_if_there(&p.mirror_dir()));
+            note(remove_if_there(
+                &p.mirror_dir_as(jig_git::ObjectFormat::Sha256),
+            ));
             note(remove_if_there(&self.home.join("search").join(key)));
             for card in &folders {
                 note(remove_folder(&card.path, &card.id));

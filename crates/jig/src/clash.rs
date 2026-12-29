@@ -83,6 +83,13 @@ fn touch(path: &Path) {
     }
 }
 
+/// Dates `path`, a file of no content, now. By writing it and not with `set_modified`: its time is
+/// compared with that of the records other folders write, and on Linux the clock that dates a write
+/// goes up to 4 ms behind `SystemTime::now`, so a record written just after would look older.
+fn mark(path: &Path) {
+    let _ = std::fs::write(path, b"\n");
+}
+
 fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
@@ -297,7 +304,7 @@ impl Seat {
 
     /// The functions this folder and another one are changing at once, not yet told.
     fn compare(&self) -> Vec<(String, String)> {
-        touch(&self.file("checked"));
+        mark(&self.file("checked"));
         let mine = self.record();
         if mine.files.is_empty() {
             return Vec::new();
@@ -609,4 +616,21 @@ pub fn refresh_apart(args: &[String]) -> u8 {
         seat.refresh();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_written_after_the_mark_is_never_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let (checked, record) = (dir.path().join("a.checked"), dir.path().join("b.json"));
+        let at = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        for _ in 0..50 {
+            mark(&checked);
+            write(&record, &Record::default());
+            assert!(at(&record) >= at(&checked));
+        }
+    }
 }

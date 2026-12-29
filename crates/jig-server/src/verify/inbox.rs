@@ -554,7 +554,7 @@ impl Server {
             *last = std::time::Instant::now();
         }
         let now = now_ms();
-        for project in self.all_instances() {
+        for project in self.opened_instances() {
             project.sweep_presence(now);
             if let Err(e) = project.sweep_notices(now) {
                 self.log_event(json!({"event": "notice_sweep_failed", "project": project.name, "message": e.message}));

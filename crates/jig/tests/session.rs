@@ -160,9 +160,15 @@ fn help_of_a_command_needs_no_server() {
 fn version_names_the_server_only_when_it_is_up() {
     let env = Env::new();
     let own = format!("jig {}", env!("CARGO_PKG_VERSION"));
-    let down = env.jig(env.work.path(), &["--version"]);
-    assert_eq!(down.code, 0, "{}", down.stderr);
-    assert!(down.stdout.starts_with(&own) && down.stdout.contains("jigd: no responde"));
+    for lang in ["es", "en"] {
+        let speaking = [("JIG_LANG", lang)];
+        let down = env.jig_full(env.work.path(), &["--version"], true, None, &speaking);
+        assert_eq!(down.code, 0, "{}", down.stderr);
+        let lines: Vec<&str> = down.stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", down.stdout);
+        assert!(lines[0] == own || lines[0].starts_with(&format!("{own} (trunk @")));
+        assert_eq!(lines[1], "jigd: does not answer");
+    }
     assert!(env.daemon_pid().is_none(), "version started jigd");
     let src = env.project(&[]);
     let imported = env.jig(
@@ -1378,12 +1384,13 @@ fn jigd_says_its_version_and_an_older_server_is_said_to_be_older() {
     // The server that runs here says no release: it is older than a `jig` of one.
     let newer = [("JIG_ASSUME_BUILT_FROM", "99999")];
     let o = env.jig_full(env.work.path(), &["--version"], true, None, &newer);
-    assert!(o.stdout.contains("anterior a este jig"), "{}", o.stdout);
+    assert!(o.stderr.contains("anterior a este jig"), "{}", o.stderr);
+    assert_eq!(o.stdout.lines().count(), 2, "{}", o.stdout);
     let same = env.jig(env.work.path(), &["--version"]);
     assert!(
-        !same.stdout.contains("anterior a este jig"),
+        !same.stderr.contains("anterior a este jig"),
         "{}",
-        same.stdout
+        same.stderr
     );
 }
 

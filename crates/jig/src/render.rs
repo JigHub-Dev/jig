@@ -2,6 +2,7 @@
 //! What `jig` says: the shape of `style`, one text for people and agents.
 
 use jig_types::lang::Text;
+use jig_types::refusal::propose_step;
 use jig_types::{msg, tr};
 use serde_json::Value;
 
@@ -984,7 +985,7 @@ pub(crate) fn unchecked_line(r: &Value) -> String {
 /// A successful `jig land`: «Entró @N» opens the first line.
 pub fn land(r: &Value) -> String {
     if r.get("pending").and_then(Value::as_bool) == Some(true) {
-        return crate::approval_cmd::render_pending(r);
+        return crate::approval_cmd::render_pending(r) + &notice_lines(r);
     }
     if r.get("landed").and_then(Value::as_bool) != Some(true) {
         let mut out = if r.get("already_in_trunk").and_then(Value::as_bool) == Some(true) {
@@ -1021,6 +1022,7 @@ pub fn land(r: &Value) -> String {
                 files(total)
             )));
         }
+        out.push_str(&notice_lines(r));
         return out;
     }
     let tx = n(r, "tx");
@@ -1038,15 +1040,7 @@ pub fn land(r: &Value) -> String {
         line.push_str(&format!(" · {health}"));
     }
     out.push_str(&detail(&line));
-    for text in r["notices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let text = text.trim_end_matches('.');
-        out.push_str(&plain(&tr!(es: "Aviso: {text}", en: "Warning: {text}")));
-    }
+    out.push_str(&notice_lines(r));
     let notes_file = &r["notes_file"];
     if notes_file.is_object() {
         out.push_str(&plain(&tr!(
@@ -1125,6 +1119,23 @@ fn marked_paths(details: &Value) -> String {
 
 /// What the client prints for a failed request, and the exit code it maps to.
 pub fn error(e: &Value) -> (String, u8) {
+    let (mut text, code) = error_text(e);
+    text.push_str(&notice_lines(&e["details"]));
+    (text, code)
+}
+
+/// The `notices` of an answer, or of the details of a refusal.
+pub fn notice_lines(r: &Value) -> String {
+    let said = r["notices"].as_array().into_iter().flatten();
+    said.filter_map(Value::as_str)
+        .map(|text| {
+            let text = text.trim_end_matches('.');
+            plain(&tr!(es: "Aviso: {text}", en: "Warning: {text}"))
+        })
+        .collect()
+}
+
+fn error_text(e: &Value) -> (String, u8) {
     let code = s(e, "code");
     let message = s(e, "message");
     let details = &e["details"];
@@ -1427,7 +1438,12 @@ pub fn error(e: &Value) -> (String, u8) {
                 en: "kept in snapshot {}",
                 n(details, "photo")
             )));
-            out.push_str(&next(msg!(es: "jig land \"por qué\", o jig release --discard para descartarlos", en: "jig land \"why\", or jig release --discard to drop them").get()));
+            if let Some(step) = propose_step(details) {
+                out.push_str(&plain(msg!(es: "para descartarlos: jig release --discard", en: "to drop them: jig release --discard").get()));
+                out.push_str(&next(&step));
+            } else {
+                out.push_str(&next(msg!(es: "jig land \"por qué\", o jig release --discard para descartarlos", en: "jig land \"why\", or jig release --discard to drop them").get()));
+            }
             (out, 16)
         }
         ("Unlanded", _) => (refused(msg!(es: "No soltada", en: "Not released")), 16),
@@ -1818,17 +1834,11 @@ pub fn after_resolved(r: &Value) -> String {
 /// The step an answer asks for once the work is done: `jig land`, or, where the server takes none
 /// from this copy (`no_land`), to propose the change to whoever runs the project.
 pub(crate) fn land_step(r: &Value) -> String {
-    let no_land = &r["no_land"];
-    let Some(url) = no_land["server"].as_str() else {
-        return msg!(es: "jig land \"por qué\"", en: "jig land \"why\"")
+    propose_step(r).unwrap_or_else(|| {
+        msg!(es: "jig land \"por qué\"", en: "jig land \"why\"")
             .get()
-            .to_string();
-    };
-    if no_land["session"] == true {
-        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con una cuenta que tenga permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with an account that has write permission: jig login {url}")
-    } else {
-        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with write permission: jig login {url}")
-    }
+            .to_string()
+    })
 }
 
 /// `jig undo`.
@@ -2110,19 +2120,36 @@ pub fn log(r: &Value) -> String {
             bold(&format!("{:<3}", format!("@{}", n(t, "tx")))),
             dim(&format!(
                 "{:<4} {}",
-                s(t, "agent"),
+                delegated(t).map_or(s(t, "agent"), |(author, _)| author),
                 log_time(n(t, "time_unix_ms"))
             ))
         ));
-        if let Some(by) = t["merged_by"].as_str() {
-            out.push_str(&detail(&tr!(
-                es: "autor declarado: {}; unió: {by}",
-                en: "declared author: {}; landed by: {by}",
-                t["human"].as_str().unwrap_or("-")
-            )));
+        if let Some((_, by)) = delegated(t) {
+            out.push_str(&detail(&accepted_by(&by)));
         }
     }
     out
+}
+
+/// The author of a change somebody else landed (`land --author`), and who accepted it. Only
+/// `merged_by` tells the two apart: the server writes it, for a caller allowed to declare authors. A
+/// `human` without it is whoever was behind the agent.
+pub(crate) fn delegated(r: &Value) -> Option<(&str, String)> {
+    let by = r["merged_by"].as_str()?;
+    let author = r["human"].as_str().filter(|h| !h.trim().is_empty())?;
+    // Through the local socket `merged_by` is the system user: the agent says which person it was.
+    let accepted = match r["agent"].as_str().filter(|a| !a.is_empty() && *a != by) {
+        Some(agent) => format!("{agent} ({by})"),
+        None => by.to_string(),
+    };
+    Some((author, accepted))
+}
+
+/// The line under a delegated change: the author is what the one who accepted it declared.
+pub(crate) fn accepted_by(by: &str) -> String {
+    tr!(
+        es: "lo aceptó: {by}, que declaró el autor",
+        en: "accepted by: {by}, who declared the author")
 }
 
 /// The markers that point at a change (P2), as ` @v1.4 @verde`; empty when none.

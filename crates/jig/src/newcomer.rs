@@ -259,11 +259,12 @@ fn open_editor(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Scripts read this line: it is the same in every language.
 fn version_line(name: &str, version: &str, built_from: Option<&str>) -> String {
     match built_from {
         Some(tx) => {
             let tx = tx.trim_start_matches('@');
-            tr!(es: "{name} {version} (tronco @{tx})", en: "{name} {version} (trunk @{tx})")
+            format!("{name} {version} (trunk @{tx})")
         }
         None => format!("{name} {version}"),
     }
@@ -345,18 +346,19 @@ pub fn version(home: &Path, json_output: bool) -> u8 {
             })
         });
     let server = match server {
-        None => msg!(es: "jigd: no responde", en: "jigd: does not answer").get().to_string(),
+        None => "jigd: does not answer".to_string(),
         Some(s) => match s["version"].as_str() {
             Some(v) => version_line("jigd", &term::line(v), s["built_from"].as_str()),
-            None => msg!(es: "jigd: en marcha, sin decir su versión (es anterior)", en: "jigd: running, without saying its version (it is older)").get().to_string(),
+            None => "jigd: unknown version".to_string(),
         },
     };
     out(&format!(
         "{}\n{server}\n",
         version_line("jig", own, built_from().map(|n| n.to_string()).as_deref())
     ));
+    // Advice for a person, in their language: not on stdout, which keeps its two lines.
     if let Some(note) = note {
-        out(&note);
+        err(note.trim_end());
     }
     0
 }
@@ -728,13 +730,11 @@ mod tests {
     #[test]
     fn the_version_names_the_trunk_it_was_built_from_when_known() {
         use jig_types::lang::{self, Lang};
-        for (lang, said) in [
-            (Lang::Es, "jig 1.2.3 (tronco @9)"),
-            (Lang::En, "jig 1.2.3 (trunk @9)"),
-        ] {
+        for lang in [Lang::Es, Lang::En] {
             let _speaking = lang::enter(Some(lang));
             assert_eq!(version_line("jig", "1.2.3", None), "jig 1.2.3");
-            assert_eq!(version_line("jig", "1.2.3", Some("@9")), said);
+            let said = version_line("jig", "1.2.3", Some("@9"));
+            assert_eq!(said, "jig 1.2.3 (trunk @9)");
         }
     }
 }

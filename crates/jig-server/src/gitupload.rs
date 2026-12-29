@@ -16,7 +16,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use jig_core::diff;
-use jig_git::{CatFile, Header, Raw, git, git_err, run_git};
+use jig_git::{
+    CatFile, Header, ObjectFormat, Raw, git, git_err, init_args, object_format, run_git,
+};
 use jig_store::Store;
 use jig_types::{ErrorCode, GitOrigin, Hash, JigError, Manifest, RelPath, Spellings, TxId};
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ use crate::config::{CONFIG_FILE, ProjectConfig};
 use crate::dossier::LandExtras;
 use crate::gc::Pinned;
 use crate::gitbridge::{
-    EMPTY_TREE, MANIFEST_ENTRY_BYTES, capped_message, headers_in, not_entered, raws_of, safe_path,
+    MANIFEST_ENTRY_BYTES, capped_message, headers_in, not_entered, raws_of, safe_path,
 };
 use crate::gitcaps::{
     SCRATCH, attempt_file, check_refused, check_unpacked, note_attempt, settle_attempt, store_blob,
@@ -157,8 +159,8 @@ fn check_size(args: &Args<'_>, max: u64) -> Result<()> {
 }
 // lang:end
 
-/// A bare repository of jig's own under `<home>/git-bundle`, removed when it is dropped. The ones a
-/// server that stopped left behind go after an hour.
+/// A folder of jig's own under `<home>/git-bundle`, removed when it is dropped, for the bare
+/// repository of one upload. The ones a server that stopped left behind go after an hour.
 fn scratch(home: &Path) -> Result<tempfile::TempDir> {
     let root = home.join(SCRATCH);
     std::fs::create_dir_all(&root)?;
@@ -173,12 +175,31 @@ fn scratch(home: &Path) -> Result<tempfile::TempDir> {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    let repo = tempfile::tempdir_in(&root).map_err(|e| JigError::from(e).server_path(&root))?;
+    tempfile::tempdir_in(&root).map_err(|e| JigError::from(e).server_path(&root))
+}
+
+/// Makes `repo` the bare repository that takes `bundle`, of the object format the bundle says.
+fn init_for(repo: &Path, bundle: &Path) -> Result<()> {
     let mut init = sealed(None);
-    init.args(["init", "-q", "--bare", "--template="])
-        .arg(repo.path());
+    init_args(&mut init, bundle_format(bundle)?, true);
+    init.arg("--template=").arg(repo);
     run_git(init, "init")?;
-    Ok(repo)
+    Ok(())
+}
+
+/// The object format the header of `bundle` names; a header without it is of a SHA-1 one.
+fn bundle_format(bundle: &Path) -> Result<ObjectFormat> {
+    let mut head = Vec::new();
+    std::fs::File::open(bundle)?
+        .take(4096)
+        .read_to_end(&mut head)?;
+    Ok(head
+        .split(|b| *b == b'\n')
+        // The capabilities come before the first object name.
+        .take_while(|line| line.starts_with(b"#") || line.starts_with(b"@"))
+        .find_map(|line| line.strip_prefix(b"@object-format="))
+        .and_then(|name| ObjectFormat::from_name(std::str::from_utf8(name).ok()?))
+        .unwrap_or_default())
 }
 
 // lang:begin
@@ -603,6 +624,7 @@ impl Server {
         if !fetch_bundle(&waiting, project.as_deref(), &hash, &bundle)? {
             return Err(unknown());
         }
+        init_for(repo.path(), &bundle)?;
         let response = match &project {
             None => self.import_bundle(request_id, args, repo.path(), &bundle, deadline)?,
             Some(p) => {
@@ -700,7 +722,7 @@ impl Server {
         let mirrored = if pristine {
             None
         } else {
-            let (mirror, head, _) = project.mirror_sync()?;
+            let (mirror, head, _) = project.mirror_sync_as(object_format(sealed(Some(repo)))?)?;
             let info = repo.join("objects").join("info");
             std::fs::create_dir_all(&info)?;
             std::fs::write(
@@ -785,7 +807,8 @@ impl Server {
         let mut source = Bundled {
             store: &project.store,
             repo,
-            prev: base.clone().unwrap_or_else(|| EMPTY_TREE.to_string()),
+            prev: (base.clone())
+                .unwrap_or_else(|| ObjectFormat::of_id(&sha).empty_tree().to_string()),
             cat,
         };
         let mut tracked = Tracked::new(&mut source);
@@ -1229,6 +1252,23 @@ mod tests {
         pub(crate) repo: tempfile::TempDir,
         _home: tempfile::TempDir,
         _work: tempfile::TempDir,
+    }
+
+    /// The scratch repository takes the format the bundle names, and so does the mirror a later
+    /// upload is compared with.
+    #[test]
+    fn a_sha256_bundle_makes_a_project_and_goes_on_top_of_it() {
+        let fx = fixture();
+        std::fs::remove_dir_all(fx.repo.path().join(".git")).unwrap();
+        fx.git(&["init", "-q", "-b", "main", "--object-format=sha256"]);
+        let first = fx.commit("a.txt", "uno\n");
+        assert_eq!(first.len(), 64);
+        fx.upload("p", "main", true);
+        let second = fx.commit("a.txt", "dos\n");
+        fx.upload("p", "main", false);
+        let shown = |tx: u64| fx.ok("show", json!({"project": "p", "tx": tx}));
+        assert_eq!(shown(1)["origin_commit"], json!(first));
+        assert_eq!(shown(2)["origin_commit"], json!(second));
     }
 
     /// A server that only hosts, and an empty repository of the caller.

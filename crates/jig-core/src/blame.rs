@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use jig_core::line_hunks;
+use crate::line_hunks;
 
 /// One step of a file's history, newest first when passed to [`origin_of_line`].
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ pub fn owners<E>(
     current: &[u8],
     steps: impl IntoIterator<Item = Result<Step, E>>,
 ) -> Result<Vec<Option<u64>>, E> {
-    let total = jig_core::split_lines(current).len();
+    let total = crate::split_lines(current).len();
     let mut owner: Vec<Option<u64>> = vec![None; total];
     // The lines not placed yet: (position in the content after the step, line of `current`).
     let mut live: Vec<(usize, usize)> = (0..total).map(|i| (i, i)).collect();
@@ -91,6 +91,26 @@ pub fn owners<E>(
         after = Cow::Owned(before);
     }
     Ok(owner)
+}
+
+/// The most characters [`brief`] keeps.
+pub const BRIEF_CHARS: usize = 160;
+
+/// The first line of a text, cut to [`BRIEF_CHARS`]: what a report says about a change.
+pub fn brief(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+    let flat: String = line.chars().filter(|c| !c.is_control()).collect();
+    if flat.chars().count() > BRIEF_CHARS {
+        let cut: String = flat.chars().take(BRIEF_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
 }
 
 #[cfg(test)]
@@ -205,5 +225,14 @@ mod tests {
         // Exactly one of the two lines is from @2.
         let owners: Vec<_> = (0..2).map(|i| origin_of_line(now, &steps, i)).collect();
         assert_eq!(owners.iter().filter(|o| **o == Some(2)).count(), 1);
+    }
+
+    #[test]
+    fn brief_takes_the_first_real_line_and_cuts_it() {
+        assert_eq!(brief("\n# Título\n\nPorque sí.\nmás"), "Porque sí.");
+        assert_eq!(brief("# solo título"), "# solo título");
+        assert_eq!(brief("a\u{1b}[2Jb"), "a[2Jb");
+        assert!(brief(&"x".repeat(500)).chars().count() <= BRIEF_CHARS + 1);
+        assert_eq!(brief(""), "");
     }
 }

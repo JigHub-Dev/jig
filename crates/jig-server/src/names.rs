@@ -49,9 +49,14 @@ fn pick<'a>(keys: impl Iterator<Item = &'a String>, name: &str) -> Result<Option
 
 impl Server {
     pub(crate) fn stored_name(&self, name: &str) -> Result<Option<String>> {
+        // Those still to open first: one that opens in between is then found among the others.
+        let unopened: Vec<String> = crate::util::lock(&self.unopened).keys().cloned().collect();
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let broken = self.broken.lock().unwrap_or_else(|e| e.into_inner());
-        pick(projects.keys().chain(broken.keys()), name)
+        pick(
+            unopened.iter().chain(projects.keys()).chain(broken.keys()),
+            name,
+        )
     }
 
     /// Writes `args.project` as it is stored, when it names exactly one project. The stored casing

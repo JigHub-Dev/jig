@@ -414,6 +414,17 @@ pub(crate) fn clean_author(text: &str) -> Result<String> {
     Ok(author.to_string())
 }
 
+/// The declared author a `land` keeps, and who was verified to declare it. A copy only checks the
+/// form of the name: its server says who may declare whom, with the session of the copy. Whoever
+/// reaches a copy over the network is judged by the copy too.
+pub(crate) fn land_author(args: &Args<'_>, copy: bool) -> Result<(Option<String>, Option<String>)> {
+    if copy && !crate::writer::Writer::current().over_the_network() {
+        let author = args.opt_str("author")?.map(clean_author).transpose()?;
+        return Ok((author, None));
+    }
+    Ok(delegated_author(args)?.unzip())
+}
+
 /// The author a `land` declares on someone else's behalf, with who the server verified entered it.
 /// `None` when the request declares none (the caller is the author). `Forbidden` when the caller may not.
 pub(crate) fn delegated_author(args: &Args<'_>) -> Result<Option<(String, String)>> {

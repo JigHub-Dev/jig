@@ -9,17 +9,18 @@
 
 // lang:file
 
-use jig_types::msg;
+use jig_types::{msg, tr};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
-use jig_types::{Hash, Manifest};
+use jig_types::{Hash, JigError, Manifest};
 use serde_json::{Value, json};
 
 use crate::batch::BATCH_ID;
 use crate::card::FolderCard;
+use crate::ledger::LEDGER_TTL;
 use crate::project::Project;
 use crate::trunks::Family;
 use crate::util::{Result, busy, lock, now_ms};
@@ -58,10 +59,14 @@ pub struct GcOptions {
 /// lets the waiting operations pass: whichever comes first.
 const CHUNK: usize = 500;
 const SLICE: Duration = Duration::from_millis(30);
-/// Loose copies removed between two looks at the clock.
+/// Packed copies removed between two looks at who waits.
 const STEP: usize = 16;
 /// The longest one attempt to close the gate keeps newcomers waiting before it lets them pass again.
 const MAX_ATTEMPT: Duration = Duration::from_millis(50);
+/// What a collection that gives way does between two looks at who waits, and the longest it stands
+/// aside each time: it always ends, also under lands that never stop.
+const WORK: Duration = Duration::from_millis(50);
+const ASIDE: Duration = Duration::from_millis(500);
 /// Where what a collection learned is kept (project directory), for `usage` and `autogc`.
 pub(crate) const STATE_FILE: &str = "gc-state.json";
 
@@ -161,6 +166,10 @@ struct Marks {
     expanded: HashSet<Hash>,
     /// When the last pass began.
     since: Option<SystemTime>,
+    /// How many of the records the barrier names were looked into.
+    placed: usize,
+    /// Records whose base could not be read: they are asked again before anything is deleted.
+    unread: Vec<Hash>,
 }
 
 /// Whether the file changed (content, or its place: a rename changes the ctime) since `since`.
@@ -316,12 +325,13 @@ fn walk_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) 
 }
 
 /// Every loose blob below `dir`, contents and manifest records, with where it is.
-fn loose_blobs(dir: &Path) -> Result<Vec<(Hash, PathBuf)>> {
+fn loose_blobs(dir: &Path, pause: &dyn Fn()) -> Result<Vec<(Hash, PathBuf)>> {
     let mut out = Vec::new();
     if dir.join("manifests").is_dir() {
-        out = loose_blobs(&dir.join("manifests"))?;
+        out = loose_blobs(&dir.join("manifests"), pause)?;
     }
     for shard in std::fs::read_dir(dir)?.flatten() {
+        pause();
         let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -366,7 +376,8 @@ impl Project {
     }
 
     /// Adds to `marks` what is referenced: everything the first time, then what changed since.
-    fn mark(&self, marks: &mut Marks, memory: &mut Memory) -> Result<()> {
+    /// `pause` is called all along.
+    fn mark(&self, marks: &mut Marks, memory: &mut Memory, pause: &dyn Fn()) -> Result<()> {
         let began = SystemTime::now();
         let since = marks.since.replace(began);
         let mut roots: Vec<Hash> = Vec::new();
@@ -409,6 +420,7 @@ impl Project {
             let mut previous_manifest = if kept { memory.last_manifest } else { None };
             let mut manifests = Vec::new();
             for record in &records {
+                pause();
                 manifests.push(record.manifest);
                 if let Some(prev) = previous_manifest.replace(record.manifest)
                     && prev != record.manifest
@@ -442,6 +454,7 @@ impl Project {
                 // Down the manifests it is kept against, until one already looked into.
                 let mut next = Some(manifest);
                 while let Some(manifest) = next.take() {
+                    pause();
                     marks.roots.insert(manifest);
                     if memory.logged.contains(&manifest) {
                         break;
@@ -487,23 +500,34 @@ impl Project {
             },
             &mut files,
         );
+        let requests = self.home.join("requests");
         match since {
             None => {
                 json_files(&receipts, &mut files);
-                json_files(&self.home.join("requests"), &mut files);
+                json_files(&requests, &mut files);
             }
             Some(since) => {
                 files_of_changed_dirs(&receipts, since, &mut files);
-                files_of_changed_dirs(&self.home.join("requests"), since, &mut files);
+                files_of_changed_dirs(&requests, since, &mut files);
             }
         }
         for file in &files {
+            pause();
             if since.is_some_and(|since| !changed_since(file, since)) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(file) else {
                 continue;
             };
+            // An answer older than this is only kept to answer a send that comes again, and it
+            // says that with its own text: what it names is held no longer on its account. The
+            // photo of a land that never reached its folder stays in the folder's card.
+            if file.starts_with(&requests)
+                && (meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEDGER_TTL))
+            {
+                memory.files.remove(file);
+                continue;
+            }
             let now = sign(&meta);
             if let Some((then, known)) = memory.files.get(file)
                 && *then == now
@@ -541,6 +565,7 @@ impl Project {
         // A manifest's base is looked into too, so this list grows while it is walked.
         let mut at = 0;
         while let Some(&hash) = roots.get(at) {
+            pause();
             at += 1;
             marks.roots.insert(hash);
             if !marks.expanded.insert(hash) {
@@ -566,19 +591,39 @@ impl Project {
     }
 
     /// A record nothing refers to yet (it is young, or waits for the next collection) still needs
-    /// the manifests under it: they are kept while it is there.
-    fn keep_bases_of_records(&self, marks: &mut Marks) {
+    /// the manifests under it: they are kept while it is there. Looks at every record.
+    fn keep_bases_of_records(&self, marks: &mut Marks, pause: &dyn Fn()) {
         let blobs = self.store.blobs();
-        for (hash, ..) in blobs.list_records(Duration::ZERO) {
-            if marks.roots.contains(&hash) {
-                continue;
+        for (hash, ..) in blobs.list_records_pausing(Duration::ZERO, pause) {
+            pause();
+            if !marks.roots.contains(&hash) {
+                self.keep_bases_of(hash, marks);
             }
-            let mut next = hash;
-            while let Ok(Some((_, Some(base)))) = blobs.manifest_refs(&next) {
-                if !marks.roots.insert(base) {
-                    break;
-                }
-                next = base;
+        }
+    }
+
+    /// [`Project::keep_bases_of_records`] for the records written since it looked at every one, with
+    /// the barrier up. What it kept stays kept, so the others have nothing to add.
+    fn keep_bases_of_new_records(&self, marks: &mut Marks) {
+        for hash in std::mem::take(&mut marks.unread) {
+            self.keep_bases_of(hash, marks);
+        }
+        let new = self.store.blobs().records_placed(marks.placed);
+        marks.placed += new.len();
+        for hash in new {
+            if !marks.roots.contains(&hash) {
+                self.keep_bases_of(hash, marks);
+            }
+        }
+    }
+
+    fn keep_bases_of(&self, record: Hash, marks: &mut Marks) {
+        let mut next = record;
+        loop {
+            match self.store.blobs().manifest_refs(&next) {
+                Ok(Some((_, Some(base)))) if marks.roots.insert(base) => next = base,
+                Ok(_) => return,
+                Err(_) => return marks.unread.push(next),
             }
         }
     }
@@ -588,8 +633,8 @@ impl Project {
     pub(crate) fn unreferenced(&self, age: Duration) -> Result<HashMap<Hash, u64>> {
         let mut marks = Marks::default();
         // Only reads: nothing of this is kept for a collection.
-        self.mark(&mut marks, &mut Memory::default())?;
-        let loose = loose_blobs(&self.store.root_dir().join("blobs"))?;
+        self.mark(&mut marks, &mut Memory::default(), &|| {})?;
+        let loose = loose_blobs(&self.store.root_dir().join("blobs"), &|| {})?;
         Ok(loose
             .into_iter()
             .filter(|(hash, path)| !marks.roots.contains(hash) && older_than(path, age))
@@ -643,8 +688,8 @@ impl Project {
         };
         jig_scan::bump_epoch();
         let mut marks = Marks::default();
-        self.mark(&mut marks, &mut memory)?;
-        self.keep_bases_of_records(&mut marks);
+        self.mark(&mut marks, &mut memory, &|| {})?;
+        self.keep_bases_of_records(&mut marks, &|| {});
         let blobs = self.store.blobs();
         for hash in candidates.difference(&marks.roots) {
             blobs.remove_loose(hash)?;
@@ -654,7 +699,6 @@ impl Project {
         {
             blobs.drop_pack(name)?;
         }
-        blobs.forget_usage();
         Ok(())
     }
 
@@ -700,6 +744,15 @@ impl Project {
 
     /// `gc(options)`: removes what nothing references.
     pub fn gc(&self, o: &GcOptions) -> Result<Value> {
+        self.gc_giving_way(o, &|| false)
+    }
+
+    /// [`Project::gc`] that stands aside while `busy_now`, wherever it is long and holds nobody out.
+    pub(crate) fn gc_giving_way(
+        &self,
+        o: &GcOptions,
+        busy_now: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         let started = Instant::now();
         // A collection that panicked must not keep the project from being collected again.
         let mut memory = match self.family.collecting.try_lock() {
@@ -761,18 +814,26 @@ impl Project {
             }
         }
 
-        // 2. From here on the store records what is stored or found present, and every folder's
-        // in-memory scan state (which vouches that unchanged contents are in the store) is forgotten.
+        // 2. From here on the store records what is stored or found present.
         let blobs_api = self.store.blobs();
         blobs_api.start_barrier();
         let _barrier = Barrier(blobs_api);
-        if !o.dry_run {
-            jig_scan::bump_epoch();
-        }
+        // Whatever is long and holds nobody out gives way with it.
+        let since = std::cell::Cell::new(Instant::now());
+        let pause = || {
+            if since.get().elapsed() < WORK {
+                return;
+            }
+            let aside = Instant::now();
+            while busy_now() && aside.elapsed() < ASIDE {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            since.set(Instant::now());
+        };
         let mut marks = Marks::default();
-        self.mark(&mut marks, &mut memory)?;
+        self.mark(&mut marks, &mut memory, &pause)?;
 
-        self.keep_bases_of_records(&mut marks);
+        self.keep_bases_of_records(&mut marks, &pause);
 
         // 3. What nothing refers to. A verifier round in progress holds trees nobody else refers to
         // (the candidates of its search): what was written since it began is kept.
@@ -786,7 +847,8 @@ impl Project {
         let (mut total, mut kept) = (0u64, 0u64);
         let mut candidates: Vec<(Hash, PathBuf, u64)> = Vec::new();
         let blobs = self.store.root_dir().join("blobs");
-        for (hash, path) in loose_blobs(&blobs)? {
+        for (hash, path) in loose_blobs(&blobs, &pause)? {
+            pause();
             total += 1;
             if tip_cache.contains(&hash) {
                 cache_files += 1;
@@ -798,6 +860,20 @@ impl Project {
             }
             let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
             candidates.push((hash, path, size));
+        }
+
+        // What the folders' in-memory scan states vouch for (that unchanged contents are in the
+        // store) is forgotten if any content can go: the next scan of every folder looks for all of
+        // its contents again, which each land then pays. A copy that moves into a pack is still there.
+        let packed_unreferenced = || {
+            blobs_api.packed_stored_total(|h| {
+                pause();
+                !marks.roots.contains(h)
+            })
+        };
+        let leaves = !candidates.is_empty() || (o.repack && o.merge && packed_unreferenced().0 > 0);
+        if leaves && !o.dry_run {
+            jig_scan::bump_epoch();
         }
 
         // 4. The new pack, written and checked while the project keeps working.
@@ -818,13 +894,15 @@ impl Project {
                 max_loose_bytes: o.batch_bytes,
                 keep_old_packs: !o.merge,
                 cache_bytes: o.cache_bytes,
+                pause: &pause,
             })?);
         }
         probe(Stage::Packed);
         // What arrived while marking and packing is looked into before the gate closes: inside it
         // only what arrived since this pass is left.
         if !o.dry_run {
-            self.mark(&mut marks, &mut memory)?;
+            self.mark(&mut marks, &mut memory, &pause)?;
+            self.keep_bases_of_new_records(&mut marks);
             // The swap's slow parts, too.
             blobs_api.sync()?;
             if let Some(p) = prepared.as_mut() {
@@ -859,9 +937,11 @@ impl Project {
                 };
                 let held = Instant::now();
                 probe(Stage::Closed);
-                jig_scan::bump_epoch();
-                self.mark(&mut marks, &mut memory)?;
-                self.keep_bases_of_records(&mut marks);
+                if leaves {
+                    jig_scan::bump_epoch();
+                }
+                self.mark(&mut marks, &mut memory, &|| {})?;
+                self.keep_bases_of_new_records(&mut marks);
                 let wanted = |h: &Hash| marks.roots.contains(h) || blobs_api.barrier_holds(h);
                 if first {
                     for (id, card_path) in self.stale_folder_cards(stale_age) {
@@ -887,6 +967,7 @@ impl Project {
                     first = false;
                 }
                 let grace = grace_now();
+                let _removing = self.removing()?;
                 let slice = Instant::now();
                 let end = candidates.len().min(next + CHUNK);
                 while next < end {
@@ -894,7 +975,7 @@ impl Project {
                     next += 1;
                     if wanted(hash) || !older_than(path, grace) {
                         kept += 1;
-                    } else if std::fs::remove_file(path).is_ok() {
+                    } else if blobs_api.unlink_loose(path).is_ok() {
                         removed += 1;
                         bytes += size;
                     }
@@ -902,17 +983,7 @@ impl Project {
                         break;
                     }
                 }
-                let mut done = next == candidates.len();
-                if done && let Some(p) = prepared.as_mut() {
-                    let mut steps = CHUNK / STEP;
-                    loop {
-                        done = blobs_api.repack_remove(p, STEP)?;
-                        steps -= 1;
-                        if done || steps == 0 || slice.elapsed() >= SLICE {
-                            break;
-                        }
-                    }
-                }
+                let done = next == candidates.len();
                 probe(Stage::Opening);
                 drop(closed);
                 holds += 1;
@@ -923,10 +994,21 @@ impl Project {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // The copies the pack made redundant, with the gate open: whoever finds one gone has the
+            // pack, so no land waits for this.
             if let Some(p) = prepared.as_mut() {
+                loop {
+                    pause();
+                    let removing = self.removing()?;
+                    let done = blobs_api.repack_remove(p, STEP);
+                    drop(removing);
+                    probe(Stage::Removed);
+                    if done {
+                        break;
+                    }
+                }
                 blobs_api.repack_retire(p);
             }
-            blobs_api.forget_usage();
         }
         for dir in trash {
             let _ = std::fs::remove_dir_all(dir);
@@ -937,8 +1019,10 @@ impl Project {
         } = &mut *memory;
         manifests.retain(|hash, _| marks.expanded.contains(hash) || logged.contains(hash));
 
-        let (unreferenced, unreferenced_bytes) =
-            blobs_api.packed_stored_total(|h| !marks.roots.contains(h));
+        let (unreferenced, unreferenced_bytes) = blobs_api.packed_stored_total(|h| {
+            pause();
+            !marks.roots.contains(h)
+        });
         if !o.dry_run {
             GcState {
                 last_unix_ms: now_ms(),
@@ -1007,6 +1091,18 @@ impl Project {
             .collect()
     }
 
+    /// Leave to remove files of the project, until dropped: refused once it is being deleted, for
+    /// its paths can then be another project's.
+    fn removing(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let removing = lock(&self.family.removing);
+        if self.is_retired() {
+            return Err(JigError::not_found(
+                tr!(es: "se está borrando {}: su limpieza se deja aquí", en: "{} is being deleted: its cleanup stops here", self.family.name),
+            ));
+        }
+        Ok(removing)
+    }
+
     /// Closes the gates of this project and of its other trunks, trying for up to `wait`. Each attempt
     /// is short, so that a gate that cannot close yet does not keep newcomers waiting; attempts grow
     /// so that a busy project is still collected. No other project is touched.
@@ -1054,6 +1150,8 @@ pub(crate) enum Stage {
     Opening,
     /// The gate is open again.
     Opened,
+    /// A few of the copies the new pack made redundant are gone; the gate is open.
+    Removed,
 }
 
 #[cfg(test)]
@@ -1173,6 +1271,232 @@ mod tests {
             third["blobs_removed"], 2,
             "its manifest and its version of f0: {third}"
         );
+    }
+
+    /// The answer of a `land` outlives what it named: it is still there to answer a send that
+    /// comes again, and holds no contents.
+    #[test]
+    fn an_old_answer_of_a_land_holds_no_contents() {
+        let (_h, _w, project, manifests) = with_photos(3, 2);
+        std::fs::write(project.cards_dir().join("p-01.held"), manifests[1].to_hex()).unwrap();
+        let answer = crate::ledger::LedgerEntry {
+            op: "land".into(),
+            response: json!({"tx": 1}),
+            check: Some(json!({"photo": manifests[0].to_hex()})),
+        };
+        crate::ledger::store(&project.home, "sent", &answer, false).unwrap();
+        let options = GcOptions {
+            grace: Duration::ZERO,
+            ..GcOptions::default()
+        };
+        project.gc(&options).unwrap();
+        assert!(project.store.blobs().size_of(&manifests[0]).is_some());
+        let eight_days_ago = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        for shard in std::fs::read_dir(project.home.join("requests")).unwrap() {
+            for file in std::fs::read_dir(shard.unwrap().path()).unwrap() {
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(file.unwrap().path())
+                    .unwrap();
+                file.set_modified(eight_days_ago).unwrap();
+            }
+        }
+        project.gc(&options).unwrap();
+        assert!(project.store.blobs().size_of(&manifests[0]).is_none());
+        assert!(project.store.blobs().size_of(&manifests[1]).is_some());
+        let kept = crate::ledger::lookup(&project.home, "sent").unwrap();
+        assert_eq!(kept.map(|e| e.response), Some(answer.response));
+    }
+
+    /// As if everything the store holds had been there for a day.
+    fn age(project: &Project) {
+        let day_ago = SystemTime::now() - Duration::from_secs(24 * 3600);
+        for (_, path) in loose_blobs(&project.store.root_dir().join("blobs"), &|| {}).unwrap() {
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(day_ago).unwrap();
+        }
+    }
+
+    /// A tree nothing refers to, and `under` with one more file kept as its changes against it.
+    fn put_over(store: &jig_store::Store, base: &Hash, under: &Manifest) -> Hash {
+        let mut chain = store.manifest_chain(Some(base), under).unwrap();
+        let mut over = under.clone();
+        let path = jig_types::RelPath::new("over").unwrap();
+        let entry = jig_types::Entry {
+            mode: None,
+            kind: jig_types::EntryKind::File { executable: false },
+            hash: store.put_bytes(b"over").unwrap(),
+            size: 4,
+        };
+        over.entries.insert(path.clone(), entry);
+        let change = jig_types::Change {
+            path,
+            op: jig_types::ChangeOp::Add(entry),
+        };
+        store.put_in_chain(&mut chain, &over, &[change]).unwrap()
+    }
+
+    fn at(stage: impl Fn(Stage) -> bool + 'static, act: impl FnOnce() + 'static) {
+        let mut act = Some(act);
+        PROBE.with(|p| {
+            *p.borrow_mut() = Some(Box::new(move |now| {
+                if stage(now)
+                    && let Some(act) = act.take()
+                {
+                    act();
+                }
+            }));
+        });
+    }
+
+    fn held(project: &Project, over: &Hash, under: &Hash, when: &str) {
+        let blobs = project.store.blobs();
+        assert!(blobs.size_of(under).is_some(), "{when}: its base is gone");
+        project.store.forget_manifest(over);
+        assert!(project.store.read_manifest(over).is_ok(), "{when}");
+    }
+
+    /// Written after the look at every record, before or right at the closing that deletes.
+    #[test]
+    fn a_record_written_during_a_collection_keeps_the_manifest_under_it() {
+        for when in ["packed", "closed"] {
+            let (_h, _w, project, _) = with_photos(3, 2);
+            let project = std::rc::Rc::new(project);
+            let base = tree(&project.store, 5);
+            let under = project.store.put_manifest(&base).unwrap();
+            age(&project);
+            let over = std::rc::Rc::new(std::cell::Cell::new(None));
+            let (writer, tell) = (project.clone(), over.clone());
+            at(
+                move |now| match when {
+                    "packed" => matches!(now, Stage::Packed),
+                    _ => matches!(now, Stage::Closed),
+                },
+                move || tell.set(Some(put_over(&writer.store, &under, &base))),
+            );
+            let done = project.gc(&GcOptions::default());
+            PROBE.with(|p| p.borrow_mut().take());
+            done.unwrap();
+            held(&project, &over.get().unwrap(), &under, when);
+        }
+    }
+
+    /// The first look asks for every record. One that cannot be read then is asked again.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_could_not_be_read_at_first_still_keeps_the_manifest_under_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_h, _w, project, _) = with_photos(3, 2);
+        let base = tree(&project.store, 5);
+        let under = project.store.put_manifest(&base).unwrap();
+        age(&project);
+        let over = put_over(&project.store, &under, &base);
+        project.store.sync_blobs().unwrap();
+        let blobs = project.store.root_dir().join("blobs");
+        let (_, file) = (loose_blobs(&blobs, &|| {}).unwrap().into_iter())
+            .find(|(hash, _)| *hash == over)
+            .unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, mode(0)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // Nothing is unreadable for root.
+        }
+        at(
+            |now| matches!(now, Stage::Closed),
+            move || std::fs::set_permissions(&file, mode(0o444)).unwrap(),
+        );
+        let done = project.gc(&GcOptions::default());
+        PROBE.with(|p| p.borrow_mut().take());
+        done.unwrap();
+        held(&project, &over, &under, "unreadable at first");
+    }
+
+    /// Cut between two closings: what is left opens, and the next collection, whose barrier knows
+    /// nothing of what the one that was cut saw, keeps the same.
+    #[test]
+    fn a_collection_cut_halfway_loses_nothing_and_neither_does_the_next() {
+        let (home, work, project, photos) = with_photos(3, 4);
+        let project = std::rc::Rc::new(project);
+        for i in 0..CHUNK * 2 {
+            let junk = format!("junk {i}");
+            project.store.put_bytes(junk.as_bytes()).unwrap();
+        }
+        let base = tree(&project.store, 5);
+        let under = project.store.put_manifest(&base).unwrap();
+        age(&project);
+        let over = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (writer, tell) = (project.clone(), over.clone());
+        let mut closings = 0;
+        PROBE.with(|p| {
+            *p.borrow_mut() = Some(Box::new(move |now| match now {
+                Stage::Closed if closings == 0 => {
+                    tell.set(Some(put_over(&writer.store, &under, &base)));
+                    writer.store.sync_blobs().unwrap();
+                    closings = 1;
+                }
+                Stage::Opened => std::panic::panic_any("cut"),
+                _ => {}
+            }));
+        });
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            project.gc(&GcOptions::default())
+        }));
+        PROBE.with(|p| p.borrow_mut().take());
+        assert!(cut.is_err());
+        drop(project);
+
+        let store = jig_store::Store::open(home.path(), "p").unwrap();
+        let project = Project::from_store(home.path(), work.path(), store);
+        let over = over.get().unwrap();
+        held(&project, &over, &under, "after the cut");
+        let done = project.gc(&GcOptions::default()).unwrap();
+        assert!(done["blobs_removed"].as_u64().unwrap() > 0, "{done}");
+        held(&project, &over, &under, "after the next one");
+        for photo in &photos {
+            project.store.forget_manifest(photo);
+            assert!(project.store.read_manifest(photo).is_ok());
+        }
+    }
+
+    /// The new pack is damaged before it is put in use: it is refused and no loose copy goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_pack_that_does_not_load_removes_nothing() {
+        let (_h, _w, project, photos) = with_photos(40, 3);
+        age(&project);
+        let packs = project.store.root_dir().join("blobs/packs");
+        at(
+            |now| matches!(now, Stage::Packed),
+            move || {
+                for file in std::fs::read_dir(packs).unwrap().flatten() {
+                    if file.path().extension().is_some_and(|e| e == "pack") {
+                        let len = file.metadata().unwrap().len();
+                        let mut open = std::fs::OpenOptions::new();
+                        std::fs::set_permissions(
+                            file.path(),
+                            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+                        )
+                        .unwrap();
+                        let cut = open.write(true).open(file.path()).unwrap();
+                        cut.set_len(len / 2).unwrap();
+                    }
+                }
+            },
+        );
+        let options = GcOptions {
+            repack: true,
+            ..GcOptions::default()
+        };
+        let ended = project.gc(&options);
+        PROBE.with(|p| p.borrow_mut().take());
+        assert!(ended.is_err(), "{ended:?}");
+        for photo in &photos {
+            project.store.forget_manifest(photo);
+            let tree = project.store.read_manifest(photo).unwrap();
+            for entry in tree.entries.values() {
+                assert!(project.store.read(&entry.hash).is_ok());
+            }
+        }
     }
 
     /// `JIG_PHOTOS=2000 cargo test -p jig-server --lib gc_cost -- --ignored --nocapture`

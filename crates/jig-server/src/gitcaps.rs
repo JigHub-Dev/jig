@@ -450,6 +450,8 @@ impl Walk {
             })?;
         }
         let bytes = self.cat.read_tree(id)?;
+        // A tree names its entries with as many bytes as its repository's object format has.
+        let width = id.len() / 2;
         let mut tree = Expanded::default();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
@@ -462,7 +464,7 @@ impl Walk {
             let space = rest.iter().position(|b| *b == b' ').ok_or_else(broken)?;
             let end = rest.iter().position(|b| *b == 0).ok_or_else(broken)?;
             let (mode, name) = (&rest[..space], end.saturating_sub(space + 1) as u64);
-            let sha = rest.get(end + 1..end + 21).ok_or_else(broken)?;
+            let sha = rest.get(end + 1..end + 1 + width).ok_or_else(broken)?;
             tree.entries = tree.entries.saturating_add(1);
             if mode == b"40000" {
                 let sha: String = sha.iter().map(|b| format!("{b:02x}")).collect();
@@ -482,7 +484,7 @@ impl Walk {
                 tree.depth = tree.depth.max(1);
             }
             self.check(tree)?;
-            rest = &rest[end + 21..];
+            rest = &rest[end + 1 + width..];
         }
         self.seen.insert(id.to_string(), tree);
         Ok(tree)

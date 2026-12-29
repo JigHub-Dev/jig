@@ -9,7 +9,8 @@ when_to_use: Clashes when landing (Conflict), jig sync or jig resolve, a reverte
 The normal cycle is in the instruction block: `jig start "task"` → edit → `jig land "why"`.
 Build and test as your project asks. The server also verifies what has entered.
 This skill covers the rest. Every command takes `--json`. The output of each command ends with the possible next
-step: read it before trying something else. When the task is done: `jig release` (`jig land` does not free the folder; `jig land "why" --release` lands and frees it).
+step: read it before trying something else. In a copy of a server's project, `jig land` leaves what others landed for
+`jig sync`. When the task is done: `jig release` (`jig land` does not free the folder; `jig land "why" --release` lands and frees it).
 
 The task of `jig start` says in a few words what changes for whoever uses the product, without names of files or functions (bad: “approvals: the reason also counts in what is held”; good: “See all the changes of one task together”), so it is understood when reading `jig log`.
 Sub-agents put the name of the main agent first, `JIG_AGENT=<main>/<name>`, so that their work shows together.

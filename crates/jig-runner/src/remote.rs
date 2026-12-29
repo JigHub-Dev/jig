@@ -10,13 +10,15 @@
 // lang:file
 
 use jig_types::tr;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jig_types::{ErrorCode, JigError, Result};
 use serde_json::Value;
 
-use crate::client::{Client, Endpoint, Key};
+use crate::client::{Client, Endpoint, Key, UNREACHABLE};
 use crate::login::Session;
 use crate::retry;
 use crate::tips::SseEvent;
@@ -84,6 +86,87 @@ pub fn key_file(dir: &Path) -> PathBuf {
 /// or `JIG_TOKEN_FILE` names one.
 pub fn has_session(dir: &Path) -> bool {
     set("JIG_TOKEN_FILE").is_some() || dir.join("session.json").is_file()
+}
+
+/// How long a request a server answers at once may go without a byte before the server is taken
+/// for mute.
+pub const SILENT_LIMIT: Duration = Duration::from_secs(10);
+/// How long a server no connection could be opened to is not tried again by what only reads.
+const UNREACHED_FOR: Duration = Duration::from_secs(30);
+/// How long after an answer a failed connection is taken for a blip, and tried again as usual.
+const ANSWERED_FOR: Duration = Duration::from_secs(30);
+
+/// What this process last heard of a server.
+#[derive(Default)]
+struct Reach {
+    unreached: Option<(Instant, JigError)>,
+    answered: Option<Instant>,
+}
+
+/// By the server's address.
+static REACH: Mutex<BTreeMap<String, Reach>> = Mutex::new(BTreeMap::new());
+
+fn reach() -> MutexGuard<'static, BTreeMap<String, Reach>> {
+    REACH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What only reads (and `start` asks nothing else): tried once when there is no connection, and not
+/// at all right after one that failed. Anything that writes is always sent.
+fn only_reads(op: &str) -> bool {
+    matches!(
+        op,
+        "ping"
+            | "trunk_tree"
+            | "trunk_records"
+            | "trunk_blobs"
+            | "log"
+            | "show"
+            | "diff"
+            | "cat"
+            | "tree"
+            | "blame"
+            | "why"
+            | "trunks"
+            | "markers"
+            | "runs"
+            | "verify_status"
+            | "presence"
+    )
+}
+
+/// The failure of `url` a moment ago, when it is not worth asking again yet.
+fn still_unreached(url: &str) -> Option<JigError> {
+    let reach = reach();
+    let (at, error) = reach.get(url)?.unreached.as_ref()?;
+    (at.elapsed() < UNREACHED_FOR).then(|| error.clone())
+}
+
+/// Whether this process heard from the server a moment ago.
+pub fn answered_lately(url: &str) -> bool {
+    (reach().get(url))
+        .and_then(|r| r.answered)
+        .is_some_and(|at| at.elapsed() < ANSWERED_FOR)
+}
+
+fn note_answer(url: &str) {
+    let mut reach = reach();
+    let of = reach.entry(url.to_string()).or_default();
+    of.unreached = None;
+    of.answered = Some(Instant::now());
+}
+
+fn note_unreached(url: &str, error: &JigError) {
+    let mut reach = reach();
+    let of = reach.entry(url.to_string()).or_default();
+    of.unreached = Some((Instant::now(), error.clone()));
+    of.answered = None;
+}
+
+/// Forgets which servers could not be reached: a person asks to try again (`jig sync`).
+pub fn forget_unreachable() {
+    for of in reach().values_mut() {
+        of.unreached = None;
+    }
 }
 
 /// A server this machine can talk to.
@@ -190,6 +273,16 @@ impl Remote {
         })
     }
 
+    /// A remote over a client made by a test.
+    #[cfg(test)]
+    pub(crate) fn of(client: Client, url: &str, dir: &Path) -> Remote {
+        Remote {
+            client,
+            url: url.to_string(),
+            dir: dir.to_path_buf(),
+        }
+    }
+
     pub fn is_anonymous(&self) -> bool {
         self.client.is_anonymous()
     }
@@ -206,7 +299,16 @@ impl Remote {
         etag: Option<&str>,
         limit: Duration,
     ) -> Result<(u16, Vec<u8>)> {
-        self.client.get_if(path, etag, limit)
+        if let Some(error) = still_unreached(&self.url) {
+            return Err(error);
+        }
+        let got = self.client.get_if(path, etag, limit);
+        match &got {
+            Ok(_) => note_answer(&self.url),
+            Err(e) if e.details["reason"] == UNREACHABLE => note_unreached(&self.url, e),
+            Err(_) => {}
+        }
+        got
     }
 
     /// Server-sent events (see [`Client::stream`]).
@@ -237,7 +339,14 @@ impl Remote {
     /// again. After a lost answer it is this very request that may be applying, and it stays here.
     /// A refusal for a scope the token lacks renews it and repeats the request, once (see
     /// [`SCOPE_RENEW_EVERY`]).
+    ///
+    /// What only reads is tried once while no connection can be opened, and for [`UNREACHED_FOR`]
+    /// after that it fails without trying; any answer of the server ends it.
     pub fn request(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
+        let reads = only_reads(op);
+        if reads && let Some(error) = still_unreached(&self.url) {
+            return Err(error);
+        }
         let mut attempt = 0u32;
         let mut wait = retry::Wait::default();
         let mut renewals = 0;
@@ -249,6 +358,7 @@ impl Remote {
             let sent = self.client.token().ok();
             let last = match self.client.request(id, op, args.clone()) {
                 Ok((status, reply)) => {
+                    note_answer(&self.url);
                     // Only this request goes again: what was uploaded before it stays on the server.
                     if retry::token_expired(&reply)
                         && renewals < retry::MAX_RENEWALS
@@ -291,6 +401,14 @@ impl Remote {
                 }
                 None => (pause_after(op, attempt), attempt < attempts_of(op)),
             };
+            let unreached = (last.as_ref().err())
+                .filter(|e| e.details["reason"] == UNREACHABLE && wait.until().is_none());
+            if let Some(error) = unreached
+                && (!more || (reads && !answered_lately(&self.url)))
+            {
+                note_unreached(&self.url, error);
+                return last;
+            }
             if !more {
                 return last;
             }
@@ -323,6 +441,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_server_that_could_not_be_reached_is_let_be_until_it_answers_or_is_forgotten() {
+        let url = "https://unreached.test";
+        let error = JigError::new(ErrorCode::Io, "no route");
+        assert!(still_unreached(url).is_none());
+        note_unreached(url, &error);
+        assert_eq!(still_unreached(url).unwrap().message, "no route");
+        note_answer(url);
+        assert!(still_unreached(url).is_none() && answered_lately(url));
+        note_unreached(url, &error);
+        assert!(!answered_lately(url));
+        forget_unreachable();
+        assert!(still_unreached(url).is_none());
+        assert!(only_reads("trunk_records") && !only_reads("land") && !only_reads("blob_put"));
+    }
 
     #[test]
     fn the_home_of_a_server_is_its_session_directory_and_nothing_nests_in_it() {

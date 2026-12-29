@@ -5,6 +5,7 @@
 //! and acts on the plans that come back.
 
 mod batch;
+pub mod blame;
 mod diff;
 mod draftnames;
 mod find;

@@ -44,7 +44,25 @@ fn the_version_and_an_unknown_argument() {
     for (lang, unknown) in [("es", "argumento desconocido"), ("en", "unknown argument")] {
         let out = jigd(lang, &["--version"]);
         assert_eq!(out.status.code(), Some(0));
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with("jigd "));
+        let line = match option_env!("JIG_BUILD_TX") {
+            Some(tx) => format!(
+                "jigd {} (trunk @{})\n",
+                env!("CARGO_PKG_VERSION"),
+                tx.trim_start_matches('@')
+            ),
+            None => format!("jigd {}\n", env!("CARGO_PKG_VERSION")),
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line);
+        for args in [["--version", "--json"], ["--json", "--version"]] {
+            let out = jigd(lang, &args);
+            assert_eq!(out.status.code(), Some(0));
+            let said = String::from_utf8_lossy(&out.stdout);
+            let start = format!(
+                "{{\"name\":\"jigd\",\"version\":\"{}\",\"trunk_tx\":",
+                env!("CARGO_PKG_VERSION")
+            );
+            assert!(said.starts_with(&start), "{said}");
+        }
         let out = jigd(lang, &["--nope"]);
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains(unknown));

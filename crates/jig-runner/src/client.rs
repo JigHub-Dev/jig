@@ -31,6 +31,7 @@ use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 
 use crate::login::Session;
+use crate::remote::SILENT_LIMIT;
 use crate::retry;
 use crate::tips::{self, SseEvent, SseParser};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -39,6 +40,23 @@ use tokio_rustls::TlsConnector;
 
 /// Time a request may take beyond what the server is asked to wait.
 const SLACK: Duration = Duration::from_secs(60);
+
+/// How long opening a connection may take: a network that leads nowhere is said at once. What goes
+/// over an open connection (a big upload, a slow answer) keeps its own limit.
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+
+/// The `details.reason` of a request no connection could be opened for (not a byte of it left), or
+/// of a request of [`ANSWERED_AT_ONCE`] that got nothing back in [`SILENT_LIMIT`].
+pub(crate) const UNREACHABLE: &str = "unreachable";
+
+/// The requests a server answers at once: none of them waits a turn or reads history. One with no
+/// byte back in [`SILENT_LIMIT`] has a mute server, which is as good as none. Every request that is
+/// not listed keeps its own limit: a loaded server may think long before its first byte.
+const ANSWERED_AT_ONCE: [&str; 3] = ["/v1/ping", "/v1/tip", "/v1/health"];
+
+fn answered_at_once(path: &str) -> bool {
+    ANSWERED_AT_ONCE.contains(&path.split('?').next().unwrap_or(path))
+}
 
 /// How long the answer to `op` is waited for.
 fn patience(op: &str, args: &Value) -> Duration {
@@ -615,11 +633,21 @@ fn over_kept(
     route: &Route,
     build: &dyn Fn() -> Result<Request<Full<Bytes>>>,
     limit: Duration,
+    mute_is_unreached: bool,
 ) -> Result<Answer> {
+    let gave_up = |lost: Lost| match mute_is_unreached && lost.late {
+        true => lost.error.with_details(json!({"reason": UNREACHABLE})),
+        false => lost.error,
+    };
     loop {
         let (mut connection, reused) = match take(route) {
             Some(connection) => (connection, true),
-            None => (Kept::open(tls, &route.host, &route.address, limit)?, false),
+            None => {
+                let limit = limit.min(CONNECT_LIMIT);
+                let opened = Kept::open(tls, &route.host, &route.address, limit)
+                    .map_err(|e| e.with_details(json!({"reason": UNREACHABLE})))?;
+                (opened, false)
+            }
         };
         let request = build()?;
         let reads = request.method() == hyper::Method::GET;
@@ -634,21 +662,21 @@ fn over_kept(
                 if lost.unsent || (reads && !lost.late) {
                     continue;
                 }
-                return Err(lost.error);
+                return Err(gave_up(lost));
             }
-            Err(lost) => return Err(lost.error),
+            Err(lost) => return Err(gave_up(lost)),
         }
     }
 }
 
-/// One HTTPS request of a kind and its whole answer, within `limit`.
+/// One HTTPS request of a kind and its whole answer, never `limit` without hearing from it.
 pub(crate) fn exchange(
     tls: &TlsConnector,
     route: &Route,
     request: Request<Full<Bytes>>,
     limit: Duration,
 ) -> Result<(u16, Vec<u8>)> {
-    let answer = over_kept(tls, route, &|| Ok(request.clone()), limit)?;
+    let answer = over_kept(tls, route, &|| Ok(request.clone()), limit, false)?;
     Ok((answer.status, answer.body))
 }
 
@@ -677,7 +705,8 @@ impl Kept {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
-    /// One request and its answer over this connection.
+    /// One request and its answer over this connection. `limit` is how long the head may take, and
+    /// then how long each next piece: an answer that keeps arriving is never cut.
     fn send(
         &mut self,
         host: &str,
@@ -690,36 +719,43 @@ impl Kept {
             unsent,
             late: false,
         };
+        let late = || Lost {
+            error: fail(late_answer()),
+            unsent: false,
+            late: true,
+        };
         self.runtime.block_on(async {
-            let answered = async {
+            let head = async {
                 sender.ready().await.map_err(|_| lost(true))?;
                 let response = sender
                     .try_send_request(request)
                     .await
                     .map_err(|mut e| lost(e.take_message().is_some()))?;
-                let status = response.status().as_u16();
-                let tip = tip_of(&response);
-                let encoding = encoding_of(&response);
-                let body = response
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|_| lost(false))?
-                    .to_bytes();
-                Ok(Answer {
-                    status,
-                    tip,
-                    encoding,
-                    body: body.to_vec(),
-                })
+                Ok::<_, Lost>(response)
             };
-            tokio::time::timeout(limit, answered)
+            let response = tokio::time::timeout(limit, head)
                 .await
-                .map_err(|_| Lost {
-                    error: fail(late_answer()),
-                    unsent: false,
-                    late: true,
-                })?
+                .map_err(|_| late())??;
+            let status = response.status().as_u16();
+            let tip = tip_of(&response);
+            let encoding = encoding_of(&response);
+            let mut incoming = response.into_body();
+            let mut body = Vec::new();
+            loop {
+                let next = tokio::time::timeout(limit, incoming.frame())
+                    .await
+                    .map_err(|_| late())?;
+                let Some(frame) = next else { break };
+                if let Ok(data) = frame.map_err(|_| lost(false))?.into_data() {
+                    body.extend_from_slice(&data);
+                }
+            }
+            Ok::<_, Lost>(Answer {
+                status,
+                tip,
+                encoding,
+                body,
+            })
         })
     }
 }
@@ -950,7 +986,9 @@ impl Client {
         let (answer, _) = self.renewing(
             || {
                 let build = || self.get_request(path, &extra);
-                over_kept(&self.tls, &self.route, &build, limit)
+                // A caller that waits less than the silence says nothing about the server.
+                let short = answered_at_once(path) && limit >= SILENT_LIMIT;
+                over_kept(&self.tls, &self.route, &build, limit, short)
             },
             |answer| answer.status == 401,
         )?;
@@ -1120,7 +1158,11 @@ impl Client {
                 .map_err(|e| fail(format!("petición inválida: {e}")))
         };
         let (answer, _) = self.renewing(
-            || over_kept(&self.tls, &self.route, &build, SLACK),
+            || {
+                let at_once = answered_at_once(path);
+                let limit = if at_once { SILENT_LIMIT } else { SLACK };
+                over_kept(&self.tls, &self.route, &build, limit, at_once)
+            },
             |answer| answer.status == 401,
         )?;
         Ok((answer.status, answer.body))
@@ -1146,7 +1188,11 @@ impl Client {
 
     fn request_once(&self, id: &str, op: &str, args: Value) -> Result<(u16, Value)> {
         let path = format!("/v1/{op}");
-        let limit = patience(op, &args);
+        let at_once = answered_at_once(&format!("/v1/{op}"));
+        let limit = match at_once {
+            true => SILENT_LIMIT,
+            false => patience(op, &args),
+        };
         let mut body = json!({"id": id, "op": op, "args": args});
         jig_types::lang::stamp(&mut body);
         let body = body.to_string();
@@ -1172,7 +1218,7 @@ impl Client {
             tip,
             encoding,
             mut body,
-        } = over_kept(&self.tls, &self.route, &build, limit)?;
+        } = over_kept(&self.tls, &self.route, &build, limit, at_once)?;
         self.note_tip(tip.as_deref());
         if op == "trunk_blobs" {
             body = unpacked(&self.authority, encoding.as_deref(), body, UNPACKED_MAX)?;
@@ -1360,6 +1406,8 @@ mod reuse_tests {
         RefusesTokens(usize),
         /// Turns a request down from its headers and closes, its body unread.
         RefusesUnread,
+        /// Takes the request and never says anything.
+        Silent,
     }
 
     #[derive(Default)]
@@ -1394,6 +1442,10 @@ mod reuse_tests {
             let request = seen.requests.fetch_add(1, Ordering::SeqCst);
             let body = String::from_utf8(body).unwrap();
             seen.bodies.lock().unwrap().push(body);
+            if serves == Serves::Silent {
+                std::thread::sleep(Duration::from_secs(120));
+                return;
+            }
             if serves == Serves::LosesTheSecond && turn == 2 {
                 return;
             }
@@ -1514,6 +1566,20 @@ mod reuse_tests {
             }
             assert_eq!(counts(&seen), (3, 3));
         }
+    }
+
+    #[test]
+    fn a_server_that_takes_a_question_and_says_nothing_is_given_up_in_ten_seconds() {
+        let _alone = alone();
+        let (client, seen, dir) = server(Serves::Silent);
+        let remote = crate::remote::Remote::of(client(), "https://mute.test", dir.path());
+        let began = Instant::now();
+        let error = remote.request("q1", "ping", &json!({})).unwrap_err();
+        assert_eq!(error.details["reason"], UNREACHABLE);
+        assert!(began.elapsed() < SILENT_LIMIT * 2, "{:?}", began.elapsed());
+        // Remembered: the next one is not even sent.
+        assert!(remote.request("q2", "ping", &json!({})).is_err());
+        assert_eq!(counts(&seen), (1, 1));
     }
 
     #[test]

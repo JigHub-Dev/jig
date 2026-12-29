@@ -5,7 +5,7 @@
 //! A manifest written whole as JSON (before format 4) stays as it is and can be the base of a record.
 
 use jig_fs::os::OpenOptionsExt;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use jig_types::{Change, ChangeOp, Entry, EntryKind, Hash, JigError, Manifest, Re
 
 use crate::blobs::BlobStore;
 use crate::cache::ByteLru;
+use crate::copy::{Seen, Trees};
 use crate::mlist;
 use crate::pack::{Cache, PackSet, read_in};
 
@@ -41,14 +42,19 @@ pub(crate) fn loose_header(blobs: &Path, hash: &Hash) -> Option<mlist::Header> {
     mlist::header(&head).ok()
 }
 
-/// Every loose record below `blobs`: hash, path, length on disk and time written.
-pub(crate) fn list_records_in(blobs: &Path) -> Vec<(Hash, PathBuf, u64, SystemTime)> {
+/// Every loose record below `blobs`: hash, path, length on disk and time written. `pause` is called
+/// all along.
+pub(crate) fn list_records_in(
+    blobs: &Path,
+    pause: &dyn Fn(),
+) -> Vec<(Hash, PathBuf, u64, SystemTime)> {
     let mut out = Vec::new();
     for shard in fs::read_dir(blobs.join(DIR))
         .into_iter()
         .flatten()
         .flatten()
     {
+        pause();
         let Some(prefix) = shard.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -98,6 +104,10 @@ impl Source<'_> {
 
     /// A manifest kept as its whole JSON.
     fn whole(&self, hash: &Hash) -> Result<Manifest> {
+        Manifest::from_bytes(&self.whole_bytes(hash)?)
+    }
+
+    fn whole_bytes(&self, hash: &Hash) -> Result<Vec<u8>> {
         let hex = hash.to_hex();
         let mut bytes = match fs::read(self.root.join(&hex[..2]).join(&hex[2..])) {
             Ok(bytes) => Some(bytes),
@@ -116,7 +126,7 @@ impl Source<'_> {
                 "blob {hash} does not match its hash"
             )));
         }
-        Manifest::from_bytes(&bytes)
+        Ok(bytes)
     }
 
     /// The record of `hash` the packs hold.
@@ -129,19 +139,40 @@ impl Source<'_> {
         Ok(None)
     }
 
-    /// [`Source::rebuild`] as a check, keeping the tree in `parsed` for the records on top of it.
-    /// With `packed` the copy in the packs is the one checked, also when there is a loose one.
-    pub(crate) fn check_into(&self, hash: &Hash, packed: bool, parsed: &Parsed) -> Result<()> {
-        let kept = match packed {
-            true => self.packed(hash)?,
-            false => self.record(hash)?,
+    /// Checks that each of `listed`, records with the base each names, rebuilds the manifest it is
+    /// named after, and tells `each` how it went; an error of `each` ends it. With `packed` it is the
+    /// copy in the packs that is checked, also when there is a loose one. They are taken base first
+    /// and one branch after another over a single tree, so a whole history costs its changes and
+    /// one tree in memory.
+    pub(crate) fn check_all(
+        &self,
+        listed: &[(Hash, Option<Hash>)],
+        packed: bool,
+        mut each: impl FnMut(&Hash, Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let kept = |hash: &Hash| match packed {
+            true => self
+                .packed(hash)?
+                .map_or_else(|| self.record(hash), |r| Ok(Some(r))),
+            false => self.record(hash),
         };
-        let record =
-            kept.ok_or_else(|| JigError::corrupt(format!("manifest {hash} is not stored")))?;
-        let (tree, _) = self.rebuild_from(record, hash, &[parsed])?;
-        let weight = crate::manifest_weight(&tree);
-        let project = self.root.parent().unwrap_or(self.root);
-        parsed.insert((project.to_path_buf(), *hash), Arc::new(tree), weight);
+        let mut trees = Trees::new(kept, |hash: &Hash| self.whole_bytes(hash), true);
+        trees.every_link = false;
+        for i in base_first(listed) {
+            let hash = &listed[i as usize].0;
+            let walked = trees.visit(hash, &mut |_, _| {}, &mut |_, _| {});
+            let found = match walked {
+                Ok(Seen::Record) => Ok(()),
+                // Whoever reads it has the last word, and says what is wrong.
+                _ => kept(hash).and_then(|record| {
+                    let record = record.ok_or_else(|| {
+                        JigError::corrupt(format!("manifest {hash} is not stored"))
+                    })?;
+                    self.rebuild_from(record, hash, &[]).map(|_| ())
+                }),
+            };
+            each(hash, found)?;
+        }
         Ok(())
     }
 
@@ -200,6 +231,45 @@ impl Source<'_> {
         }
         Ok((tree, bytes))
     }
+}
+
+/// The places of `listed`, records with the base each names, in an order that takes each one after
+/// its base and all that rests on it before going on: who walks them so never goes back further
+/// than a chain is long.
+pub(crate) fn base_first(listed: &[(Hash, Option<Hash>)]) -> Vec<u32> {
+    const NONE: u32 = u32::MAX;
+    let index: HashMap<&Hash, u32> = listed.iter().zip(0..).map(|((h, _), i)| (h, i)).collect();
+    // What rests on each one, as a list threaded through `next`.
+    let mut first = vec![NONE; listed.len()];
+    let mut next = vec![NONE; listed.len()];
+    let mut stack = Vec::new();
+    for (i, (_, base)) in listed.iter().enumerate().rev() {
+        match base.as_ref().and_then(|base| index.get(base)) {
+            Some(&under) => next[i] = std::mem::replace(&mut first[under as usize], i as u32),
+            None => stack.push(i as u32),
+        }
+    }
+    drop(index);
+    let mut seen = vec![false; listed.len()];
+    let mut order = Vec::with_capacity(listed.len());
+    // From those that rest on none of them; after that only damaged bases that go round are left.
+    for start in std::iter::once(None).chain((0..listed.len() as u32).map(Some)) {
+        stack.extend(start);
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i as usize], true) {
+                continue;
+            }
+            order.push(i);
+            let from = stack.len();
+            let mut on = first[i as usize];
+            while on != NONE {
+                stack.push(on);
+                on = next[on as usize];
+            }
+            stack[from..].reverse();
+        }
+    }
+    order
 }
 
 /// The entry at `path` in a manifest kept as its whole JSON, without building the others. The bytes
@@ -348,18 +418,21 @@ impl BlobStore {
         self.root.parent().unwrap_or(&self.root)
     }
 
+    fn source<'a>(&'a self, sets: &'a [&'a PackSet]) -> Source<'a> {
+        Source {
+            root: &self.root,
+            sets,
+            cache: self.cache,
+        }
+    }
+
     /// The tree of a manifest kept as records, its logical hash checked; `None` when it is kept
     /// whole or not at all. It is left only among the passing ones, so that whoever walks a history
     /// builds each version on the one before without filling the cache of those in use.
     pub(crate) fn rebuild_manifest(&self, hash: &Hash) -> Result<Option<(Arc<Manifest>, Vec<u8>)>> {
-        let set = self.packs_snapshot();
-        let source = Source {
-            root: &self.root,
-            sets: &[&set],
-            cache: self.cache,
-        };
         let held = [&*crate::MANIFESTS, &*crate::PASSING];
-        let Some((tree, bytes)) = source.rebuild(hash, &held)? else {
+        let found = self.with_packs(|set| self.source(&[set]).rebuild(hash, &held))?;
+        let Some((tree, bytes)) = found else {
             return Ok(None);
         };
         let tree = Arc::new(tree);
@@ -371,13 +444,7 @@ impl BlobStore {
     /// The tree of a manifest as the files keep it now, checked, with nothing taken from the trees
     /// held in memory.
     pub(crate) fn tree_on_disk(&self, hash: &Hash) -> Result<Manifest> {
-        let set = self.packs_snapshot();
-        let source = Source {
-            root: &self.root,
-            sets: &[&set],
-            cache: self.cache,
-        };
-        match source.rebuild(hash, &[])? {
+        match self.with_packs(|set| self.source(&[set]).rebuild(hash, &[]))? {
             Some((tree, _)) => Ok(tree),
             None => Manifest::from_bytes(&self.read(hash)?),
         }
@@ -385,13 +452,7 @@ impl BlobStore {
 
     /// The record of a manifest, loose or packed.
     pub(crate) fn manifest_record(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
-        let set = self.packs_snapshot();
-        Source {
-            root: &self.root,
-            sets: &[&set],
-            cache: self.cache,
-        }
-        .record(hash)
+        self.with_packs(|set| self.source(&[set]).record(hash))
     }
 
     /// The tree and depth a record can be written against; `None` when `base` is not to be had.
@@ -484,9 +545,18 @@ impl BlobStore {
         base: Option<(Hash, Option<&Manifest>)>,
         charged: bool,
     ) -> Result<Hash> {
-        let bytes = tree.canonical_bytes();
-        let hash = Hash::of(&bytes);
-        let size = bytes.len() as u64;
+        let name = mlist::manifest_name(tree)?;
+        self.put_manifest_as(name, tree, base, charged)
+    }
+
+    /// [`BlobStore::put_manifest`] for who has the name of `tree` and its length at hand.
+    pub(crate) fn put_manifest_as(
+        &self,
+        (hash, size): (Hash, u64),
+        tree: &Manifest,
+        base: Option<(Hash, Option<&Manifest>)>,
+        charged: bool,
+    ) -> Result<Hash> {
         if self.keeps_manifest(&hash, size) {
             return Ok(hash);
         }
@@ -570,19 +640,28 @@ impl BlobStore {
     /// somebody else's.
     pub fn remove_loose(&self, hash: &Hash) -> Result<()> {
         self.sync()?;
-        let _ = fs::remove_file(self.get_path(hash));
-        let _ = fs::remove_file(record_path(&self.root, hash));
+        let _ = self.unlink_loose(&self.get_path(hash));
+        let _ = self.unlink_loose(&record_path(&self.root, hash));
         Ok(())
     }
 
     /// The loose records written at least `grace` ago: hash, path, length on disk and time.
     pub fn list_records(&self, grace: Duration) -> Vec<(Hash, PathBuf, u64, i64)> {
+        self.list_records_pausing(grace, &|| {})
+    }
+
+    /// [`BlobStore::list_records`] that calls `pause` all along.
+    pub fn list_records_pausing(
+        &self,
+        grace: Duration,
+        pause: &dyn Fn(),
+    ) -> Vec<(Hash, PathBuf, u64, i64)> {
         let now = SystemTime::now();
         let ns = |at: SystemTime| {
             at.duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64)
         };
-        list_records_in(&self.root)
+        list_records_in(&self.root, pause)
             .into_iter()
             .filter(|(_, _, _, at)| now.duration_since(*at).unwrap_or_default() >= grace)
             .map(|(hash, path, len, at)| (hash, path, len, ns(at)))

@@ -7,10 +7,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use crate::pack::{Cache, PackSet};
+use crate::tally::{Loose, Tally};
 
 /// How many queues the blobs waiting for a flush are spread over (by the first byte of the hash),
 /// so concurrent publishers rarely wait for each other's `rename`.
@@ -49,11 +50,16 @@ pub struct BlobStore {
     pub(crate) counter: AtomicU64,
     /// The copies handed out by `readable_path`.
     pub(crate) copies: Arc<Mutex<crate::pack::Copies>>,
-    /// Count and bytes of the loose blobs; `None` until somebody asks (one walk), then kept by writes.
-    loose_usage: Mutex<Option<(u64, u64)>>,
+    /// Count and bytes of the loose blobs, kept by writes and removals (see `tally.rs`).
+    pub(crate) tally: Arc<Tally>,
     /// The write barrier of a collection: the contents somebody stored or found present while it ran.
     barrier_on: AtomicBool,
     barrier: Mutex<HashSet<Hash>>,
+    /// The manifest records put in place since the barrier began, in that order.
+    barrier_records: Mutex<Vec<Hash>>,
+    /// Held to read from the rename of a loose file until the barrier has it, and to write by who
+    /// starts the barrier or asks it: no file is there to be found and missing from the barrier.
+    placing: RwLock<()>,
     /// By device: whether a file there can share its blocks with one of the store.
     reflinks: Mutex<HashMap<u64, bool>>,
     /// The most bytes the store may take (`u64::MAX`: no limit).
@@ -160,6 +166,13 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called once, by the next file this thread puts in place, before the barrier has it.
+    pub(crate) static PLACED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl BlobStore {
     /// Opens (creating if needed) the store at `root`. Leftover temporary files are not touched: call
     /// [`BlobStore::reset_tmp`] once the project's log lock is held, so a second process that merely
@@ -179,9 +192,11 @@ impl BlobStore {
             synced: Condvar::new(),
             counter: AtomicU64::new(0),
             copies: Arc::default(),
-            loose_usage: Mutex::new(None),
+            tally: Tally::new(root),
             barrier_on: AtomicBool::new(false),
             barrier: Mutex::new(HashSet::new()),
+            barrier_records: Mutex::new(Vec::new()),
+            placing: RwLock::new(()),
             reflinks: Mutex::default(),
             ceiling: AtomicU64::new(u64::MAX),
             reserved: AtomicU64::new(0),
@@ -194,12 +209,17 @@ impl BlobStore {
         })
     }
 
-    /// What the store takes on disk. The loose figures are measured once and then kept up to date by
-    /// every write; [`BlobStore::forget_usage`] makes the next call measure again.
+    /// What the store takes on disk. The loose figures are kept by every write and removal; while
+    /// they are being counted again it waits, without holding up whoever writes.
     pub fn usage(&self) -> BlobUsage {
         let (loose_count, loose_bytes) = {
-            let mut cached = locked(&self.loose_usage);
-            *cached.get_or_insert_with(|| self.measure_loose())
+            let mut state = self.tally.lock();
+            loop {
+                if let Some(figure) = self.tally.figure(&mut state) {
+                    break figure;
+                }
+                state = self.tally.wait(state);
+            }
         };
         let packs = self.packs_snapshot();
         BlobUsage {
@@ -208,6 +228,11 @@ impl BlobStore {
             packs: packs.packs.len() as u64,
             pack_bytes: packs.pack_bytes(),
         }
+    }
+
+    /// Notes the loose figures for the next process: what a server does on its way out.
+    pub fn save_usage(&self) {
+        self.tally.save();
     }
 
     /// The most bytes the store may take: from now on new content that would pass it is refused with
@@ -289,48 +314,55 @@ impl BlobStore {
             })));
         }
         let cost = added.saturating_mul(self.entry_min.load(Ordering::SeqCst));
-        self.room(&mut locked(&self.loose_usage), cost)
+        self.with_room(cost).map(drop)
     }
 
     /// Holds room for `bytes` that are kept outside the store for now (a staging area of uploads), so
     /// that nothing else takes it: checked and counted in one step, `QuotaExceeded` if it does not fit.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation<'_>> {
-        let mut cached = locked(&self.loose_usage);
-        self.room(&mut cached, bytes)?;
+        let (_moving, _state) = self.with_room(bytes)?;
         self.reserved.fetch_add(bytes, Ordering::SeqCst);
         Ok(Reservation { store: self, bytes })
     }
 
-    /// Whether `bytes` more fit under the ceiling; the caller holds the usage lock.
-    fn room(&self, cached: &mut Option<(u64, u64)>, bytes: u64) -> Result<()> {
+    /// The locks to note a write with, once `bytes` more fit under the ceiling. Under a ceiling it
+    /// waits for a count in progress.
+    fn with_room(&self, bytes: u64) -> Result<(RwLockReadGuard<'_, ()>, MutexGuard<'_, Loose>)> {
+        loop {
+            let moving = self.tally.moving.read().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.tally.lock();
+            if let Some(fits) = self.room(&mut state, bytes) {
+                return fits.map(|()| (moving, state));
+            }
+            // Never held while waiting: the count needs it.
+            drop(moving);
+            drop(self.tally.wait(state));
+        }
+    }
+
+    /// Whether `bytes` more fit under the ceiling; `None` while only the count can tell.
+    fn room(&self, state: &mut Loose, bytes: u64) -> Option<Result<()>> {
         let ceiling = self.ceiling.load(Ordering::SeqCst);
         if ceiling == u64::MAX || bytes == 0 {
-            return Ok(());
+            return Some(Ok(()));
         }
-        let (_, loose) = *cached.get_or_insert_with(|| self.measure_loose());
+        let (_, loose) = self.tally.figure(state)?;
         let used = loose
             .saturating_add(self.packs_snapshot().pack_bytes())
             .saturating_add(self.reserved.load(Ordering::SeqCst))
             .saturating_add(self.entry_charge());
         if used.saturating_add(bytes) <= ceiling {
-            return Ok(());
+            return Some(Ok(()));
         }
         let left = ceiling.saturating_sub(used);
-        Err(JigError::new(
+        Some(Err(JigError::new(
             ErrorCode::QuotaExceeded,
             tr!(es: "no cabe: quedan {left} bytes del espacio del proyecto y este contenido pesa {bytes}; no se guardó y tu trabajo sigue en la carpeta. Quita o ignora lo que no sea código, o pide más espacio", en: "it does not fit: {left} bytes of the project's space are left and this content takes {bytes}; it was not saved and your work is still in the folder. Remove or ignore what is not code, or ask for more space"
             ),
         )
         .with_details(
             serde_json::json!({"used_bytes": used, "quota_bytes": ceiling, "incoming_bytes": bytes}),
-        ))
-    }
-
-    fn measure_loose(&self) -> (u64, u64) {
-        self.list_loose(Duration::ZERO)
-            .iter()
-            .chain(&self.list_records(Duration::ZERO))
-            .fold((0, 0), |(n, bytes), (_, _, size, _)| (n + 1, bytes + size))
+        )))
     }
 
     /// Whether the store already holds the content of the file at `path`; stores nothing.
@@ -341,22 +373,44 @@ impl BlobStore {
         Ok(self.has_content(&Hash(*hasher.finalize().as_bytes()), size))
     }
 
-    /// Call after loose blobs were removed.
+    /// Removes the loose file (content or manifest record) at `path` and takes it off the count.
+    pub fn unlink_loose(&self, path: &Path) -> std::io::Result<()> {
+        let _moving = self.tally.moving.read().unwrap_or_else(|e| e.into_inner());
+        let len = fs::symlink_metadata(path)?.len();
+        fs::remove_file(path)?;
+        self.tally.remove(path, len);
+        Ok(())
+    }
+
+    /// Call after loose files changed without going through the store: they are counted again.
     pub fn forget_usage(&self) {
-        *locked(&self.loose_usage) = None;
+        self.tally.forget();
     }
 
     /// Starts recording every content that is stored or found present. A collector that marks while
     /// writers run must not delete what it records.
     pub fn start_barrier(&self) {
+        let _placed = self.placing.write().unwrap_or_else(|e| e.into_inner());
         locked(&self.barrier).clear();
+        locked(&self.barrier_records).clear();
         self.barrier_on.store(true, Ordering::SeqCst);
+    }
+
+    /// The manifest records put in place since [`BlobStore::start_barrier`], past the first `known`.
+    /// With a [`BlobStore::list_records`] made after the barrier began they are every record there
+    /// is, without reading a clock: a rename comes before the barrier, and the list has it, or after,
+    /// and it is here as soon as anybody can find it.
+    pub fn records_placed(&self, known: usize) -> Vec<Hash> {
+        let _placed = self.placing.write().unwrap_or_else(|e| e.into_inner());
+        let records = locked(&self.barrier_records);
+        records.get(known..).unwrap_or_default().to_vec()
     }
 
     /// Ends the recording of [`BlobStore::start_barrier`].
     pub fn stop_barrier(&self) {
         self.barrier_on.store(false, Ordering::SeqCst);
         *locked(&self.barrier) = HashSet::new();
+        *locked(&self.barrier_records) = Vec::new();
     }
 
     /// Whether `hash` was stored or found present since [`BlobStore::start_barrier`].
@@ -379,6 +433,7 @@ impl BlobStore {
         }
         fs::create_dir_all(&self.tmp)?;
         self.clean_packs();
+        self.tally.take();
         Ok(())
     }
 
@@ -642,17 +697,19 @@ impl BlobStore {
         let size = fs::symlink_metadata(tmp)?.len();
         let trial = Trial::current();
         let charged = charged && !trial.as_ref().is_some_and(|t| t.0.lifted);
-        {
-            let mut cached = locked(&self.loose_usage);
-            if charged {
-                self.room(&mut cached, size)?;
-            }
-            if let Some((count, bytes)) = cached.as_mut() {
-                *count += 1;
-                *bytes += size;
-            }
-        }
         let dest = dest.to_path_buf();
+        let moving = {
+            let (moving, mut state) = if charged {
+                self.with_room(size)?
+            } else {
+                (
+                    self.tally.moving.read().unwrap_or_else(|e| e.into_inner()),
+                    self.tally.lock(),
+                )
+            };
+            self.tally.add(&mut state, &dest, size);
+            moving
+        };
         if let Some(dir) = dest.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -662,13 +719,25 @@ impl BlobStore {
         // cannot exist. `published` is raised first, so no `sync` can take the quick way out while the
         // blob is visible and not yet flushed.
         let mut queue = locked(&self.pending[stripe_of(&dest)]);
+        let placing = self.placing.read().unwrap_or_else(|e| e.into_inner());
         self.published.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = fs::rename(tmp, &dest) {
             self.published.fetch_sub(1, Ordering::SeqCst);
             self.forget_usage();
             return Err(e.into());
         }
+        drop(moving);
+        #[cfg(test)]
+        if let Some(placed) = PLACED.with(|p| p.borrow_mut().take()) {
+            placed();
+        }
         self.touched(hash);
+        if self.barrier_on.load(Ordering::SeqCst)
+            && dest.starts_with(self.root.join(crate::manifests::DIR))
+        {
+            locked(&self.barrier_records).push(*hash);
+        }
+        drop(placing);
         queue.push(dest);
         if let Some(trial) = trial {
             locked(&trial.0.stored).push(*hash);
@@ -716,8 +785,7 @@ impl BlobStore {
         match self.check_loose(hash) {
             Ok(()) => Ok(true),
             Err(e) if e.code == ErrorCode::Corrupt && self.packed_contains(hash) => {
-                fs::remove_file(&path)?;
-                self.forget_usage();
+                self.unlink_loose(&path)?;
                 Ok(false)
             }
             Err(e) => Err(e),
@@ -768,16 +836,18 @@ impl BlobStore {
             if let Some(dir) = dest.parent() {
                 fs::create_dir_all(dir)?;
             }
-            fs::rename(&tmp, &dest)?;
+            let _moving = self.tally.moving.read().unwrap_or_else(|e| e.into_inner());
+            // Counted in, not forgotten: forgetting makes the store be counted again.
+            self.tally
+                .add(&mut self.tally.lock(), &dest, bytes.len() as u64);
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                self.forget_usage();
+                return Err(e.into());
+            }
             Ok(())
         })();
         let _ = fs::remove_file(&tmp);
         written?;
-        // Counted in, not forgotten: forgetting makes the next look walk the whole store.
-        if let Some((count, total)) = locked(&self.loose_usage).as_mut() {
-            *count += 1;
-            *total += bytes.len() as u64;
-        }
         self.touched(hash);
         Ok(())
     }
@@ -794,7 +864,7 @@ fn damaged(hash: &Hash) -> JigError {
 }
 
 /// The hash a loose file is named after.
-fn hash_at(path: &Path) -> Option<Hash> {
+pub(crate) fn hash_at(path: &Path) -> Option<Hash> {
     let first = path.parent()?.file_name()?.to_str()?;
     let rest = path.file_name()?.to_str()?;
     Hash::from_hex(&format!("{first}{rest}")).ok()

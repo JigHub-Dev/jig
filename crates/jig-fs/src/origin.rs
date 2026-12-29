@@ -125,6 +125,23 @@ pub fn self_marked() -> bool {
     }
 }
 
+/// Whether `path` belongs to the user this process runs as. On Windows, where this is not asked,
+/// every path is.
+pub fn is_mine(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        std::fs::metadata(path).is_ok_and(|m| m.uid() == me)
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// Whether this process runs with the privileges of root.
 pub fn is_root() -> bool {
     #[cfg(unix)]

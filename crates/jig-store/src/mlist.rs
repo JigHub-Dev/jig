@@ -271,27 +271,15 @@ fn rel_path(bytes: &[u8]) -> Result<RelPath> {
     RelPath::new(text).map_err(|e| bad(&e.message))
 }
 
-/// The canonical hash and length of `tree`, serialised straight into the hasher.
+/// The canonical hash and length of `tree`, hashed a piece at a time.
 pub fn manifest_name(tree: &Manifest) -> Result<(Hash, u64)> {
     let mut hasher = blake3::Hasher::new();
-    let mut size = Counted(&mut hasher, 0);
-    serde_json::to_writer(&mut size, tree).map_err(|e| bad(&e.to_string()))?;
-    let size = size.1;
+    let mut size = 0;
+    tree.canonical_pieces(|piece| {
+        hasher.update(piece);
+        size += piece.len() as u64;
+    });
     Ok((Hash(*hasher.finalize().as_bytes()), size))
-}
-
-struct Counted<'a>(&'a mut blake3::Hasher, u64);
-
-impl std::io::Write for Counted<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        self.1 += bytes.len() as u64;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// The manifest a record is written against.

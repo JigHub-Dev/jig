@@ -84,9 +84,11 @@ fn has(args: &[String], names: &[&str]) -> bool {
     args.iter().any(|a| names.contains(&a.as_str()))
 }
 
-/// The verdict on `g` when it runs inside a jig folder (where there is no Git repository).
-pub fn verdict(g: &GitUse) -> Verdict {
+/// The verdict on `g` when it runs inside a jig folder (where there is no Git repository). With
+/// `can_land` false no reason asks for a `land`: the caller says how the work ends instead.
+pub fn verdict(g: &GitUse, can_land: bool) -> Verdict {
     let deny = |text: &str| Verdict::Deny(text.to_string());
+    let ending = |with: &str, without: &str| deny(if can_land { with } else { without });
     let a = &g.args;
     match g.sub.as_str() {
         "" | "version" | "help" | "--version" => Verdict::Allow,
@@ -94,11 +96,13 @@ pub fn verdict(g: &GitUse) -> Verdict {
         "restore" => deny(
             "En jig: jig discard <ruta> (o --all) devuelve archivos a tu base y guarda antes una foto; jig cat --base <ruta> enseña cómo estaban.",
         ),
-        "commit" | "add" | "rm" | "mv" | "am" | "apply" | "update-index" => deny(
+        "commit" | "add" | "rm" | "mv" | "am" | "apply" | "update-index" => ending(
             "Aquí no hay Git ni hace falta guardar: edita y entra con jig land \"por qué\" (jig status dice qué llevas).",
+            "Aquí no hay Git ni hace falta guardar: edita y ya está (jig status dice qué llevas).",
         ),
-        "push" | "pull" | "fetch" | "remote" | "clone" | "submodule" => deny(
+        "push" | "pull" | "fetch" | "remote" | "clone" | "submodule" => ending(
             "Aquí no hay remotos: el tronco lo mantiene jigd. jig sync pone tu carpeta al día; jig land \"por qué\" entra tu cambio.",
+            "Aquí no hay remotos: el tronco lo mantiene jigd. jig sync pone tu carpeta al día.",
         ),
         "merge" | "rebase" | "cherry-pick" | "revert" => deny(
             "jig une solo al entrar: jig sync trae el tronco y, si hay choque, marca los tramos que chocan: edítalos y jig resolve <ruta> (--theirs o --mine solo como último recurso). Para deshacer un cambio ya entrado, el servidor revierte lo que rompe las pruebas; jig reapply @N lo recupera.",
@@ -128,9 +132,14 @@ pub fn verdict(g: &GitUse) -> Verdict {
         | "filter-branch" | "update-ref" | "format-patch" => deny(
             "Aquí no hay repositorio Git. Busca con rg/fd; jig status, jig log y jig why <ruta> dan el estado y la historia.",
         ),
-        other => deny(&format!(
-            "git {other}: aquí no hay repositorio Git. jig help lista lo que hay (jig start, jig status, jig land \"por qué\")."
-        )),
+        other => ending(
+            &format!(
+                "git {other}: aquí no hay repositorio Git. jig help lista lo que hay (jig start, jig status, jig land \"por qué\")."
+            ),
+            &format!(
+                "git {other}: aquí no hay repositorio Git. jig help lista lo que hay (jig start, jig status)."
+            ),
+        ),
     }
 }
 
@@ -297,19 +306,26 @@ mod tests {
             "cherry-pick",
             "clean",
         ] {
-            let v = verdict(&GitUse {
+            let g = GitUse {
                 sub: sub.into(),
                 args: vec![],
                 dir: None,
                 explicit_repo: false,
-            });
-            assert!(matches!(v, Verdict::Deny(t) if t.contains("jig")), "{sub}");
+            };
+            assert!(
+                matches!(verdict(&g, true), Verdict::Deny(t) if t.contains("jig")),
+                "{sub}"
+            );
+            assert!(
+                matches!(verdict(&g, false), Verdict::Deny(t) if !t.contains("jig land")),
+                "{sub}"
+            );
         }
-        let status = verdict(&git_uses("git status")[0]);
+        let status = verdict(&git_uses("git status")[0], true);
         assert!(matches!(&status, Verdict::Deny(t) if t.contains("jig status")));
-        let log = verdict(&git_uses("git log --oneline")[0]);
+        let log = verdict(&git_uses("git log --oneline")[0], true);
         assert!(matches!(&log, Verdict::Deny(t) if t.contains("jig log")));
-        let blame = verdict(&git_uses("git blame a.rs")[0]);
+        let blame = verdict(&git_uses("git blame a.rs")[0], true);
         assert!(matches!(&blame, Verdict::Deny(t) if t.contains("jig why")));
     }
 
@@ -322,7 +338,7 @@ mod tests {
             "git diff --no-index a b",
             "git version",
         ] {
-            assert_eq!(verdict(&git_uses(line)[0]), Verdict::Allow, "{line}");
+            assert_eq!(verdict(&git_uses(line)[0], true), Verdict::Allow, "{line}");
         }
     }
 

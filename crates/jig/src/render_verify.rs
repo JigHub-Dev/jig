@@ -419,11 +419,18 @@ pub fn status(r: &Value) -> String {
             en: "child folder of {parent}: its draft is what changed since it was created"
         )));
     }
+    let propose = jig_types::refusal::propose_step(r);
     for c in r["children"].as_array().into_iter().flatten() {
         let folder = s(c, "folder");
+        let then = match &propose {
+            Some(step) => tr!(es: "; después, {step}", en: "; then {step}"),
+            None => {
+                tr!(es: ", o jig land \"por qué\" --folder {folder}", en: ", or jig land \"why\" --folder {folder}")
+            }
+        };
         body.push_str(&plain(&tr!(
-            es: "hija {folder} ({}): {} sin entrar · jig adopt {folder}, o jig land \"por qué\" --folder {folder}",
-            en: "child {folder} ({}): {} not landed · jig adopt {folder}, or jig land \"why\" --folder {folder}",
+            es: "hija {folder} ({}): {} sin entrar · jig adopt {folder}{then}",
+            en: "child {folder} ({}): {} not landed · jig adopt {folder}{then}",
             s(c, "agent"),
             render::files(n(c, "draft_total"))
         )));
@@ -563,6 +570,7 @@ pub fn land(r: &Value) -> String {
             ));
         }
         out.push_str(&authorship_lines(&r["authorship"]));
+        out.push_str(&render::notice_lines(r));
         return out;
     }
     let mut out = after_first(r, render::land(r)) + &notes(&r["trunk"]);
@@ -582,6 +590,15 @@ pub fn land(r: &Value) -> String {
             es: "{} sin entrar, como borrador en la carpeta",
             en: "{} stay as a draft in the folder",
             render::files(rest.len() as u64)
+        )));
+    }
+    // A clone's `land` leaves the folder behind when something of anyone else's entered.
+    if r["landed"] == true
+        && let Some(base) = r["base_tx"].as_u64()
+    {
+        out.push_str(&plain(&tr!(
+            es: "tu carpeta sigue en @{base}; `jig sync` trae lo de los demás",
+            en: "your folder is still at @{base}; `jig sync` brings the others' changes"
         )));
     }
     out.push_str(&render::land_next(r));

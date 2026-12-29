@@ -120,7 +120,7 @@ fn a_new_enough_glibc_goes_on_to_download() {
 fn package(home: &Path, name: &str) -> std::path::PathBuf {
     let dir = home.join("pkg");
     std::fs::create_dir_all(&dir).unwrap();
-    let said = "printf 'jig 1 (tronco @2)\\njigd 1 (tronco @2)\\n'";
+    let said = "printf 'jig 1 (trunk @2)\\njigd 1 (trunk @2)\\n'";
     for name in ["jig", "jigd"] {
         executable(&dir.join(name), said);
     }

@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::hooks::resolve_dir;
+use serde_json::Value;
+
+use crate::hooks::{propose, resolve_dir};
 use crate::settings::Lang;
 use crate::shell::{simple_commands, strip_prefix};
 
@@ -177,34 +179,57 @@ pub fn bash_violation(command: &str, cwd: &Path, ctx: &ScopeCtx<'_>) -> Option<P
     None
 }
 
-/// The reason a sub-agent is denied, with its own folder and the way to work in it.
-pub fn deny_reason(lang: Lang, own: &Path, foreign: &Path, agent: &str) -> String {
+/// The reason a sub-agent is denied, with its own folder and the way to work in it; `found` is the
+/// answer of `jigd` about that folder, which says whether its work can land.
+pub fn deny_reason(lang: Lang, own: &Path, foreign: &Path, agent: &str, found: &Value) -> String {
+    let own = own.display();
+    let foreign = foreign.display();
+    let end = match (propose(found, lang), lang) {
+        (None, Lang::Es) => format!("Para entrar tu trabajo: `cd {own} && jig land \"por qué\"`."),
+        (None, Lang::En) => format!("To enter your work: `cd {own} && jig land \"why\"`."),
+        (Some(step), Lang::Es) => format!("Cuando termines, {step}"),
+        (Some(step), Lang::En) => format!("When you finish, {step}"),
+    };
     match lang {
         Lang::Es => format!(
-            "Bloqueado por jig: eres {agent} y tu carpeta es {own}; esto toca {foreign}, que es de otro agente. Trabaja solo en tu carpeta con rutas absolutas, y en cada comando Bash empieza con `cd {own} && …` (el cd no persiste entre comandos). Para entrar tu trabajo: `cd {own} && jig land \"por qué\"`.",
-            own = own.display(),
-            foreign = foreign.display()
+            "Bloqueado por jig: eres {agent} y tu carpeta es {own}; esto toca {foreign}, que es de otro agente. Trabaja solo en tu carpeta con rutas absolutas, y en cada comando Bash empieza con `cd {own} && …` (el cd no persiste entre comandos). {end}"
         ),
         Lang::En => format!(
-            "Blocked by jig: you are {agent} and your folder is {own}; this touches {foreign}, which belongs to another agent. Work only in your folder with absolute paths, and start every Bash command with `cd {own} && …` (cd does not persist between commands). To enter your work: `cd {own} && jig land \"why\"`.",
-            own = own.display(),
-            foreign = foreign.display()
+            "Blocked by jig: you are {agent} and your folder is {own}; this touches {foreign}, which belongs to another agent. Work only in your folder with absolute paths, and start every Bash command with `cd {own} && …` (cd does not persist between commands). {end}"
         ),
     }
 }
 
-/// What `SubagentStart` tells the new sub-agent.
+/// What `SubagentStart` tells the new sub-agent; `started` is the answer that made its folder.
 pub fn subagent_context(
     lang: Lang,
     own: &Path,
     agent: &str,
     task: &str,
     draft_inherited: bool,
+    started: &Value,
 ) -> String {
     let own = own.display();
+    // How to finish: before the rules of the folder where it can land, after them where it cannot.
+    let (enter, then) = match (propose(started, lang), lang) {
+        (None, Lang::Es) => (
+            format!(
+                " Entra tu trabajo con `cd {own} && jig land \"por qué\"` (solo entra lo que cambias tú)."
+            ),
+            String::new(),
+        ),
+        (None, Lang::En) => (
+            format!(
+                " Enter your work with `cd {own} && jig land \"why\"` (only what you change enters)."
+            ),
+            String::new(),
+        ),
+        (Some(step), Lang::Es) => (String::new(), format!(" Cuando termines, {step}")),
+        (Some(step), Lang::En) => (String::new(), format!(" When you finish, {step}")),
+    };
     match lang {
         Lang::Es => format!(
-            "jig te dio una carpeta propia: {own}. Tu identidad es {agent}; la tarea es «{task}».{} Trabaja SOLO ahí, con rutas absolutas bajo {own}; en cada comando Bash empieza con `cd {own} && …` porque el cd no persiste. Entra tu trabajo con `cd {own} && jig land \"por qué\"` (solo entra lo que cambias tú). Escribir en otra carpeta de jig se bloquea. Si usas jig fuera de esa carpeta, pasa `--agent {agent}`.",
+            "jig te dio una carpeta propia: {own}. Tu identidad es {agent}; la tarea es «{task}».{} Trabaja SOLO ahí, con rutas absolutas bajo {own}; en cada comando Bash empieza con `cd {own} && …` porque el cd no persiste.{enter} Escribir en otra carpeta de jig se bloquea. Si usas jig fuera de esa carpeta, pasa `--agent {agent}`.{then}",
             if draft_inherited {
                 " La carpeta parte de lo que tenía tu padre sin entrar."
             } else {
@@ -212,7 +237,7 @@ pub fn subagent_context(
             }
         ),
         Lang::En => format!(
-            "jig gave you a folder of your own: {own}. Your identity is {agent}; the task is \"{task}\".{} Work ONLY there, with absolute paths under {own}; start every Bash command with `cd {own} && …` because cd does not persist. Enter your work with `cd {own} && jig land \"why\"` (only what you change enters). Writing in another jig folder is blocked. If you run jig outside that folder, pass `--agent {agent}`.",
+            "jig gave you a folder of your own: {own}. Your identity is {agent}; the task is \"{task}\".{} Work ONLY there, with absolute paths under {own}; start every Bash command with `cd {own} && …` because cd does not persist.{enter} Writing in another jig folder is blocked. If you run jig outside that folder, pass `--agent {agent}`.{then}",
             if draft_inherited {
                 " The folder starts from what your parent had not landed yet."
             } else {
@@ -223,8 +248,18 @@ pub fn subagent_context(
 }
 
 /// Why a stopping sub-agent is asked to continue once.
-pub fn stop_reason(lang: Lang, own: &Path, files: usize) -> String {
+pub fn stop_reason(lang: Lang, own: &Path, files: usize, found: &Value) -> String {
     let own = own.display();
+    if let Some(step) = propose(found, lang) {
+        return match lang {
+            Lang::Es => format!(
+                "Tu carpeta {own} tiene {files} archivo(s) sin entrar. Para descartarlos: `cd {own} && jig release --discard`. Si no, {step}"
+            ),
+            Lang::En => format!(
+                "Your folder {own} has {files} file(s) not landed. To drop them: `cd {own} && jig release --discard`. Otherwise {step}"
+            ),
+        };
+    }
     match lang {
         Lang::Es => format!(
             "Tu carpeta {own} tiene {files} archivo(s) sin entrar. Entra con `cd {own} && jig land \"por qué\"` o descarta con `cd {own} && jig release --discard`."

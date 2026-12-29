@@ -51,7 +51,7 @@ pub use load::{load_average, load_averages, lower_thread_priority};
 pub use meta::{FileKind, Stat, lstat, set_mtime_ns};
 pub use names::{Names, folds_names, merged_by_disk, verify_names};
 pub use origin::{
-    MARK_RULE, PeerOrigin, is_root, mark_command, mark_wrapper, peer_origin, self_marked,
+    MARK_RULE, PeerOrigin, is_mine, is_root, mark_command, mark_wrapper, peer_origin, self_marked,
 };
 pub use paths::{canonicalize, ensure_home, windows_plain};
 pub use peer::{has_ancestor, parent_pid, peer_pid, peer_user};

@@ -377,3 +377,272 @@ fn what_cannot_be_removed_is_said_first() {
     assert_eq!(undo.code, 2, "{}{}", undo.stdout, undo.stderr);
     assert!(undo.stderr.contains("jig reapply"), "{}", undo.stderr);
 }
+
+/// Requests of each kind the server has answered so far. It is stopped first: repeated reads are
+/// counted in memory until it ends.
+fn asked(env: &Env) -> std::collections::BTreeMap<String, u64> {
+    let mut socket = UnixStream::connect(env.home.path().join("jigd.sock")).unwrap();
+    socket
+        .write_all(b"{\"id\":\"ping\",\"op\":\"ping\",\"args\":{}}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let pid = reply["result"]["pid"].as_u64().unwrap().to_string();
+    let signal = |flag: &str| Command::new("kill").args([flag, &pid]).status().unwrap();
+    assert!(signal("-TERM").success());
+    for _ in 0..500 {
+        if !signal("-0").success() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let log = std::fs::read_to_string(env.home.path().join("activity.log")).unwrap();
+    let mut all = std::collections::BTreeMap::new();
+    for line in log.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        if let Some(op) = line["op"].as_str() {
+            *all.entry(op.to_string()).or_default() += line["repeated"].as_u64().unwrap_or(1);
+        }
+    }
+    all
+}
+
+/// The requests of `jig remove` over `n` files that a later change edited and another moved; with
+/// `clash`, the edit is on the very lines that would go.
+fn requests_to_remove(n: usize, clash: bool) -> std::collections::BTreeMap<String, u64> {
+    let body = |i: usize| format!("fn one_{i}() {{}}\n\n// a\n// b\n// c\n// d\n// e\n");
+    let base: Vec<(String, String)> = (0..n).map(|i| (format!("src/f{i}.rs"), body(i))).collect();
+    let listed: Vec<(&str, &str)> = base.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let env = Env::new(&listed);
+    let added: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            (
+                format!("src/f{i}.rs"),
+                format!("{}fn two_{i}() {{}}\n", body(i)),
+            )
+        })
+        .collect();
+    let changed: Vec<(&str, Option<&str>)> = added
+        .iter()
+        .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+        .collect();
+    let feature = env.change("feature", &changed);
+    let edited: Vec<(String, String)> = (0..n)
+        .map(|i| match clash {
+            true => (
+                added[i].0.clone(),
+                format!("{}fn two_{i}() {{ x(); }}\n", body(i)),
+            ),
+            false => (added[i].0.clone(), added[i].1.replace("// c\n", "// c2\n")),
+        })
+        .collect();
+    let changed: Vec<(&str, Option<&str>)> = edited
+        .iter()
+        .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+        .collect();
+    env.change("edit", &changed);
+    let moved: Vec<(String, String)> = (0..n)
+        .map(|i| (format!("lib/f{i}.rs"), edited[i].1.clone()))
+        .collect();
+    let mut changed: Vec<(&str, Option<&str>)> =
+        added.iter().map(|(p, _)| (p.as_str(), None)).collect();
+    changed.extend(moved.iter().map(|(p, t)| (p.as_str(), Some(t.as_str()))));
+    env.change("move", &changed);
+    let at = format!("@{feature}");
+
+    let before = asked(&env);
+    let report = env.demo(&["--json", "remove", &at]);
+    assert_eq!(report.code, 0, "{}{}", report.stdout, report.stderr);
+    let reply: Value = serde_json::from_str(&report.stdout).unwrap();
+    let r = &reply["result"];
+    if clash {
+        assert_eq!(r["manual"].as_array().unwrap().len(), n, "{reply}");
+        assert_eq!(r["later_lines"], n as u64, "{reply}");
+    } else {
+        assert_eq!(r["files"], n as u64, "{reply}");
+        assert_eq!(r["removed_lines"], n as u64, "{reply}");
+    }
+    let mut spent = asked(&env);
+    for (op, count) in before {
+        *spent.get_mut(&op).unwrap() -= count;
+    }
+    spent.retain(|_, count| *count > 0);
+
+    let prepared = env.demo(&["remove", &at, "--prepare"]);
+    assert_eq!(prepared.code, 0, "{}{}", prepared.stdout, prepared.stderr);
+    let folder = PathBuf::from(prepared.stdout.lines().nth(1).unwrap().trim());
+    for i in [0, n - 1] {
+        let left = if clash {
+            moved[i].1.clone()
+        } else {
+            body(i).replace("// c\n", "// c2\n")
+        };
+        assert_eq!(read(&folder, &format!("lib/f{i}.rs")), left);
+    }
+    spent
+}
+
+#[test]
+fn the_requests_of_a_removal_do_not_grow_with_its_files() {
+    for clash in [false, true] {
+        let few = requests_to_remove(60, clash);
+        let many = requests_to_remove(200, clash);
+        println!("clash {clash}\n60: {few:?}\n200: {many:?}");
+        assert_eq!(few, many);
+        assert!(!few.contains_key("cat"), "{few:?}");
+        assert!(!few.contains_key("blame"), "{few:?}");
+        assert!(few.values().sum::<u64>() <= 15, "{few:?}");
+    }
+}
+
+/// Who `blame` says wrote lines `from..=to` of `path` after `feature`: the changes, the one with
+/// most lines first, and how many lines.
+fn blamed(
+    env: &Env,
+    path: &str,
+    (from, to): (u64, u64),
+    feature: u64,
+) -> (Vec<(u64, String)>, u64) {
+    let o = env.demo(&["--json", "blame", path, "--follow"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let reply: Value = serde_json::from_str(&o.stdout).unwrap();
+    let mut lines = std::collections::BTreeMap::<u64, (u64, String)>::new();
+    for range in reply["result"]["ranges"].as_array().unwrap() {
+        let tx = range["tx"].as_u64().unwrap_or(0);
+        let low = range["from"].as_u64().unwrap().max(from);
+        let high = range["to"].as_u64().unwrap().min(to);
+        if tx > feature && low <= high {
+            let motive = range["motive"].as_str().unwrap().to_string();
+            lines.entry(tx).or_insert((0, motive)).0 += high - low + 1;
+        }
+    }
+    let total = lines.values().map(|(n, _)| n).sum();
+    let mut by: Vec<(u64, (u64, String))> = lines.into_iter().collect();
+    by.sort_by_key(|(tx, (n, _))| (std::cmp::Reverse(*n), *tx));
+    let by = by.into_iter().map(|(tx, (_, motive))| (tx, motive));
+    (by.collect(), total)
+}
+
+fn authors(by: &Value) -> Vec<(u64, String)> {
+    let by = by.as_array().unwrap().iter();
+    by.map(|b| {
+        let motive = b["motive"].as_str().unwrap().to_string();
+        (b["tx"].as_u64().unwrap(), motive)
+    })
+    .collect()
+}
+
+/// Every author and count of lines the report gives is the one `blame` gives. Returns the report.
+fn same_as_blame(env: &Env, feature: u64) -> Value {
+    let o = env.demo(&["--json", "remove", &format!("@{feature}")]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let reply: Value = serde_json::from_str(&o.stdout).unwrap();
+    let r = &reply["result"];
+    let mut later = 0;
+    for m in r["manual"].as_array().unwrap() {
+        let from = m["line"].as_u64().unwrap();
+        let count = m["lines"].as_u64().unwrap();
+        let to = from + count.saturating_sub(1);
+        let (by, lines) = blamed(env, m["path"].as_str().unwrap(), (from, to), feature);
+        assert_eq!(authors(&m["by"]), by, "{m}");
+        later += if count == 0 { 0 } else { lines };
+    }
+    for l in r["left"].as_array().unwrap() {
+        if ["changed_since", "renamed_and_changed"].contains(&l["reason"].as_str().unwrap()) {
+            let (by, lines) = blamed(env, l["path"].as_str().unwrap(), (1, u64::MAX), feature);
+            assert_eq!(authors(&l["by"]), by, "{l}");
+            later += lines;
+        }
+    }
+    assert_eq!(r["later_lines"], later, "{reply}");
+    reply
+}
+
+const STEPS: &str = "fn steps() {\n}\n\n// uno\n// dos\n// tres\n";
+
+#[test]
+fn several_later_changes_on_the_same_lines_are_told_apart() {
+    let env = Env::new(&[("src/a.rs", STEPS), ("src/b.rs", STEPS)]);
+    let with = |a: &str, b: &str, c: &str| {
+        STEPS.replace(
+            "{\n}",
+            &format!("{{\n    {a}();\n    {b}();\n    {c}();\n}}"),
+        )
+    };
+    let feature = env.change(
+        "feature",
+        &[
+            ("src/a.rs", Some(&with("one", "two", "three"))),
+            ("src/b.rs", Some(&with("one", "two", "three"))),
+            ("src/n.rs", Some("fn n() {\n    one();\n}\n")),
+        ],
+    );
+    env.change("first", &[("src/a.rs", Some(&with("uno", "two", "three")))]);
+    env.change(
+        "second",
+        &[
+            ("src/a.rs", Some(&with("uno", "dos", "three"))),
+            ("src/b.rs", Some(&with("one", "dos", "three"))),
+            ("src/n.rs", Some("fn n() {\n    one();\n    two();\n}\n")),
+        ],
+    );
+    env.change("third", &[("src/a.rs", Some(&with("uno", "dos", "tres")))]);
+    env.change(
+        "fourth",
+        &[("src/n.rs", Some("fn n() {\n    uno();\n    two();\n}\n"))],
+    );
+    let reply = same_as_blame(&env, feature);
+    let manual = reply["result"]["manual"].as_array().unwrap();
+    let most = manual
+        .iter()
+        .map(|m| m["by"].as_array().unwrap().len())
+        .max();
+    assert_eq!(most, Some(3), "{reply}");
+}
+
+#[test]
+fn the_authors_are_followed_through_renames() {
+    let env = Env::new(&[("src/a.rs", STEPS)]);
+    let with = |a: &str, b: &str| STEPS.replace("{\n}", &format!("{{\n    {a}();\n    {b}();\n}}"));
+    let feature = env.change(
+        "feature",
+        &[
+            ("src/a.rs", Some(&with("one", "two"))),
+            (
+                "src/n.rs",
+                Some("fn n() {\n    one();\n    two();\n    three();\n}\n"),
+            ),
+        ],
+    );
+    env.change("edit", &[("src/a.rs", Some(&with("uno", "two")))]);
+    // Moved as it was, then moved again with an edit.
+    env.change(
+        "move",
+        &[
+            ("src/a.rs", None),
+            ("src/b.rs", Some(&with("uno", "two"))),
+            ("src/n.rs", None),
+            (
+                "src/m.rs",
+                Some("fn n() {\n    uno();\n    two();\n    three();\n}\n"),
+            ),
+        ],
+    );
+    env.change(
+        "move again",
+        &[("src/b.rs", None), ("src/c.rs", Some(&with("uno", "dos")))],
+    );
+    env.change(
+        "last",
+        &[(
+            "src/m.rs",
+            Some("fn n() {\n    uno();\n    dos();\n    three();\n}\n"),
+        )],
+    );
+    let reply = same_as_blame(&env, feature);
+    let r = &reply["result"];
+    assert_eq!(r["manual"][0]["path"], "src/c.rs", "{reply}");
+    assert_eq!(r["manual"][0]["by"].as_array().unwrap().len(), 2, "{reply}");
+    assert_eq!(r["left"][0]["by"].as_array().unwrap().len(), 2, "{reply}");
+}

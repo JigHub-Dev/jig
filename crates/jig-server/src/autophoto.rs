@@ -1,6 +1,9 @@
 //! Automatic photos of the work folders: a few seconds after a folder stops changing, `jigd` keeps
-//! a photo of it (reason `auto`). Nothing is polled: the folders are watched (FSEvents, inotify) and
-//! the one thread here sleeps until something changes. Nothing kept leaves the machine.
+//! a photo of it (reason `auto`). The folders are watched (FSEvents, inotify) and the one thread here
+//! sleeps until something changes. A watcher may go mute and say nothing of it: every few minutes a
+//! file of jig's own is written in the folder, and one that does not tell of it is opened again. Some
+//! changes no watcher tells (a file still open, one written through `mmap` or by another name): a
+//! folder where something was done is looked at whole every hour. Nothing kept leaves the machine.
 //!
 //! A photo is never taken while the folder is held by an operation (`sync`, `resolve`, `land`): the
 //! folder's lock is only tried. The automatic photos have their own limits (count, age and space)
@@ -11,6 +14,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(target_os = "linux"))]
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,15 +35,19 @@ const SETTING: &str = "auto_photos";
 /// The most paths of one folder remembered between two photos; with more, the folder is just
 /// scanned.
 const PATHS_KEPT: usize = 512;
-/// A walk of the whole folder follows this many photos that looked only at the named paths...
-const LISTS_PER_WALK: u32 = 10;
-/// ... and the next photo with changes once this long went by since the last walk, so that a
-/// change the watcher lost is not left out for hours.
-const WALK_EVERY: Duration = Duration::from_secs(30 * 60);
 /// A write that goes on is waited for at most this many times the longest gap between photos.
 const LONG_WRITE: u32 = 10;
 /// How long after its last automatic photo what the server remembers of a folder's scan is let go.
 const RELEASE_AFTER: Duration = Duration::from_secs(60);
+/// Written and removed in a folder to see whether its watcher tells. Inside `.jig`: no scan sees it.
+const SIGNAL: &str = ".jig/watched";
+/// A watcher that has not told of [`SIGNAL`] after this long is mute.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// A folder whose watcher has not opened after this long starts to be looked at from time to time.
+const OPENS_WITHIN: Duration = Duration::from_secs(2);
+/// How many times at most the directories of a folder are read to watch them.
+#[cfg(target_os = "linux")]
+const DIRS_ROUNDS: usize = 5;
 /// The soonest two looks at the set of watched folders happen.
 const RESYNC_EVERY: Duration = Duration::from_secs(1);
 /// How long until a folder is tried again when the disk was full.
@@ -47,9 +56,13 @@ const FULL_RETRY: Duration = Duration::from_secs(60);
 /// the next is not taken before 50 times X.
 const SPACING: u32 = 50;
 
+/// ... but it is never waited for longer than this: what is measured is what the whole server used
+/// meanwhile, and a folder with changes is not left for long without a photo.
+const MOST_SPACING: Duration = Duration::from_secs(5 * 60);
+
 /// How long after a photo that cost `cost` of CPU the next one may be taken.
 fn spacing(cost: Duration, least: Duration) -> Duration {
-    least.max(cost.saturating_mul(SPACING))
+    least.max(cost.saturating_mul(SPACING).min(MOST_SPACING))
 }
 
 /// The CPU used since `started`, when `cpu` had been used. It counts the whole process, so what
@@ -87,6 +100,10 @@ pub(crate) struct Tuning {
     pub max_watches: Option<usize>,
     /// How often a folder that cannot be watched is looked at.
     pub poll_ms: u64,
+    /// How often the watcher of a folder is asked whether it still tells.
+    pub check_ms: u64,
+    /// How often, at most, a watched folder where something was done is looked at whole.
+    pub whole_ms: u64,
 }
 
 impl Default for Tuning {
@@ -101,6 +118,8 @@ impl Default for Tuning {
             min_free_mb: 2048,
             max_watches: None,
             poll_ms: 60_000,
+            check_ms: 300_000,
+            whole_ms: 3_600_000,
         }
     }
 }
@@ -171,45 +190,23 @@ impl Pending {
     }
 }
 
-/// What the photos of a folder took since its last walk of the whole of it.
-#[derive(Debug, Default)]
-struct Walks {
-    last: Option<Instant>,
-    lists: u32,
+/// The paths a photo may look at, together with their directories up to the root, or `None` when it
+/// has to walk the whole folder: nothing says what changed, events were lost (`IN_Q_OVERFLOW`,
+/// `MustScanSubDirs`) or more changed than is remembered.
+fn named(taken: Option<&Pending>) -> Option<Vec<RelPath>> {
+    let p = taken.filter(|p| !p.unknown)?;
+    p.paths.keys().map(|k| RelPath::new(k).ok()).collect()
 }
 
-impl Walks {
-    /// The paths the next photo may look at, together with their directories up to the root, or
-    /// `None` when it has to walk the whole folder: nothing says what changed, events were lost
-    /// (`IN_Q_OVERFLOW`, `MustScanSubDirs`), more changed than is remembered, or it is time.
-    fn named(&self, taken: Option<&Pending>, now: Instant) -> Option<Vec<RelPath>> {
-        let p = taken.filter(|p| !p.unknown)?;
-        let last = self.last?;
-        if self.lists >= LISTS_PER_WALK || now.saturating_duration_since(last) >= WALK_EVERY {
-            return None;
-        }
-        p.paths.keys().map(|k| RelPath::new(k).ok()).collect()
-    }
-
-    fn took(&mut self, walked: bool, now: Instant) {
-        if walked {
-            *self = Walks {
-                last: Some(now),
-                lists: 0,
-            };
-        } else {
-            self.lists += 1;
-        }
-    }
-}
-
-/// Takes the automatic photo, and says whether it walked the whole folder. `named` is what a photo
-/// by list of paths looks at; until a photo can be asked for that, every one walks. Only here:
-/// `status`, `diff` and `land` must never trust the watcher.
-fn photograph(ctx: &mut FolderCtx<'_>, _named: Option<&[RelPath]>) -> Result<(PhotoId, bool)> {
-    let photo = ctx.photo(AUTO_REASON)?;
+/// Takes the automatic photo, of the paths `named` or of the whole folder. Only here: `status`,
+/// `diff` and `land` must never trust the watcher.
+fn photograph(ctx: &mut FolderCtx<'_>, named: Option<&[RelPath]>) -> Result<PhotoId> {
+    let photo = match named {
+        Some(paths) => ctx.photo_of(AUTO_REASON, paths)?,
+        None => ctx.photo(AUTO_REASON)?,
+    };
     ctx.p.photographed(&ctx.card, &photo);
-    Ok((photo.id, true))
+    Ok(photo.id)
 }
 
 /// A watched folder, as the watchers' threads see it.
@@ -221,6 +218,8 @@ struct Root {
     ignored_dirs: Mutex<HashMap<String, bool>>,
     /// A directory appeared, went or moved: the watches of the folder are made again.
     rewalk: AtomicBool,
+    /// The watcher told of [`SIGNAL`] since it was last written.
+    heard: AtomicBool,
 }
 
 impl Root {
@@ -328,6 +327,10 @@ impl Shared {
                 self.note(&root, None);
                 continue;
             };
+            if rel == SIGNAL {
+                root.heard.store(true, Ordering::SeqCst);
+                continue;
+            }
             if rel.is_empty() || rel.split('/').any(jig_scan::is_builtin_ignored_name) {
                 continue;
             }
@@ -454,8 +457,37 @@ enum Watch {
     /// The directories of the folder watched with inotify.
     #[cfg(target_os = "linux")]
     Dirs(HashSet<PathBuf>),
+    /// Its watcher is being opened, on a thread of its own: the system may take minutes. Meanwhile it
+    /// is looked at from time to time.
+    #[cfg(not(target_os = "linux"))]
+    Opening(mpsc::Receiver<Opened>),
     /// It cannot be watched: it is looked at from time to time.
     Poll,
+}
+
+impl Watch {
+    fn is_polled(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "linux"))]
+            Watch::Opening(_) => true,
+            Watch::Poll => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+type Opened = std::result::Result<RecommendedWatcher, String>;
+
+/// A watcher of the whole tree of `path`.
+#[cfg(not(target_os = "linux"))]
+fn open_tree(shared: Arc<Shared>, path: &Path) -> Opened {
+    let mut watcher =
+        notify::recommended_watcher(move |event| shared.event(event)).map_err(|e| e.to_string())?;
+    watcher
+        .watch(path, RecursiveMode::Recursive)
+        .map_err(|e| e.to_string())?;
+    Ok(watcher)
 }
 
 struct Folder {
@@ -469,7 +501,18 @@ struct Folder {
     after: Instant,
     /// The CPU the last photo took.
     cost: Duration,
-    walks: Walks,
+    /// When its watcher is asked again.
+    ask_at: Instant,
+    /// It was asked, and has until then to tell.
+    answer_by: Option<Instant>,
+    /// When it is looked at whole, if something was done in it since it last was.
+    whole_at: Instant,
+    /// Something was told of it since it was last looked at whole.
+    active: bool,
+    /// When its card was last written, then: every order of jig on the folder writes it.
+    card: Option<SystemTime>,
+    /// The next photo looks at the whole of it.
+    whole: bool,
     /// The content each photo added, by photo number.
     added: HashMap<u64, u64>,
     release_at: Option<Instant>,
@@ -482,6 +525,8 @@ struct Manager {
     shared: Arc<Shared>,
     tuning: Tuning,
     folders: HashMap<PathBuf, Folder>,
+    #[cfg(not(target_os = "linux"))]
+    open: fn(Arc<Shared>, &Path) -> Opened,
     /// One inotify instance for every folder.
     #[cfg(target_os = "linux")]
     inotify: Option<RecommendedWatcher>,
@@ -489,6 +534,11 @@ struct Manager {
     watches: usize,
     resynced: Instant,
     resync_wanted: bool,
+    /// No folder is looked at whole for want of news before this: they take turns.
+    rested: Instant,
+    /// How many times a folder was looked at whole.
+    #[cfg(test)]
+    wholes: usize,
     /// The folders that could not be watched were already logged.
     said_poll: HashSet<PathBuf>,
 }
@@ -500,12 +550,17 @@ impl Manager {
             shared,
             tuning,
             folders: HashMap::new(),
+            #[cfg(not(target_os = "linux"))]
+            open: open_tree,
             #[cfg(target_os = "linux")]
             inotify: None,
             #[cfg(target_os = "linux")]
             watches: 0,
             resynced: Instant::now() - RESYNC_EVERY,
             resync_wanted: false,
+            rested: Instant::now(),
+            #[cfg(test)]
+            wholes: 0,
             said_poll: HashSet::new(),
         }
     }
@@ -538,6 +593,8 @@ impl Manager {
             if self.resync_wanted && self.resynced.elapsed() >= RESYNC_EVERY {
                 self.resync(&server);
             }
+            #[cfg(not(target_os = "linux"))]
+            self.take_opened();
             let now = Instant::now();
             let ready: Vec<PathBuf> = (self.folders.iter())
                 .filter(|(_, f)| self.due(f).is_some_and(|at| at <= now))
@@ -547,6 +604,7 @@ impl Manager {
                 if lock(&self.shared.inbox).stop {
                     return;
                 }
+                self.ask(&path);
                 self.look(&server, &path);
             }
             self.release(now);
@@ -565,14 +623,59 @@ impl Manager {
     }
 
     fn due(&self, f: &Folder) -> Option<Instant> {
-        if matches!(f.watch, Watch::Poll) {
+        if f.watch.is_polled() {
             return Some(f.poll_at.max(f.after));
         }
+        let own = f.whole_at.min(f.answer_by.unwrap_or(f.ask_at));
+        let next = self.told(f).map_or(own, |at| at.min(own));
+        Some(next.max(f.after))
+    }
+
+    /// When what was told of a folder is to be photographed.
+    fn told(&self, f: &Folder) -> Option<Instant> {
         let quiet = Duration::from_millis(self.tuning.quiet_ms);
         let max_gap = Duration::from_millis(self.tuning.max_gap_ms);
         let pending = lock(&f.root.pending);
-        let p = pending.as_ref()?;
-        Some((p.last + quiet).min(p.first + max_gap).max(f.after))
+        (pending.as_ref()).map(|p| (p.last + quiet).min(p.first + max_gap))
+    }
+
+    /// Asks the watcher of a folder, when it is time, whether it still tells. One that does not is
+    /// opened again and the folder looked at whole.
+    fn ask(&mut self, path: &Path) {
+        let now = Instant::now();
+        let every = Duration::from_millis(self.tuning.check_ms);
+        let Some(folder) = self.folders.get_mut(path) else {
+            return;
+        };
+        if folder.watch.is_polled() {
+            return;
+        }
+        match folder.answer_by {
+            Some(by) if now >= by => {
+                folder.answer_by = None;
+                if !folder.root.heard.load(Ordering::SeqCst) {
+                    self.open_again(path);
+                }
+            }
+            None if now >= folder.ask_at => {
+                folder.ask_at = now + every;
+                folder.root.heard.store(false, Ordering::SeqCst);
+                let signal = path.join(SIGNAL);
+                let sent = std::fs::write(&signal, []).and_then(|()| std::fs::remove_file(&signal));
+                match sent {
+                    Ok(()) => folder.answer_by = Some(now + every.min(ANSWERS_WITHIN)),
+                    // Nothing says whether it tells.
+                    Err(_) => folder.root.put_back(None, now),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether something was done in a folder since it was last looked at whole.
+    fn worked_in(folder: &Folder) -> bool {
+        let card = (folder.project.upgrade()).and_then(|project| card_time(&project, &folder.id));
+        folder.active || lock(&folder.root.pending).is_some() || card != folder.card
     }
 
     /// Watches the folders that are open and forgets the others.
@@ -621,6 +724,7 @@ impl Manager {
             pending: Mutex::new(Some(first)),
             ignored_dirs: Mutex::default(),
             rewalk: AtomicBool::new(false),
+            heard: AtomicBool::new(false),
         });
         (self.shared.roots.write().unwrap_or_else(|e| e.into_inner()))
             .insert(path.clone(), Arc::clone(&root));
@@ -633,7 +737,12 @@ impl Manager {
             poll_at: now,
             after: now,
             cost: Duration::ZERO,
-            walks: Walks::default(),
+            ask_at: now + Duration::from_millis(self.tuning.check_ms),
+            answer_by: None,
+            whole_at: now + Duration::from_millis(self.tuning.whole_ms),
+            active: false,
+            card: None,
+            whole: true,
             added: HashMap::new(),
             release_at: None,
             said: None,
@@ -641,10 +750,15 @@ impl Manager {
         // Windows drives seen from WSL report no change.
         let watched = match jig_fs::windows_mount(&path) {
             Some(_) => Err("drvfs".to_string()),
-            None => self.watch(&folder),
+            None => self.watch(&folder, None),
         };
         match watched {
-            Ok(watch) => folder.watch = watch,
+            Ok(watch) => {
+                if watch.is_polled() {
+                    folder.poll_at = now + OPENS_WITHIN;
+                }
+                folder.watch = watch;
+            }
             Err(why) => self.say_polled(&path, &why),
         }
         self.folders.insert(path, folder);
@@ -665,19 +779,106 @@ impl Manager {
         }
     }
 
+    /// Opens the watcher of a folder, in place of `old` if it had one. On a thread: closing one
+    /// waits for the system too.
     #[cfg(not(target_os = "linux"))]
-    fn watch(&mut self, folder: &Folder) -> std::result::Result<Watch, String> {
-        let shared = Arc::clone(&self.shared);
-        let mut watcher = notify::recommended_watcher(move |event| shared.event(event))
+    fn watch(&mut self, folder: &Folder, old: Option<Watch>) -> std::result::Result<Watch, String> {
+        let (tell, opened) = mpsc::channel();
+        let (open, shared) = (self.open, Arc::clone(&self.shared));
+        let path = folder.root.path.clone();
+        std::thread::Builder::new()
+            .name("jig-watch".into())
+            .spawn(move || {
+                let watcher = open(Arc::clone(&shared), &path);
+                // Nobody takes that of a folder released meanwhile.
+                if tell.send(watcher).is_ok() {
+                    shared.tell(|_| {});
+                }
+                drop(old);
+            })
             .map_err(|e| e.to_string())?;
-        watcher
-            .watch(&folder.root.path, RecursiveMode::Recursive)
-            .map_err(|e| e.to_string())?;
-        Ok(Watch::Tree(watcher))
+        Ok(Watch::Opening(opened))
+    }
+
+    /// Opens again the watcher of a folder: it went mute. What it did not tell is looked for once it
+    /// is open, or meanwhile if that takes long.
+    #[cfg(not(target_os = "linux"))]
+    fn open_again(&mut self, path: &Path) {
+        let Some(mut folder) = self.folders.remove(path) else {
+            return;
+        };
+        let old = std::mem::replace(&mut folder.watch, Watch::Poll);
+        folder.poll_at = Instant::now() + OPENS_WITHIN;
+        match self.watch(&folder, Some(old)) {
+            Ok(watch) => folder.watch = watch,
+            Err(why) => self.say_polled(path, &why),
+        }
+        self.folders.insert(path.to_path_buf(), folder);
+    }
+
+    /// Opens again the watcher, which went mute: one serves every folder, so what it did not tell is
+    /// looked for in all of them.
+    #[cfg(target_os = "linux")]
+    fn open_again(&mut self, _path: &Path) {
+        self.inotify = None;
+        self.watches = 0;
+        let watched = |f: &Folder| matches!(f.watch, Watch::Dirs(_));
+        let all: Vec<PathBuf> = (self.folders.iter())
+            .filter(|(_, f)| watched(f))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in all {
+            let Some(mut folder) = self.folders.remove(&path) else {
+                continue;
+            };
+            let now = Instant::now();
+            folder.watch = Watch::Poll;
+            folder.poll_at = now;
+            folder.answer_by = None;
+            match self.watch(&folder, None) {
+                Ok(watch) => {
+                    folder.watch = watch;
+                    folder.root.put_back(None, now);
+                }
+                Err(why) => self.say_polled(&path, &why),
+            }
+            self.folders.insert(path, folder);
+        }
+    }
+
+    /// Takes the watchers that have opened since the last time.
+    #[cfg(not(target_os = "linux"))]
+    fn take_opened(&mut self) {
+        let mut failed = Vec::new();
+        for (path, f) in &mut self.folders {
+            let Watch::Opening(opened) = &f.watch else {
+                continue;
+            };
+            let why = match opened.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Ok(Ok(watcher)) => {
+                    f.watch = Watch::Tree(watcher);
+                    // What changed before was told to nobody.
+                    f.root.put_back(None, Instant::now());
+                    continue;
+                }
+                Ok(Err(why)) => why,
+                Err(e) => e.to_string(),
+            };
+            f.watch = Watch::Poll;
+            failed.push((path.clone(), why));
+        }
+        for (path, why) in failed {
+            self.say_polled(&path, &why);
+        }
     }
 
     #[cfg(target_os = "linux")]
-    fn watch(&mut self, folder: &Folder) -> std::result::Result<Watch, String> {
+    fn watch(
+        &mut self,
+        folder: &Folder,
+        _old: Option<Watch>,
+    ) -> std::result::Result<Watch, String> {
         let mut dirs = HashSet::new();
         self.watch_dirs(folder, &mut dirs)?;
         Ok(Watch::Dirs(dirs))
@@ -702,7 +903,25 @@ impl Manager {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map_or(8192, |n| n / 2)
         });
-        let wanted = directories(folder);
+        // Nobody tells of a directory made after its parent was read and before it was watched: they
+        // are read again until there is none.
+        for _ in 0..DIRS_ROUNDS {
+            let wanted = directories(folder);
+            if wanted == *held {
+                break;
+            }
+            self.watch_these(wanted, held, limit)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_these(
+        &mut self,
+        wanted: HashSet<PathBuf>,
+        held: &mut HashSet<PathBuf>,
+        limit: usize,
+    ) -> std::result::Result<(), String> {
         let gone: Vec<PathBuf> = held.difference(&wanted).cloned().collect();
         let Some(inotify) = self.inotify.as_mut() else {
             return Ok(());
@@ -823,6 +1042,8 @@ impl Manager {
         if !full {
             self.rewalk(path);
         }
+        let whole_every = Duration::from_millis(self.tuning.whole_ms);
+        let told = self.folders.get(path).and_then(|f| self.told(f));
         let Some(folder) = self.folders.get_mut(path) else {
             return;
         };
@@ -830,22 +1051,46 @@ impl Manager {
             folder.after = now + FULL_RETRY.min(poll);
             return;
         }
-        let polled = matches!(folder.watch, Watch::Poll);
+        let polled = folder.watch.is_polled();
         if polled {
             folder.poll_at = now + spacing(folder.cost, poll);
         }
+        // For want of news, and not for something told: with no hurry, and one folder at a time.
+        let resting = !polled && told.is_none_or(|at| at > now);
+        let mut turn = false;
+        if !polled && now >= folder.whole_at {
+            if !Manager::worked_in(folder) {
+                folder.whole_at = now + whole_every;
+            } else if now >= self.rested {
+                folder.whole_at = now + whole_every;
+                folder.whole = true;
+                turn = true;
+            } else {
+                folder.whole_at = self.rested;
+            }
+        }
+        if resting && !turn {
+            return;
+        }
         let taken = lock(&folder.root.pending).take();
+        folder.active |= taken.is_some();
         if !polled {
-            let Some(p) = &taken else {
+            if taken.is_none() && !folder.whole {
                 return;
-            };
-            if still_writing(&folder.root.path, p, quiet, max_gap, now) {
+            }
+            if let Some(p) = &taken
+                && still_writing(&folder.root.path, p, quiet, max_gap, now)
+            {
                 // Put back as just changed: looked at again after another quiet spell.
                 folder.root.put_back(taken, now);
                 folder.after = now + quiet;
                 return;
             }
-            if !p.unknown && all_ignored(&folder.root.path, p) {
+            if let Some(p) = &taken
+                && !folder.whole
+                && !p.unknown
+                && all_ignored(&folder.root.path, p)
+            {
                 return;
             }
         }
@@ -860,18 +1105,42 @@ impl Manager {
         let cpu = jig_fs::process_cpu_time();
         let trial = jig_store::Trial::new(false);
         let id = folder.id.clone();
-        let named = folder.walks.named(taken.as_ref(), now);
-        let outcome = trial.run(|| {
+        // A folder no longer watched may still hold names from when it was.
+        let named = match polled || folder.whole {
+            true => None,
+            false => named(taken.as_ref()),
+        };
+        #[cfg(test)]
+        {
+            self.wholes += usize::from(named.is_none());
+        }
+        let take = || {
             project.try_with_folder(&id, |ctx| {
                 if ctx.card.state != FolderState::Busy {
                     return Ok(None);
                 }
                 let before = ctx.card.photos.last().map(|p| p.id);
-                let (photo, walked) = photograph(ctx, named.as_deref())?;
+                let photo = photograph(ctx, named.as_deref())?;
                 let new = before != Some(photo);
-                Ok(Some((new, walked, ctx.card.base, ctx.card.photos.clone())))
+                // The photo writes the card too. Read while nobody else can: an order that comes
+                // after it is seen.
+                let written = card_time(&project, &id);
+                Ok(Some((new, written, ctx.card.base, ctx.card.photos.clone())))
             })
-        });
+        };
+        let outcome = match resting {
+            true => std::thread::scope(|s| {
+                let slow = s.spawn(|| {
+                    jig_fs::lower_thread_priority();
+                    trial.run(take)
+                });
+                (slow.join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
+            }),
+            false => trial.run(take),
+        };
+        if resting {
+            self.rested = Instant::now() + spacing(cost_since(started, cpu), Duration::ZERO);
+        }
         match outcome {
             // Somebody is working on it (`sync`, `resolve`, `land`…): after them.
             None => {
@@ -879,20 +1148,32 @@ impl Manager {
                 folder.after = now + quiet;
             }
             Some(Ok(None)) => self.forget(path),
-            Some(Ok(Some((new, walked, base, photos)))) => {
+            Some(Ok(Some((new, written, base, photos)))) => {
                 folder.said = None;
-                folder.walks.took(walked, now);
+                if named.is_none() {
+                    folder.whole = false;
+                    folder.whole_at = now + whole_every;
+                    folder.active = false;
+                    folder.card = written;
+                }
                 if new {
                     trim(&project, folder, &base, &photos, &self.tuning);
                 }
                 folder.cost = cost_since(started, cpu);
                 let gap = Duration::from_millis(self.tuning.min_gap_ms);
                 folder.after = Instant::now() + spacing(folder.cost, gap);
-                folder.release_at = Some(Instant::now() + RELEASE_AFTER);
+                // Nobody is working on one that was only checked: nothing of it stays in memory.
+                let idle = match new || taken.is_some() {
+                    true => RELEASE_AFTER,
+                    false => Duration::ZERO,
+                };
+                folder.release_at = Some(Instant::now() + idle);
             }
             Some(Err(e)) => {
                 // It does not fit: it is left out, and taken back what it had stored.
                 if e.code == ErrorCode::QuotaExceeded {
+                    // Nor are its paths named again.
+                    folder.whole = true;
                     project.forget_refused(&id, trial.stored(), false);
                 } else {
                     folder.root.put_back(taken, now);
@@ -1100,6 +1381,8 @@ fn all_ignored(root: &Path, p: &Pending) -> bool {
 fn directories(folder: &Folder) -> HashSet<PathBuf> {
     let root = &folder.root;
     let mut found = HashSet::from([root.path.clone()]);
+    // Where [`SIGNAL`] is written.
+    found.extend((root.path.join(SIGNAL).parent().map(Path::to_path_buf)).filter(|d| d.is_dir()));
     let mut level = vec![String::new()];
     while !level.is_empty() {
         let mut below = Vec::new();
@@ -1188,6 +1471,12 @@ fn over_the_limits(
         }
     }
     out
+}
+
+/// When the card of a folder was last written.
+fn card_time(project: &Project, id: &str) -> Option<SystemTime> {
+    let card = project.cards_dir().join(format!("{id}.json"));
+    std::fs::metadata(card).ok()?.modified().ok()
 }
 
 /// Keeps the automatic photos of the folder within their limits.
@@ -1297,32 +1586,22 @@ mod tests {
             spacing(Duration::from_millis(4200), least),
             Duration::from_secs(210)
         );
+        assert_eq!(spacing(Duration::from_secs(60), least), MOST_SPACING);
     }
 
     #[test]
     fn a_photo_walks_the_whole_folder_when_the_names_are_not_enough() {
         let now = Instant::now();
+        let seen = Seen {
+            first: now,
+            last: now,
+        };
         let mut p = Pending::at(now);
-        p.paths.insert(
-            "src/a.rs".into(),
-            Seen {
-                first: now,
-                last: now,
-            },
-        );
-        let mut walks = Walks::default();
-        assert_eq!(walks.named(Some(&p), now), None, "the first one walks");
-        walks.took(true, now);
-        assert_eq!(walks.named(Some(&p), now).map(|n| n.len()), Some(1));
-        assert_eq!(walks.named(None, now), None, "a polled folder");
-        assert_eq!(walks.named(Some(&p), now + WALK_EVERY), None);
-        for _ in 0..LISTS_PER_WALK {
-            walks.took(false, now);
-        }
-        assert_eq!(walks.named(Some(&p), now), None);
-        walks.took(true, now);
+        p.paths.insert("src/a.rs".into(), seen);
+        assert_eq!(named(Some(&p)).map(|n| n.len()), Some(1));
+        assert_eq!(named(None), None, "nothing was told");
         p.unknown = true;
-        assert_eq!(walks.named(Some(&p), now), None, "events were lost");
+        assert_eq!(named(Some(&p)), None, "events were lost");
     }
 
     #[test]
@@ -1355,5 +1634,177 @@ mod tests {
         assert!(!enabled(home.path()) && !enabled(&clone));
         std::fs::write(clone.join("config"), "auto_photos = on\n").unwrap();
         assert!(enabled(&clone));
+    }
+
+    /// A server with an open folder, and the thread of the photos to run a while at a time.
+    struct Bench {
+        server: Arc<Server>,
+        manager: Manager,
+        path: PathBuf,
+        _dirs: [tempfile::TempDir; 3],
+    }
+
+    impl Bench {
+        fn new(check_ms: u64, whole_ms: u64) -> Bench {
+            let dirs = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let [home, work, src] = &dirs;
+            std::fs::write(src.path().join("a.txt"), "uno\n").unwrap();
+            let server = Arc::new(Server::open(home.path(), work.path()).unwrap());
+            order(
+                &server,
+                "import",
+                serde_json::json!({"project": "demo", "dir": src.path()}),
+            );
+            let started = order(
+                &server,
+                "start",
+                serde_json::json!({"project": "demo", "task": "t", "agent": "a"}),
+            );
+            let path = PathBuf::from(started["path"].as_str().unwrap());
+            let shared = Arc::new(Shared::default());
+            shared.tell(|i| i.resync = true);
+            let tuning = Tuning {
+                quiet_ms: 100,
+                min_gap_ms: 100,
+                min_free_mb: 0,
+                poll_ms: 300,
+                check_ms,
+                whole_ms,
+                ..Tuning::default()
+            };
+            let manager = Manager::new(Arc::downgrade(&server), shared, tuning);
+            Bench {
+                server,
+                manager,
+                path,
+                _dirs: dirs,
+            }
+        }
+
+        fn run(&mut self, ms: u64) {
+            let shared = Arc::clone(&self.manager.shared);
+            lock(&shared.inbox).stop = false;
+            std::thread::scope(|s| {
+                s.spawn(|| self.manager.run());
+                std::thread::sleep(Duration::from_millis(ms));
+                shared.tell(|i| i.stop = true);
+            });
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.path.join(name), text).unwrap();
+        }
+
+        fn autos(&self) -> usize {
+            let cards = self.server.project("demo").unwrap().list_cards().unwrap();
+            let photos = cards.iter().flat_map(|c| &c.photos);
+            photos.filter(|p| p.reason == AUTO_REASON).count()
+        }
+
+        fn watched(&self) -> bool {
+            self.manager.folders.values().all(|f| !f.watch.is_polled())
+        }
+    }
+
+    fn order(server: &Arc<Server>, op: &str, args: serde_json::Value) -> serde_json::Value {
+        let line = serde_json::json!({"id": "", "op": op, "args": args}).to_string();
+        let reply = server.handle_line(line.as_bytes());
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    }
+
+    const NEVER: u64 = 3_600_000;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_folder_whose_watcher_takes_long_to_open_gets_its_photos_meanwhile() {
+        fn slow(shared: Arc<Shared>, path: &Path) -> Opened {
+            std::thread::sleep(Duration::from_secs(6));
+            open_tree(shared, path)
+        }
+        let mut b = Bench::new(NEVER, NEVER);
+        b.manager.open = slow;
+        b.run(500);
+        b.write("b.txt", "written meanwhile\n");
+        b.run(4000);
+        assert_eq!((b.autos(), b.watched()), (1, false));
+        b.run(3000);
+        assert_eq!((b.autos(), b.watched()), (1, true));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_watcher_that_went_mute_is_opened_again_and_what_it_missed_is_kept() {
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        fn mute_at_first(shared: Arc<Shared>, path: &Path) -> Opened {
+            match OPENED.fetch_add(1, Ordering::SeqCst) {
+                0 => notify::recommended_watcher(|_| {}).map_err(|e| e.to_string()),
+                _ => open_tree(shared, path),
+            }
+        }
+        let mut b = Bench::new(1500, NEVER);
+        b.manager.open = mute_at_first;
+        b.run(1000);
+        b.write("b.txt", "told by nobody\n");
+        b.run(400);
+        assert_eq!(b.autos(), 0, "it is not mute");
+        b.run(5000);
+        assert_eq!((b.autos(), b.watched()), (1, true));
+        assert_eq!(OPENED.load(Ordering::SeqCst), 2, "opened again only once");
+        b.write("c.txt", "told\n");
+        b.run(1000);
+        assert_eq!(b.autos(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watcher_that_went_mute_is_opened_again_and_what_it_missed_is_kept() {
+        let mut b = Bench::new(1500, NEVER);
+        b.run(1000);
+        // Its thread ends: the folder still counts as watched and nobody tells of it.
+        b.manager.inotify = None;
+        b.write("b.txt", "told by nobody\n");
+        b.run(400);
+        assert_eq!(b.autos(), 0, "it is not mute");
+        b.run(5000);
+        assert_eq!((b.autos(), b.watched()), (1, true));
+        assert!(b.manager.inotify.is_some());
+        b.write("c.txt", "told\n");
+        b.run(1000);
+        assert_eq!(b.autos(), 2);
+    }
+
+    #[test]
+    fn a_quiet_folder_is_only_asked_and_one_worked_in_is_looked_at_whole_once() {
+        let mut b = Bench::new(300, 1500);
+        b.run(4000);
+        let settled = b.manager.wholes;
+        b.run(4000);
+        assert_eq!(b.manager.wholes, settled, "nothing was done in it");
+        let folder = b.manager.folders.values().next().unwrap();
+        // The last time it was asked may have been just now.
+        let heard = || folder.root.heard.load(Ordering::SeqCst);
+        for _ in 0..100 {
+            if !heard() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(heard(), "it was asked");
+        assert!(!folder.active && lock(&folder.root.pending).is_none());
+        assert_eq!(b.autos(), 0);
+        assert!(!b.path.join(SIGNAL).exists());
+        // An order of jig that changes nothing in it, and then a change.
+        let id = folder.id.clone();
+        order(&b.server, "status", serde_json::json!({"folder": id}));
+        b.run(4000);
+        assert_eq!(b.manager.wholes, settled + 1);
+        b.write("b.txt", "told\n");
+        b.run(5000);
+        // macOS may tell of the same write again after the look: that one counts as news too.
+        let looked = b.manager.wholes;
+        assert!((settled + 2..=settled + 3).contains(&looked), "{looked}");
+        assert_eq!(b.autos(), 1);
+        b.run(4000);
+        assert_eq!(b.manager.wholes, looked, "nothing else was done in it");
     }
 }

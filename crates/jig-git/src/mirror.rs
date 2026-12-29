@@ -13,9 +13,13 @@
 //!   never on the clock or the machine, so exporting from scratch always gives the same SHAs.
 //! * Git has no empty directories and only the modes 100644, 100755 and 120000: empty directories
 //!   and finer permission bits do not exist in the mirror (jig keeps them; see `jig export`).
+//! * A repository that exists keeps its object format (SHA-1 or SHA-256). A new one takes that of
+//!   the remote it is pushed to, else SHA-1.
 
 // lang:begin
 
+use crate::format::in_repo;
+use crate::format::{ObjectFormat, init_args, remote_format};
 use crate::stop::check_stop;
 use jig_types::tr;
 use std::io::{BufWriter, Read, Write};
@@ -83,7 +87,7 @@ pub fn on_command(mut e: JigError, cmd: &Command) -> JigError {
 pub fn git(dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(git_binary());
     if let Some(dir) = dir {
-        cmd.arg("-C").arg(dir);
+        in_repo(&mut cmd, dir);
     }
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -365,8 +369,13 @@ fn write_commit<W: Write>(
     Ok(())
 }
 
-/// Where `dir` stands: whether it is a bare repository, creating one when it is new or empty.
-fn open_or_init(dir: &Path, want_bare: bool) -> Result<bool> {
+/// Where `dir` stands: whether it is a bare repository, creating one when it is new or empty, of the
+/// object format `format` says (asked only then).
+fn open_or_init(
+    dir: &Path,
+    want_bare: bool,
+    format: impl FnOnce() -> Result<ObjectFormat>,
+) -> Result<bool> {
     if dir.join(".git").exists() {
         return Ok(false);
     }
@@ -385,14 +394,14 @@ fn open_or_init(dir: &Path, want_bare: bool) -> Result<bool> {
                 .server_path(dir));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    // Before anything is made: a repository made of the wrong format would stay so.
+    let format = format()?;
+    std::fs::create_dir_all(dir)?;
     let mut init = git(None);
-    init.arg("init").arg("-q");
-    if want_bare {
-        init.arg("--bare");
-    }
+    init_args(&mut init, format, want_bare);
     init.arg(dir);
     run_git(init, "init")?;
     let mut head = git(Some(dir));
@@ -442,7 +451,17 @@ pub fn export_to(store: &Store, dest: &Path, opts: &MirrorOpts<'_>, bare: bool) 
     }
     // Asked bare, `dest` is the server's own cache.
     let cache = bare;
-    let bare = open_or_init(dest, bare)?;
+    let bare = open_or_init(dest, bare, || match opts.push {
+        Some(remote) => {
+            let ask = |dir: Option<&Path>| {
+                let mut cmd = git(dir);
+                cmd.env("GIT_ALLOW_PROTOCOL", "file:git:ssh:http:https");
+                cmd
+            };
+            remote_format(&ask, remote)
+        }
+        None => Ok(ObjectFormat::Sha1),
+    })?;
     if !bare {
         // The checkout at the end would put both into one file.
         let tree = store.manifest(upto)?;

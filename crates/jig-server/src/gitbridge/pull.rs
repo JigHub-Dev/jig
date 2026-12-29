@@ -96,12 +96,14 @@ impl Project {
                 tr!(es: "gitdir debe ser una ruta absoluta", en: "gitdir must be an absolute path"),
             ));
         }
-        let (mirror, _, tip) = self.mirror_sync()?;
         let sha = {
             let mut cmd = git(Some(repo));
             cmd.args(["rev-parse", "-q", "--verify", &format!("{sha}^{{commit}}")]);
             run_git(cmd, "rev-parse")?.trim().to_string()
         };
+        // Commits and trees are compared with those of a mirror of the same format.
+        let format = ObjectFormat::of_id(&sha);
+        let (mirror, _, tip) = self.mirror_sync_as(format)?;
 
         // The mirror is linear: line `i` from its head is `@(tip - i)`.
         let mut log = git(Some(&mirror));
@@ -186,7 +188,7 @@ impl Project {
         let commits = headers_in(git(Some(repo)), &format!("{base}..{sha}"), true)?;
         let task = format!("pull desde git ({} → {})", short(&base), short(&sha));
         let entered = self.replay_in_scratch(&task, repo, &base, tip, &commits, &git, u64::MAX)?;
-        let (_, head, tip) = self.mirror_sync()?;
+        let (_, head, tip) = self.mirror_sync_as(format)?;
         let mut response = json!({
             "pull": true,
             "dry_run": false,
@@ -211,7 +213,11 @@ impl Project {
     /// newest one, by the mirror or by the Git origin a change keeps) and what entered after it.
     /// Nothing enters.
     pub(crate) fn git_common(&self, shas: &[&str]) -> Result<Value> {
-        let (mirror, _, tip) = self.mirror_sync()?;
+        let format = (shas.iter())
+            .map(|sha| ObjectFormat::of_id(sha))
+            .find(|format| *format == ObjectFormat::Sha256)
+            .unwrap_or_default();
+        let (mirror, _, tip) = self.mirror_sync_as(format)?;
         let mut log = git(Some(&mirror));
         log.args(["rev-list", "--first-parent", "refs/heads/main", "--"]);
         // The mirror is linear: line `i` from its head is `@(tip - i)`.

@@ -15,6 +15,7 @@
 //! with identical size and times, so the signature cannot prove it unchanged. Such files are read again
 //! on the next scan, and a directory that recent is not remembered at all.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,8 +139,53 @@ pub(crate) enum Verdict {
     Stale,
 }
 
+/// The paths a partial check looks at (see `StatCache::scan_only`).
+pub(crate) struct Only<'a> {
+    /// The paths asked for: each with everything below it.
+    listed: HashSet<&'a str>,
+    /// Every directory above one of them, the folder itself included.
+    above: HashSet<&'a str>,
+}
+
+impl<'a> Only<'a> {
+    pub(crate) fn new(paths: &'a [RelPath]) -> Only<'a> {
+        let listed: HashSet<&str> = paths.iter().map(RelPath::as_str).collect();
+        let mut above = HashSet::new();
+        for path in &listed {
+            let mut cur = *path;
+            // Once one is there, so are those above it.
+            while !cur.is_empty() {
+                cur = parent_of(cur);
+                if !above.insert(cur) {
+                    break;
+                }
+            }
+        }
+        Only { listed, above }
+    }
+
+    /// Whether `rel` is one of the paths or is below one.
+    fn inside(&self, rel: &str) -> bool {
+        let mut cur = rel;
+        while !cur.is_empty() {
+            if self.listed.contains(cur) {
+                return true;
+            }
+            cur = parent_of(cur);
+        }
+        false
+    }
+
+    fn wants(&self, rel: &str) -> bool {
+        self.above.contains(rel) || self.inside(rel)
+    }
+}
+
 /// The result of checking a warm state against the disk.
 pub(crate) struct Checked {
+    /// How many directories, rule files and files were `lstat`ed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) looked: usize,
     /// One verdict per remembered file.
     pub(crate) files: Vec<Verdict>,
     /// Indices into `dirs` of directories whose signature changed (or was racy): list them again.
@@ -252,6 +298,9 @@ enum DirVerdict {
 }
 
 enum Item {
+    /// A directory or a file a partial check did not look at.
+    UnseenDir,
+    UnseenFile,
     Dir(DirVerdict),
     Rule(bool),
     File(Verdict),
@@ -288,7 +337,16 @@ impl Warm {
 
     /// Checks the warm state against the disk. `None` means "do the full walk": the identity, the
     /// generated list or an ignore-rule file changed (a rule can change what every directory holds).
-    pub(crate) fn check(&self, folder: &Path, store_dir: &Path) -> Option<Checked> {
+    ///
+    /// With `only`, the directories and files outside it are answered `Same` without being looked
+    /// at, unless they are racy. What is remembered of them stays as it was, so a later whole
+    /// check still sees every change. The rule files are always looked at.
+    pub(crate) fn check(
+        &self,
+        folder: &Path,
+        store_dir: &Path,
+        only: Option<&Only<'_>>,
+    ) -> Option<Checked> {
         if !self.applies_to(folder, store_dir) || generated_sig(folder) != self.generated {
             return None;
         }
@@ -301,6 +359,10 @@ impl Warm {
             for i in block {
                 if i < nd {
                     let d = &self.dirs[i];
+                    if !d.racy && only.is_some_and(|o| !o.wants(&d.rel)) {
+                        out.push(Item::UnseenDir);
+                        continue;
+                    }
                     out.push(Item::Dir(match lstat(&join(folder, &d.rel)) {
                         Ok(st) if st.kind == FileKind::Dir => {
                             if d.racy || DirSig::of(&st) != d.sig {
@@ -323,10 +385,16 @@ impl Warm {
                 let at = i - nd - nr;
                 let f = &self.files[at];
                 let rel = f.rel.as_str();
+                if !f.racy && only.is_some_and(|o| !o.wants(rel)) {
+                    out.push(Item::UnseenFile);
+                    continue;
+                }
                 let parent = parent_of(rel);
                 if held.as_ref().is_none_or(|(dir, _)| *dir != parent) {
                     // Opening and closing costs about two lookups: only for a run that repays it.
-                    let run = i + HOLD_FROM <= end
+                    // A partial check looks at too few of them.
+                    let run = only.is_none()
+                        && i + HOLD_FROM <= end
                         && self
                             .files
                             .get(at + HOLD_FROM - 1)
@@ -342,12 +410,18 @@ impl Warm {
             }
         });
         let mut out = Checked {
+            looked: items.len(),
             files: Vec::with_capacity(self.files.len()),
             changed_dirs: Vec::new(),
             missing_dirs: Vec::new(),
         };
         for (i, item) in items.into_iter().enumerate() {
             match item {
+                Item::UnseenDir => out.looked -= 1,
+                Item::UnseenFile => {
+                    out.looked -= 1;
+                    out.files.push(Verdict::Same);
+                }
                 Item::Dir(DirVerdict::Same) => {}
                 Item::Dir(DirVerdict::Changed) => out.changed_dirs.push(i),
                 Item::Dir(DirVerdict::Missing) => out.missing_dirs.push(i),

@@ -156,6 +156,10 @@ fn is_field(before: &str, name: &str) -> bool {
 }
 
 fn reads_spanish(text: &str) -> bool {
+    // The name of a git object: its letters are no words.
+    if matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
     text.contains(|c: char| SPANISH_LETTERS.contains(c))
         || text
             .split(|c: char| !c.is_alphabetic())

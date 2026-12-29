@@ -1,15 +1,19 @@
 // lang:file
 //! `jig git export` of a project of another machine's server: its history comes in pieces
 //! (`git_bundle`) and this machine's `git` writes the repository `jigd` would have written.
+//! The server sends SHA-1 names: for a repository with SHA-256 ones this machine's `git` writes
+//! the commits again (see [`to_sha256`], which `git-remote-jig` uses too).
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use base64::Engine;
+use jig_git::{ObjectFormat, in_repo};
 use jig_types::{Hash, RelPath};
 use serde_json::{Value, json};
 
-use crate::git_cmd::git;
+use crate::git_cmd::{bare_repo, format_of, git};
 use crate::term::{self, err};
 use crate::{App, EXIT_OTHER, EXIT_RETRY, Fail, render, render_verify, style};
 use jig_types::{msg, tr};
@@ -63,6 +67,95 @@ pub(crate) fn patient(
     }
 }
 
+/// A `git` in the bare repository `dir`, whatever repository the environment points at.
+fn plumbing(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    in_repo(&mut cmd, dir);
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// Brings `main` of the SHA-256 bare repository `dest`, made if it is not there, up to that of the
+/// SHA-1 one `source`, and answers its head. `fast-export` of the one goes into `fast-import` of the
+/// other: the same commits, so they get the names the server gives its own SHA-256 mirror. Only
+/// what is new is written; a `source` that was made again is converted from the start.
+pub(crate) fn to_sha256(source: &Path, dest: &Path) -> Result<String, String> {
+    let lock = dest.with_extension("lock");
+    let said = |e: std::io::Error| format!("{}: {e}", lock.display());
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(said)?;
+    }
+    let held = std::fs::File::create(&lock).map_err(said)?;
+    // Two at once would not agree on what each has written.
+    if !jig_fs::lock_exclusive_within(&held, PATIENCE).map_err(said)? {
+        return Err(msg!(es: "otro git está convirtiendo este espejo: repite la orden", en: "another git is converting this mirror: run the command again").get().into());
+    }
+    convert(source, dest).or_else(|_| {
+        let _ = std::fs::remove_dir_all(dest);
+        convert(source, dest)
+    })
+}
+
+fn convert(source: &Path, dest: &Path) -> Result<String, String> {
+    bare_repo(dest, ObjectFormat::Sha256)?;
+    // Which commit of each side is which, kept so that the next time only the new ones go.
+    let marks = |name: &str| (dest.join(name), dest.join(format!("{name}.new")));
+    let ((from, new_from), (to, new_to)) = (marks("jig-marks-from"), marks("jig-marks-to"));
+    let known = from.is_file() && to.is_file();
+    let failed = |what: &str, why: &str| tr!(es: "no se pudo pasar el espejo a SHA-256 (git {what}): {why}", en: "the mirror could not be turned into SHA-256 (git {what}): {why}");
+    let mut export = plumbing(source);
+    export
+        .args(["fast-export", "--reencode=no", "--use-done-feature"])
+        .arg(format!("--export-marks={}", new_from.display()))
+        .stderr(Stdio::null());
+    let mut import = plumbing(dest);
+    // As the mirror: where `core.ignorecase` is set, a rename that only changes case would be lost.
+    import
+        .args(["-c", "core.ignorecase=false", "fast-import", "--quiet"])
+        .args(["--done", "--force"])
+        .arg(format!("--export-marks={}", new_to.display()));
+    if known {
+        export.arg(format!("--import-marks={}", from.display()));
+        import.arg(format!("--import-marks={}", to.display()));
+    }
+    export.arg(MAIN);
+    let mut writing = export
+        .spawn()
+        .map_err(|e| failed("fast-export", &e.to_string()))?;
+    import.stdin(writing.stdout.take().expect("stdout was piped"));
+    let imported = import.output();
+    // Its end of the pipe goes with it: an import that stopped early must not leave the export
+    // waiting.
+    drop(import);
+    let exported = writing
+        .wait()
+        .map_err(|e| failed("fast-export", &e.to_string()))?;
+    let imported = imported.map_err(|e| failed("fast-import", &e.to_string()))?;
+    if !imported.status.success() {
+        let why = String::from_utf8_lossy(&imported.stderr);
+        return Err(failed("fast-import", why.trim()));
+    }
+    if !exported.success() {
+        return Err(failed("fast-export", &exported.to_string()));
+    }
+    for (new, kept) in [(&new_from, &from), (&new_to, &to)] {
+        std::fs::rename(new, kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    }
+    let count = |dir: &Path| git(dir, &["rev-list", "--count", MAIN]);
+    if count(source)? != count(dest)? {
+        return Err(failed("rev-list", msg!(es: "no quedaron las mismas confirmaciones", en: "it did not end with the same commits").get()));
+    }
+    git(
+        dest,
+        &["rev-parse", "--verify", &format!("{MAIN}^{{commit}}")],
+    )
+}
+
 /// The repository at the destination, as it was found.
 struct Found {
     exists: bool,
@@ -111,6 +204,25 @@ fn look(dest: &Path) -> Result<Found, Stop> {
         done,
         head,
     })
+}
+
+/// Brings the SHA-1 history of the bundle `file` into the SHA-256 repository `dest`; its head there.
+/// The work is done in the folder `work`, which it removes.
+fn fetch_turned(dest: &Path, file: &Path, work: &Path) -> Result<String, String> {
+    let _ = std::fs::remove_dir_all(work);
+    let head = fetch_turned_in(dest, file, work);
+    let _ = std::fs::remove_dir_all(work);
+    head
+}
+
+fn fetch_turned_in(dest: &Path, file: &Path, work: &Path) -> Result<String, String> {
+    let (old, new) = (work.join("sha1.git"), work.join("sha256.git"));
+    bare_repo(&old, ObjectFormat::Sha1)?;
+    let spec = format!("{MAIN}:{MAIN}");
+    git(&old, &["fetch", "-q", &file.to_string_lossy(), &spec])?;
+    let head = to_sha256(&old, &new)?;
+    git(dest, &["fetch", "-q", &new.to_string_lossy(), MAIN])?;
+    Ok(head)
 }
 
 impl App {
@@ -192,13 +304,22 @@ impl App {
             .map_err(Stop::Server)?;
             Ok(reply["result"].clone())
         };
-        let first = ask(json!({"project": project, "base": found.done}))?;
+        // A repository keeps its object format; a new one takes that of where it will be pushed.
+        let format = match (found.exists, push) {
+            (true, _) => jig_git::object_format(plumbing(dest)).map_err(|e| e.message)?,
+            (false, Some(remote)) => format_of(remote)?,
+            (false, None) => ObjectFormat::Sha1,
+        };
+        // What has SHA-256 names is written here from the whole history.
+        let turned = format == ObjectFormat::Sha256;
+        let base = if turned { 0 } else { found.done };
+        let first = ask(json!({"project": project, "base": base}))?;
         let tip = first["tip"].as_u64().unwrap_or(0);
         let target = wanted.unwrap_or(tip);
         if target == 0 || target > tip {
             return Err(tr!(es: "@{target} no existe; el tronco llega a @{tip}", en: "@{target} does not exist; the trunk reaches @{tip}").into());
         }
-        if found.done > 0 && first["base_commit"].as_str() != found.head.as_deref() {
+        let foreign = || -> Stop {
             let message = tr!(es: "la rama main de {} no es un espejo de este proyecto (no coincide con el tronco)", en: "the main branch of {} is not a mirror of this project (it does not match the trunk)",
                 dest.display()
             );
@@ -209,7 +330,10 @@ impl App {
                     json!({"reason": "not_a_mirror"}),
                 );
             }
-            return Err(message.into());
+            message.into()
+        };
+        if !turned && found.done > 0 && first["base_commit"].as_str() != found.head.as_deref() {
+            return Err(foreign());
         }
         if found.done > target {
             return Err(tr!(es: "el espejo ya llega a @{}, más allá de @{target}: un espejo solo avanza (usa una carpeta nueva)", en: "the mirror already reaches @{}, past @{target}: a mirror only moves forward (use a new folder)",
@@ -233,7 +357,7 @@ impl App {
                     break;
                 }
                 piece = ask(json!({
-                    "project": project, "base": found.done, "tip": tip, "offset": bytes.len(),
+                    "project": project, "base": base, "tip": tip, "offset": bytes.len(),
                 }))?;
                 if piece["hash"] != first["hash"] {
                     break;
@@ -253,18 +377,29 @@ impl App {
         let bare = found.bare;
         if !found.exists {
             std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-            git(dest, &["init", "-q"])?;
+            let mut init = Command::new("git");
+            in_repo(&mut init, dest);
+            jig_git::init_args(&mut init, format, false);
+            init.arg(".")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE");
+            jig_git::run_git(init, "init").map_err(|e| e.message)?;
             git(dest, &["symbolic-ref", "HEAD", MAIN])?;
         }
+        let mut last = first["head_commit"].as_str().unwrap_or("").to_string();
         if size > 0 {
             let git_dir = PathBuf::from(git(dest, &["rev-parse", "--absolute-git-dir"])?);
             let file = git_dir.join("jig-download.bundle");
             std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            let fetched = git(dest, &["fetch", "-q", &file.to_string_lossy(), MAIN]);
+            let fetched = match turned {
+                false => git(dest, &["fetch", "-q", &file.to_string_lossy(), MAIN]).map(|_| ()),
+                true => {
+                    fetch_turned(dest, &file, &git_dir.join("jig-convert")).map(|head| last = head)
+                }
+            };
             let _ = std::fs::remove_file(&file);
             fetched?;
         }
-        let last = first["head_commit"].as_str().unwrap_or("");
         let at = |n: u64| {
             git(
                 dest,
@@ -272,6 +407,9 @@ impl App {
             )
         };
         let head = at(target)?;
+        if turned && found.done > 0 && found.head.as_deref() != Some(at(found.done)?.as_str()) {
+            return Err(foreign());
+        }
         if found.done < target {
             if !bare {
                 // The checkout would put two such names into one file.

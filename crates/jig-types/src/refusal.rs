@@ -6,7 +6,19 @@
 use serde_json::Value;
 
 use crate::lang::Text;
-use crate::msg;
+use crate::{msg, tr};
+
+/// The step where a server takes no `land` from a copy, as the `no_land` of an answer of `jigd` says
+/// it: to propose the change to whoever runs the project. `None` where it takes one.
+pub fn propose_step(answer: &Value) -> Option<String> {
+    let no_land = &answer["no_land"];
+    let url = no_land["server"].as_str()?;
+    Some(if no_land["session"] == true {
+        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con una cuenta que tenga permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with an account that has write permission: jig login {url}")
+    } else {
+        tr!(es: "propón tu cambio a quien lleva el proyecto (jig diff lo muestra); con permiso de escritura: jig login {url}", en: "propose your change to whoever runs the project (jig diff shows it); with write permission: jig login {url}")
+    })
+}
 
 /// A code and the text it comes with; a code with several texts lists the most general first.
 const REFUSALS: &[(&str, Text)] = &[

@@ -72,7 +72,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "land",
         msg!(es: "jig land \"por qué\" [--release] [--paths <rutas>] [--notes -] [--follows|--fixes|--relates @N]", en: "jig land \"why\" [--release] [--paths <paths>] [--notes -] [--follows|--fixes|--relates @N]"),
-        msg!(es: "tu cambio entra en el tronco como @N; --release suelta la carpeta si entró.", en: "your change lands on the trunk as @N; --release frees the folder if it landed."),
+        msg!(es: "tu cambio entra en el tronco como @N; --release suelta la carpeta si entró. En una copia, lo de los demás lo trae jig sync.", en: "your change lands on the trunk as @N; --release frees the folder if it landed. In a copy, jig sync brings the others' changes."),
         "ficha",
     ),
     (
@@ -107,8 +107,8 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "release",
-        msg!(es: "jig release [<carpeta>] [--discard]", en: "jig release [<folder>] [--discard]"),
-        msg!(es: "suelta tu carpeta al terminar; <carpeta> (id o ruta) suelta otra tuya, sin --discard.", en: "releases your folder when you are done; <folder> (id or path) releases another of yours, without --discard."),
+        msg!(es: "jig release [<carpeta>] [--discard] [--drop-pending]", en: "jig release [<folder>] [--discard] [--drop-pending]"),
+        msg!(es: "suelta tu carpeta al terminar; <carpeta> (id o ruta) suelta otra tuya, sin --discard. --drop-pending además olvida un land sin respuesta.", en: "releases your folder when you are done; <folder> (id or path) releases another of yours, without --discard. --drop-pending also forgets a land with no answer."),
         "ciclo",
     ),
     (

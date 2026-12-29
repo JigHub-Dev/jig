@@ -202,7 +202,7 @@ impl Server {
         }
         project.ensure_open()?;
         // Refused before anything is touched: a delegated author without `act_as`, long notes.
-        let extras = land_extras(args)?;
+        let extras = land_extras(args, false)?;
         if let Some(n) = extras.notes.as_deref()
             && n.len() > crate::dossier::NOTES_MAX_BYTES
         {

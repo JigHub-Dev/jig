@@ -40,6 +40,9 @@ fn serialize_entries<S: serde::Serializer>(
     map.end()
 }
 
+/// How many bytes each piece of [`Manifest::canonical_pieces`] has, the last one apart.
+const PIECE: usize = 64 * 1024;
+
 /// `name` as a JSON string.
 fn write_name(out: &mut Vec<u8>, name: &str) {
     if name.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
@@ -165,11 +168,31 @@ impl Manifest {
     /// The canonical serialization: compact JSON with sorted keys. Written by hand, byte for byte what
     /// `serde_json` writes of the manifest: every tree that is stored or named goes through here.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let redundant = redundant_dirs(&self.entries);
         // What an entry takes besides its path and the digits of its size and mode.
         let fixed = 160;
         let paths: usize = self.entries.keys().map(|p| p.as_str().len()).sum();
         let mut out = Vec::with_capacity(16 + paths + fixed * self.entries.len());
+        self.write_canonical(&mut out, |_| {});
+        out
+    }
+
+    /// The bytes of [`Manifest::canonical_bytes`], handed to `take` in order and in pieces, without
+    /// ever holding them all: for who only hashes or counts them.
+    pub fn canonical_pieces(&self, mut take: impl FnMut(&[u8])) {
+        // The room above a piece is for the entry that crosses its end.
+        let mut out = Vec::with_capacity(PIECE + 8 * 1024);
+        self.write_canonical(&mut out, |out| {
+            while out.len() >= PIECE {
+                take(&out[..PIECE]);
+                out.drain(..PIECE);
+            }
+        });
+        take(&out);
+    }
+
+    /// Writes the canonical JSON at the end of `out`, calling `written` after each entry.
+    fn write_canonical(&self, out: &mut Vec<u8>, mut written: impl FnMut(&mut Vec<u8>)) {
+        let redundant = redundant_dirs(&self.entries);
         out.extend_from_slice(b"{\"entries\":{");
         let mut first = true;
         for (path, entry) in &self.entries {
@@ -179,7 +202,7 @@ impl Manifest {
             if !std::mem::take(&mut first) {
                 out.push(b',');
             }
-            write_name(&mut out, path.as_str());
+            write_name(out, path.as_str());
             out.extend_from_slice(match entry.kind {
                 EntryKind::File { executable: false } => {
                     b":{\"kind\":{\"type\":\"file\",\"executable\":false},\"hash\":\""
@@ -192,15 +215,15 @@ impl Manifest {
             });
             out.extend_from_slice(&entry.hash.hex_digits());
             out.extend_from_slice(b"\",\"size\":");
-            write_number(&mut out, entry.size);
+            write_number(out, entry.size);
             if let Some(mode) = entry.mode {
                 out.extend_from_slice(b",\"mode\":");
-                write_number(&mut out, mode.into());
+                write_number(out, mode.into());
             }
             out.push(b'}');
+            written(out);
         }
         out.extend_from_slice(b"}}");
-        out
     }
 
     /// The BLAKE3 hash of [`Manifest::canonical_bytes`]; also the manifest's blob hash.

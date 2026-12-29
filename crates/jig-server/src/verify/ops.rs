@@ -193,7 +193,11 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
                     None => server.project(p),
                 })
         }
-        "status" | "sync" | "land" | "resolve" | "adopt" => {
+        // A `child` asked about by its path names only the project.
+        "child" if args.0.get("folder").is_none() => {
+            args.str("project").and_then(|p| server.project(p))
+        }
+        "status" | "sync" | "land" | "resolve" | "adopt" | "child" => {
             args.str("folder").and_then(|f| server.folder_project(f))
         }
         _ => return,
@@ -207,10 +211,19 @@ fn decorate(server: &Server, op: &str, args: &Args<'_>, result: &mut Value) {
         result["agents_test"] = json!(false);
     }
     // What the next step of these answers is depends on it.
-    if matches!(op, "start" | "status" | "sync" | "resolve" | "adopt")
+    if matches!(
+        op,
+        "start" | "status" | "sync" | "resolve" | "adopt" | "child"
+    ) && result.is_object()
         && let Some(no_land) = project.no_land()
     {
         result["no_land"] = no_land;
+    }
+    // The step `adopt` names is a `land`.
+    if op == "adopt"
+        && let Some(step) = jig_types::refusal::propose_step(result)
+    {
+        result["next"] = json!(step);
     }
     match op {
         "start" | "status" | "sync" | "land" | "folders" => {

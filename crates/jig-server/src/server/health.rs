@@ -215,6 +215,8 @@ impl Server {
     pub(super) fn health(&self, args: &Args<'_>) -> Result<Value> {
         let now = now_ms();
         let mut problems: Vec<(&'static str, String)> = Vec::new();
+        // A project says whether it opens by being opened.
+        self.open_all();
 
         if let Some(warning) = self
             .dpop_clock

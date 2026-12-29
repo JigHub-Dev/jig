@@ -184,6 +184,11 @@ impl App {
     ) -> u8 {
         let released = self.release_request(folder, agent);
         if !self.cli.json {
+            // The folder is let go right after: there is nothing left to bring into it.
+            let mut landed = landed;
+            if let Some(result) = landed["result"].as_object_mut() {
+                result.remove("base_tx");
+            }
             self.finish(Ok(landed), |r| {
                 let mut text = render_verify::land(r);
                 // Its last line asks to release: that is what comes next.

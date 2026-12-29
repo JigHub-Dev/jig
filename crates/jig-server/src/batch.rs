@@ -254,6 +254,12 @@ impl Batcher {
         st.running || !st.queue.is_empty()
     }
 
+    /// Whether a `land` is under way, from its request on: before it reaches the queue it has the
+    /// folder to look at.
+    pub(crate) fn landing(&self) -> bool {
+        self.coming.load(Ordering::SeqCst) > 0 || self.busy()
+    }
+
     /// Who waits, oldest first: `(folder, agent, model, task, files, paths, ms waited)`.
     pub(crate) fn waiting(&self) -> Vec<crate::queue::Waiting> {
         lock(&self.state)
@@ -1262,6 +1268,12 @@ impl Project {
             let hash = match hashes.last() {
                 _ if **tree == *job.photo && self.store.contains(&job.photo_hash) => job.photo_hash,
                 Some(before) => self.store.put_manifest_over(before, previous, tree)?,
+                // The tip's tree is at hand: stored against it, nothing is read back.
+                None if c.tip.0 > 0 => {
+                    let at_tip = self.store.record_head(c.tip)?.manifest;
+                    self.store
+                        .put_manifest_over(&at_tip, c.tip_manifest, tree)?
+                }
                 None => self.store.put_manifest(tree)?,
             };
             hashes.push(hash);
@@ -1362,6 +1374,8 @@ impl Project {
                 "entered": change_summary(&diff(&job.photo, &trees[i]), LIST_CAP),
                 "joined": joined_list(&member.planned.joined),
                 "renumbered": renumbered_list(&member.planned.renumbered),
+                // Always said, empty too: without it a copy takes the server to be an older one.
+                "moved": member.planned.moved.iter().map(|m| m.to.as_str()).collect::<Vec<_>>(),
                 "regenerated": if i + 1 == size { regenerated_paths.clone() } else { Vec::new() },
                 "regenerate_pending": if i + 1 == size {
                     Vec::new()
@@ -1471,20 +1485,18 @@ impl Project {
                     Err(e) => failure = Some(e),
                 }
             } else {
-                for ((member, record), tree) in c.members.iter().zip(&records).zip(&trees) {
-                    let _as = jobs[member.job].writer.clone().enter();
-                    // Just stored: `append`, and whoever reads the new tip, need not rebuild it.
+                // One flush for the batch: nobody is answered before it, and the tip does not move
+                // until it is done. Each change is still admitted on its own.
+                // Just stored: whoever reads the new tip need not rebuild it.
+                for (record, tree) in records.iter().zip(&trees) {
                     self.store
                         .remember_manifest(&record.manifest, Arc::clone(tree));
-                    match self.store.append(record) {
-                        Ok(()) => appended += 1,
-                        Err(e) => {
-                            failure = Some(e);
-                            break;
-                        }
-                    }
-                    crate::util::crash_point("land_between_appends");
                 }
+                (appended, failure) =
+                    self.store
+                        .append_prefix(&records, c.tip_manifest, &trees, |at| {
+                            jobs[c.members[at].job].writer.clone().enter()
+                        });
             }
             // A window that opened since the admission: what did not enter is not remembered as if it had.
             if failure.as_ref().is_some_and(|e| {

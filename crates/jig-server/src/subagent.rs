@@ -494,6 +494,14 @@ impl Project {
         let planned: Vec<BTreeSet<String>> = self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
             ctx.require_busy()?;
+            // Each group enters through `land`, which would send a waiting one first without a word
+            // of it: the split is not started.
+            if !dry_run && let Some(reason) = ctx.waiting_reason()? {
+                let reason = reason.lines().next().unwrap_or_default();
+                return Err(JigError::invalid(tr!(es: "hay un envío pendiente «{reason}» y jig split no lo envía: entra primero el primer grupo con jig land --paths, que lo envía antes, y repite el split con el resto", en: "a land is still waiting “{reason}” and jig split does not send it: land the first group with jig land --paths, which sends it first, then run the split again with the rest"))
+                .with_details(json!({"reason": "pending_land"}))
+                .with_next("jig land --paths"));
+            }
             let photo = ctx.photo("split")?;
             let mine = draft(&ctx.base()?, &photo.manifest);
             let cfg = ctx.p.tip_config()?;

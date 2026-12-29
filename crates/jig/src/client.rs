@@ -196,7 +196,7 @@ impl Client {
                     project,
                 )),
                 Err(e) => Err(Unavailable(
-                    tr!(es: "no hay respuesta de {}: {}. Vuelve a intentarlo cuando haya conexión", en: "no answer from {}: {}. Try again when you have a connection",
+                    tr!(es: "no hay respuesta de {}: {}. Esto necesita conexión: vuelve a intentarlo cuando la haya", en: "no answer from {}: {}. This needs a connection: try again when you have one",
                         remote.url(),
                         e.message
                     ),

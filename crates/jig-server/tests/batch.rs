@@ -635,11 +635,11 @@ fn a_batch_equals_landing_the_same_changes_one_at_a_time() {
     }
 }
 
-/// A server that dies before the first record of a group, and between two of them: what entered is
-/// whole and in order, nothing else is there, and the rest enters once when it is asked again.
+/// A server that dies before the records of a batch are written, and halfway through writing them:
+/// none of them was answered, none is in the trunk, and each enters once when it is asked again.
 #[test]
-fn a_group_cut_between_two_of_its_changes_leaves_whole_the_ones_that_entered() {
-    for (point, entered) in [("land_before_append", 0), ("land_between_appends#3", 3)] {
+fn a_batch_cut_before_its_flush_answers_nobody_and_enters_each_change_once() {
+    for (point, entered) in [("land_before_append", 0), ("group_between", 0)] {
         let mut d = Daemon::launch();
         let p = synthetic_project(&[("jig.toml", "[batch]\nwindow_ms = 1500\n")]);
         d.import("demo", p.path(), true);
@@ -654,13 +654,18 @@ fn a_group_cut_between_two_of_its_changes_leaves_whole_the_ones_that_entered() {
         d.stop();
         d.set_env("JIG_FAULT", point);
         d.restart();
-        let _asking: Vec<_> = (0..n)
+        let asking: Vec<_> = (0..n)
             .map(|i| common::send_and_forget(&d.socket(), &format!("req-{i}"), "land", args(i)))
             .collect();
         assert!(
             common::wait_until(Duration::from_secs(60), || d.has_exited()),
             "{point} was never reached"
         );
+        for mut stream in asking {
+            let mut said = String::new();
+            let _ = std::io::Read::read_to_string(&mut stream, &mut said);
+            assert!(!said.contains(r#""ok":true"#), "{point}: {said}");
+        }
         d.clear_env();
         d.restart();
         let first = each_adds_its_own(&d);

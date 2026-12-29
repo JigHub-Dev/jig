@@ -174,7 +174,11 @@ impl<'a> Here<'a> {
     /// One content by itself, with `cat`.
     fn one(&self, n: u64, path: &str) -> Result<Vec<u8>, String> {
         let args = json!({"project": self.project, "tx": n, "path": path, "no_copy": true});
-        let file = self.app.asked("cat", args)?;
+        let file = self.app.asked("cat", args.clone())?;
+        let file = match moved(&file) {
+            true => self.app.asked("cat", args)?,
+            false => file,
+        };
         content_of(&file).map_err(|e| tr!(es: "no se pudo leer {path} de @{n}: {e}", en: "could not read {path} at @{n}: {e}"))
     }
 }
@@ -221,7 +225,11 @@ impl Origin for Here<'_> {
 
     fn private(&self, n: u64) -> Result<Vec<Glob>, String> {
         let args = json!({"project": self.project, "tx": n, "path": "jig.toml", "no_copy": true});
-        match self.app.request("cat", args) {
+        let mut reply = self.app.request("cat", args.clone());
+        if reply.as_ref().is_ok_and(|reply| moved(&reply["result"])) {
+            reply = self.app.request("cat", args);
+        }
+        match reply {
             Ok(reply) => {
                 let bytes = content_of(&reply["result"])
                     .map_err(|e| tr!(es: "jig.toml: {e}", en: "jig.toml: {e}"))?;
@@ -252,6 +260,13 @@ impl Origin for Here<'_> {
         self.app
             .asked("show", json!({"project": self.project, "tx": n}))
     }
+}
+
+/// Whether the file a `cat` named is gone: packed since, and asking again gives the content.
+fn moved(file: &Value) -> bool {
+    file["blob"].as_str().is_some_and(|blob| {
+        std::fs::symlink_metadata(blob).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// The content a `cat` answered: the file it names (`blob`, also what a server that does not know

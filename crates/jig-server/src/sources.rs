@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::usage::Intake;
 use crate::util::Result;
-use jig_git::{git, git_err};
+use jig_git::{ObjectFormat, git, git_err, init_args};
 
 fn refused(reason: &str, message: impl Into<String>) -> JigError {
     JigError::new(ErrorCode::Forbidden, message).with_details(json!({"reason": reason}))
@@ -363,12 +363,23 @@ fn harmless_key(key: &str) -> bool {
     }
 }
 
+/// The two keys `init` writes for a repository with SHA-256 names or `reftable` references, and only
+/// with the values that say that: neither names a program, a file or a directory.
+fn harmless_format(key: &str, value: &[u8]) -> bool {
+    match key {
+        "extensions.objectformat" => matches!(value, b"sha1" | b"sha256"),
+        "extensions.refstorage" => matches!(value, b"files" | b"reftable"),
+        _ => false,
+    }
+}
+
 /// Reads the configuration of the repository as a plain file (no includes) and refuses any key that is
-/// not [`harmless_key`].
-fn check_config(git_dir: &Path) -> Result<()> {
+/// not [`harmless_key`] nor [`harmless_format`]. Answers the object format it names.
+fn check_config(git_dir: &Path) -> Result<ObjectFormat> {
+    let mut format = ObjectFormat::Sha1;
     let file = git_dir.join("config");
     if !file.exists() {
-        return Ok(());
+        return Ok(format);
     }
     let out = git(None)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -388,21 +399,31 @@ fn check_config(git_dir: &Path) -> Result<()> {
         ));
     }
     for item in out.stdout.split(|b| *b == 0).filter(|i| !i.is_empty()) {
-        let key = item.split(|b| *b == b'\n').next().unwrap_or_default();
+        let mut parts = item.splitn(2, |b| *b == b'\n');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next().unwrap_or_default();
         let key = String::from_utf8_lossy(key);
-        if !harmless_key(&key) {
+        if !harmless_key(&key) && !harmless_format(&key, value) {
             return Err(borrowed(
                 &tr!(es: "su configuración tiene {key}", en: "its configuration has {key}"),
             ));
         }
+        if key == "extensions.objectformat" && value == b"sha256" {
+            format = ObjectFormat::Sha256;
+        }
     }
-    Ok(())
+    Ok(format)
 }
 
 /// The git directory of a repository somebody else wrote, checked before anything reads it for a
 /// request from the network: inside the import roots, self-contained (no link, no `commondir`, no
 /// borrowed objects), with no hook and no configuration beyond the harmless.
 pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
+    Ok(checked_git_dir(intake, repo)?.0)
+}
+
+/// [`foreign_git_dir`], with the object format of the repository.
+fn checked_git_dir(intake: &Intake, repo: &str) -> Result<(PathBuf, ObjectFormat)> {
     if !repo.starts_with('/') {
         return Err(JigError::invalid(
             tr!(es: "el repositorio es una ruta absoluta", en: "the repository is an absolute path"),
@@ -461,8 +482,8 @@ pub(crate) fn foreign_git_dir(intake: &Intake, repo: &str) -> Result<PathBuf> {
             }
         }
     }
-    check_config(&git_dir)?;
-    Ok(git_dir)
+    let format = check_config(&git_dir)?;
+    Ok((git_dir, format))
 }
 
 /// A bare repository of jig's own that borrows the objects of a foreign one: `git` runs here, so the
@@ -498,15 +519,17 @@ impl OutsideRepo {
 
 /// [`foreign_git_dir`], then an [`OutsideRepo`] over its objects. The foreign one is only read.
 pub(crate) fn borrow_objects(intake: &Intake, repo: &str) -> Result<OutsideRepo> {
-    let git_dir = foreign_git_dir(intake, repo)?;
+    let (git_dir, format) = checked_git_dir(intake, repo)?;
     let outside = OutsideRepo {
         trust: trust_file(&git_dir)?,
         shim: tempfile::tempdir()
             .map_err(|e| JigError::from(e).server_path(std::env::temp_dir()))?,
     };
-    let out = outside
-        .git(None)
-        .args(["init", "-q", "--bare", "--template="])
+    let mut init = outside.git(None);
+    // Of the same format: objects are only borrowed between repositories that name them alike.
+    init_args(&mut init, format, true);
+    let out = init
+        .arg("--template=")
         .arg(outside.path())
         .output()
         .map_err(|e| {

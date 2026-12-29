@@ -1716,6 +1716,7 @@ impl Ahead {
                 max_loose_bytes: None,
                 keep_old_packs: true,
                 cache_bytes: 16 << 20,
+                pause: &|| {},
             })?;
         }
         Ok(())

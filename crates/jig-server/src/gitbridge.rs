@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use jig_git::{
     CatFile, Header, IDENT_EMAIL_MAX, IDENT_NAME_MAX, LOG_FORMAT, MAX_TOKEN_BYTES, MirrorOpts,
-    Parsed, Raw, git, git_err, parse_message, read_raws, run_git, stream_commits,
+    ObjectFormat, Parsed, Raw, git, git_err, init_args, parse_message, read_raws, run_git,
+    stream_commits,
 };
 use jig_store::Store;
 use jig_types::{
@@ -50,9 +51,6 @@ pub(crate) const MANIFEST_ENTRY_BYTES: u64 = 140;
 
 /// How `git_push` runs `git` in a directory: as it is for the local socket, isolated for the network.
 type GitIn<'a> = &'a dyn Fn(Option<&Path>) -> std::process::Command;
-
-/// The tree Git calls empty.
-pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 // ---- messages and identities ----
 
@@ -586,7 +584,7 @@ pub(crate) fn import_history(
                 "--no-renames",
                 "--no-abbrev",
                 "--root",
-                EMPTY_TREE,
+                ObjectFormat::of_id(&header.sha).empty_tree(),
                 &header.sha,
             ]);
             raws_of(tree, caps.max_changes())?
@@ -911,13 +909,28 @@ impl Project {
     }
 
     pub(crate) fn mirror_dir(&self) -> PathBuf {
-        self.mirrors().join(format!("{}.git", self.name))
+        self.mirror_dir_as(ObjectFormat::Sha1)
+    }
+
+    /// The mirror for repositories of `format`: what has SHA-256 names is apart, and is only made
+    /// when such a repository pushes or pulls.
+    pub(crate) fn mirror_dir_as(&self, format: ObjectFormat) -> PathBuf {
+        let name = format!("{}.git", self.name);
+        match format {
+            ObjectFormat::Sha1 => self.mirrors().join(name),
+            ObjectFormat::Sha256 => self.mirrors().join(format.name()).join(name),
+        }
     }
 
     // lang:begin
     /// Brings the server's bare mirror of the trunk up to date: `(path, head sha, tip)`.
     pub(crate) fn mirror_sync(&self) -> Result<(PathBuf, String, u64)> {
-        let dir = self.mirror_dir();
+        self.mirror_sync_as(ObjectFormat::Sha1)
+    }
+
+    /// [`Project::mirror_sync`] of the mirror whose commits have names of `format`.
+    pub(crate) fn mirror_sync_as(&self, format: ObjectFormat) -> Result<(PathBuf, String, u64)> {
+        let dir = self.mirror_dir_as(format);
         let tip = self.store.tip();
         if tip.0 == 0 {
             return Err(JigError::invalid(
@@ -929,7 +942,19 @@ impl Project {
             push: None,
             marks: &[],
         };
-        let run = || jig_git::export_to(&self.store, &dir, &opts, true);
+        let run = || {
+            // `export_to` makes SHA-1 ones, and keeps the format of one that is there.
+            if format != ObjectFormat::Sha1 && !dir.join("HEAD").is_file() {
+                let mut init = git(None);
+                init_args(&mut init, format, true);
+                init.arg(&dir);
+                run_git(init, "init")?;
+                let mut head = git(Some(&dir));
+                head.args(["symbolic-ref", "HEAD", "refs/heads/main"]);
+                run_git(head, "symbolic-ref")?;
+            }
+            jig_git::export_to(&self.store, &dir, &opts, true)
+        };
         let out = match run() {
             Err(e) if e.code == ErrorCode::Conflict && dir.exists() => {
                 // A cache that no longer matches the trunk is only a cache: rebuild it.
@@ -939,7 +964,10 @@ impl Project {
             other => other?,
         };
         let head = out["head"].as_str().unwrap_or_default().to_string();
-        self.mirror_note(&head, tip.0);
+        // What the project says of its mirror is of the SHA-1 one.
+        if format == ObjectFormat::Sha1 {
+            self.mirror_note(&head, tip.0);
+        }
         Ok((dir, head, tip.0))
     }
 
@@ -967,9 +995,9 @@ impl Project {
     ) -> Result<Value> {
         // Object names only: no reference of the foreign repository is looked up.
         for (name, value) in [("sha", sha), ("base", base)] {
-            if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !matches!(value.len(), 40 | 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(JigError::invalid(
-                    tr!(es: "{name} es el SHA de 40 caracteres de una confirmación", en: "{name} is the 40-character SHA of a commit"),
+                    tr!(es: "{name} es el SHA entero de una confirmación (40 o 64 caracteres)", en: "{name} is the whole SHA of a commit (40 or 64 characters)"),
                 ));
             }
         }
@@ -993,7 +1021,9 @@ impl Project {
         git_in: GitIn<'_>,
         max_bytes: u64,
     ) -> Result<Value> {
-        let (_, head, tip) = self.mirror_sync()?;
+        // The head the client saw is of the mirror of its own repository's format.
+        let format = ObjectFormat::of_id(base);
+        let (_, head, tip) = self.mirror_sync_as(format)?;
         if head != base {
             return Err(JigError::new(
                 ErrorCode::Conflict,
@@ -1084,7 +1114,7 @@ impl Project {
         );
         let entered =
             self.replay_in_scratch(&task, repo, base, tip, &commits, git_in, max_bytes)?;
-        let (_, head, tip) = self.mirror_sync()?;
+        let (_, head, tip) = self.mirror_sync_as(format)?;
         let mut response = json!({
             "commits": entered.len(),
             "tx": tip,

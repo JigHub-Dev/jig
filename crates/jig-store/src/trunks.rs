@@ -173,8 +173,9 @@ impl Store {
                 meta.name
             )));
         }
+        let listed = crate::pack::Listed::default();
         let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h, recent| {
-            self.blobs.logged(h, recent)
+            self.blobs.logged_listed(h, recent, &listed)
         })?;
         let info: ProjectInfo = self.info.clone();
         let store = Store {

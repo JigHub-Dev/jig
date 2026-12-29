@@ -432,6 +432,7 @@ fn repack(store: &Store) {
             keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
+            pause: &|| {},
         })
         .unwrap();
     assert!(report.loose_packed > 0, "{report:?}");
@@ -640,7 +641,8 @@ fn a_manifest_rebuilt_while_copying_is_not_rebuilt_to_verify_the_new_backup() {
         }];
         store.append(&record).unwrap();
     }
-    let kept = manifests::list_records_in(&project_dir(home.path(), "demo").join("blobs")).len();
+    let kept =
+        manifests::list_records_in(&project_dir(home.path(), "demo").join("blobs"), &|| {}).len();
     assert!(kept >= 5, "{kept} records");
     let dest = tempfile::tempdir().unwrap();
     REBUILT.with(|n| n.set(0));
@@ -926,6 +928,7 @@ fn chains_home() -> (tempfile::TempDir, Store) {
             keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
+            pause: &|| {},
         })
         .unwrap();
     (home, store)

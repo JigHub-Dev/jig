@@ -218,6 +218,23 @@ fn validate_rule_budget(store: &Store, new_trunk: &Manifest, tip: &Manifest) -> 
     jig_scan::TreeRules::of_tree(new_trunk, |entry| store.read(&entry.hash)).map(|_| ())
 }
 
+/// The waiting change is in the trunk and this command's went after it: whatever became of the
+/// second, the answer names the first.
+fn name_waiting(answer: &mut Result<Value>, waiting: (u64, &str), motive: &str) {
+    let ours = answer.as_ref().ok().filter(|r| r["landed"] == true);
+    let ours = ours.and_then(|r| r["tx"].as_u64()).map(|tx| (tx, motive));
+    say(answer, &jig_types::lang::waiting_landed(waiting, ours));
+}
+
+/// Adds `said` to the answer, or to the details of its refusal.
+fn say(answer: &mut Result<Value>, said: &str) {
+    let holder = match answer {
+        Ok(response) => response,
+        Err(e) => &mut e.details,
+    };
+    jig_types::lang::add_notice(holder, said);
+}
+
 impl Project {
     /// `land(folder, motive)`: the folder's change enters the trunk, or an exact report comes back.
     pub fn land(
@@ -235,6 +252,8 @@ impl Project {
         }
         let trial = jig_store::Trial::new(false);
         let _coming = self.batcher.announce();
+        let mut waited = None;
+        let mut unsent = None;
         let landed = trial.run(|| {
             self.with_folder(folder, |ctx| {
                 ctx.check_owner(caller)?;
@@ -245,17 +264,40 @@ impl Project {
                 self.ensure_open()?;
                 ctx.require_busy()?;
                 // A `land` of a replica whose answer never arrived goes first, exactly as it was sent.
-                if let Some(replica) = self.replica()
-                    && let Some(answered) = ctx.resume_land(
-                        &replica,
-                        ctx.p
-                            .dossier
-                            .extras_for(&ctx.card.id)
-                            .is_some_and(|e| e.clobber_guard),
-                    )?
+                let asked = ctx.p.dossier.extras_for(&ctx.card.id).unwrap_or_default();
+                // One saved longer ago than its server remembers may enter twice: a person says so
+                // first (`jig` notes the yes on the file).
+                let kept = std::fs::metadata(ctx.path().join(".jig/pending.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|at| at.elapsed().ok());
+                if let Some(age) = kept
+                    && !asked.dry_run
+                    && jig_types::land_answer_forgotten(age)
                 {
+                    let reason = ctx.waiting_reason()?.unwrap_or_default();
+                    let reason = reason.lines().next().unwrap_or_default();
+                    let days = age.as_secs() / (24 * 3600);
+                    return Err(JigError::new(
+                        ErrorCode::Conflict,
+                        tr!(es: "hay un envío pendiente «{reason}» guardado hace {days} días, más de lo que el servidor recuerda: si ya había entrado, enviarlo otra vez podría repetir líneas. No se ha enviado y sigue pendiente. Mira jig log; después, jig land \"por qué\" desde tu terminal pregunta antes de enviarlo, y jig release --discard --drop-pending lo olvida", en: "a land “{reason}” has been waiting for {days} days, longer than the server remembers: if it had already landed, sending it again could repeat lines. It was not sent and is still waiting. Check jig log; then jig land \"why\" from your terminal asks before sending it, and jig release --discard --drop-pending forgets it"),
+                    )
+                    .with_details(json!({"reason": "pending_old", "days": days}))
+                    .with_next("jig log"));
+                }
+                // A dry run enters nothing, so the waiting one stays where it is and is only named.
+                if asked.dry_run {
+                    unsent = ctx.waiting_reason()?;
+                } else if let Some(replica) = self.replica()
+                    && let Some((reason, answered)) =
+                        ctx.resume_land(&replica, asked.clobber_guard, asked.author.as_deref())?
+                {
+                    if answered["landed"] == true {
+                        waited = answered["tx"].as_u64().map(|tx| (tx, reason));
+                    }
                     let photo = ctx.photo("land")?;
                     if jig_core::draft(&ctx.base()?, &photo.manifest).is_empty() {
+                        waited = None;
                         return Ok(answered);
                     }
                 }
@@ -263,7 +305,13 @@ impl Project {
             })
         });
         // A change that entered is answered as such, even when its folder cannot be brought up.
-        let landed = landed.or_else(|e| self.entered_anyway(folder, request_id, e));
+        let mut landed = landed.or_else(|e| self.entered_anyway(folder, request_id, e));
+        if let Some((tx, reason)) = waited {
+            name_waiting(&mut landed, (tx, &reason), motive);
+        }
+        if let Some(reason) = unsent {
+            say(&mut landed, &jig_types::lang::waiting_unsent(&reason));
+        }
         // A refusal for room leaves nothing stored.
         if matches!(&landed, Err(e) if e.code == ErrorCode::QuotaExceeded) {
             self.forget_refused(folder, trial.stored(), true);
@@ -869,6 +917,7 @@ impl FolderCtx<'_> {
                 replace: &extras.replace,
                 clobber_guard: extras.clobber_guard,
                 review: extras.review.clone(),
+                author: extras.author.as_deref(),
                 expect: &expect,
                 dossier: &dossier,
             };

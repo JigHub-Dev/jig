@@ -1,8 +1,10 @@
 // lang:file
 //! `jig remove @N`: takes an old change out of the trunk. Without `--prepare` it only reports; with
 //! it, it gets a work folder with what can go on its own already undone, and the list of the rest.
-//! All of it is done here with what any server answers (`show`, `cat`, `log`, `blame`, `start`);
-//! the inversion itself is `jig_core::invert`.
+//! All of it is done here with what any server answers (`show`, `trunk_tree`, `trunk_blobs`,
+//! `trunk_records`, `log`, `start`); the inversion itself is `jig_core::invert`, and who wrote the
+//! lines in the way is worked out here as `blame` does. Trees, contents and records are asked for
+//! whole, so the requests do not grow with the files.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,10 +16,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use jig_core::blame::{Step, brief, owners};
 use jig_core::{Kept, Lines, Outcome, Span, is_migration, line_hunks, split_lines, undo_file};
 use jig_scan::{RULE_FILES, TreeRules, is_builtin_ignored_name};
 use jig_types::lang;
-use jig_types::{RelPath, msg, tr};
+use jig_types::{Change as Op, ChangeOp, EntryKind, Hash, Manifest, RelPath, msg, tr};
 use serde_json::{Value, json};
 
 use crate::clash::symbols;
@@ -37,6 +40,8 @@ const MAX_FILES: usize = 300;
 const MAX_BYTES: u64 = 2 << 20;
 /// The biggest file searched for the names that go.
 const SEARCH_BYTES: u64 = 1 << 20;
+/// The most contents named in one `trunk_blobs`.
+const BLOBS: usize = 512;
 /// Requests in flight.
 const WORKERS: usize = 8;
 /// How long one request waits for a server that limits reads (a big removal reads many files).
@@ -50,8 +55,9 @@ static NOTICE: AtomicU8 = AtomicU8::new(QUIET);
 const QUIET: u8 = 0;
 const SAID: u8 = 1;
 const ANSWERING: u8 = 2;
-/// The most renames followed for one file.
+/// The most renames followed for one file, and the most `blame` follows back.
 const HOPS: usize = 5;
+const BLAME_HOPS: usize = 20;
 /// The most entries of a list on screen, and the most lines of the whole answer.
 const LIST: usize = 8;
 const SCREEN: usize = 30;
@@ -105,11 +111,85 @@ enum Odd {
 struct Held {
     data: Vec<u8>,
     executable: bool,
-    hash: String,
     odd: Option<Odd>,
 }
 
 type Files = HashMap<(u64, String), Option<Held>>;
+
+/// What was brought from the server, so that nothing is asked twice.
+#[derive(Default)]
+struct Trunk {
+    trees: HashMap<u64, Manifest>,
+    blobs: HashMap<Hash, Vec<u8>>,
+    /// The changes after the oldest one asked about, oldest first.
+    later: Option<Vec<Later>>,
+}
+
+/// One change of the trunk, as `trunk_records` tells it.
+struct Later {
+    tx: u64,
+    motive: String,
+    changes: Vec<Op>,
+}
+
+impl Later {
+    fn of(&self, path: &str) -> Option<&ChangeOp> {
+        let change = self.changes.iter().find(|c| c.path.as_str() == path)?;
+        Some(&change.op)
+    }
+}
+
+/// One step back in the history of a file: the change, and the version it found if it found one,
+/// with the first and last trees that hold it.
+struct Wrote {
+    tx: u64,
+    before: Option<(Hash, u64, u64)>,
+}
+
+impl Trunk {
+    fn entry(&self, tx: u64, path: &str) -> Option<&jig_types::Entry> {
+        self.trees.get(&tx)?.entries.get(&RelPath::new(path).ok()?)
+    }
+
+    /// The newest change after `since` that touched `path`, or else something under it.
+    fn touched(&self, path: &str, since: u64) -> Option<u64> {
+        let later = self.later.as_deref()?;
+        let under =
+            |c: &Op| (c.path.as_str().strip_prefix(path)).is_some_and(|rest| rest.starts_with('/'));
+        let exact = later.iter().any(|l| l.of(path).is_some());
+        later
+            .iter()
+            .rev()
+            .take_while(|l| l.tx > since)
+            .find(|l| match exact {
+                true => l.of(path).is_some(),
+                false => l.changes.iter().any(under),
+            })
+            .map(|l| l.tx)
+    }
+}
+
+fn motive_of(trunk: &Trunk, tx: u64) -> String {
+    let later = trunk.later.as_deref().unwrap_or_default();
+    later
+        .binary_search_by_key(&tx, |l| l.tx)
+        .map_or_else(|_| String::new(), |at| brief(&later[at].motive))
+}
+
+/// A page of bytes, as the `trunk_*` answers carry them.
+fn page_of(data: &Value) -> Result<Vec<u8>, Fail> {
+    STANDARD
+        .decode(data.as_str().unwrap_or(""))
+        .map_err(|_| unreadable())
+}
+
+fn unreadable() -> Fail {
+    Fail::Down(
+        msg!(es: "el servidor no envió lo que se le pidió", en: "the server did not send what was asked for")
+            .get()
+            .to_string(),
+    )
+}
 
 /// Why a file is not touched.
 #[derive(Clone, PartialEq, Eq)]
@@ -1201,57 +1281,139 @@ impl App {
         }
     }
 
-    fn held(&self, project: &str, tx: u64, path: &str) -> Result<Option<Held>, Fail> {
-        let args = json!({"project": project, "tx": tx, "path": path, "inline": true, "length": MAX_BYTES + 1});
-        let r = match self.ask("cat", args) {
-            Ok(r) => r,
-            Err(Fail::Server { error, .. }) if error["code"] == "NotFound" => return Ok(None),
-            // A directory has no content.
-            Err(Fail::Server { error, .. }) if error["code"] == "Unsupported" => {
-                return Ok(Some(Held {
-                    data: Vec::new(),
-                    executable: false,
-                    hash: String::new(),
-                    odd: Some(Odd::Dir),
-                }));
-            }
-            Err(fail) => return Err(fail),
-        };
-        let data = match (r["content"].as_str(), r["content_base64"].as_str()) {
-            (Some(text), _) => text.as_bytes().to_vec(),
-            (None, Some(coded)) => STANDARD.decode(coded).unwrap_or_default(),
-            (None, None) => Vec::new(),
-        };
-        let odd = if r["kind"] == "symlink" {
-            Some(Odd::Link)
-        } else if r["kind"] == "dir" {
-            Some(Odd::Dir)
-        } else if r["size"].as_u64().unwrap_or(0) > MAX_BYTES || r["eof"] == false {
-            Some(Odd::Huge)
-        } else {
-            None
-        };
-        Ok(Some(Held {
-            data,
-            executable: r["executable"] == true,
-            hash: r["hash"].as_str().unwrap_or("").to_string(),
-            odd,
-        }))
+    /// Brings the tree of `@tx`, if it is not here yet.
+    fn tree(&self, project: &str, tx: u64, trunk: &mut Trunk) -> Result<(), Fail> {
+        if trunk.trees.contains_key(&tx) {
+            return Ok(());
+        }
+        let mut args = json!({"project": project, "tx": tx});
+        let mut bytes = Vec::new();
+        loop {
+            let page = self.ask("trunk_tree", args.clone())?;
+            bytes.extend(page_of(&page["data"])?);
+            let Some(next) = page["next"].as_u64() else {
+                break;
+            };
+            args["offset"] = json!(next);
+        }
+        let tree = Manifest::from_bytes(&bytes).map_err(|_| unreadable())?;
+        trunk.trees.insert(tx, tree);
+        Ok(())
     }
 
-    /// Reads the files of `keys` that are not read yet.
+    /// Brings the contents `wanted` of the tree of `@tx`, many in each answer.
+    fn contents(
+        &self,
+        project: &str,
+        tx: u64,
+        wanted: &[Hash],
+        trunk: &mut Trunk,
+    ) -> Result<(), Fail> {
+        let (mut at, mut offset, mut bytes) = (0, 0, Vec::new());
+        while at < wanted.len() {
+            let hashes: Vec<String> = wanted[at..].iter().take(BLOBS).map(Hash::to_hex).collect();
+            let args = json!({"project": project, "tx": tx, "hashes": hashes, "offset": offset});
+            let reply = self.ask("trunk_blobs", args)?;
+            let before = (at, offset);
+            for blob in reply["blobs"].as_array().into_iter().flatten() {
+                bytes.extend(page_of(&blob["data"])?);
+                if let Some(next) = blob["next"].as_u64() {
+                    offset = next;
+                    break;
+                }
+                let data = std::mem::take(&mut bytes);
+                let hash = *wanted.get(at).ok_or_else(unreadable)?;
+                if Hash::of(&data) != hash {
+                    return Err(unreadable());
+                }
+                trunk.blobs.insert(hash, data);
+                (at, offset) = (at + 1, 0);
+            }
+            if (at, offset) == before {
+                return Err(unreadable());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the files of `keys` that are not read yet: the tree of each change, then its contents.
     fn fetch(
         &self,
         project: &str,
         keys: BTreeSet<(u64, String)>,
+        trunk: &mut Trunk,
         files: &mut Files,
     ) -> Result<(), Fail> {
         let keys: Vec<(u64, String)> = keys
             .into_iter()
             .filter(|k| !files.contains_key(k))
             .collect();
-        let read = together(&keys, |(tx, path)| self.held(project, *tx, path))?;
-        files.extend(keys.into_iter().zip(read));
+        let mut wanted: BTreeMap<u64, Vec<Hash>> = BTreeMap::new();
+        let mut asked = HashSet::new();
+        for (tx, path) in &keys {
+            self.tree(project, *tx, trunk)?;
+            if let Some(e) = trunk.entry(*tx, path)
+                && e.kind != EntryKind::Dir
+                && e.size <= MAX_BYTES
+                && !trunk.blobs.contains_key(&e.hash)
+                && asked.insert(e.hash)
+            {
+                wanted.entry(*tx).or_default().push(e.hash);
+            }
+        }
+        for (tx, hashes) in wanted {
+            self.contents(project, tx, &hashes, trunk)?;
+        }
+        for (tx, path) in keys {
+            let held = trunk.entry(tx, &path).map(|e| {
+                let odd = match e.kind {
+                    EntryKind::Symlink => Some(Odd::Link),
+                    EntryKind::Dir => Some(Odd::Dir),
+                    EntryKind::File { .. } => (e.size > MAX_BYTES).then_some(Odd::Huge),
+                };
+                // A huge file is not brought; one byte keeps it from looking empty.
+                let data = match trunk.blobs.get(&e.hash) {
+                    Some(data) => data.clone(),
+                    None => vec![0; usize::from(odd == Some(Odd::Huge))],
+                };
+                Held {
+                    data,
+                    executable: matches!(e.kind, EntryKind::File { executable: true }),
+                    odd,
+                }
+            });
+            files.insert((tx, path), held);
+        }
+        Ok(())
+    }
+
+    /// Brings the records after `@after`, all of them: which paths each change touched.
+    fn later(&self, project: &str, after: u64, trunk: &mut Trunk) -> Result<(), Fail> {
+        if trunk.later.is_some() {
+            return Ok(());
+        }
+        let mut args = json!({"project": project, "from": after + 1});
+        let mut bytes = Vec::new();
+        loop {
+            let page = self.ask("trunk_records", args.clone())?;
+            bytes.extend(page_of(&page["data"])?);
+            if !page["next"].is_object() {
+                break;
+            }
+            args["from"] = page["next"]["from"].clone();
+            args["offset"] = page["next"]["offset"].clone();
+        }
+        let mut later = Vec::new();
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let mut record: Value = serde_json::from_slice(line).map_err(|_| unreadable())?;
+            later.push(Later {
+                tx: record["id"].as_u64().ok_or_else(unreadable)?,
+                motive: record["motive"].as_str().unwrap_or("").to_string(),
+                changes: serde_json::from_value(record["changes"].take())
+                    .map_err(|_| unreadable())?,
+            });
+        }
+        trunk.later = Some(later);
         Ok(())
     }
 
@@ -1340,6 +1502,182 @@ impl App {
         Ok(found)
     }
 
+    /// The files of the diff of `@tx`, renames paired; each change is asked for once.
+    fn files_of<'a>(
+        &self,
+        project: &str,
+        tx: u64,
+        shown: &'a mut HashMap<u64, Value>,
+    ) -> Result<&'a [Value], Fail> {
+        let shown = match shown.entry(tx) {
+            Entry::Occupied(seen) => seen.into_mut(),
+            Entry::Vacant(unseen) => {
+                let args = json!({"project": project, "tx": tx, "diff": true, "stat": true});
+                unseen.insert(self.ask("show", args)?)
+            }
+        };
+        Ok(shown["diff"]["files"].as_array().map_or(&[], Vec::as_slice))
+    }
+
+    /// The changes after `oldest` that wrote the file at `path` of the tip, newest first, back
+    /// through renames: the walk of `blame`. `None` when the records do not join up (a reader of a
+    /// public project is not told of hidden files).
+    fn wrote(
+        &self,
+        project: &str,
+        (path, now): (&str, Hash),
+        (oldest, tip): (u64, u64),
+        trunk: &Trunk,
+        shown: &mut HashMap<u64, Value>,
+    ) -> Result<Option<Vec<Wrote>>, Fail> {
+        let later = trunk.later.as_deref().unwrap_or_default();
+        let (mut path, mut now, mut upto) = (path.to_string(), now, tip);
+        let mut steps: Vec<Wrote> = Vec::new();
+        let mut hops = 0;
+        let mut at = later.len();
+        while at > 0 {
+            at -= 1;
+            let record = &later[at];
+            let tx = record.tx;
+            let Some(op) = record.of(&path).filter(|_| tx <= upto) else {
+                continue;
+            };
+            let (after, before) = match op {
+                // A delete between two lives of the file: the live one starts at the next add.
+                ChangeOp::Delete(_) => continue,
+                ChangeOp::Modify { from, to } => (to.hash, Some(from.hash)),
+                ChangeOp::Add(born) => {
+                    let gone = record
+                        .changes
+                        .iter()
+                        .any(|c| matches!(c.op, ChangeOp::Delete(_)));
+                    let from = match gone && hops < BLAME_HOPS {
+                        true => self
+                            .files_of(project, tx, shown)?
+                            .iter()
+                            .find(|f| f["op"] == "rename" && f["path"] == path.as_str())
+                            .and_then(|f| f["from"].as_str()),
+                        false => None,
+                    };
+                    let old = from.and_then(|from| match record.of(from) {
+                        Some(ChangeOp::Delete(old)) => Some((from.to_string(), old.hash)),
+                        _ => None,
+                    });
+                    (
+                        born.hash,
+                        old.map(|(from, hash)| {
+                            path = from;
+                            hops += 1;
+                            hash
+                        }),
+                    )
+                }
+            };
+            if after != now {
+                return Ok(None);
+            }
+            // The version before is in every tree since the change that left it there.
+            if let Some(Wrote {
+                before: Some((_, first, _)),
+                ..
+            }) = steps.last_mut()
+            {
+                *first = tx;
+            }
+            steps.push(Wrote {
+                tx,
+                before: before.map(|hash| (hash, oldest, tx - 1)),
+            });
+            let Some(before) = before else {
+                break;
+            };
+            (now, upto) = (before, tx - 1);
+        }
+        Ok(Some(steps))
+    }
+
+    /// Who wrote every line of the files `paths` of the tip, as far as the changes after `oldest`
+    /// go. A file whose history cannot be read is left out. All the versions of all the files are
+    /// brought together, from as few trees as hold them.
+    fn authors(
+        &self,
+        project: &str,
+        paths: &[String],
+        (oldest, tip): (u64, u64),
+        trunk: &mut Trunk,
+        shown: &mut HashMap<u64, Value>,
+    ) -> Result<HashMap<String, Vec<Option<u64>>>, Fail> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.later(project, oldest, trunk)?;
+        let mut walks = Vec::new();
+        for path in paths {
+            let Some(entry) = trunk.entry(tip, path).copied() else {
+                continue;
+            };
+            let text = matches!(entry.kind, EntryKind::File { .. })
+                && entry.size <= MAX_BYTES
+                && trunk
+                    .blobs
+                    .get(&entry.hash)
+                    .is_some_and(|d| !d[..d.len().min(8192)].contains(&0));
+            if !text {
+                continue;
+            }
+            if let Some(steps) =
+                self.wrote(project, (path, entry.hash), (oldest, tip), trunk, shown)?
+            {
+                walks.push((path.clone(), entry.hash, steps));
+            }
+        }
+        let mut wanted: Vec<(u64, u64, Hash)> = walks
+            .iter()
+            .flat_map(|(_, _, steps)| steps.iter().filter_map(|s| s.before))
+            .filter(|(hash, ..)| !trunk.blobs.contains_key(hash))
+            .map(|(hash, first, last)| (last, first, hash))
+            .collect();
+        wanted.sort();
+        let mut trees: Vec<(u64, Vec<Hash>)> = Vec::new();
+        let mut asked = HashSet::new();
+        for (last, first, hash) in wanted {
+            if !asked.insert(hash) {
+                continue;
+            }
+            match trees.last_mut().filter(|(tx, _)| *tx >= first) {
+                Some((_, hashes)) => hashes.push(hash),
+                None => trees.push((last, vec![hash])),
+            }
+        }
+        for (tx, hashes) in trees {
+            match self.contents(project, tx, &hashes, trunk) {
+                // Without them the hunks are still told, only not by whom.
+                Ok(()) | Err(Fail::Server { .. }) => {}
+                Err(fail) => return Err(fail),
+            }
+        }
+        let mut authors = HashMap::new();
+        for (path, now, steps) in walks {
+            let read = |step: &Wrote| {
+                let before = match step.before {
+                    Some((hash, ..)) => Some(trunk.blobs.get(&hash).ok_or(())?.clone()),
+                    None => None,
+                };
+                Ok::<_, ()>(Step {
+                    tx: step.tx,
+                    before,
+                })
+            };
+            let Some(current) = trunk.blobs.get(&now) else {
+                continue;
+            };
+            if let Ok(lines) = owners(current, steps.iter().map(read)) {
+                authors.insert(path, lines);
+            }
+        }
+        Ok(authors)
+    }
+
     /// Where a file that was at `path` after `since` is now: its new name, or the change that left
     /// nothing to follow. `None` when the change that moved it is one of those being removed.
     #[allow(clippy::type_complexity)]
@@ -1350,35 +1688,27 @@ impl App {
         tip: u64,
         group: &[u64],
         shown: &mut HashMap<u64, Value>,
-        files: &mut Files,
+        trunk: &mut Trunk,
     ) -> Result<Option<Result<String, u64>>, Fail> {
         let (mut path, mut since) = (path.to_string(), since);
+        self.later(project, group.iter().copied().min().unwrap_or(tip), trunk)?;
         for _ in 0..HOPS {
-            let args =
-                json!({"project": project, "path": path, "since": format!("@{since}"), "limit": 1});
-            let log = self.ask("log", args)?;
-            let Some(tx) = log["records"][0]["tx"].as_u64().filter(|tx| *tx > since) else {
+            let Some(tx) = trunk.touched(&path, since) else {
                 return Ok(Some(Err(since)));
             };
             if group.contains(&tx) {
                 return Ok(None);
             }
-            if let Entry::Vacant(unseen) = shown.entry(tx) {
-                let args = json!({"project": project, "tx": tx, "diff": true, "stat": true});
-                unseen.insert(self.ask("show", args)?);
-            }
-            let next = shown[&tx]["diff"]["files"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let files = self.files_of(project, tx, shown)?;
+            let next = files
+                .iter()
                 .find(|f| f["op"] == "rename" && f["from"] == path.as_str())
                 .and_then(|f| f["path"].as_str());
             let Some(next) = next else {
                 return Ok(Some(Err(tx)));
             };
             (path, since) = (next.to_string(), tx);
-            self.fetch(project, BTreeSet::from([(tip, path.clone())]), files)?;
-            if files.get(&(tip, path.clone())).is_some_and(Option::is_some) {
+            if trunk.entry(tip, &path).is_some() {
                 return Ok(Some(Ok(path)));
             }
         }
@@ -1400,6 +1730,7 @@ impl App {
             ..Report::default()
         };
         let mut files = Files::new();
+        let mut trunk = Trunk::default();
         let mut keys = BTreeSet::new();
         for c in changes {
             for f in c.files.iter().filter(|f| f.size <= MAX_BYTES) {
@@ -1412,7 +1743,7 @@ impl App {
                 }
             }
         }
-        self.fetch(project, keys, &mut files)?;
+        self.fetch(project, keys, &mut trunk, &mut files)?;
 
         // Files that are not where the change left them: renamed or deleted later.
         let mut moved: HashMap<String, String> = HashMap::new();
@@ -1434,7 +1765,7 @@ impl App {
                     tip,
                     &group,
                     &mut shown,
-                    &mut files,
+                    &mut trunk,
                 )? {
                     Some(Ok(path)) => {
                         moved.insert(f.path.clone(), path);
@@ -1452,13 +1783,14 @@ impl App {
         for c in changes {
             for f in c.files.iter().filter(|f| f.after && f.size <= MAX_BYTES) {
                 let now = moved.get(&f.path).unwrap_or(&f.path);
-                let at_tip = files.get(&(tip, now.clone())).and_then(Option::as_ref);
-                if !lost.contains_key(&f.path) && at_tip.map(|h| &h.hash) != f.hash.as_ref() {
+                keys.insert((tip, now.clone()));
+                let at_tip = trunk.entry(tip, now).map(|e| e.hash.to_hex());
+                if !lost.contains_key(&f.path) && at_tip != f.hash {
                     keys.insert((c.tx, f.path.clone()));
                 }
             }
         }
-        self.fetch(project, keys, &mut files)?;
+        self.fetch(project, keys, &mut trunk, &mut files)?;
 
         let mut state: BTreeMap<String, (Option<Lines>, bool)> = BTreeMap::new();
         let mut names: BTreeMap<String, Vec<Named>> = BTreeMap::new();
@@ -1664,7 +1996,14 @@ impl App {
         report.api |= names.values().flatten().any(|d| d.public);
         report.migration = left.iter().any(|(_, w)| *w == Why::Migration);
         report.generated = left.iter().any(|(_, w)| *w == Why::Generated);
-        self.attribute(project, &group, clashes, left, &mut report)?;
+        self.attribute(
+            project,
+            &group,
+            clashes,
+            left,
+            &mut report,
+            (&mut trunk, &mut shown),
+        )?;
 
         let mut writes = Vec::new();
         for (path, (now, executable)) in state {
@@ -1703,7 +2042,7 @@ impl App {
         })
     }
 
-    /// Who wrote over what is left to do, from `blame` of those files only.
+    /// Who wrote over what is left to do, in those files only.
     fn attribute(
         &self,
         project: &str,
@@ -1711,6 +2050,7 @@ impl App {
         clashes: Vec<(String, Span)>,
         left: Vec<(String, Why)>,
         report: &mut Report,
+        (trunk, shown): (&mut Trunk, &mut HashMap<u64, Value>),
     ) -> Result<(), Fail> {
         let grown = |why: &Why| matches!(why, Why::Changed | Why::Renamed);
         let paths: BTreeSet<String> = clashes
@@ -1723,40 +2063,24 @@ impl App {
             )
             .collect();
         let paths: Vec<String> = paths.into_iter().collect();
-        let tip = report.tip;
-        let answers = together(&paths, |path| {
-            let args = json!({"project": project, "tx": tip, "path": path, "follow_renames": true});
-            match self.ask("blame", args) {
-                Ok(r) => Ok(r),
-                // Without it the hunk is still told, only not by whom.
-                Err(Fail::Server { .. }) => Ok(Value::Null),
-                Err(fail) => Err(fail),
-            }
-        })?;
-        let blames: HashMap<String, Value> = paths.into_iter().zip(answers).collect();
         let oldest = group.iter().copied().min().unwrap_or(0);
+        let authors = self.authors(project, &paths, (oldest, report.tip), trunk, shown)?;
         let mut stacked = BTreeSet::new();
         // The later changes in lines `from..=to` of `path`, the one with most lines first.
         let mut later_in = |path: &str, from: u64, to: u64| -> (Vec<(u64, String)>, usize) {
             let mut lines: BTreeMap<u64, (u64, String)> = BTreeMap::new();
-            for range in blames
-                .get(path)
-                .and_then(|b| b["ranges"].as_array())
-                .into_iter()
-                .flatten()
-            {
-                let Some(tx) = range["tx"]
-                    .as_u64()
-                    .filter(|t| *t > oldest && !group.contains(t))
-                else {
+            let owners = authors.get(path).map_or(&[][..], Vec::as_slice);
+            let skipped = usize::try_from(from.saturating_sub(1)).unwrap_or(usize::MAX);
+            let taken = usize::try_from(to.saturating_add(1).saturating_sub(from.max(1)))
+                .unwrap_or(usize::MAX);
+            for tx in owners.iter().skip(skipped).take(taken).flatten().copied() {
+                if tx <= oldest || group.contains(&tx) {
                     continue;
-                };
-                let low = range["from"].as_u64().unwrap_or(0).max(from);
-                let high = range["to"].as_u64().unwrap_or(0).min(to);
-                if low <= high {
-                    let motive = range["motive"].as_str().unwrap_or("").to_string();
-                    lines.entry(tx).or_insert((0, motive)).0 += high - low + 1;
                 }
+                lines
+                    .entry(tx)
+                    .or_insert_with(|| (0, motive_of(trunk, tx)))
+                    .0 += 1;
             }
             stacked.extend(lines.keys().copied());
             let total: u64 = lines.values().map(|(n, _)| n).sum();

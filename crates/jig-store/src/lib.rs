@@ -20,6 +20,7 @@ mod packidx;
 mod record;
 mod runners;
 mod server_exec;
+mod tally;
 mod trunks;
 mod zframe;
 
@@ -481,8 +482,9 @@ impl Store {
             )));
         }
         let blobs = BlobStore::open(&dir.join("blobs"))?;
+        let listed = pack::Listed::default();
         let log = log::TrunkLog::open(&dir.join("log").join("trunk.log"), |h, recent| {
-            blobs.logged(h, recent)
+            blobs.logged_listed(h, recent, &listed)
         })?;
         blobs.reset_tmp()?;
         let store = Store {
@@ -601,6 +603,19 @@ impl Store {
         self.keep_manifest(manifest, None, false)
     }
 
+    /// [`Store::put_manifest`] only when `name` is what `manifest` hashes to, hashing it once:
+    /// `false`, with nothing checked or written, when it is another tree.
+    pub fn put_manifest_named(&self, manifest: &Manifest, name: &Hash) -> Result<bool> {
+        let named = manifest_name(manifest)?;
+        if named.0 != *name {
+            return Ok(false);
+        }
+        manifest.validate()?;
+        let base = self.ready_to_keep(None)?;
+        self.blobs.put_manifest_as(named, manifest, base, false)?;
+        Ok(true)
+    }
+
     /// Like [`Store::put_manifest`] for a tree that follows `previous`, a stored manifest that
     /// enters the trunk together with it.
     pub fn put_manifest_after(&self, previous: &Hash, manifest: &Manifest) -> Result<Hash> {
@@ -669,16 +684,25 @@ impl Store {
         previous: Option<(Hash, Option<&Manifest>)>,
         charged: bool,
     ) -> Result<Hash> {
+        let base = self.ready_to_keep(previous)?;
+        self.blobs.put_manifest(manifest, base, charged)
+    }
+
+    /// What has to happen before a whole tree is stored; returns what it is kept against:
+    /// `previous`, or the tip's manifest.
+    fn ready_to_keep<'a>(
+        &self,
+        previous: Option<(Hash, Option<&'a Manifest>)>,
+    ) -> Result<Option<(Hash, Option<&'a Manifest>)>> {
         // A `jigd` that does not know manifest records must refuse the project from now on.
         self.manifest_puts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.mark_packs_allowed()?;
-        let base = match previous {
+        Ok(match previous {
             Some(base) => Some(base),
             None if self.tip().0 > 0 => Some((self.record_head(self.tip())?.manifest, None)),
             None => None,
-        };
-        self.blobs.put_manifest(manifest, base, charged)
+        })
     }
 
     /// How many whole trees have been handed over to be stored: each one is validated, serialised
@@ -1050,6 +1074,67 @@ impl Store {
             let entries = self.entries_after(record, &records[..at])?;
             self.blobs.set_trunk_entries(&self.trunk, entries);
         }
+        Ok(())
+    }
+
+    /// [`Store::append`] of the consecutive changes of one group with a single flush. Each is asked
+    /// what `append` asks, inside what `enter` gives for it; at the first refusal that one and those
+    /// after it stay out, and those before it go in. The tip moves only once they are on disk, and a
+    /// process that dies midway keeps none. `before` is the tree at the tip and `trees[i]` the one
+    /// `records[i]` leaves, so none of them is read again. Returns how many entered and why the
+    /// next one did not.
+    pub fn append_prefix<G>(
+        &self,
+        records: &[TxRecord],
+        before: &Manifest,
+        trees: &[std::sync::Arc<Manifest>],
+        enter: impl Fn(usize) -> G,
+    ) -> (usize, Option<JigError>) {
+        let held = self.blobs.trunk_entries(&self.trunk);
+        let (mut admitted, mut refused) = (0, None);
+        for (at, (record, tree)) in records.iter().zip(trees).enumerate() {
+            let _inside = enter(at);
+            let previous: &Manifest = match at {
+                0 => before,
+                _ => &trees[at - 1],
+            };
+            match self.admit(&records[..at], record, previous, tree) {
+                Ok(()) => admitted += 1,
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
+        }
+        if admitted > 0
+            && let Err(e) = self.log.append_all(&records[..admitted])
+        {
+            self.blobs.set_trunk_entries(&self.trunk, held);
+            return (0, Some(e));
+        }
+        (admitted, refused)
+    }
+
+    /// What `append` asks of `record` before writing it, after the `earlier` ones of its group.
+    fn admit(
+        &self,
+        earlier: &[TxRecord],
+        record: &TxRecord,
+        previous: &Manifest,
+        tree: &Manifest,
+    ) -> Result<()> {
+        if !self.blobs.contains(&record.manifest) {
+            return Err(JigError::not_found(format!(
+                "manifest blob {} does not exist",
+                record.manifest
+            )));
+        }
+        if let Some(guard) = &self.guard {
+            (guard.0)(record)?;
+        }
+        tree.check_new_names(previous)?;
+        let entries = self.entries_after(record, earlier)?;
+        self.blobs.set_trunk_entries(&self.trunk, entries);
         Ok(())
     }
 

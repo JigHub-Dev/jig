@@ -425,6 +425,7 @@ fn measure_a_path_of_an_old_change() {
             keep_loose: &|_| false,
             keep_old_packs: false,
             cache_bytes: usize::MAX,
+            pause: &|| {},
         })
         .unwrap();
     measure("whole JSON, packed", &store, &versions, &wanted);

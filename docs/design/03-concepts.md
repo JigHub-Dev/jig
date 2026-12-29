@@ -165,7 +165,8 @@ Two different things:
 
 - `jig release` frees a working folder. It does not publish anything.
 - A **version** of jig itself is identified by the trunk number it was built from, such as a release `243`.
-  `jigd --version` shows the program version and that number when the build recorded it.
+  `jigd --version` shows the program version and that number when the build recorded it, as
+  `jigd 0.1.0 (trunk @243)` in every language; scripts can also ask with `--json`.
 
 For your own project, name a release point with a marker (`jig mark create`), or export the tree with
 `jig export` (also `--green`).

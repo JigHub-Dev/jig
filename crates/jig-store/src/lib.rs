@@ -80,6 +80,22 @@ pub const FORMAT_VERSION_TRUNKS: u32 = 3;
 /// older `jigd`, which cannot read them, refuses to open it. It also allows packs and trunks.
 pub const FORMAT_VERSION_ZSTD: u32 = 4;
 
+/// The mark of a copy that keeps the history of its trunk: a file of the trunk's own directory
+/// ([`Store::dir`]; for the first trunk, the project's). Absent: the copy only has what entered
+/// since it was made.
+pub const FULL_HISTORY_FILE: &str = "history_full.json";
+
+/// What [`FULL_HISTORY_FILE`] holds, as JSON: `{"version":1,"upto":N}`. It says that the records
+/// `@1..=@N` are the server's (no stand-in left), and that every content their changes name and
+/// every tree they record is stored here. It is written after all of that is durable, and removed
+/// before any of it is taken away. It says nothing of the changes after `@N`. A reader that finds
+/// another `version`, or an `upto` beyond its tip, takes it as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullHistory {
+    pub version: u32,
+    pub upto: u64,
+}
+
 /// Contents of `project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -1045,6 +1061,30 @@ impl Store {
             self.blobs.set_trunk_entries(&self.trunk, held);
         }
         replaced
+    }
+
+    /// Puts `records` (ids from 1 to the tip) in the place of the trunk's log, all of them or
+    /// none: a copy of a server's trunk filling in the history, or taking it out again. The tip does
+    /// not move and nothing is judged: the server accepted these changes. Their manifests are
+    /// already stored and flushed, and nobody else appends meanwhile.
+    pub fn replace_history(&self, records: &[TxRecord]) -> Result<()> {
+        let tip = self.tip();
+        if records.len() as u64 != tip.0 {
+            return Err(JigError::new(
+                jig_types::ErrorCode::Conflict,
+                format!(
+                    "{} records do not replace a log whose tip is {tip}",
+                    records.len()
+                ),
+            ));
+        }
+        if let Some(lost) = records.iter().find(|r| !self.blobs.contains(&r.manifest)) {
+            return Err(JigError::not_found(format!(
+                "manifest blob {} does not exist",
+                lost.manifest
+            )));
+        }
+        self.log.replace(records)
     }
 
     /// The checks of [`Store::append`] for each record, counting what the ones before it add.

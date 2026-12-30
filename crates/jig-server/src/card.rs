@@ -17,6 +17,10 @@ const KEEP_PHOTOS: usize = 50;
 const KEEP_PHOTOS_FOR_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The reason of a photo the server took by itself. It has limits of its own.
 pub(crate) const AUTO_REASON: &str = "auto";
+/// The reason of the photos taken to keep the main folder up to date. It has limits of its own.
+pub(crate) const FOLLOW_REASON: &str = "follow";
+/// The most of those a card holds.
+const KEEP_FOLLOW: usize = 10;
 /// The most automatic photos a card holds.
 pub(crate) const KEEP_AUTO: usize = 50;
 /// How long an automatic photo is kept, at most, in milliseconds (one day).
@@ -152,6 +156,10 @@ pub struct FolderCard {
     /// The `@N` of the last `land` that left the folder behind the tip, holding what it landed.
     #[serde(default, skip_serializing_if = "not_landed")]
     pub landed_tx: u64,
+    /// The trees of the `land`s waiting in the folder (`land_queue`): the card names them so that
+    /// their contents are kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Hash>,
     /// The id the next photo gets.
     pub next_photo: u64,
     /// Creation time, milliseconds since the Unix epoch.
@@ -177,6 +185,15 @@ pub struct FolderCard {
     /// Its place in the tree of agents (P14).
     #[serde(default, skip_serializing_if = "Lineage::is_empty")]
     pub lineage: Lineage,
+    /// The person's own folder: jig never deletes, moves or empties it (see `main_folder`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub main: bool,
+    /// The main folder is brought to the tip by itself while it holds nothing of its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow: bool,
+    /// Written in the folder's marker too: recognises the main folder after the person moves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_token: Option<String>,
 }
 
 /// A file `sync` marked: the trunk's entry it was marked against.
@@ -240,6 +257,7 @@ impl FolderCard {
         self.task_started_ms = None;
         self.for_request_ms = None;
         self.marked.clear();
+        self.queued.clear();
         self.lineage = Lineage::default();
     }
 
@@ -249,7 +267,7 @@ impl FolderCard {
             && last.manifest == manifest
         {
             // What an order photographs is kept as long as the order's photos are.
-            if last.reason == AUTO_REASON && reason != AUTO_REASON {
+            if is_background(&last.reason) && !is_background(reason) {
                 last.reason = reason.to_string();
             }
             return last.id;
@@ -268,23 +286,28 @@ impl FolderCard {
 
     /// Drops the references to old photos: of those the orders took, only the last [`KEEP_PHOTOS`]
     /// and those newer than seven days stay; of the automatic ones, the last [`KEEP_AUTO`] of the
-    /// last day, apart, so that they never push out the others. The newest photo always stays. The
+    /// last day, and of those that keep the main folder up to date the last [`KEEP_FOLLOW`], each
+    /// apart, so that they never push out the others. The newest photo always stays. The
     /// manifests and contents no card names are freed by a later garbage collection.
     pub(crate) fn prune_photos(&mut self, now: u64) {
-        let automatic = |p: &PhotoRecord| p.reason == AUTO_REASON;
-        let ordered = self.photos.iter().filter(|p| !automatic(p));
+        let ordered = self.photos.iter().filter(|p| !is_background(&p.reason));
         let excess = ordered.clone().count().saturating_sub(KEEP_PHOTOS);
         let mut drop_ordered = ordered
             .take(excess)
             .take_while(|p| now.saturating_sub(p.time) > KEEP_PHOTOS_FOR_MS)
             .count();
-        let autos = self.photos.iter().filter(|p| automatic(p)).count();
-        let mut over = autos.saturating_sub(KEEP_AUTO);
+        let of = |reason: &str| self.photos.iter().filter(|p| p.reason == reason).count();
+        let mut over = of(AUTO_REASON).saturating_sub(KEEP_AUTO);
+        let mut over_follow = of(FOLLOW_REASON).saturating_sub(KEEP_FOLLOW);
         let newest = self.photos.last().map(|p| p.id);
         self.photos.retain(|p| {
-            if automatic(p) {
-                let extra = over > 0;
-                over = over.saturating_sub(1);
+            if is_background(&p.reason) {
+                let count = match p.reason == AUTO_REASON {
+                    true => &mut over,
+                    false => &mut over_follow,
+                };
+                let extra = *count > 0;
+                *count = count.saturating_sub(1);
                 Some(p.id) == newest || !(extra || now.saturating_sub(p.time) > KEEP_AUTO_FOR_MS)
             } else if drop_ordered > 0 {
                 drop_ordered -= 1;
@@ -294,6 +317,11 @@ impl FolderCard {
             }
         });
     }
+}
+
+/// Whether nobody asked for the photo taken for `reason`.
+fn is_background(reason: &str) -> bool {
+    reason == AUTO_REASON || reason == FOLLOW_REASON
 }
 
 #[cfg(test)]
@@ -330,6 +358,7 @@ mod tests {
                 .collect(),
             next_photo: times.len() as u64 + 1,
             landed_tx: 0,
+            queued: Vec::new(),
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,
@@ -337,6 +366,9 @@ mod tests {
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
+            main: false,
+            follow: false,
+            main_token: None,
         }
     }
 

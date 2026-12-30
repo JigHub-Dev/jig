@@ -279,7 +279,7 @@ impl Project {
             .map(|cards| {
                 cards
                     .iter()
-                    .filter(|c| c.state != crate::card::FolderState::Free)
+                    .filter(|c| c.state != crate::card::FolderState::Free && !c.main)
                     .count()
             })
             .unwrap_or(0);
@@ -395,7 +395,7 @@ impl Project {
         // Each folder is freed the way `release` frees it (under its own lock, with a last photo), so a
         // `land` or `release` in flight never writes its card back over the freed one.
         for card in self.list_cards()? {
-            if card.state != crate::card::FolderState::Busy {
+            if card.state != crate::card::FolderState::Busy || card.main {
                 continue;
             }
             let one = self.with_folder(&card.id, |ctx| {

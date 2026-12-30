@@ -110,6 +110,36 @@ fn start_installs_the_kit_outside_the_trunk_and_a_reused_folder_renews_it() {
 }
 
 #[test]
+fn the_main_folder_gets_only_the_hooks_and_keeps_what_the_person_has() {
+    let (d, _p) = setup(&[]);
+    let person = tempfile::tempdir().unwrap();
+    let path = person.path().join("p");
+    let settings = r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./mine.sh"}]}]}}"#;
+    write(&path, ".claude/settings.local.json", settings);
+    write(&path, ".claude/skills/mine/SKILL.md", "mine\n");
+    d.ok("main_folder", json!({"project": "p", "dir": path}));
+    let now: Value = serde_json::from_str(&read(&path, ".claude/settings.local.json")).unwrap();
+    assert_eq!(now["permissions"]["allow"][0], "Bash(ls)");
+    assert_eq!(now["hooks"]["Stop"][0]["hooks"][0]["command"], "./mine.sh");
+    assert_eq!(
+        now["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|Edit|Write|NotebookEdit"
+    );
+    assert_eq!(read(&path, ".claude/skills/mine/SKILL.md"), "mine\n");
+    for rel in [
+        "AGENTS.md",
+        "AGENTS.jig.md",
+        ".claude/rules/jig-agent-kit.md",
+        ".claude/skills/jig-agent-kit",
+        ".cursor",
+    ] {
+        assert!(!path.join(rel).exists(), "{rel}");
+    }
+    let info: Value = serde_json::from_str(&read(&path, ".jig/agent-kit.json")).unwrap();
+    assert_eq!(info["main"], true);
+}
+
+#[test]
 fn the_projects_own_instruction_files_and_settings_are_never_touched() {
     let (d, _p) = setup(&[
         ("AGENTS.md", "# Del proyecto\nreglas\n"),

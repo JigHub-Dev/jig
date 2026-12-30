@@ -9,6 +9,11 @@ include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 /// The keys of a report that hold what jig says.
 const SAID: [&str; 5] = ["message", "detail", "why", "fix", "next"];
 
+/// `text`, written down in whatever language, said in that of the request.
+pub(crate) fn said_again(text: &str) -> String {
+    translate(&[MESSAGES, FIXED], lang::current(), text).unwrap_or_else(|| text.to_string())
+}
+
 /// `text`, said in the language of the request, as it is written down.
 pub(crate) fn to_spanish(text: &str) -> String {
     if lang::current() == Lang::Es {

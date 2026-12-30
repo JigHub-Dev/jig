@@ -16,7 +16,11 @@ const OUTSIDE: &[&str] = &[
     "feed",
     "folder_ops",
     "kit",
+    // The `land`s waiting in the folders of a copy.
+    "land_queue",
     "local_exec",
+    // The folder of the person.
+    "main_folder",
     "net",
     "project_exec",
     "repair",
@@ -30,6 +34,8 @@ const OUTSIDE: &[&str] = &[
     "subagent",
     "trust",
     "verify_copy",
+    // Starts the `jigd` of the copies on a person's machine.
+    "wake",
 ];
 
 /// Crates the engine must do without.
@@ -56,12 +62,17 @@ const KNOWN: &[(&str, &str)] = &[
     ("land.rs", "subagent"),
     ("landfilter.rs", "jig_scan"),
     ("project.rs", "jig_scan"),
+    // The queue and the main folder of a person's machine are told by the trunk when it moves.
+    ("project.rs", "land_queue"),
+    ("project.rs", "main_folder"),
     ("project.rs", "resolve"),
     ("read.rs", "jig_scan"),
     ("server.rs", "jig_resolver"),
     ("server.rs", "feed"),
     ("server.rs", "jig_scan"),
+    ("server.rs", "main_folder"),
     ("server.rs", "net"),
+    ("server.rs", "replica"),
     ("server.rs", "subagent"),
     ("server/approvals.rs", "jig_dash"),
     ("server/approvals.rs", "project_exec"),

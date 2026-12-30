@@ -475,6 +475,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    // After a restart nobody may run anything in a copy that has `land`s waiting.
+    if settings.idle_exit.is_none() && jig_server::run_by_service() {
+        jig_server::wake_copies(&settings.home);
+    }
     if let Some(limit) = settings.idle_exit {
         let watched = Arc::clone(&server);
         std::thread::spawn(move || {

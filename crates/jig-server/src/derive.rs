@@ -379,6 +379,17 @@ impl Server {
             "public": self.public_projects(),
             "origins": origins,
         });
+        let stopped: serde_json::Map<String, Value> = self
+            .all_projects()
+            .iter()
+            .filter_map(|p| {
+                let n = p.family_stopped_queues();
+                (n > 0).then(|| (p.name.clone(), json!(n)))
+            })
+            .collect();
+        if !stopped.is_empty() {
+            view["queue_stopped"] = Value::Object(stopped);
+        }
         if diaries {
             let marks = self.all_projects().into_iter().map(|p| {
                 let trunks = p.family.names().into_iter().filter_map(|trunk| {

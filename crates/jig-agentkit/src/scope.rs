@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::gitcmd::from_simple;
 use crate::hooks::{propose, resolve_dir};
 use crate::settings::Lang;
 use crate::shell::{simple_commands, strip_prefix};
@@ -179,6 +180,231 @@ pub fn bash_violation(command: &str, cwd: &Path, ctx: &ScopeCtx<'_>) -> Option<P
     None
 }
 
+/// The arguments that are neither options nor redirections; the word after an option of `takes` is
+/// its value.
+fn operands<'a>(args: &'a [String], takes: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        let bare = w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if bare.starts_with(['<', '>']) {
+            if bare.trim_start_matches(['<', '>']).is_empty() {
+                words.next();
+            }
+        } else if takes.contains(&w.as_str()) {
+            words.next();
+        } else if !w.starts_with('-') && !w.is_empty() {
+            out.push(w.as_str());
+        }
+    }
+    out
+}
+
+fn value_of<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str> {
+    let at = args.iter().position(|a| flags.contains(&a.as_str()))?;
+    args.get(at + 1).map(String::as_str)
+}
+
+/// The first argument that names what a tool is to do.
+fn subcommand(args: &[String]) -> &str {
+    args.iter()
+        .find(|a| !a.starts_with('-') && !a.starts_with('+'))
+        .map_or("", String::as_str)
+}
+
+/// What a command known to write files writes: `None` when it is not one, empty when the words do
+/// not say and it is the directory it runs in.
+fn written<'a>(cmd: &str, args: &'a [String]) -> Option<Vec<&'a str>> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let short = |c: char| {
+        args.iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(c))
+    };
+    Some(match cmd {
+        "rm" | "rmdir" | "touch" | "mkdir" | "tee" | "mv" => operands(args, &[]),
+        "patch" => Vec::new(),
+        "cp" | "install" | "ln" | "rsync" => operands(args, &[]).pop().into_iter().collect(),
+        "chmod" | "chown" | "chgrp" => operands(args, &[]).into_iter().skip(1).collect(),
+        "truncate" => operands(args, &["-s", "--size"]),
+        "dd" => {
+            return args
+                .iter()
+                .find_map(|a| a.strip_prefix("of="))
+                .map(|f| vec![f]);
+        }
+        "sed" if short('i') || args.iter().any(|a| a.starts_with("--in-place")) => {
+            // Without `-e` or `-f` the first operand is the script.
+            let script = usize::from(!has("-e") && !has("-f"));
+            operands(args, &["-e", "-f"])
+                .into_iter()
+                .skip(script)
+                .collect()
+        }
+        "perl" if short('i') => operands(args, &["-e", "-E", "-pe", "-ne"]),
+        "sort" => return value_of(args, &["-o", "--output"]).map(|f| vec![f]),
+        "curl" => match value_of(args, &["-o", "--output"]) {
+            Some(file) => vec![file],
+            None if short('O') || has("--remote-name") => Vec::new(),
+            None => return None,
+        },
+        "wget" if !has("--spider") => value_of(args, &["-O"]).into_iter().collect(),
+        "unzip" if !short('l') && !short('p') && !short('t') => {
+            value_of(args, &["-d"]).into_iter().collect()
+        }
+        "tar" if args.first().is_some_and(|a| a.contains('x')) || has("--extract") => {
+            value_of(args, &["-C", "--directory"]).into_iter().collect()
+        }
+        "find"
+            if args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-delete" | "-exec" | "-execdir" | "-fprint" | "-fprintf"
+                )
+            }) =>
+        {
+            args.iter()
+                .take_while(|a| !a.starts_with(['-', '(', '!']))
+                .map(String::as_str)
+                .collect()
+        }
+        _ if rewrites_sources(cmd, args) => operands(args, &[])
+            .into_iter()
+            .filter(|w| looks_like_path(w))
+            .collect(),
+        _ => return None,
+    })
+}
+
+/// Whether a build tool is asked to change the sources or what they depend on.
+fn rewrites_sources(cmd: &str, args: &[String]) -> bool {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let sub = subcommand(args);
+    if has("--write") || has("--fix") {
+        return true;
+    }
+    match cmd {
+        "rustfmt" | "black" | "isort" => !has("--check"),
+        "gofmt" => has("-w"),
+        "ruff" => sub == "format" && !has("--check"),
+        "cargo" => match sub {
+            "fmt" => !has("--check"),
+            _ => matches!(sub, "fix" | "add" | "remove" | "update" | "new" | "init"),
+        },
+        "go" => matches!(sub, "fmt" | "get") || (sub == "mod" && (has("tidy") || has("init"))),
+        "npm" | "pnpm" | "yarn" | "bun" => match sub {
+            "install" | "i" => operands(args, &[]).len() > 1,
+            _ => matches!(sub, "add" | "remove" | "uninstall" | "update"),
+        },
+        "ast-grep" | "sg" => has("-U") || has("--update-all") || has("-i"),
+        "yq" => has("-i"),
+        _ => false,
+    }
+}
+
+/// The folder a command line would write into, among those `ctx.jig_root_of` answers for: a person's
+/// main folder, less what jig ignores there. Unlike [`bash_violation`], only what is known to write
+/// is found: the guard points the way, it does not fence, and any other program runs.
+pub fn main_write(command: &str, cwd: &Path, ctx: &ScopeCtx<'_>) -> Option<PathBuf> {
+    // The reader of command lines splits at `&`: duplicated descriptors go before it reads.
+    let line = command
+        .replace("2>&1", "")
+        .replace("1>&2", "")
+        .replace(">&2", "")
+        .replace("&>", ">");
+    for simple in simple_commands(&line) {
+        // `None` after a `cd` to somewhere only the shell knows.
+        let mut dir = Some(cwd.to_path_buf());
+        for cd in &simple.cds {
+            dir = if cd.is_empty() || cd.contains('$') {
+                None
+            } else if cd.starts_with(['/', '~']) {
+                Some(resolve_dir(cwd, cd, ctx.home))
+            } else {
+                dir.map(|d| resolve_dir(&d, cd, ctx.home))
+            };
+        }
+        let at = |word: &str| -> Option<PathBuf> {
+            if word.contains('$') {
+                None
+            } else if word.starts_with(['/', '~']) {
+                Some(resolve_dir(cwd, word, ctx.home))
+            } else {
+                dir.as_ref().map(|d| resolve_dir(d, word, ctx.home))
+            }
+        };
+        let into = |word: &str| at(word).and_then(|p| ctx.foreign(&p));
+        let here = || dir.as_deref().and_then(|d| ctx.foreign(d));
+        let mut words = strip_prefix(&simple.words);
+        if let Some(root) = redirect_targets(words).iter().find_map(|t| into(t)) {
+            return Some(root);
+        }
+        if words
+            .first()
+            .is_some_and(|w| matches!(base_name(w), "timeout" | "gtimeout"))
+        {
+            let skip = words
+                .iter()
+                .skip(1)
+                .position(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+                .map_or(words.len(), |i| i + 2);
+            words = &words[skip.min(words.len())..];
+        }
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let cmd = base_name(first);
+        if cmd == "jig" {
+            continue;
+        }
+        if cmd == "git" {
+            // Only what changes the files of the folder; `add`, `commit` or `log` do not.
+            if let Some(g) = from_simple(&simple) {
+                let lists = g.sub == "stash"
+                    && g.args
+                        .first()
+                        .is_some_and(|a| matches!(a.as_str(), "list" | "show"));
+                let changes = matches!(
+                    g.sub.as_str(),
+                    "checkout"
+                        | "switch"
+                        | "restore"
+                        | "reset"
+                        | "clean"
+                        | "stash"
+                        | "merge"
+                        | "rebase"
+                        | "pull"
+                        | "cherry-pick"
+                        | "revert"
+                        | "apply"
+                        | "am"
+                        | "mv"
+                        | "rm"
+                );
+                if changes && !lists {
+                    let root = match &g.dir {
+                        Some(d) => into(d),
+                        None => here(),
+                    };
+                    if root.is_some() {
+                        return root;
+                    }
+                }
+            }
+            continue;
+        }
+        let root = match written(cmd, &words[1..]) {
+            Some(files) if files.is_empty() => here(),
+            Some(files) => files.into_iter().find_map(into),
+            None => None,
+        };
+        if root.is_some() {
+            return root;
+        }
+    }
+    None
+}
+
 /// The reason a sub-agent is denied, with its own folder and the way to work in it; `found` is the
 /// answer of `jigd` about that folder, which says whether its work can land.
 pub fn deny_reason(lang: Lang, own: &Path, foreign: &Path, agent: &str, found: &Value) -> String {
@@ -347,5 +573,49 @@ mod tests {
         assert!(bash_violation("jig land \"x\"", parent, &c).is_some());
         assert!(bash_violation("jig log", parent, &c).is_none());
         assert!(bash_violation("cargo build", Path::new("/tmp/not-jig"), &c).is_none());
+    }
+
+    #[test]
+    fn a_main_folder_refuses_only_what_is_known_to_write() {
+        // `/m` is the person's folder, where `target` is ignored.
+        let guarded = |p: &Path| {
+            (p.starts_with("/m") && !p.starts_with("/m/target")).then(|| PathBuf::from("/m"))
+        };
+        let c = ctx(Path::new(""), &guarded);
+        let main = Path::new("/m");
+        for line in [
+            "echo x > a.rs",
+            "cat <<EOF > src/a.rs\nx\nEOF",
+            "rm a.rs",
+            "sed -i '' s/a/b/ a.rs",
+            "cp /tmp/x .",
+            "cargo fmt",
+            "git checkout .",
+            "cd /w && cp a /m/a",
+            "bash -c 'echo x > a.rs'",
+        ] {
+            assert!(main_write(line, main, &c).is_some(), "{line}");
+        }
+        for line in [
+            "rg foo src",
+            "jig start \"t\"",
+            "cargo build 2>&1 | tail -5",
+            "cargo test > /tmp/log",
+            "echo x > target/log",
+            "rm -rf target/debug",
+            "git status && git commit -m x",
+            "cd /w && echo x > a.rs",
+            "python3 guion.py",
+            "./guion.sh",
+            "gh pr list",
+            "docker ps",
+            "echo x > /w/a.rs",
+            "cp a.rs /w/a.rs",
+            "sed -i '' s/a/b/ /w/a.rs",
+            "cd \"$(jig start t | head -1)\" && cargo fmt",
+            "timeout 60 cargo test",
+        ] {
+            assert!(main_write(line, main, &c).is_none(), "{line}");
+        }
     }
 }

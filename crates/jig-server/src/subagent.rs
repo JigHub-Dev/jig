@@ -491,6 +491,10 @@ impl Project {
                 .get(),
             ));
         }
+        // Every group enters through `land`: without a connection they would queue up half split.
+        if !dry_run && self.replica().is_some() {
+            self.pull_if_moved()?;
+        }
         let planned: Vec<BTreeSet<String>> = self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
             ctx.require_busy()?;
@@ -572,6 +576,16 @@ impl Project {
             );
             self.dossier.clear_extras(folder);
             match landed {
+                // The connection went away in between: what is left stays as a draft.
+                Ok(v) if v["queued"] == true => {
+                    let local = v["local"].as_str().unwrap_or_default();
+                    let n = i + 1;
+                    return Err(JigError::new(
+                        ErrorCode::Unavailable,
+                        tr!(es: "sin conexión: el grupo {n} quedó en cola {local} y se envía solo; los demás siguen como borrador", en: "no connection: group {n} is queued as {local} and is sent by itself; the others stay as a draft"),
+                    )
+                    .with_details(json!({"reason": "split_partial", "entered": entered})));
+                }
                 Ok(v) => entered.push(
                     json!({"group": i + 1, "tx": v["tx"], "task": g.task, "files": planned[i]}),
                 ),

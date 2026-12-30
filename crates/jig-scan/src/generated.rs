@@ -1,11 +1,15 @@
-//! Paths jig itself generates in a working folder (the agent kit, contract F6 §1.1). They are listed in
-//! `<folder>/.jig/generated-ignore`, one relative path per line (a trailing `/` means a directory), and are
-//! never photographed or landed, whatever the project's own ignore files say.
+//! Paths of a working folder that never enter: those jig generates in it (the agent kit, contract F6 §1.1),
+//! listed in `<folder>/.jig/generated-ignore`, and those of a main folder that only this machine keeps, in
+//! `<folder>/.jig/local-ignore`. One relative path per line (a trailing `/` means a directory); they are never
+//! photographed or landed, whatever the project's own ignore files say.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-/// The generated paths of one folder.
+/// The lists in `.jig/`.
+pub(crate) const LISTS: [&str; 2] = ["generated-ignore", "local-ignore"];
+
+/// The listed paths of one folder.
 #[derive(Debug, Default)]
 pub(crate) struct Generated {
     files: HashSet<String>,
@@ -13,12 +17,14 @@ pub(crate) struct Generated {
 }
 
 impl Generated {
-    /// Reads the list; a missing or unreadable file is an empty list.
+    /// Reads the lists; a missing or unreadable file is an empty list.
     pub(crate) fn load(folder: &Path) -> Generated {
         let mut g = Generated::default();
-        let Ok(text) = std::fs::read_to_string(folder.join(".jig").join("generated-ignore")) else {
-            return g;
-        };
+        let text: String = LISTS
+            .iter()
+            .filter_map(|list| std::fs::read_to_string(folder.join(".jig").join(list)).ok())
+            .flat_map(|text| [text, "\n".to_string()])
+            .collect();
         for line in text.lines().map(str::trim) {
             if line.is_empty()
                 || line.starts_with('#')
@@ -56,6 +62,17 @@ impl Generated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_only_this_machine_keeps_is_covered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".jig")).unwrap();
+        std::fs::write(dir.path().join(".jig/generated-ignore"), "a.md").unwrap();
+        std::fs::write(dir.path().join(".jig/local-ignore"), "big.bin\ndeps/\n").unwrap();
+        let g = Generated::load(dir.path());
+        assert!(g.covers("a.md") && g.covers("big.bin") && g.covers("deps/x"));
+        assert!(!g.covers("a.mdbig.bin"));
+    }
 
     #[test]
     fn files_and_directories_are_covered_and_nothing_else() {

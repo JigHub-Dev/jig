@@ -25,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jig_fs::{DirStat, FileKind, Stat, lstat};
 use jig_types::{Entry, Hash, Manifest, RelPath};
 
+use crate::generated::LISTS;
+
 /// A signature younger than this (nanoseconds) cannot prove a file or directory unchanged.
 pub(crate) const RACY_NS: i64 = 50_000_000;
 
@@ -122,8 +124,8 @@ pub(crate) struct Warm {
     pub(crate) dirs: Vec<DirRec>,
     /// Ignore-rule files that exist, by relative path.
     pub(crate) rules: Vec<(String, FileSig)>,
-    /// `.jig/generated-ignore`, if it existed.
-    pub(crate) generated: Option<FileSig>,
+    /// The lists of [`crate::generated::LISTS`], as far as they existed.
+    pub(crate) generated: ListSigs,
     pub(crate) files: Vec<WFile>,
     pub(crate) manifest: Arc<Manifest>,
     /// Hash of `manifest` once the caller has stored it.
@@ -284,11 +286,15 @@ pub(crate) fn parent_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
-/// The signature of `.jig/generated-ignore`, `None` if it does not exist.
-pub(crate) fn generated_sig(folder: &Path) -> Option<FileSig> {
-    lstat(&folder.join(".jig").join("generated-ignore"))
-        .ok()
-        .map(|st| FileSig::of(&st))
+/// The signature of each list of [`LISTS`], `None` for one that does not exist.
+pub(crate) type ListSigs = [Option<FileSig>; LISTS.len()];
+
+pub(crate) fn generated_sig(folder: &Path) -> ListSigs {
+    LISTS.map(|list| {
+        lstat(&folder.join(".jig").join(list))
+            .ok()
+            .map(|st| FileSig::of(&st))
+    })
 }
 
 enum DirVerdict {

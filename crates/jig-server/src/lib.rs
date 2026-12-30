@@ -54,11 +54,13 @@ mod identity_caps;
 mod inline_land;
 mod kit;
 mod land;
+mod land_queue;
 mod landfilter;
 mod ledger;
 mod leftovers;
 mod lifecycle;
 mod local_exec;
+mod main_folder;
 mod markers;
 mod markers_ops;
 mod names;
@@ -103,6 +105,7 @@ mod usage;
 mod util;
 mod verify;
 mod verify_copy;
+mod wake;
 mod winmount;
 mod writer;
 
@@ -132,6 +135,7 @@ pub use project::Project;
 pub use read::Hidden;
 pub use read::with_private_paths_shown;
 pub use search::{search_cache_held, set_memory_limits};
+pub use wake::{run_by_service, waiting_copies, wake_copies};
 
 /// What the caches of copies, of Git lines and of `stats` hold (bytes, bytes, rows), for tests.
 #[doc(hidden)]

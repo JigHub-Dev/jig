@@ -303,6 +303,7 @@ impl Project {
             photos: Vec::new(),
             next_photo: 1,
             landed_tx: 0,
+            queued: Vec::new(),
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
@@ -310,6 +311,9 @@ impl Project {
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
+            main: false,
+            follow: false,
+            main_token: None,
         };
         self.store.sync_blobs()?;
         card.save(&self.cards_dir())?;
@@ -356,6 +360,7 @@ impl Project {
             photos: Vec::new(),
             next_photo: 1,
             landed_tx: 0,
+            queued: Vec::new(),
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
@@ -363,6 +368,9 @@ impl Project {
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
+            main: false,
+            follow: false,
+            main_token: None,
         };
         self.store.sync_blobs()?;
         card.save(&self.cards_dir())?;

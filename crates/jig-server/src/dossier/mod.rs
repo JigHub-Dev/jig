@@ -39,6 +39,8 @@ const PACKAGE_NOTES_BYTES: usize = 4096;
 /// What a `land` request carries for the card.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LandExtras {
+    /// Who asked: the author of what the main folder lands, which has no agent of its own.
+    pub caller: Option<String>,
     /// The change of another trunk this land carries over (P1 §5.4).
     pub graft: Option<jig_types::Graft>,
     /// The author the caller declared on someone else's behalf (`land --author`, P3 §3.1) and who
@@ -645,6 +647,7 @@ impl Project {
     }
 
     /// `log` with a path, `--agent` or `--since`: newest first.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_filtered(
         &self,
         path: Option<&str>,
@@ -652,6 +655,7 @@ impl Project {
         since: Option<&str>,
         limit: u64,
         public: bool,
+        upto: Option<u64>,
         seen: &mut Origins,
     ) -> Result<Value> {
         let tip = self.store.tip().0;
@@ -676,7 +680,8 @@ impl Project {
                 (None, None) => (1..=tip).collect(),
             }
         })?;
-        candidates.retain(|t| *t >= floor_tx.max(1));
+        // `upto` leaves out the later ones before the limit counts, so the answer is not cut short.
+        candidates.retain(|t| *t >= floor_tx.max(1) && upto.is_none_or(|upto| *t <= upto));
         // A public reader is shown sessions, not sub-agents: asking by one finds nothing.
         if public && agent.is_some_and(|a| a.contains('/')) {
             candidates.clear();
@@ -876,7 +881,12 @@ impl Project {
                     if self.trunk() != jig_types::trunk::PRINCIPAL {
                         args["trunk"] = json!(self.trunk());
                     }
-                    self.ask_server(replica, "why", &args)
+                    match self.ask_server(replica, "why", &args) {
+                        Err(e) if e.details["reason"] == "offline" => {
+                            self.why_from_copy(rel.as_str(), wanted, at, e)
+                        }
+                        other => other,
+                    }
                 }
                 None => self.why(rel.as_str(), wanted, Some(at.0), false),
             };

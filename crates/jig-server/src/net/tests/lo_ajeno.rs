@@ -373,6 +373,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ("trunk_tree", vec![json!({"tx": 1})]),
         ("trunk_records", vec![json!({"from": 1})]),
         ("trunk_blobs", vec![json!({"tx": 1, "hashes": ["{H}"]})]),
+        ("trunk_history", vec![json!({"wanted": [[1, "{H}"]]})]),
         (
             "read_batch",
             vec![json!({"contents": [[1, "a.txt"]], "shows": [1]})],
@@ -400,6 +401,7 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ("test_result", vec![json!({"folder": "{F}", "ok": true})]),
         ("kit", vec![f.clone()]),
         ("trust", vec![none.clone()]),
+        ("main_folder", vec![none.clone()]),
         ("folders", vec![none.clone()]),
         ("queue", vec![none.clone()]),
         ("runs", vec![none.clone()]),
@@ -497,6 +499,8 @@ fn cases() -> Vec<(&'static str, Vec<Value>)> {
         ("reapply", vec![none.clone()]),
         ("gc", vec![json!({"dry_run": true})]),
         ("leftovers", vec![none.clone()]),
+        ("history_get", vec![none.clone()]),
+        ("history_drop", vec![none.clone()]),
         (
             "child",
             vec![
@@ -1560,6 +1564,7 @@ fn an_id_of_a_project_of_another_is_no_better_than_an_invented_one() {
         let crossed = [
             ("blob_missing", json!({"hashes": ["{H}"]})),
             ("trunk_blobs", json!({"tx": 1, "hashes": ["{H}"]})),
+            ("trunk_history", json!({"wanted": [[1, "{H}"]]})),
             ("blob_put", json!({"hash": "{H}", "offset": 0, "data": ""})),
             ("git_bundle_put", json!({"hash": "{H}", "offset": 0, "data": "", "last": false})),
             ("git_bundle_apply", json!({"hash": "{H}"})),

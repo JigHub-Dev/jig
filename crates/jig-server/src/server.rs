@@ -96,7 +96,7 @@ const REMEMBERED_OPS: [&str; 11] = [
 /// `approvals_all_trunks`: `approvals` takes `all_trunks`.
 /// `push_links`: `push_apply` takes symlinks that stay inside the project.
 /// `tree_pages`: `limit`/`after` of `tree`. `diff_stat_limit`: `limit` of a `diff` with `stat`.
-pub const CAPABILITIES: [&str; 23] = [
+pub const CAPABILITIES: [&str; 24] = [
     "history_push",
     "push_links",
     "land_files_base",
@@ -123,6 +123,8 @@ pub const CAPABILITIES: [&str; 23] = [
     "follow_renames",
     // `jig undo <photo> <path>...` asks before it sends the operation.
     "restore_paths",
+    // `trunk_history`: a copy can bring down the contents of earlier changes.
+    "trunk_history",
 ];
 
 const SELF_RECORDING_OPS: [&str; 10] = [
@@ -183,11 +185,14 @@ const PERSON_OPERATIONS: &[&str] = &[
     "git_export",
     "import",
     "kit",
+    "main_folder",
     "photo",
     "photos",
     "reapply",
     "reclaim",
     "release",
+    "history_get",
+    "history_drop",
     "remote_clone",
     "repair",
     "resolve",
@@ -243,11 +248,15 @@ pub const OPERATIONS: &[&str] = &[
     "push_apply",
     "push_unlink",
     "history_apply",
+    "history_get",
+    "history_drop",
     "remote_clone",
     "trunk_tree",
     "trunk_records",
     "trunk_blobs",
+    "trunk_history",
     "read_batch",
+    "main_folder",
     "start",
     "photo",
     "photos",
@@ -492,6 +501,8 @@ pub struct Server {
     net_config: Option<PathBuf>,
     /// The automatic photos of the open folders, once the server serves.
     auto_photos: OnceLock<Box<dyn crate::hooks::AutoPhotographer>>,
+    /// Keeps the main folders up to date, once the server serves.
+    pub(crate) follower: Arc<crate::main_folder::Follower>,
     /// The collector `serve` starts (`[gc]` of `jigd.toml`).
     auto_gc: crate::autogc::AutoGc,
     pub(crate) delete_backups: crate::lifecycle::DeleteBackups,
@@ -667,6 +678,7 @@ impl Server {
             delegates: policy.delegates,
             net_config: None,
             auto_photos: OnceLock::new(),
+            follower: Default::default(),
             auto_gc: Default::default(),
             host_only: policy.host_only,
             hosting: false,
@@ -791,6 +803,13 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .insert(name.to_string(), Arc::clone(&project));
         crate::verify::start_if_serving(&project);
+        // What the trunk moved while nobody was looking.
+        if project
+            .main_card()
+            .is_ok_and(|c| c.is_some_and(|c| c.follow))
+        {
+            crate::main_folder::moved(&project.follow_hook);
+        }
         crate::search::start_if_serving(&project);
         let mut instances = vec![Arc::clone(&project)];
         // The other trunks of the project (P1): each is served by an instance of its own.
@@ -1046,6 +1065,8 @@ impl Server {
         project.ext.unconfined = self.unconfined.contains(project.base_name());
         project.tree_caps = self.intake.tree_caps();
         self.intake.apply_entry_rules(project.store.blobs());
+        let _ = (project.follow_hook)
+            .set((Arc::clone(&self.follower), project.base_name().to_string()));
         project
             .land_max
             .store(self.intake.land_max(), Ordering::Relaxed);
@@ -1148,6 +1169,7 @@ impl Server {
         self.start_idle_release();
         self.start_auto_gc(self.auto_gc.clone());
         self.start_auto_photos();
+        self.follower.start(Arc::downgrade(self));
         for project in self.opened_instances() {
             crate::search::start_if_serving(&project);
         }
@@ -1176,6 +1198,7 @@ impl Server {
         if let Some(auto) = self.auto_photos.get() {
             auto.stop();
         }
+        self.follower.stop();
         // Wakes the `accept` that is waiting.
         let _ = UnixStream::connect(self.socket_path());
     }
@@ -1295,7 +1318,9 @@ impl Server {
     pub fn idle_for(&self) -> Duration {
         // An open folder being watched keeps the server: nobody else would photograph it.
         let watching = self.auto_photos.get().is_some_and(|a| a.watching() > 0);
-        if watching || self.connections.load(Ordering::SeqCst) > 0 {
+        // Nor would anybody send what a copy has queued.
+        let queued = self.opened_instances().iter().any(|p| p.holds_jigd());
+        if watching || queued || self.connections.load(Ordering::SeqCst) > 0 {
             return Duration::ZERO;
         }
         Duration::from_millis(now_ms().saturating_sub(self.quiet_since.load(Ordering::SeqCst)))
@@ -1380,6 +1405,7 @@ impl Server {
                     for project in server.opened_instances() {
                         project.markers_tick();
                         project.follow_tick();
+                        project.follow_history();
                     }
                 }
             });
@@ -1789,7 +1815,8 @@ impl Server {
                 | "git_bundle_apply"
                 | "history_apply"
                 | "trunk_create"
-        ) || (op == "project_server_exec" && args.flag("allow"));
+        ) || (op == "project_server_exec" && args.flag("allow"))
+            || (op == "main_folder" && args.0.get("dir").is_some());
         if writes
             && let Some(project) = &project
             && crate::history::only_receives(project)
@@ -1809,9 +1836,11 @@ impl Server {
         // What `log` reads of each record, for `annotate_git` below.
         let mut seen = crate::gitindex::Origins::new();
         // Asked for by hand: a server that could not be reached a moment ago is tried again.
-        if matches!(op, "sync" | "remote_clone") {
+        if matches!(op, "sync" | "remote_clone" | "history_get") {
             jig_runner::remote::forget_unreachable();
         }
+        // With a connection again, what a copy has queued leaves before anything else is done.
+        let sent = self.send_waiting_queues(op, &args, project.as_ref());
         // Before anything: what a copy must not do by itself includes what the verifier answers.
         let answered = match self.replica_gate(op, &args) {
             Ok(Some(answer)) => Ok(answer),
@@ -1842,6 +1871,22 @@ impl Server {
                         answer
                     })
             }
+            // A copy that brought its history down reads it from there without a connection.
+            Err(e)
+                if matches!(op, "log" | "show" | "diff" | "blame" | "why" | "cat" | "tree")
+                    && e.details["reason"] == "offline"
+                    && args.0.get("folder").is_none_or(Value::is_null) =>
+            {
+                match &project {
+                    Some(project) => project.offline_history(op, args.0, e).and_then(|(sent, upto)| {
+                        let mut answer =
+                            self.dispatch_core(request_id, op, &Args(&sent), &mut seen)?;
+                        crate::replica::full_history::from_the_copy(&mut answer, upto);
+                        Ok(answer)
+                    }),
+                    None => Err(e),
+                }
+            }
             Err(e) => Err(e),
         };
         // A `land` that stops at a conflict has already left the server's tree in the folder.
@@ -1861,9 +1906,33 @@ impl Server {
                         e.details = json!({"client_config": found});
                     }
                 }
+                for said in &sent {
+                    jig_types::lang::add_notice(&mut e.details, said);
+                }
                 return Err(e);
             }
         };
+        for said in &sent {
+            jig_types::lang::add_notice(&mut result, said);
+        }
+        // `start` says only once it has answered which folder it is about.
+        if op == "start"
+            && let Some(project) = &project
+            && let Some(folder) = result["folder"].as_str().map(str::to_string)
+        {
+            let of_folder = self.folder_project(&folder).ok();
+            let caller = args.0.get("agent").and_then(Value::as_str);
+            for said in (of_folder.as_ref().unwrap_or(project)).take_said(&folder, caller) {
+                jig_types::lang::add_notice(&mut result, &said);
+            }
+        }
+        // One line, whatever folder asks, while changes of the copy are stopped.
+        if let Some(project) = &project
+            && (op == "start" || (op == "status" && args.flag("follow") && !args.flag("no_photo")))
+            && let Some(line) = project.stopped_queues_line()
+        {
+            jig_types::lang::add_notice(&mut result, &line);
+        }
         if let Some(names) = names
             && let Some(map) = result.as_object_mut()
         {
@@ -1908,6 +1977,12 @@ impl Server {
                 project.note_client_config(&mut result)?;
             }
         }
+        // A copy that asked for its history brings what this order brought in.
+        if let Some(project) = &project
+            && matches!(op, "sync" | "start" | "land")
+        {
+            project.follow_history();
+        }
         // Only what a person or an agent asked for: a `status` of a hook changes nothing.
         if let Some(project) = &project
             && matches!(
@@ -1929,6 +2004,39 @@ impl Server {
             std::thread::spawn(move || project.announce(folder.as_deref()));
         }
         Ok(result)
+    }
+
+    /// `status`, `sync`, `start` and `land` send what the folders of a copy have queued. A `land`
+    /// sends its own folder's itself, under the folder's lock.
+    fn send_waiting_queues(
+        &self,
+        op: &str,
+        args: &Args<'_>,
+        project: Option<&Arc<Project>>,
+    ) -> Vec<String> {
+        let folder = args.0.get("folder").and_then(Value::as_str);
+        let asks = match op {
+            "status" => args.flag("follow") && !args.flag("no_photo"),
+            "sync" | "start" => true,
+            "land" => folder.is_some() && !args.flag("dry_run") && !args.flag("resume_only"),
+            _ => false,
+        };
+        if !asks {
+            return Vec::new();
+        }
+        // A folder of another trunk belongs to that trunk's instance.
+        let of_folder = folder.and_then(|f| self.folder_project(f).ok());
+        match of_folder.as_ref().or(project) {
+            Some(project) => {
+                let caller = args.0.get("agent").and_then(Value::as_str);
+                let mut said = folder
+                    .map(|f| project.take_said(f, caller))
+                    .unwrap_or_default();
+                said.extend(project.send_queues(folder.filter(|_| op == "land"), folder));
+                said
+            }
+            None => Vec::new(),
+        }
     }
 
     fn dispatch_core(
@@ -1963,6 +2071,7 @@ impl Server {
             "cuts_report" => crate::cuts::report_op(&self.cuts, args),
             "cuts_resolve" => self.cuts_resolve(args),
             "health" => self.health(args),
+            "main_folder" => self.main_folder(args),
             "leftovers" => self.leftovers(args),
             "runner_claim" => self.runner_op("runner_claim", args),
             "runner_heartbeat" => self.runner_op("runner_heartbeat", args),
@@ -2008,10 +2117,13 @@ impl Server {
             "push_apply" => self.push_apply(request_id, args),
             "push_state" => self.push_state(args),
             "push_unlink" => self.push_unlink(args),
+            "history_get" => self.history_get(args),
+            "history_drop" => self.history_drop(args),
             "remote_clone" => self.remote_clone(args),
             "trunk_tree" => self.trunk_tree(args),
             "trunk_records" => self.trunk_records(args),
             "trunk_blobs" => self.trunk_blobs(args),
+            "trunk_history" => self.trunk_history(args),
             "git_mirror" => self.while_asked(|| {
                 self.git_capped(|| {
                     let project = self.project(args.str("project")?)?;
@@ -2387,6 +2499,7 @@ impl Server {
                     args.opt_str("since")?,
                     args.opt_u64("limit")?.unwrap_or(20),
                     args.flag("public_view"),
+                    args.opt_u64("history_upto")?,
                     seen,
                 )
             }
@@ -2588,7 +2701,11 @@ impl Server {
             };
         };
         let real = |p: &Path| jig_fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if real(Path::new(&mine.path)) != real(Path::new(root)) {
+        // The main folder is the person's to move: the card follows it, and a copy is refused.
+        if real(Path::new(&mine.path)) != real(Path::new(root))
+            && !(mine.main
+                && self.main_moved(&*self.folder_project(marker)?, &mine, Path::new(root))?)
+        {
             return Err(not_there(
                 tr!(es: ", que está en {}", en: ", which is in {}", mine.path),
             ));
@@ -2786,6 +2903,13 @@ impl Server {
         extras: crate::dossier::LandExtras,
     ) -> Result<Value> {
         let project = self.folder_project(folder)?;
+        // Many land from the main folder: what the last one declared is not this one's.
+        if FolderCard::load(&project.cards_dir(), folder).is_ok_and(|c| c.main) {
+            project.with_folder(folder, |ctx| {
+                (ctx.card.model, ctx.card.human, ctx.card.responsible) = (None, None, None);
+                ctx.save()
+            })?;
+        }
         let (model, human) = (args.opt_str("model")?, args.opt_str("human")?);
         let responsible = crate::caller::responsible_of(args)?;
         let required = project.tip_config()?.project.require_responsible;
@@ -3372,6 +3496,7 @@ pub(crate) fn land_extras(args: &Args<'_>, copy: bool) -> Result<crate::dossier:
     }
     let (author, merged_by) = crate::caller::land_author(args, copy)?;
     Ok(crate::dossier::LandExtras {
+        caller: args.opt_str("agent")?.map(str::to_string),
         // Sent by a copy, which alone knows them (`replica.rs`).
         reapplies: args.opt_u64("reapplies")?,
         resolves_conflict_with: args

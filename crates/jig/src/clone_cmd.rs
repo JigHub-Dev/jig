@@ -14,14 +14,16 @@ use jig_types::{ErrorCode, JigError, Result, msg, tr};
 use serde_json::{Value, json};
 
 use crate::client::{Client, SERVER_FILE, new_request_id};
-use crate::discover::default_home;
+use crate::discover::{default_home, find_folder};
+use crate::link::quoted;
+use crate::main_cmd::real_path;
 use crate::style;
 
 const USAGE: Text = msg!(
-    es: "uso: jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   (uno privado pide antes: jig login https://servidor)
-Con <carpeta>, la deja como enlace a una carpeta de trabajo lista; sin ella, ./<proyecto>, solo en una terminal y sin JIG_AGENT.",
-    en: "usage: jig clone <https://server/project> [<folder>] [--no-link]   (a private one needs this first: jig login https://server)
-With <folder>, leaves it as a link to a ready work folder; without it, ./<project>, only in a terminal and without JIG_AGENT."
+    es: "uso: jig clone <https://servidor/proyecto> [<carpeta>]   (uno privado pide antes: jig login https://servidor)
+<carpeta>, nueva o vacía, queda como la carpeta principal del proyecto; sin ella es ./<proyecto>, solo en una terminal y sin JIG_AGENT.",
+    en: "usage: jig clone <https://server/project> [<folder>]   (a private one needs this first: jig login https://server)
+<folder>, new or empty, becomes the main folder of the project; without it, ./<project>, only in a terminal and without JIG_AGENT."
 );
 /// Added to the path of a URL with several segments to ask which project it is.
 const DISCOVERY: &str = "/.well-known/jig-project";
@@ -94,12 +96,11 @@ pub fn run(args: &[String]) -> u8 {
 }
 
 fn start(args: &[String]) -> Result<()> {
-    let (mut target, mut home, mut named, mut no_link) = (None, None, None, false);
+    let (mut target, mut home, mut named) = (None, None, None);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--home" => home = rest.next().cloned(),
-            "--no-link" => no_link = true,
             "--help" | "-h" => {
                 println!("{}", USAGE.get());
                 return Ok(());
@@ -135,22 +136,30 @@ fn start(args: &[String]) -> Result<()> {
         path
     };
     // Before anything is made: what is already there is never touched.
-    let link = if no_link || (named.is_none() && !crate::link::for_people()) {
-        None
-    } else {
-        let name = named.as_deref().unwrap_or(&project);
-        let link = std::env::current_dir()?.join(name);
-        if link.symlink_metadata().is_ok() {
-            return Err(JigError::invalid(tr!(
-                es: "{name} ya existe: no se ha creado nada. Bórralo o renómbralo, o di otro nombre: jig clone {target} <carpeta>", en: "{name} already exists: nothing was created. Delete or rename it, or give another name: jig clone {target} <folder>"
-            )));
+    let name = named
+        .clone()
+        .or_else(|| crate::link::for_people().then(|| project.clone()));
+    let place = match name {
+        None => None,
+        Some(name) => {
+            let path = real_path(&name);
+            if !vacant(&path) {
+                return Err(JigError::invalid(tr!(
+                    es: "{name} ya existe y no está vacía: no se ha creado nada. Di otra carpeta: jig clone {target} <carpeta>", en: "{name} already exists and is not empty: nothing was created. Name another folder: jig clone {target} <folder>"
+                )));
+            }
+            if !path.parent().is_some_and(Path::is_dir) {
+                return Err(JigError::invalid(tr!(
+                    es: "no existe la carpeta donde dejar {name}: no se ha creado nada", en: "the folder to put {name} in does not exist: nothing was created"
+                )));
+            }
+            if find_folder(&path).is_some() {
+                return Err(JigError::invalid(tr!(
+                    es: "{name} está dentro de una carpeta de jig: no se ha creado nada", en: "{name} is inside a jig folder: nothing was created"
+                )));
+            }
+            Some((path, name))
         }
-        if !link.parent().is_some_and(Path::is_dir) {
-            return Err(JigError::invalid(tr!(
-                es: "no existe la carpeta donde dejar {name}: no se ha creado nada", en: "the folder to put {name} in does not exist: nothing was created"
-            )));
-        }
-        Some((link, name.to_string()))
     };
     if let Some(mount) = jig_fs::windows_mount(&dir) {
         return Err(JigError::invalid(jig_fs::windows_mount_refusal(
@@ -190,7 +199,7 @@ fn start(args: &[String]) -> Result<()> {
         )));
     }
     let receive_only = reply["result"]["receive_only"] == true;
-    let by_hand = match link {
+    let by_hand = match place {
         None if !receive_only => Some(
             tr!(es: "jig --server {server} --project {project} start \"tarea\"", en: "jig --server {server} --project {project} start \"task\""),
         ),
@@ -211,7 +220,7 @@ fn start(args: &[String]) -> Result<()> {
         ));
     } else if anonymous {
         // With a folder here the last line says how to sign in.
-        text.push_str(&style::plain(&if link.is_some() {
+        text.push_str(&style::plain(&if place.is_some() {
             msg!(es: "sin sesión: solo lectura", en: "no session: read-only").get().to_string()
         } else {
             tr!(es: "sin sesión: solo lectura; para entrar cambios (con permiso de escritura): jig login {server}", en: "no session: read-only; to land changes (with write permission): jig login {server}")
@@ -219,7 +228,7 @@ fn start(args: &[String]) -> Result<()> {
     }
     crate::out(&text);
     crate::client_config::warn(&reply["result"]);
-    let Some((mut link, mut name)) = link else {
+    let Some((mut path, mut name)) = place else {
         if let Some(command) = by_hand {
             crate::out(&style::next(&command));
         }
@@ -228,32 +237,58 @@ fn start(args: &[String]) -> Result<()> {
     // Named after the project as the server spells it.
     if named.is_none() && name != project {
         name.clone_from(&project);
-        link.set_file_name(&name);
-        if link.symlink_metadata().is_ok() {
+        path.set_file_name(&name);
+        if !vacant(&path) {
             return Err(JigError::invalid(tr!(
-                es: "{name} ya existe: el proyecto quedó clonado, sin enlace", en: "{name} already exists: the project was cloned, without a link"
+                es: "{name} ya existe y no está vacía: el proyecto quedó clonado, sin carpeta", en: "{name} already exists and is not empty: the project was cloned, without a folder"
             )));
         }
     }
-    let folder = crate::start_linked(client, &project).ok_or_else(|| {
-        JigError::invalid(msg!(es: "el proyecto quedó clonado, pero sin carpeta ni enlace", en: "the project was cloned, but without a folder or a link").get())
-    })?;
-    let again = format!(
-        "jig clone {server}/{project} {}",
-        crate::link::quoted(Path::new(&name))
+    let shown = quoted(Path::new(&name));
+    let failed = |why: &str| {
+        JigError::invalid(tr!(
+            es: "el proyecto quedó clonado, pero {shown} no quedó como su carpeta principal: {why}. Repite: jig --server {server} --project {project} main {shown}", en: "the project was cloned, but {shown} did not become its main folder: {why}. Run again: jig --server {server} --project {project} main {shown}"
+        ))
+    };
+    let made = client
+        .call(
+            &new_request_id(),
+            "main_folder",
+            json!({"project": project, "dir": path}),
+        )
+        .map_err(|u| failed(&u.0))?;
+    if made["ok"] != true {
+        return Err(failed(made["error"]["message"].as_str().unwrap_or("?")));
+    }
+    crate::newcomer::remember_source(&dir, &path, &project);
+    let go = if std::env::current_dir().is_ok_and(|here| here == path) {
+        String::new()
+    } else {
+        format!("cd {shown}, ")
+    };
+    let kept = style::detail(
+        &tr!(es: "{shown} es la carpeta principal del proyecto: se pone al día sola", en: "{shown} is the main folder of the project: it updates itself"),
     );
-    crate::link::make(&dir, &link, &folder, &again)?;
-    crate::out(&match receive_only {
-        true => style::plain(&tr!(es: "archivos en {name}", en: "files in {name}")),
+    let after = match receive_only {
+        true => String::new(),
         false if anonymous => {
             let step = crate::render::land_step(&json!({"no_land": {"server": server}}));
-            style::next(&tr!(es: "cd {name}, edita y {step}", en: "cd {name}, edit, then {step}"))
+            style::next(&tr!(es: "{go}edita y {step}", en: "{go}edit, then {step}"))
         }
         false => style::next(
-            &tr!(es: "cd {name}, edita y: jig land \"mensaje\"", en: "cd {name}, edit, then: jig land \"message\""),
+            &tr!(es: "{go}edita y: jig land \"mensaje\"", en: "{go}edit, then: jig land \"message\""),
         ),
-    });
+    };
+    crate::out(&format!("{kept}{after}"));
     Ok(())
+}
+
+/// Whether nothing of anybody's is at `path`: it is not there, or it is an empty directory.
+fn vacant(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) => m.is_dir() && std::fs::read_dir(path).is_ok_and(|mut all| all.next().is_none()),
+    }
 }
 
 /// The server (`https://host[:port]`) and the path after it, without slashes at its ends.
@@ -326,6 +361,15 @@ mod tests {
         json!({"server": server, "project": project})
             .to_string()
             .into_bytes()
+    }
+
+    #[test]
+    fn only_an_empty_or_new_directory_is_vacant() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(vacant(dir.path()) && vacant(&dir.path().join("nueva")));
+        let file = dir.path().join("a");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!vacant(&file) && !vacant(dir.path()));
     }
 
     #[test]

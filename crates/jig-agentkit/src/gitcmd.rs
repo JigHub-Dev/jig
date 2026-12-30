@@ -33,7 +33,7 @@ pub fn git_uses(line: &str) -> Vec<GitUse> {
         .collect()
 }
 
-fn from_simple(cmd: &Simple) -> Option<GitUse> {
+pub(crate) fn from_simple(cmd: &Simple) -> Option<GitUse> {
     let words = strip_prefix(&cmd.words);
     let first = words.first()?;
     if first.rsplit('/').next() != Some("git") {

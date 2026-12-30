@@ -11,7 +11,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::client::{Client, new_request_id};
 use crate::discover::find_folder;
-use crate::{App, EXIT_OTHER, EXIT_USAGE, absolute, err, out, render_verify, style, term};
+use crate::{App, EXIT_OTHER, EXIT_USAGE, absolute, err, out, style, term};
 use jig_types::{msg, tr};
 
 // lang:begin
@@ -449,7 +449,7 @@ impl App {
         self.agent_id().or_else(default_person)
     }
 
-    /// `jig init [<dir>]`: the directory becomes a project and the caller gets a folder of it.
+    /// `jig init [<dir>]`: the directory becomes a project, and its main folder.
     pub(crate) fn init(&self, dir: Option<&str>, template: bool) -> u8 {
         if self.client.remote.is_some() {
             let why = msg!(es: "jig init crea el proyecto en esta máquina: quita --server o JIG_REMOTE", en: "jig init creates the project on this machine: remove --server or JIG_REMOTE").get();
@@ -496,8 +496,12 @@ impl App {
             Ok(r) => r,
             Err(fail) => {
                 let code = self.report(fail);
+                let there = match dir {
+                    Some(_) => crate::link::quoted(&abs),
+                    None => ".".to_string(),
+                };
                 err(&style::next(
-                    &tr!(es: "si el proyecto ya existe: jig start \"tarea\" --project {project}; para crear otro: jig init --project <nombre>", en: "if the project already exists: jig start \"task\" --project {project}; to create another: jig init --project <name>"),
+                    &tr!(es: "si el proyecto ya existe: jig main {there} --project {project}; para crear otro: jig init --project <nombre>", en: "if the project already exists: jig main {there} --project {project}; to create another: jig init --project <name>"),
                 ));
                 return code;
             }
@@ -506,42 +510,39 @@ impl App {
         size_left_out(&mut imported["result"], &abs);
         let left_out = left_out_text(&imported["result"]);
         let files = imported["result"]["files"].as_u64().unwrap_or(0);
-        let summary = style::plain(
-            &tr!(es: "proyecto {project} creado desde {shown} (@1, {files} archivo(s)); esa carpeta queda como está: edita en la de jig", en: "project {project} created from {shown} (@1, {files} file(s)); that folder stays as it is: edit in the jig one"),
-        );
-        let (model, human) = (self.declared_model(), self.declared_human());
-        let (responsible, responsible_kind) = (
-            self.declared_responsible(),
-            self.declared_responsible_kind(),
-        );
-        let started = self.request(
-            "start",
-            // lang:end
-            json!({"project": project, "task": "primer cambio", "agent": self.start_agent(), "model": model, "human": human, "responsible": responsible, "responsible_kind": responsible_kind}),
-            // lang:begin
-        );
-        if started.is_err() {
-            let word = style::bad(msg!(es: "Falta tu carpeta", en: "Your folder is missing").get());
-            let how = tr!(es: "jig start \"tarea\" --project {project}", en: "jig start \"task\" --project {project}");
-            err(&format!(
-                "{}{summary}{left_out}{}",
-                style::head(word, ""),
-                style::next(&how)
-            ));
+        let summary = tr!(es: "proyecto {project} creado (@1, {files} archivo(s))", en: "project {project} created (@1, {files} file(s))");
+        let mut made = match self.request("main_folder", json!({"project": project, "dir": abs})) {
+            Ok(r) => r,
+            Err(fail) => {
+                let code = self.report(fail);
+                let word = style::bad(
+                    msg!(es: "Falta la carpeta principal", en: "The main folder is missing").get(),
+                );
+                let path = abs.to_string_lossy();
+                let again = crate::cli::command_line(&["main", &path, "--project", &project]);
+                err(&format!(
+                    "{}{left_out}{}",
+                    style::head(word, &summary),
+                    style::next(&again)
+                ));
+                return code;
+            }
+        };
+        for key in ["excluded", "excluded_count", "secrets_entered"] {
+            made["result"][key] = imported["result"][key].take();
         }
-        let started = started.map(|mut started| {
-            for key in ["excluded", "excluded_count", "secrets_entered"] {
-                started["result"][key] = imported["result"][key].take();
-            }
-            started
-        });
-        self.finish(started, |v| {
-            let answer = render_verify::start(v);
+        made["result"]["project"] = json!(project);
+        made["result"]["files"] = json!(files);
+        self.finish(Ok(made), |v| {
+            let path = v["main"]["path"].as_str().map(term::line).unwrap_or(shown);
             // The path stays the first line, and whatever to do next the last one.
-            match answer.split_once('\n') {
-                Some((path, rest)) => format!("{path}\n{summary}{left_out}{rest}"),
-                None => format!("{answer}\n{summary}{left_out}"),
-            }
+            format!(
+                "{}\n{}{}{left_out}{}",
+                style::good(&path),
+                style::plain(&summary),
+                style::plain(msg!(es: "esta es su carpeta principal, se pone al día sola; cada agente trabaja aparte con jig start \"tarea\"", en: "this is its main folder, it updates itself; each agent works apart with jig start \"task\"").get()),
+                style::next(msg!(es: "edita ahí y luego jig land \"por qué\"", en: "edit there, then jig land \"why\"").get()),
+            )
         })
     }
 
@@ -603,7 +604,14 @@ impl App {
                             .copied()
                             .filter(|r| me.is_some() && r["agent"].as_str() == me.as_deref())
                             .collect();
-                        if mine.is_empty() { busy } else { mine }
+                        // Without a folder of their own: a person gets the main one, an agent never.
+                        let (main, rest): (Vec<&Value>, Vec<&Value>) =
+                            busy.into_iter().partition(|r| r["main"] == true);
+                        match () {
+                            _ if !mine.is_empty() => mine,
+                            _ if self.agent_id().is_none() && !main.is_empty() => main,
+                            _ => rest,
+                        }
                     }
                 };
                 match found.as_slice() {

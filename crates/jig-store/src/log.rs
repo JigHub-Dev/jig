@@ -8,8 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use jig_types::{
-    Author, Change, ChangeOp, Dossier, ErrorCode, FolderId, Hash, JigError, RelPath, TxId, TxKind,
-    TxRecord,
+    Author, Change, ChangeOp, Dossier, ErrorCode, Hash, JigError, RelPath, TxId, TxKind, TxRecord,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -188,28 +187,22 @@ pub struct TxAbout {
     pub author: Author,
 }
 
-/// A [`TxRecord`] without its changes, which [`TrunkLog::picked`] reads apart.
+/// The keys of a [`TxRecord`].
 #[derive(serde::Deserialize)]
-struct Card {
-    id: TxId,
-    parent: TxId,
-    manifest: Hash,
-    kind: TxKind,
-    motive: String,
-    task: String,
-    author: Author,
-    folder: Option<FolderId>,
-    time_unix_ms: u64,
-    #[serde(default)]
-    dossier: Dossier,
-    #[serde(default)]
-    by_verifier: bool,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
+#[serde(field_identifier, rename_all = "snake_case")]
 enum RecordKey {
+    Id,
+    Parent,
+    Manifest,
     Changes,
+    Kind,
+    Motive,
+    Task,
+    Author,
+    Folder,
+    TimeUnixMs,
+    Dossier,
+    ByVerifier,
     #[serde(other)]
     Other,
 }
@@ -223,7 +216,8 @@ enum ChangeKey {
     Other,
 }
 
-/// Of the `changes` of a record, the ones whose path `0` accepts: the others are not built.
+/// A record whose `changes` hold only the ones whose path `0` accepts, read in one pass: the
+/// others are not built.
 struct Picked<'p, F>(&'p mut F);
 struct PickedList<'p, F>(&'p mut F);
 struct PickedChange<'p, F>(&'p mut F);
@@ -231,14 +225,14 @@ struct PickedChange<'p, F>(&'p mut F);
 struct PickedPath<'p, F>(&'p mut F);
 
 impl<'de, F: FnMut(&str) -> bool> DeserializeSeed<'de> for Picked<'_, F> {
-    type Value = Vec<Change>;
+    type Value = TxRecord;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
         d.deserialize_map(self)
     }
 }
 
 impl<'de, F: FnMut(&str) -> bool> Visitor<'de> for Picked<'_, F> {
-    type Value = Vec<Change>;
+    type Value = TxRecord;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a record")
     }
@@ -246,18 +240,46 @@ impl<'de, F: FnMut(&str) -> bool> Visitor<'de> for Picked<'_, F> {
         self,
         mut map: A,
     ) -> std::result::Result<Self::Value, A::Error> {
-        let mut found = None;
+        let (mut id, mut parent, mut manifest, mut changes) = (None, None, None, None);
+        let (mut kind, mut motive, mut task, mut author) = (None, None, None, None);
+        let (mut folder, mut time_unix_ms) = (None, None);
+        let (mut dossier, mut by_verifier) = (Dossier::default(), false);
         while let Some(key) = map.next_key::<RecordKey>()? {
             match key {
+                RecordKey::Id => id = Some(map.next_value()?),
+                RecordKey::Parent => parent = Some(map.next_value()?),
+                RecordKey::Manifest => manifest = Some(map.next_value()?),
                 RecordKey::Changes => {
-                    found = Some(map.next_value_seed(PickedList(&mut *self.0))?);
+                    changes = Some(map.next_value_seed(PickedList(&mut *self.0))?);
                 }
+                RecordKey::Kind => kind = Some(map.next_value()?),
+                RecordKey::Motive => motive = Some(map.next_value()?),
+                RecordKey::Task => task = Some(map.next_value()?),
+                RecordKey::Author => author = Some(map.next_value()?),
+                RecordKey::Folder => folder = map.next_value()?,
+                RecordKey::TimeUnixMs => time_unix_ms = Some(map.next_value()?),
+                RecordKey::Dossier => dossier = map.next_value()?,
+                RecordKey::ByVerifier => by_verifier = map.next_value()?,
                 RecordKey::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        found.ok_or_else(|| de::Error::missing_field("changes"))
+        let missing = <A::Error as de::Error>::missing_field;
+        Ok(TxRecord {
+            id: id.ok_or_else(|| missing("id"))?,
+            parent: parent.ok_or_else(|| missing("parent"))?,
+            manifest: manifest.ok_or_else(|| missing("manifest"))?,
+            changes: changes.ok_or_else(|| missing("changes"))?,
+            kind: kind.ok_or_else(|| missing("kind"))?,
+            motive: motive.ok_or_else(|| missing("motive"))?,
+            task: task.ok_or_else(|| missing("task"))?,
+            author: author.ok_or_else(|| missing("author"))?,
+            folder,
+            time_unix_ms: time_unix_ms.ok_or_else(|| missing("time_unix_ms"))?,
+            dossier,
+            by_verifier,
+        })
     }
 }
 
@@ -920,24 +942,10 @@ impl TrunkLog {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let payload = self.payload(id)?;
         let bad = |e: serde_json::Error| JigError::corrupt(format!("record {id}: {e}"));
-        let card: Card = serde_json::from_slice(&payload).map_err(bad)?;
-        let changes = Picked(&mut pick)
-            .deserialize(&mut serde_json::Deserializer::from_slice(&payload))
-            .map_err(bad)?;
-        Ok(TxRecord {
-            id: card.id,
-            parent: card.parent,
-            manifest: card.manifest,
-            changes,
-            kind: card.kind,
-            motive: card.motive,
-            task: card.task,
-            author: card.author,
-            folder: card.folder,
-            time_unix_ms: card.time_unix_ms,
-            dossier: card.dossier,
-            by_verifier: card.by_verifier,
-        })
+        let mut json = serde_json::Deserializer::from_slice(&payload);
+        let record = Picked(&mut pick).deserialize(&mut json).map_err(bad)?;
+        json.end().map_err(bad)?;
+        Ok(record)
     }
 
     pub(crate) fn head(&self, id: TxId) -> Result<TxHead> {

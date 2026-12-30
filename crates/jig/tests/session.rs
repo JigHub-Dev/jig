@@ -185,7 +185,8 @@ fn version_names_the_server_only_when_it_is_up() {
     );
 }
 
-/// `jig init` in a directory named `name` with `files`; returns the source and the folder it gave.
+/// `jig init` in a directory named `name` with `files`, then `jig start` for an agent; returns the
+/// main folder and the work folder.
 fn init(env: &Env, base: &Path, name: &str, files: &[&str]) -> (PathBuf, PathBuf) {
     let src = base.join(name);
     std::fs::create_dir_all(&src).unwrap();
@@ -199,8 +200,17 @@ fn init(env: &Env, base: &Path, name: &str, files: &[&str]) -> (PathBuf, PathBuf
         "{}",
         o.stdout
     );
-    let folder = PathBuf::from(o.stdout.lines().next().unwrap());
-    assert!(folder.join(".jig/folder.json").is_file(), "{}", o.stdout);
+    let main = PathBuf::from(o.stdout.lines().next().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(&main).unwrap(),
+        std::fs::canonicalize(&src).unwrap(),
+        "{}",
+        o.stdout
+    );
+    assert!(src.join(".jig/folder.json").is_file(), "{}", o.stdout);
+    let started = env.jig(&src, &["start", "primer cambio", "--project", name]);
+    assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+    let folder = PathBuf::from(started.stdout.lines().next().unwrap());
     (src, folder)
 }
 
@@ -246,7 +256,7 @@ fn init_takes_an_empty_directory_and_one_with_files() {
     assert_eq!(log.code, 0, "{}", log.stderr);
     let again = env.jig(&src, &["init"]);
     assert_ne!(again.code, 0);
-    assert!(again.stderr.contains("jig start"), "{}", again.stderr);
+    assert!(again.stderr.contains("jig status"), "{}", again.stderr);
     let inside = env.jig(&full, &["init"]);
     assert_eq!(inside.code, 2, "{}", inside.stderr);
 }
@@ -1432,19 +1442,26 @@ fn init_and_import_say_which_files_were_left_out() {
     write(&src, "a.txt", "x\n");
     std::fs::write(src.join("datos/peso.csv"), vec![b'a'; 11 << 20]).unwrap();
     let dir = src.to_str().unwrap();
-    let said = env.jig(&src, &["init"]);
-    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
-    for needle in ["NO entr", "datos/peso.csv (11,0 MiB)", "max_file_bytes"] {
-        assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
-    }
+    // `init` makes its directory a jig folder: the `--json` one takes another copy.
+    let other = base.path().join("grande-json");
+    std::fs::create_dir_all(other.join("datos")).unwrap();
+    write(&other, "a.txt", "x\n");
+    std::fs::write(other.join("datos/peso.csv"), vec![b'a'; 11 << 20]).unwrap();
     let said = env.jig(base.path(), &["import", dir, "--project", "otro"]);
     assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
     for needle in ["NO entr", "datos/peso.csv (11,0 MiB)", "max_file_bytes"] {
         assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
     }
+    let said = env.jig(&src, &["init"]);
+    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
+    for needle in ["NO entr", "datos/peso.csv (11,0 MiB)", "max_file_bytes"] {
+        assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
+    }
+    let other = other.to_str().unwrap();
+    // The import first: afterwards `init` leaves the directory as a main folder.
     for args in [
-        &["init", dir, "--project", "tres", "--json"][..],
-        &["import", dir, "--project", "cuatro", "--json"][..],
+        &["import", other, "--project", "cuatro", "--json"][..],
+        &["init", other, "--project", "tres", "--json"][..],
     ] {
         let said = env.jig(base.path(), args);
         let reply: Value = serde_json::from_str(&said.stdout).unwrap();
@@ -1473,7 +1490,11 @@ fn init_says_which_symlinks_leave_the_folder() {
         assert!(said.stdout.contains(needle), "{needle}: {}", said.stdout);
     }
     assert!(!said.stdout.contains("max_file_bytes"), "{}", said.stdout);
-    let dir = src.to_str().unwrap();
+    let other = base.path().join("enlaces-json");
+    std::fs::create_dir_all(&other).unwrap();
+    write(&other, "a.txt", "x\n");
+    jig_fs::os::symlink("../fuera.txt", other.join("sale")).unwrap();
+    let dir = other.to_str().unwrap();
     let said = env.jig(base.path(), &["init", dir, "--project", "otro", "--json"]);
     let reply: Value = serde_json::from_str(&said.stdout).unwrap();
     assert_eq!(reply["result"]["excluded_count"], 1, "{reply}");

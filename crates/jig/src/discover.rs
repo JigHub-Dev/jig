@@ -70,6 +70,14 @@ pub fn find_folder(start: &Path) -> Option<FolderInfo> {
     None
 }
 
+/// Whether the folder at `root` is the main folder of its project.
+pub fn is_main(root: &Path) -> bool {
+    std::fs::read(root.join(".jig").join("folder.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .is_some_and(|v| v["main"] == true)
+}
+
 /// `named` when it is the home `base` or that of one of its servers, spelled from `base`.
 pub fn member(named: &Path, base: &Path) -> Option<PathBuf> {
     // A relative path would mean another home in every directory it is read from.

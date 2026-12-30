@@ -39,6 +39,8 @@ exclusive lock on `jigd.lock`, so one `jigd` serves one home.
 
 Working folders are not in the home. They live under the work root of the server (`jigd --work`, by default
 `~/jig-work`), as `<work>/<project>/<project>-NN`. The verifier and the batch use `.verify` and `.batch` folders there.
+The exception is the [main folder](03-concepts.md#main-folder): it is wherever the person has it, and its card
+(`<project>-00`) records that path.
 
 Inside a working folder, `.jig/` holds jig's own files. Two of them are unanswered `land` requests, kept so that a
 retry uses the same request id:
@@ -76,6 +78,8 @@ inside packs. Anyone who reads a manifest gets the tree; the storage form is inv
 ## Packs
 
 New content is written loose, so `land` stays cheap. `gc --repack` moves old loose blobs into packs (`pack.rs`).
+The first copy of a clone is the exception: each content is checked against its hash as it arrives and written straight
+into a pack (contents bigger than a page stay loose), with one wait for the disk per pack.
 
 ```
 blobs/packs/<name>.pack   JIGPACK2 + records (whole content or delta, optionally zstd)
@@ -86,7 +90,8 @@ blobs/packs/<name>.idx    JIGPIDX1: pack length and hash, entries sorted by hash
 - zstd is level 3, one frame per record. Content above 64 MiB stays raw (`zframe.rs`).
 - The index stays on disk. Memory keeps only a fanout table (`packidx.rs`).
 - **The index is the commit point.** A new pack is written to a temporary name, flushed, every blob read back and
-  checked, then renamed, then the index is written atomically. Loose blobs and old packs are deleted last. A crash leaves
+  checked (a clone's packs, whose contents were checked on arrival, are not read back), then renamed, then the index is
+  written atomically. Loose blobs and old packs are deleted last. A crash leaves
   every blob readable, at worst stored twice. A pack without a valid index is ignored and cleaned up.
 
 `jigd` also collects by itself (`[gc]` in `jigd.toml`, `autogc.rs`), one project at a time, when the machine is quiet.
@@ -148,6 +153,29 @@ writes `provenance_unknown: true` and leaves both out.
 So, with `provenance_v` and without `provenance_unknown`, a field left out means the change is not that. Without it the record says nothing about it: it
 was written by an earlier engine, and it is read as it is, never rewritten to add them. An earlier engine ignores the
 three fields; if it decides on such a record it writes it back without them, and the record then reads as an earlier one.
+
+## A copy with its history
+
+A clone keeps the tree it was made from and what entered since: earlier records are stand-ins. A copy that has brought
+the history down says so in `history_full.json`, in the directory of the trunk (for the first trunk, the project's,
+beside `remote.json`):
+
+```json
+{"version":1,"upto":830}
+```
+
+`upto` is a change number: the records `@1..=@830` are the server's, and every content their changes name and every tree
+they record is stored. The file is written after all of that is durable and removed before any of it is taken away. It
+says nothing of later changes. No file, another `version` or an `upto` beyond the tip mean no history.
+
+`jig history get` writes it (`replica/full_history.rs`). The server's records and their trees replace the stand-ins (the
+log is rewritten whole, by rename), then the contents come with `trunk_history` (PROTOCOLO) and are stored loose, then
+they are packed, the versions of a path one after another, and then the mark. The records name the contents before they arrive, so a cleanup keeps what has come and a second `get` asks only for
+what is missing. After that the copy brings what enters in the background. The rewrite holds the cleanup's lock and empties
+its memory of the log, which otherwise counts on the log only growing. `jig history drop` removes the mark first, puts
+stand-ins back up to the oldest base of an open folder, and frees what only the history named. An earlier engine reads the
+same files: it ignores the mark, appends to the log after it, and what it appends is completed by the next engine that
+keeps the history. A backup does not carry the mark: a restored copy asks for the history again.
 
 ## The event diary
 

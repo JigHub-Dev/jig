@@ -521,6 +521,13 @@ fn a_clone_that_fails_between_pages_leaves_nothing_that_looks_cloned() {
     }
     zip.mode.store(ZIP_ZSTD, Ordering::SeqCst);
     ana.clone_demo(&cloud);
+    // A first copy writes what arrives into packs, and the folder is written out of them.
+    let packs = ana.replica_dir(&cloud).join("projects/demo/blobs/packs");
+    let indexed = std::fs::read_dir(&packs)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "idx"));
+    assert!(indexed, "no pack in {}", packs.display());
     let folder = ana.start(&cloud, "a");
     for n in 0..300 {
         let (path, content) = file(n);
@@ -1039,7 +1046,8 @@ fn a_waiting_land_goes_again_only_with_the_author_it_was_written_with() {
     let before = tip(&cloud.server);
     cloud.proxy.mode.store(CUT_EARLY, Ordering::SeqCst);
     let cut = carmen.jig(&cloud, &folder, &["land", "first"]);
-    assert!(!cut.ok && pending.is_file(), "{}", cut.text);
+    let queued = cut.ok && cut.text.contains("En cola L");
+    assert!(queued && pending.is_file(), "{}", cut.text);
     cloud.proxy.mode.store(OPEN, Ordering::SeqCst);
     let other = carmen.jig(&cloud, &folder, &["land", "first", "--author", "ana"]);
     assert!(
@@ -1059,7 +1067,8 @@ fn a_waiting_land_goes_again_only_with_the_author_it_was_written_with() {
     cloud.proxy.until.store(before + 1, Ordering::SeqCst);
     cloud.proxy.mode.store(CUT_LATE, Ordering::SeqCst);
     let cut = carmen.jig(&cloud, &folder, &["land", "second", "--author", "ana"]);
-    assert!(!cut.ok && pending.is_file(), "{}", cut.text);
+    let queued = cut.ok && cut.text.contains("En cola L");
+    assert!(queued && pending.is_file(), "{}", cut.text);
     cloud.proxy.mode.store(OPEN, Ordering::SeqCst);
     carmen.must(&cloud, &folder, &["land", "second", "--author", "ana"]);
     assert_eq!(tip(&cloud.server), before + 1, "never twice");
@@ -2220,7 +2229,7 @@ fn two_machines_work_against_a_server_that_holds_the_trunk() {
         cloud.proxy.until.store(before + 1, Ordering::SeqCst);
         cloud.proxy.mode.store(mode, Ordering::SeqCst);
         let cut = ana.jig(&cloud, &a, &["land", motive]);
-        assert!(!cut.ok, "{}", cut.text);
+        assert!(cut.ok && cut.text.contains("En cola L"), "{}", cut.text);
         let entered = u64::from(mode == CUT_LATE);
         assert_eq!(tip(&cloud.server), before + entered, "{}", cut.text);
         assert!(a.join(".jig/pending.json").is_file());
@@ -2392,18 +2401,14 @@ fn a_network_cut_in_clone_sync_or_an_upload_leaves_nothing_half_done() {
     // The requests before it may all go over one connection: the cut is by size, not by connection.
     cloud.proxy.mode.store(CUT_EARLY, Ordering::SeqCst);
     let cut = eva.jig(&cloud, &e, &["land", "grande"]);
-    assert!(
-        !cut.ok && cut.text.contains("repite jig land"),
-        "{}",
-        cut.text
-    );
+    assert!(cut.ok && cut.text.contains("En cola L"), "{}", cut.text);
     assert_eq!(tip(&cloud.server), 2);
     assert!(e.join(".jig/pending.json").is_file());
     cloud.mend();
     let status = eva.must(&cloud, &e, &["status"]);
-    assert!(status.contains("repite jig land"), "{status}");
-    eva.must(&cloud, &e, &["land", "grande"]);
+    assert!(status.contains("entró como @3"), "{status}");
     assert_eq!(tip(&cloud.server), 3, "once");
+    assert!(!e.join(".jig/pending.json").exists());
     assert_eq!(read(&e, "grande.txt"), big);
 }
 
@@ -3977,7 +3982,7 @@ fn typed(m: &Machine, cwd: &Path, line: &str) -> Out {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
+fn a_person_who_clones_gets_the_main_folder_to_work_in() {
     let cloud = cloud();
     let scope = "project:demo:read project:demo:land";
     let ana = Machine::logged_in(&cloud, "ana", scope);
@@ -3987,28 +3992,32 @@ fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
     assert!(text.ok, "{}", text.text);
     let next = "cd demo, edita y: jig land \"mensaje\"";
     assert!(text.text.contains(next), "{}", text.text);
-    let link = work.join("demo");
-    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let main = work.join("demo");
+    assert!(main.symlink_metadata().unwrap().is_dir());
+    assert!(main.join(".jig/folder.json").is_file());
 
+    // What is already there is never touched.
+    write(&main, "mio.txt", "mio\n");
     let again = typed(&ana, work, &clone);
     assert!(
         !again.ok && again.text.contains("ya existe"),
         "{}",
         again.text
     );
+    assert_eq!(read(&main, "mio.txt"), "mio\n");
 
     for (n, file) in ["uno.txt", "dos.txt"].iter().enumerate() {
-        write(&link, file, "x\n");
-        let landed = typed(&ana, &link, "jig land cambio");
+        write(&main, file, "x\n");
+        let landed = typed(&ana, &main, "jig land cambio");
         assert!(landed.ok, "land {n}: {}", landed.text);
     }
-    let synced = typed(&ana, &link, "jig sync");
+    let synced = typed(&ana, &main, "jig sync");
     assert!(synced.ok, "{}", synced.text);
-    let released = typed(&ana, &link, "jig release");
-    assert!(released.ok, "{}", released.text);
-    assert!(link.symlink_metadata().is_err(), "{}", released.text);
+    let released = typed(&ana, &main, "jig release");
+    assert!(!released.ok, "{}", released.text);
+    assert_eq!(read(&main, "uno.txt"), "x\n");
 
-    // An agent gets what was cloned and the command to start with, and no link.
+    // An agent gets what was cloned and the command to start with, and no folder.
     let bot = Machine::logged_in(&cloud, "bot", scope);
     let said = bot.must(
         &cloud,
@@ -4022,24 +4031,6 @@ fn a_person_who_clones_gets_a_link_to_a_folder_to_work_in() {
         "{said}"
     );
     assert!(bot.scratch.path().join("demo").symlink_metadata().is_err());
-
-    // The folder goes away under a person who is in it.
-    let made = typed(&ana, work, &clone);
-    assert!(made.ok, "{}", made.text);
-    let real = std::fs::canonicalize(&link).unwrap();
-    let inside = typed(
-        &ana,
-        work,
-        &format!("cd demo && rm -rf '{}' && jig status", real.display()),
-    );
-    let outside = typed(&ana, work, "jig status");
-    let again = format!("jig clone {}/demo demo", cloud.url);
-    for out in [&inside, &outside] {
-        assert!(!out.ok && out.text.contains("ya no existe"), "{}", out.text);
-        assert!(out.text.contains(&again), "{}", out.text);
-    }
-    let remade = typed(&ana, work, &format!("rm demo && {again}"));
-    assert!(remade.ok && link.join(".jig").is_dir(), "{}", remade.text);
 }
 
 #[cfg(target_os = "linux")]
@@ -4485,10 +4476,10 @@ fn a_refused_land_leaves_no_warning_of_an_unanswered_one() {
     cloud.cut_after(0);
     cloud.proxy.cut();
     let cut = ana.jig(&cloud, &a, &["land", "sin red"]);
-    assert!(!cut.ok, "{}", cut.text);
+    assert!(cut.ok && cut.text.contains("En cola L"), "{}", cut.text);
     cloud.mend();
     let synced = ana.must(&cloud, &a, &["sync"]);
-    assert!(synced.contains("sin respuesta"), "{synced}");
+    assert!(synced.contains("entró como @2"), "{synced}");
 }
 
 #[test]
@@ -5211,8 +5202,10 @@ fn a_pending_land_left_by_an_old_cli_does_not_stick() {
     // Confirmed here, so that it leaves this machine; then made what an old `jig` sends: the same
     // request without saying it knows the brake, and with nothing confirmed.
     let cut = ana.jig(&cloud, &a, &["land", "pisa", "--replace", "big.txt"]);
-    assert!(!cut.ok, "{}", cut.text);
+    assert!(cut.ok && cut.text.contains("En cola L"), "{}", cut.text);
     cloud.proxy.mode.store(OPEN, Ordering::SeqCst);
+    // An old `jig` knows of no queue: only the request waiting is left.
+    std::fs::remove_dir_all(a.join(".jig/queue")).unwrap();
     let file = a.join(".jig/pending.json");
     let mut pending: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -6609,13 +6602,19 @@ fn without_a_connection_a_folder_is_worked_on_and_a_land_enters_once_later() {
     assert!(status.contains("sin respuesta"), "{status}");
     let diff = ana.must(&cloud, &a, &["diff"]);
     assert!(diff.contains("sin red"), "{diff}");
-    for args in [&["log"][..], &["sync"], &["land", "sin red"]] {
+    for args in [&["log"][..], &["sync"]] {
         let out = ana.jig(&cloud, &a, args);
         assert!(!out.ok, "{args:?}: {}", out.text);
         assert!(out.text.contains("sin respuesta"), "{args:?}: {}", out.text);
     }
+    let queued = ana.must(&cloud, &a, &["land", "sin red"]);
+    assert!(queued.contains("En cola L1"), "{queued}");
     let again = ana.jig(&cloud, &a, &["land", "sin red"]);
-    assert!(!again.ok, "{}", again.text);
+    assert!(
+        again.text.contains("Nada nuevo que encolar"),
+        "{}",
+        again.text
+    );
     assert_eq!(tip(&cloud.server), 1);
     assert_eq!(read(&a, "otro.txt"), "sin red\n");
     // The current version is read from the copy, and tests run on what the folder holds.
@@ -6628,6 +6627,151 @@ fn without_a_connection_a_folder_is_worked_on_and_a_land_enters_once_later() {
     ana.must(&cloud, &a, &["land", "sin red"]);
     assert_eq!(tip(&cloud.server), 2);
     assert!(!a.join(".jig/pending.json").exists());
+}
+
+#[test]
+fn lands_made_without_a_connection_enter_in_order_once_it_is_back() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let (a, b) = (ana.start(&cloud, "a"), ana.start(&cloud, "b"));
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    write(&a, "uno.txt", "uno\n");
+    let first = ana.must(&cloud, &a, &["land", "el primero"]);
+    assert!(first.contains("En cola L1"), "{first}");
+    write(&a, "uno.txt", "uno\ndos\n");
+    let second = ana.must(&cloud, &a, &["land", "el segundo"]);
+    assert!(second.contains("En cola L2"), "{second}");
+    write(&b, "otro.txt", "de b\n");
+    let third = ana.must(&cloud, &b, &["land", "el de b"]);
+    assert!(third.contains("En cola L3"), "{third}");
+    // Nothing is left as draft, and the folder is not let go with the queue in it.
+    assert!(!ana.must(&cloud, &a, &["diff"]).contains("uno.txt"));
+    let released = ana.jig(&cloud, &a, &["release", "--discard"]);
+    assert!(!released.ok, "{}", released.text);
+    for part in ["L1", "L2", "--drop-pending"] {
+        assert!(released.text.contains(part), "{part}: {}", released.text);
+    }
+    assert_eq!(tip(&cloud.server), 1);
+
+    cloud.mend();
+    let status = ana.must(&cloud, &a, &["status"]);
+    for part in ["L1 entró como @2", "L2 entró como @3", "L3 entró como @4"] {
+        assert!(status.contains(part), "{part}: {status}");
+    }
+    assert_eq!(tip(&cloud.server), 4);
+    assert!(!a.join(".jig/queue").exists() && !b.join(".jig/queue").exists());
+    assert!(!a.join(".jig/pending.json").exists());
+    assert_eq!(read(&a, "uno.txt"), "uno\ndos\n");
+}
+
+#[test]
+fn a_clash_in_the_queue_stops_that_folder_and_the_next_land_takes_the_rest() {
+    let cloud = cloud();
+    let (ana, eva) = (Machine::new(&cloud, "ana"), Machine::new(&cloud, "eva"));
+    ana.clone_demo(&cloud);
+    eva.clone_demo(&cloud);
+    let (a, e) = (ana.start(&cloud, "a"), eva.start(&cloud, "e"));
+    write(&e, "texto.txt", "uno\nde eva\ntres\n");
+    eva.must(&cloud, &e, &["land", "de eva"]);
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    write(&a, "libre.txt", "libre\n");
+    ana.must(&cloud, &a, &["land", "sin choque"]);
+    write(&a, "texto.txt", "uno\nde ana\ntres\n");
+    ana.must(&cloud, &a, &["land", "choca"]);
+    write(&a, "mas.txt", "mas\n");
+    ana.must(&cloud, &a, &["land", "detrás"]);
+
+    cloud.mend();
+    // Sent by an order of another folder: the stop shows there, and stays until it is fixed.
+    let b = ana.start(&cloud, "b");
+    for _ in 0..2 {
+        let outside = ana.must(&cloud, &b, &["status"]);
+        assert!(
+            outside.contains("1 carpeta tiene cambios que no entraron"),
+            "{outside}"
+        );
+        let folders = ana.must(&cloud, &b, &["folders"]);
+        assert!(folders.contains("PARADA, no entró: L2"), "{folders}");
+        assert!(folders.contains("choca"), "{folders}");
+    }
+    let projects = ana.must(&cloud, &b, &["projects"]);
+    assert!(
+        projects.contains("1 carpeta con cambios sin entrar"),
+        "{projects}"
+    );
+    // Nothing of `a` changed with the orders of `b`.
+    assert_eq!(read(&a, "texto.txt"), "uno\nde ana\ntres\n");
+    let status = ana.must(&cloud, &a, &["status"]);
+    assert!(status.contains("L1 entró como @3"), "{status}");
+    assert!(status.contains("la cola se detuvo"), "{status}");
+    assert_eq!(tip(&cloud.server), 3, "{status}");
+    assert_eq!(read(&a, "texto.txt"), "uno\nde ana\ntres\n");
+    ana.jig(&cloud, &a, &["sync"]);
+    assert!(read(&a, "texto.txt").contains("<<<<<<<"));
+    write(&a, "texto.txt", "uno\nde las dos\ntres\n");
+    ana.must(&cloud, &a, &["resolve", "texto.txt"]);
+    ana.must(&cloud, &a, &["land", "lo que quedaba"]);
+    assert_eq!(tip(&cloud.server), 4);
+    let outside = ana.must(&cloud, &b, &["status"]);
+    assert!(!outside.contains("cambios que no entraron"), "{outside}");
+    assert!(!a.join(".jig/queue").exists());
+    assert_eq!(read(&a, "mas.txt"), "mas\n");
+}
+
+#[test]
+fn a_copy_is_woken_only_while_a_queue_of_it_waits_for_the_network() {
+    let cloud = cloud();
+    let ana = Machine::logged_in(&cloud, "ana", "project:demo:read project:demo:land");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    let home = ana.home.path();
+    assert!(jig_server::waiting_copies(home).is_empty());
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    write(&a, "uno.txt", "uno\n");
+    ana.must(&cloud, &a, &["land", "solo"]);
+    assert_eq!(jig_server::waiting_copies(home), [ana.replica_dir(&cloud)]);
+    // A stopped queue wakes nobody.
+    std::fs::write(a.join(".jig/queue/stopped"), "parada").unwrap();
+    assert!(jig_server::waiting_copies(home).is_empty());
+}
+
+// Waits for the minute tick of the copy's `jigd`: nothing runs in the folder meanwhile.
+#[test]
+fn a_queued_land_is_sent_by_the_tick_and_the_folder_hears_of_it_once() {
+    let cloud = cloud();
+    let ana = Machine::new(&cloud, "ana");
+    ana.clone_demo(&cloud);
+    let a = ana.start(&cloud, "a");
+    cloud.cut_after(0);
+    cloud.proxy.cut();
+    write(&a, "uno.txt", "uno\n");
+    let queued = ana.must(&cloud, &a, &["land", "solo"]);
+    assert!(queued.contains("En cola L1"), "{queued}");
+    write(&a, "uno.txt", "uno\ny más\n");
+
+    cloud.mend();
+    let started = std::time::Instant::now();
+    while tip(&cloud.server) < 2 && started.elapsed() < std::time::Duration::from_secs(200) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert_eq!(tip(&cloud.server), 2);
+    // The server has it before the copy has finished with its folder.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(read(&a, "uno.txt"), "uno\ny más\n");
+    assert!(!a.join(".jig/queue").exists() && !a.join(".jig/pending.json").exists());
+
+    let said = ana.must(&cloud, &a, &["status"]);
+    assert!(said.contains("L1 entró como @2"), "{said}");
+    let again = ana.must(&cloud, &a, &["status"]);
+    assert!(!again.contains("L1 entró como @2"), "{again}");
+    // What was written after queueing is still there, and still to be landed.
+    assert_eq!(read(&a, "uno.txt"), "uno\ny más\n");
+    ana.must(&cloud, &a, &["land", "el resto"]);
+    assert_eq!(tip(&cloud.server), 3);
 }
 
 /// A trunk brought from a machine with a umask of 002 says of each file that the group may write it.
@@ -7988,4 +8132,187 @@ fn a_removal_in_a_copy_reads_the_history_of_the_server() {
     let spent = asked()[before..].to_string();
     assert!(!spent.contains("\"cat\""), "{spent}");
     assert!(spent.contains("\"trunk_blobs\""), "{spent}");
+}
+
+/// Where a clone of `demo` says up to which `@N` it keeps the history.
+fn history_mark(machine: &Machine, cloud: &Cloud) -> Option<u64> {
+    let path = machine
+        .replica_dir(cloud)
+        .join("projects/demo/history_full.json");
+    let mark: Value = serde_json::from_slice(&std::fs::read(path).ok()?).unwrap();
+    mark["upto"].as_u64()
+}
+
+/// Three versions of `texto.txt` by `ana`: `@2..=@4`, over the import.
+fn three_versions(cloud: &Cloud) -> (Machine, PathBuf) {
+    let ana = Machine::new(cloud, "ana");
+    ana.clone_demo(cloud);
+    let a = ana.start(cloud, "versiones");
+    for (text, why) in [
+        ("primera\ndos\ntres\n", "la primera"),
+        ("primera\nsegunda\ntres\n", "la segunda"),
+        ("primera\nsegunda\ntercera\n", "la tercera"),
+    ] {
+        write(&a, "texto.txt", text);
+        ana.must(cloud, &a, &["land", why]);
+    }
+    (ana, a)
+}
+
+impl Cloud {
+    /// No network from now on, for the connections already open too.
+    fn gone(&self) {
+        self.cut_after(0);
+        self.proxy.cut();
+    }
+}
+
+#[test]
+fn a_clone_that_brought_its_history_reads_it_without_a_network_and_drop_takes_it_out() {
+    let cloud = cloud();
+    let (ana, a) = three_versions(&cloud);
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let b = beto.start(&cloud, "leer");
+
+    cloud.gone();
+    let out = beto.jig(&cloud, &b, &["blame", "texto.txt"]);
+    assert!(
+        !out.ok && out.text.contains("jig history get"),
+        "{}",
+        out.text
+    );
+    cloud.mend();
+
+    let said = beto.must(&cloud, &b, &["history", "get"]);
+    assert!(said.contains("@4"), "{said}");
+    assert_eq!(history_mark(&beto, &cloud), Some(4));
+    let said = beto.must(&cloud, &b, &["history", "get"]);
+    assert!(said.contains("ya estaba"), "{said}");
+    // A collection right after keeps what came.
+    beto.must(&cloud, &b, &["gc"]);
+
+    cloud.gone();
+    for args in [
+        &["log"][..],
+        &["blame", "texto.txt"][..],
+        &["why", "texto.txt"][..],
+        &["show", "@2"][..],
+    ] {
+        let said = beto.must(&cloud, &b, args);
+        assert!(
+            args[0] == "blame" || said.contains("la primera"),
+            "{args:?}: {said}"
+        );
+        assert!(said.contains("hasta @4"), "{args:?}: {said}");
+    }
+    let old = beto.scratch.path().join("antes");
+    beto.must(&cloud, &b, &["export", "@2", old.to_str().unwrap()]);
+    assert_eq!(read(&old, "texto.txt"), "primera\ndos\ntres\n");
+    let later = beto.jig(&cloud, &b, &["show", "@9"]);
+    assert!(!later.ok, "{}", later.text);
+    cloud.mend();
+
+    // What enters afterwards comes by itself.
+    write(&a, "texto.txt", "cuarta\n");
+    ana.must(&cloud, &a, &["land", "la cuarta"]);
+    beto.must(&cloud, &b, &["sync"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while history_mark(&beto, &cloud) != Some(5) {
+        assert!(
+            Instant::now() < deadline,
+            "the history was not kept up to date"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    cloud.gone();
+    let said = beto.must(&cloud, &b, &["show", "@5"]);
+    assert!(said.contains("la cuarta"), "{said}");
+
+    // Taking it out needs no network, and leaves the folder and what it has not sent.
+    write(&b, "mio.txt", "sin enviar\n");
+    let said = beto.must(&cloud, &b, &["history", "drop"]);
+    assert!(said.contains("liberados"), "{said}");
+    assert_eq!(history_mark(&beto, &cloud), None);
+    let out = beto.jig(&cloud, &b, &["blame", "texto.txt"]);
+    assert!(!out.ok, "{}", out.text);
+    assert_eq!(read(&b, "mio.txt"), "sin enviar\n");
+    cloud.mend();
+    beto.must(&cloud, &b, &["land", "lo mío"]);
+    let said = beto.must(&cloud, &b, &["history", "get"]);
+    assert!(said.contains("@6"), "{said}");
+}
+
+#[test]
+fn a_history_get_cut_at_any_point_goes_on_when_repeated() {
+    let cloud = cloud();
+    three_versions(&cloud);
+    for round in 0..10u64 {
+        let files: Vec<Value> = (0..4)
+            .map(|i| json!({"path": format!("p{i}.txt"), "content": prose(round * 4 + i, 30_000)}))
+            .collect();
+        let reply = cloud
+            .server
+            .handle_value(json!({"id": format!("p{round}"), "op": "land",
+            "args": {"project": "demo", "motive": "cambio", "agent": "eva", "files": files}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let beto = Machine::new(&cloud, "beto");
+    beto.clone_demo(&cloud);
+    let b = beto.start(&cloud, "bajar");
+    let packs = || {
+        let dir = beto.replica_dir(&cloud).join("projects/demo/blobs/packs");
+        let packs = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        packs
+            .filter(|f| f.path().extension().is_some_and(|x| x == "pack"))
+            .count()
+    };
+    let cloned = packs();
+    for after in [1, 2_000, 8_000, 20_000] {
+        let proxy = Arc::clone(&cloud.proxy);
+        cloud.proxy.once_up(after, move || {
+            proxy.until.store(0, Ordering::SeqCst);
+            proxy.mode.store(LIMIT, Ordering::SeqCst);
+            proxy.cut();
+        });
+        // It may end before the cut: what matters is what the next one does.
+        beto.jig(&cloud, &b, &["history", "get"]);
+        *cloud.proxy.mark.lock().unwrap() = None;
+        cloud.mend();
+    }
+    beto.must(&cloud, &b, &["history", "get"]);
+    // What came down is left packed: nobody has to run `gc --repack`.
+    assert!(packs() > cloned, "{} packs, {cloned} before", packs());
+    // By path, without a network, the answer is as long as asked for.
+    cloud.gone();
+    let said = beto.must(&cloud, &b, &["log", "texto.txt", "-n", "3"]);
+    assert!(said.contains("la primera"), "{said}");
+    let old = beto.scratch.path().join("antes");
+    beto.must(&cloud, &b, &["export", "@2", old.to_str().unwrap()]);
+    assert_eq!(read(&old, "texto.txt"), "primera\ndos\ntres\n");
+    let said = beto.must(&cloud, &b, &["blame", "p1.txt"]);
+    assert!(said.contains("hasta @"), "{said}");
+}
+
+#[test]
+fn a_clone_without_a_session_brings_a_history_without_the_private_paths() {
+    let cloud = cloud();
+    set_public(&cloud, true);
+    land_in_store(
+        &cloud,
+        json!([
+            {"path": "jig.toml", "content": "[export]\nprivate = [\"secreto/**\"]\n"},
+            {"path": "secreto/x.txt", "content": "x\n"},
+        ]),
+    );
+    three_versions(&cloud);
+    let eve = Machine::anonymous("eve");
+    eve.clone_demo(&cloud);
+    let e = eve.start(&cloud, "leer");
+    eve.must(&cloud, &e, &["history", "get"]);
+    cloud.gone();
+    let said = eve.must(&cloud, &e, &["log"]);
+    assert!(said.contains("la primera"), "{said}");
+    let said = eve.must(&cloud, &e, &["show", "@2"]);
+    assert!(!said.contains("secreto/x.txt"), "{said}");
 }

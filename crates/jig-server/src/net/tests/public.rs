@@ -323,6 +323,18 @@ fn p11_a_public_copy_without_private_paths_still_matches_its_records() {
         )
         .await;
         assert_eq!(blob.status, 404, "{:?}", blob.json());
+        // Nor through the history, whichever change added it; what is not hidden is.
+        let history = |tx: u64, content: &str| {
+            let hash = jig_types::Hash::of(content.as_bytes()).to_hex();
+            json!({"project": "priv", "wanted": [[tx, hash]]})
+        };
+        for (tx, content) in [(1, "clave-uno\n"), (2, "clave-dos\n")] {
+            let r = anon(&fx, "trunk_history", history(tx, content)).await;
+            assert_eq!(r.status, 404, "{:?}", r.json());
+        }
+        let r = anon(&fx, "trunk_history", history(1, "libre\n")).await;
+        assert_eq!(r.status, 200, "{:?}", r.json());
+        assert_eq!(r.json()["result"]["done"], 1);
     });
 }
 

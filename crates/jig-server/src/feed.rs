@@ -13,10 +13,13 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jig_store::{ByteLru, Store};
-use jig_types::{ErrorCode, Evidence, Hash, JigError, Manifest, TxId, TxRecord};
+use jig_store::{ByteLru, Record, RecordEncoder, Store};
+use jig_types::{
+    ChangeOp, EntryKind, ErrorCode, Evidence, Hash, JigError, Manifest, TxId, TxRecord,
+};
 use serde_json::{Value, json};
 
+use crate::history::framed;
 use crate::read::Hidden;
 use crate::server::Server;
 use crate::util::{Args, Result};
@@ -29,6 +32,16 @@ const PAGE: usize = 2 * 1024 * 1024;
 const SMALL_BLOBS: usize = 32;
 /// A `trunk_records` that starts further than this behind the tip is one too.
 const SMALL_RECORDS: u64 = 64;
+/// The most contents one `trunk_history` answers.
+const HISTORY_ITEMS: usize = 1000;
+/// The most changes one `trunk_history` reads: a record can name the whole tree.
+const HISTORY_RECORDS: usize = 64;
+/// What the contents of one `trunk_history` may add up to before compression, so that small answers
+/// do not stand for unbounded work.
+const HISTORY_READ: u64 = 64 * 1024 * 1024;
+/// A bigger content, or base, of `trunk_history` travels whole and as it is: each of its pages
+/// encodes it again.
+const HISTORY_ENCODED: u64 = 8 * 1024 * 1024;
 /// How long a read waits for its turn before it is answered `Busy`.
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -289,6 +302,79 @@ fn page(bytes: &[u8], offset: u64) -> (String, Option<usize>) {
     )
 }
 
+/// The contents `record` names, before and after each change, at paths that are not hidden.
+fn named_by(record: &TxRecord, hidden: Option<&Hidden>) -> HashSet<Hash> {
+    let mut named = HashSet::new();
+    for change in &record.changes {
+        if hidden.is_some_and(|h| h.hides(change.path.as_str())) {
+            continue;
+        }
+        let sides = match &change.op {
+            ChangeOp::Add(e) | ChangeOp::Delete(e) => [Some(e), None],
+            ChangeOp::Modify { from, to } => [Some(from), Some(to)],
+        };
+        for entry in sides.into_iter().flatten() {
+            if entry.kind != EntryKind::Dir {
+                named.insert(entry.hash);
+            }
+        }
+    }
+    named
+}
+
+/// One item of `wanted`: `[tx, hash]` or `[tx, hash, base]`.
+fn wanted_item(item: &Value) -> Result<(u64, Hash, Option<Hash>)> {
+    let shaped = || {
+        let parts = item.as_array().filter(|p| (2..=3).contains(&p.len()))?;
+        let base = match parts.get(2) {
+            Some(base) => Some(base.as_str()?),
+            None => None,
+        };
+        Some((parts[0].as_u64()?, parts[1].as_str()?, base))
+    };
+    let (tx, hash, base) = shaped().ok_or_else(|| {
+        JigError::invalid(
+            msg!(es: "cada elemento de 'wanted' es [tx, hash] o [tx, hash, base]", en: "each item of 'wanted' is [tx, hash] or [tx, hash, base]").get(),
+        )
+    })?;
+    Ok((
+        tx,
+        Hash::from_hex(hash)?,
+        base.map(Hash::from_hex).transpose()?,
+    ))
+}
+
+/// `content` as the record it travels in: a delta against `base` when that pays.
+fn history_record(
+    store: &Store,
+    encoder: &mut RecordEncoder,
+    content: Vec<u8>,
+    base: Option<Hash>,
+) -> Result<Record> {
+    let size = content.len() as u64;
+    if size > HISTORY_ENCODED {
+        return Ok(Record {
+            base: None,
+            size,
+            zstd: false,
+            payload: content,
+        });
+    }
+    let base = match base {
+        Some(hash)
+            if store
+                .blobs()
+                .size_of(&hash)
+                .is_some_and(|n| n <= HISTORY_ENCODED) =>
+        {
+            Some((hash, store.blobs().read_verified(&hash)?))
+        }
+        _ => None,
+    };
+    let base = base.as_ref().map(|(hash, bytes)| (*hash, bytes.as_slice()));
+    encoder.encode(&content, base)
+}
+
 /// What `trunk_records` hands to whoever reads only because the project is public.
 fn public_record(mut record: TxRecord) -> Result<Value> {
     record.dossier.origin = None;
@@ -454,6 +540,76 @@ impl Server {
         }
         let mut reply = json!({"blobs": null});
         reply["blobs"] = Value::Array(blobs);
+        Ok(reply)
+    }
+
+    /// `trunk_history(project, wanted, offset?)`: contents that earlier changes name, for a copy
+    /// that brings the history of the trunk down (the records are `trunk_records`'). Each item of
+    /// `wanted` is `[tx, hash]` or `[tx, hash, base]`, both contents named by the change `@tx`, and
+    /// is answered as a pack record. The answer is a page of the records one after another: `done`
+    /// items came whole, and `offset` bytes of the next one, which the next request repeats. The
+    /// server keeps nothing between requests.
+    pub(crate) fn trunk_history(&self, args: &Args<'_>) -> Result<Value> {
+        // Always part of a copy: it never takes the turn kept for a `sync`.
+        let _turn = self.reads.take(ask(args, true), WAIT)?;
+        let project = self.project(args.str("project")?)?;
+        let wanted = args
+            .0
+            .get("wanted")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                JigError::invalid(msg!(es: "falta 'wanted'", en: "'wanted' is missing").get())
+            })?;
+        let mut privacy = args
+            .flag("public_view")
+            .then(|| project.privacy())
+            .transpose()?;
+        let mut offset = usize::try_from(number(args, "offset").unwrap_or(0)).unwrap_or(0);
+        let mut encoder = RecordEncoder::new()?;
+        let mut named: HashMap<u64, HashSet<Hash>> = HashMap::new();
+        let mut bytes = Vec::new();
+        let (mut done, mut read) = (0usize, 0u64);
+        for item in wanted {
+            if bytes.len() >= PAGE || done == HISTORY_ITEMS || read >= HISTORY_READ {
+                break;
+            }
+            let (tx, hash, base) = wanted_item(item)?;
+            if !named.contains_key(&tx) {
+                if named.len() == HISTORY_RECORDS {
+                    break;
+                }
+                let record = project.store.record(TxId(tx))?;
+                let hidden = match &mut privacy {
+                    Some(privacy) => Some(privacy.at(record.id)?),
+                    None => None,
+                };
+                named.insert(tx, named_by(&record, hidden));
+            }
+            let visible = |h: &Hash| named.get(&tx).is_some_and(|set| set.contains(h));
+            if !visible(&hash) || !base.as_ref().is_none_or(visible) {
+                return Err(JigError::not_found(tr!(
+                        es: "ese contenido no es del cambio @{tx}",
+                        en: "that content is not of change @{tx}",
+                        tx = tx
+                ))
+                .with_details(json!({"reason": "not_in_change", "tx": tx, "hash": hash})));
+            }
+            let content = project.store.blobs().read_verified(&hash)?;
+            read += content.len() as u64;
+            let record = history_record(&project.store, &mut encoder, content, base)?;
+            let frame = framed(&hash, &record)?;
+            let from = offset.min(frame.len());
+            let to = frame.len().min(from + (PAGE - bytes.len()));
+            bytes.extend_from_slice(&frame[from..to]);
+            if to < frame.len() {
+                offset = to;
+                break;
+            }
+            offset = 0;
+            done += 1;
+        }
+        let mut reply = json!({"data": null, "done": done, "offset": offset});
+        reply["data"] = Value::String(STANDARD.encode(&bytes));
         Ok(reply)
     }
 }
@@ -685,6 +841,127 @@ mod tests {
 
     fn now(slots: &ReadSlots, ask: Ask) -> Result<CopyReadTurn<'_>> {
         slots.take(ask, Duration::ZERO)
+    }
+
+    /// The contents of a `trunk_history` answered in one page, rebuilt from `known`.
+    fn rebuilt(reply: &Value, known: &[&[u8]]) -> Vec<Vec<u8>> {
+        let bytes = decoded(&reply["data"]);
+        let mut left = bytes.as_slice();
+        let mut contents = Vec::new();
+        while !left.is_empty() {
+            let (hash, record) = crate::history::unframe(&mut left).unwrap();
+            let base = record
+                .base
+                .map(|b| *known.iter().find(|k| Hash::of(k) == b).unwrap());
+            let content = record.rebuild(base).unwrap();
+            assert_eq!(Hash::of(&content), hash);
+            contents.push(content);
+        }
+        contents
+    }
+
+    #[test]
+    fn the_history_gives_the_contents_each_change_names_and_no_other() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        let old: String = (0..200).map(|n| format!("line {n}\n")).collect();
+        let new = format!("{old}one more\n");
+        ok(
+            &server,
+            "project_create",
+            json!({"project": "demo", "files": [{"path": "a.txt", "content": old}]}),
+        );
+        ok(
+            &server,
+            "land",
+            json!({"project": "demo", "agent": "a", "motive": "m", "task": "t",
+                "files": [{"path": "a.txt", "content": new}]}),
+        );
+        let ping = ok(&server, "ping", json!({}));
+        let capabilities = ping["capabilities"].as_array().unwrap();
+        assert!(capabilities.contains(&json!("trunk_history")));
+
+        let (before, after) = (Hash::of(old.as_bytes()), Hash::of(new.as_bytes()));
+        let asked = json!({"project": "demo",
+            "wanted": [[2, before.to_hex(), after.to_hex()], [1, before.to_hex()]]});
+        let reply = ok(&server, "trunk_history", asked);
+        assert_eq!((&reply["done"], &reply["offset"]), (&json!(2), &json!(0)));
+        assert_eq!(
+            rebuilt(&reply, &[new.as_bytes()]),
+            [old.as_bytes(), old.as_bytes()]
+        );
+        // The first one came as a delta: much smaller than the content.
+        assert!(decoded(&reply["data"]).len() < old.len() * 2);
+
+        let none = ok(
+            &server,
+            "trunk_history",
+            json!({"project": "demo", "wanted": []}),
+        );
+        assert_eq!((&none["data"], &none["done"]), (&json!(""), &json!(0)));
+
+        for wanted in [
+            json!([[1, after.to_hex()]]),
+            json!([[1, before.to_hex(), after.to_hex()]]),
+        ] {
+            let line = json!({"id": "n", "op": "trunk_history",
+                "args": {"project": "demo", "wanted": wanted}});
+            let answer = server.handle_line(line.to_string().as_bytes());
+            assert_eq!(
+                answer["error"]["details"]["reason"], "not_in_change",
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_content_bigger_than_a_page_of_history_resumes_where_it_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = Server::open(home.path(), work.path()).unwrap();
+        ok(
+            &server,
+            "project_create",
+            json!({"project": "demo", "files": [{"path": "a.txt", "content": "uno\n"}]}),
+        );
+        // Bytes that zstd cannot shrink, written straight to the store: no scan reads them.
+        let big: Vec<u8> = (0..70_000u32)
+            .flat_map(|n| Hash::of(&n.to_le_bytes()).0)
+            .collect();
+        let project = server.project("demo").unwrap();
+        let mut record = project.store.record(TxId(1)).unwrap();
+        let mut tree = project.store.manifest(TxId(1)).unwrap();
+        let path = jig_types::RelPath::new("a.txt").unwrap();
+        let from = tree.entries[&path];
+        let mut to = from;
+        to.hash = project.store.put_bytes(&big).unwrap();
+        to.size = big.len() as u64;
+        tree.insert(path.clone(), to);
+        record.id = TxId(2);
+        record.parent = TxId(1);
+        record.kind = jig_types::TxKind::Land;
+        record.changes = vec![jig_types::Change {
+            path,
+            op: ChangeOp::Modify { from, to },
+        }];
+        record.manifest = project.store.put_manifest(&tree).unwrap();
+        project.store.append_unsynced(&record).unwrap();
+
+        let mut args = json!({"project": "demo", "wanted": [[2, to.hash.to_hex()]]});
+        let mut bytes = Vec::new();
+        for _ in 0..4 {
+            let reply = ok(&server, "trunk_history", args.clone());
+            bytes.extend(decoded(&reply["data"]));
+            if reply["done"] == 1 {
+                break;
+            }
+            assert_eq!(reply["offset"], json!(bytes.len()));
+            args["offset"] = reply["offset"].clone();
+        }
+        assert!(bytes.len() > PAGE);
+        let whole = json!({"data": STANDARD.encode(&bytes)});
+        assert_eq!(rebuilt(&whole, &[]), [big]);
     }
 
     #[test]

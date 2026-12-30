@@ -111,14 +111,28 @@ export PATH="$HOME/.jig/bin:$PATH"
 
 ```sh
 export JIG_AGENT=ana                              # who you are; recorded on each change
-jigd --home ~/.jig --work ~/jig-work &            # the server
-jig import ./my-project --project my-project      # first @1, from a folder
-jig start "fix the parser" --project my-project   # prints your private folder on the first line
-cd ~/jig-work/my-project/my-project-01            # use the path it printed
+cd my-project                                     # your project's folder
+jig init                                          # first @1; this folder is now the main one
+cd "$(jig start "fix the parser" --project my-project | head -1)"   # a folder of your own
 echo "parser fix" >> NOTES.txt                    # edit with your usual tools
 jig land "why this change"                        # enters the trunk as @2
 jig release                                       # frees the folder
+cd -                                              # the main folder gets @2 a few seconds later
 ```
+
+`jig` starts its server, `jigd`, when it is needed.
+
+### Your main folder
+
+`jig init` leaves your folder as the project's **main folder**: you can work there and `jig land` from it. Each agent
+gets a folder of its own with `jig start`. `jig clone` makes a main folder too.
+
+- While you have nothing unfinished in it, it is kept up to date with what enters the trunk. If you do, jig does not
+  touch it, and `jig sync` brings the new changes.
+- The history lives in `~/.jig`, not in the folder. Deleting the folder does not delete the history; it does delete what
+  you had not landed and what jig does not keep, such as `.env` files (kept out when the project's `[scan]` blocks them).
+- `jig main <folder> --project <name>` joins a folder you already had, without changing any of its files.
+- `jig main --follow off` stops the updates. `jig main --forget` separates the folder from jig.
 
 Add `--notes -` to `land` to attach a longer explanation from standard input. To have the server test each change, set
 up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists every command.
@@ -132,8 +146,11 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
   is the default one); `jig graft v1@12 "why"` carries a change across.
 - **Verifier and auto-revert.** Flaky runs are retried, the culprit is located and reverted, and `jig reapply @N`
   brings the work back as a draft.
+- **Your folder stays yours.** The main folder follows the trunk while it has nothing unfinished. jig does not delete,
+  move or empty it.
 - **Agent kit.** `jig start` installs instructions, a skill and Claude Code hooks outside the trunk. Folders are
-  copy-on-write clones with their own ports and local files.
+  copy-on-write clones with their own ports and local files. In the main folder the kit installs only hooks, which
+  send agents to `jig start`.
 - **Push to another server.** `jig push <url> <project>` takes a project to another jig server with its whole history.
   No Git involved. The first push (and any change of the publishing rules) is rehearsed with `--dry-run` and repeated with
   `--confirm <id>`; later pushes send only what is new.

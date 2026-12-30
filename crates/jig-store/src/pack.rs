@@ -1033,6 +1033,28 @@ impl Series<'_> {
         Ok(hash)
     }
 
+    /// Adds `bytes` whole, under the hash the caller has just checked them against and that no
+    /// pack holds: neither is looked at again, and no delta is tried.
+    pub fn add_new(&mut self, hash: Hash, bytes: &[u8]) -> Result<()> {
+        self.last = None;
+        if self.written.contains_key(&hash) {
+            return Ok(());
+        }
+        let Some(writer) = &mut self.writer else {
+            return Err(JigError::internal("the pack is closed"));
+        };
+        let size = bytes.len() as u64;
+        writer.add(hash, size, ns(SystemTime::now()), None, bytes)?;
+        self.written.insert(hash, 0);
+        self.held += size;
+        Ok(())
+    }
+
+    /// The content bytes added so far.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
     /// Adds `content` as the record a client built for it, without compressing it again. The
     /// caller has checked that `record` rebuilds `content` and that `hash` is its hash. A delta
     /// whose base is not in this series, or whose chain would be too long, is encoded again here
@@ -1076,30 +1098,12 @@ impl Series<'_> {
 
     /// [`Series::publish`], naming the pack it became, if it did, for [`BlobStore::drop_pack`].
     pub fn publish_named(mut self) -> Result<Option<String>> {
-        let Some(writer) = self.writer.take() else {
+        let Some((len, hash, entries)) = self.closed()? else {
             return Ok(None);
         };
-        if self.written.is_empty() {
-            return Ok(None);
-        }
-        let (len, hash, entries) = writer.finish()?;
         let blobs = self.blobs;
-        if self.written.len() < SERIES_MIN_BLOBS && self.held < SERIES_MIN_BYTES {
-            return blobs
-                .unpack_series(&self.tmp, len, hash, &entries)
-                .map(|()| None);
-        }
-        // The ceiling is checked against what the pack takes, not what its contents weigh.
-        if let Err(e) = blobs.reserve(len).map(drop) {
-            let _ = fs::remove_file(&self.tmp);
-            return Err(e);
-        }
         let name = blobs.publish_pack(&self.tmp, len, hash, &entries, SERIES_CACHE, &|| {})?;
-        let mut in_use = blobs.packs.write().unwrap_or_else(|e| e.into_inner());
-        let mut names: Vec<String> = in_use.packs.iter().map(|p| p.name.clone()).collect();
-        names.push(name.clone());
-        *in_use = Arc::new(PackSet::load(&blobs.packs_dir(), Some(&names)));
-        drop(in_use);
+        blobs.use_pack(&name);
         // The index is durable and in use: the loose copies are redundant.
         for (h, _) in &entries {
             blobs.touched(h);
@@ -1109,6 +1113,47 @@ impl Series<'_> {
             }
         }
         Ok(Some(name))
+    }
+
+    /// [`Series::publish`] for a pack made only with [`Series::add_new`] while a project is copied
+    /// for the first time: its records are whole and were checked as they arrived, so they are not
+    /// read back, and there is no loose copy to remove. What is lost or damaged can be asked for
+    /// again.
+    pub fn publish_new(mut self) -> Result<()> {
+        let Some((len, hash, entries)) = self.closed()? else {
+            return Ok(());
+        };
+        let blobs = self.blobs;
+        let index = Index::from_bytes(encode_idx(len, &hash, &entries))?;
+        Pack::open("new", self.tmp.clone(), index)?;
+        let name = blobs.place_pack(&self.tmp, len, hash, &entries)?;
+        blobs.use_pack(&name);
+        for (h, _) in &entries {
+            blobs.touched(h);
+        }
+        Ok(())
+    }
+
+    /// Flushes what was added to the unpublished pack. `None` when there is nothing to publish as
+    /// a pack: nothing was added, or so little that it is left loose.
+    fn closed(&mut self) -> Result<Option<Parts>> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(None);
+        };
+        if self.written.is_empty() {
+            return Ok(None);
+        }
+        let (len, hash, entries) = writer.finish()?;
+        if self.written.len() < SERIES_MIN_BLOBS && self.held < SERIES_MIN_BYTES {
+            self.blobs.unpack_series(&self.tmp, len, hash, &entries)?;
+            return Ok(None);
+        }
+        // The ceiling is checked against what the pack takes, not what its contents weigh.
+        if let Err(e) = self.blobs.reserve(len).map(drop) {
+            let _ = fs::remove_file(&self.tmp);
+            return Err(e);
+        }
+        Ok(Some((len, hash, entries)))
     }
 }
 
@@ -2127,7 +2172,6 @@ impl BlobStore {
         cache_bytes: usize,
         pause: &dyn Fn(),
     ) -> Result<String> {
-        let packs_dir = self.packs_dir();
         let name = pack_hash.to_hex()[..16].to_string();
         let verified = (|| -> Result<()> {
             let mut set = PackSet {
@@ -2169,6 +2213,20 @@ impl BlobStore {
                 e.message
             )));
         }
+        self.place_pack(tmp_pack, pack_len, pack_hash, entries)
+    }
+
+    /// Gives the whole pack at `tmp_pack` its name and then its index: with no index it does not
+    /// count, and is removed when the store is next opened.
+    fn place_pack(
+        &self,
+        tmp_pack: &Path,
+        pack_len: u64,
+        pack_hash: Hash,
+        entries: &[(Hash, Entry)],
+    ) -> Result<String> {
+        let packs_dir = self.packs_dir();
+        let name = pack_hash.to_hex()[..16].to_string();
         fs::rename(tmp_pack, packs_dir.join(format!("{name}.pack")))?;
         jig_fs::sync_dir(&packs_dir)?;
         // The folder itself may be new: without its own entry, a power cut would take it whole.
@@ -2184,6 +2242,14 @@ impl BlobStore {
         )?;
         step("index");
         Ok(name)
+    }
+
+    /// Puts the pack just published among the ones in use.
+    fn use_pack(&self, name: &str) {
+        let mut in_use = self.packs.write().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = in_use.packs.iter().map(|p| p.name.clone()).collect();
+        names.push(name.to_string());
+        *in_use = Arc::new(PackSet::load(&self.packs_dir(), Some(&names)));
     }
 
     /// Writes the blobs of the unpublished pack at `tmp_pack` as loose ones, durably.

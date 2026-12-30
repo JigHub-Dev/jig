@@ -109,7 +109,9 @@ impl GcState {
 #[derive(Debug, Default)]
 pub(crate) struct Memory {
     /// Every content a change of a trunk log names. The logs are only appended to: once read, these
-    /// stay referenced (those of a deleted trunk until the server restarts).
+    /// stay referenced (those of a deleted trunk until the server restarts). The one exception is a
+    /// copy that fills in or takes out its history: it rewrites the log holding this memory's lock
+    /// and empties it (`replica/full_history.rs`).
     logged: HashSet<Hash>,
     /// Of each referenced content already looked into, the entries `logged` does not cover (empty for
     /// what is not a manifest).
@@ -718,7 +720,8 @@ impl Project {
         let trunks = || std::iter::once(self).chain(siblings.iter().map(Arc::as_ref));
         let mut shares = false;
         for trunk in trunks() {
-            if let Some(card) = trunk.list_cards()?.first()
+            // Not the main folder: it is the person's, wherever they keep it.
+            if let Some(card) = trunk.list_cards()?.iter().find(|c| !c.main)
                 && let Some(work) = Path::new(&card.path).parent()
             {
                 shares = self.store.blobs().reflinks_into(work);

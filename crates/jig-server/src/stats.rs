@@ -143,6 +143,11 @@ fn caches() -> &'static Mutex<HashMap<PathBuf, Index>> {
     CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Lets go of the rows of the trunk in `dir`: its log was rewritten.
+pub(crate) fn forget(dir: &Path) {
+    lock(caches()).remove(dir);
+}
+
 /// Lets go of the rows of the projects `stats` did not read in the last `after`. Whether any left.
 pub(crate) fn release_unused(after: Duration) -> bool {
     let mut caches = lock(caches());

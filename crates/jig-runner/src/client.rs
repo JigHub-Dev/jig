@@ -1206,7 +1206,7 @@ impl Client {
                 .header(header::USER_AGENT, "jig");
             // The contents a copy brings are the only bulk worth compressing.
             let request = match op {
-                "trunk_blobs" => request.header(header::ACCEPT_ENCODING, "zstd"),
+                "trunk_blobs" | "trunk_history" => request.header(header::ACCEPT_ENCODING, "zstd"),
                 _ => request,
             };
             self.signed(request, "POST", &format!("{}{path}", self.endpoint.url))?
@@ -1220,7 +1220,7 @@ impl Client {
             mut body,
         } = over_kept(&self.tls, &self.route, &build, limit, at_once)?;
         self.note_tip(tip.as_deref());
-        if op == "trunk_blobs" {
+        if matches!(op, "trunk_blobs" | "trunk_history") {
             body = unpacked(&self.authority, encoding.as_deref(), body, UNPACKED_MAX)?;
         }
         let bytes = body;

@@ -33,6 +33,7 @@ pub fn projects(home: &std::path::Path) -> Vec<Value> {
     servers
         .into_iter()
         .map(|(url, dir)| {
+            let queued = queued_here(&dir);
             let asked = Remote::open(&dir, &url)
                 .map_err(|e| e.message)
                 .and_then(|remote| {
@@ -47,12 +48,31 @@ pub fn projects(home: &std::path::Path) -> Vec<Value> {
                         .call(&new_request_id(), "projects", json!({}))
                         .map_err(|u| u.0)
                 });
-            match asked {
+            let mut entry = match asked {
                 Ok(r) if r["ok"] == true => json!({"url": url,
                     "projects": r["result"]["projects"], "public": r["result"]["public"]}),
                 Ok(r) => json!({"url": url, "error": r["error"]["message"]}),
                 Err(e) => json!({"url": url, "error": e}),
+            };
+            if !queued.is_empty() {
+                entry["queued"] = Value::Object(queued);
             }
+            entry
+        })
+        .collect()
+}
+
+/// How many folders of each project of a server's copy have a queue, waiting or stopped, as the
+/// index on disk lists them: nothing is started to count them.
+fn queued_here(dir: &std::path::Path) -> serde_json::Map<String, Value> {
+    let listed = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let queued = |store: PathBuf| listed(store.join("land-queues")).count();
+    listed(dir.join("projects"))
+        .filter_map(|project| {
+            let name = project.file_name().into_string().ok()?;
+            let trunks = listed(project.path().join("trunks")).map(|t| queued(t.path()));
+            let n = queued(project.path()) + trunks.sum::<usize>();
+            (n > 0).then(|| (name, json!(n)))
         })
         .collect()
 }

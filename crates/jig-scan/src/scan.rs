@@ -20,8 +20,8 @@ use crate::rules::{
     RULE_FILES, RuleSet, is_apply_temp_name, is_blocked_path, is_builtin_ignored_name,
 };
 use crate::warm::{
-    Checked, DirRec, DirSig, FileSig, Only, Verdict, WFile, Warm, epoch, generated_sig, is_racy,
-    join, now_ns, par_collect, par_collect_min, parent_of,
+    Checked, DirRec, DirSig, FileSig, ListSigs, Only, Verdict, WFile, Warm, epoch, generated_sig,
+    is_racy, join, now_ns, par_collect, par_collect_min, parent_of,
 };
 
 /// How many times a file that keeps changing while it is read is retried before giving up with `Busy`.
@@ -878,7 +878,7 @@ fn remember(
     folder: &Path,
     store: &Store,
     walk_start: i64,
-    generated: Option<FileSig>,
+    generated: ListSigs,
     dirs: Vec<DirRec>,
     files: Vec<WFile>,
     manifest: &Arc<Manifest>,

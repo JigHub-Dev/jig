@@ -19,7 +19,7 @@ Para probarla sin instalar: abre `editors/vscode` en el editor, `npm run compile
 
 ## Usar
 
-Abre una carpeta de jig (la que imprime `jig start`), o usa `jig: Start task…`.
+Abre una carpeta de jig (tu carpeta principal o la que imprime `jig start`), o usa `jig: Start task…`.
 
 - **Barra de estado:** carpeta, tarea y número de cambios; al pulsarla abre la vista.
 - **Control de código fuente:** «jig: cambios» (abre el diff contra tu base), «jig: conflictos» y «jig: quién trabaja».

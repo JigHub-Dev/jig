@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use jig_agentkit::Lang;
 use jig_agentkit::hooks::{self, PreCtx};
 use jig_agentkit::scope::{self, ScopeCtx};
-use jig_types::{msg, tr};
+use jig_agentkit::texts;
+use jig_types::{RelPath, msg, tr};
 use serde_json::{Value, json};
 
 use crate::discover::{FolderInfo, find_folder};
@@ -88,6 +89,51 @@ fn kit_info(root: &Path) -> (Lang, Vec<String>) {
         .filter_map(|p| p.as_str().map(str::to_string))
         .collect();
     (lang, patterns)
+}
+
+/// Whether the kit of the folder at `root` says it is the person's main folder.
+fn is_main(root: &Path) -> bool {
+    std::fs::read(root.join(".jig").join("agent-kit.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["main"] == true)
+}
+
+/// The main folder `path` is in, unless jig ignores the path there: what no agent writes. It goes by
+/// the path, not by where the session or the command is.
+fn guarded(path: &Path) -> Option<PathBuf> {
+    let folder = find_folder(path).filter(|f| !f.refused && is_main(&f.root))?;
+    let rel = path.strip_prefix(&folder.root).ok()?.to_str()?;
+    let mut asked = vec![rel.to_string()];
+    // A rule such as `target/` only matches a directory: asked by something inside it.
+    if !path.is_file() {
+        asked.push(format!("{rel}/_"));
+    }
+    let paths: Vec<RelPath> = asked.iter().filter_map(|r| RelPath::new(r).ok()).collect();
+    let ignored =
+        jig_scan::ignored_among(&folder.root, &paths).is_ok_and(|found| !found.is_empty());
+    (!ignored).then_some(folder.root)
+}
+
+/// Denies the tool call that would write into a main folder.
+fn main_guard(input: &Value, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    let ctx = ScopeCtx {
+        home,
+        mine: Path::new(""),
+        jig_root_of: &guarded,
+    };
+    let tool_input = &input["tool_input"];
+    let root = match input["tool_name"].as_str() {
+        Some("Edit" | "Write" | "NotebookEdit") => {
+            let file = tool_input["file_path"]
+                .as_str()
+                .or_else(|| tool_input["notebook_path"].as_str())?;
+            scope::edit_violation(file, cwd, &ctx)
+        }
+        Some("Bash") | None => scope::main_write(tool_input["command"].as_str()?, cwd, &ctx),
+        _ => None,
+    }?;
+    Some(hooks::deny_output(texts::main_folder(kit_info(&root).0)))
 }
 
 /// Speaks the language of the project's kit on this thread: what an agent reads from a hook is all in
@@ -587,7 +633,11 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match event {
         "pre-tool-use" => {
-            let folder = find_folder(&cwd);
+            if let Some(denied) = main_guard(&input, &cwd, home.as_deref()) {
+                return Some(denied);
+            }
+            // In a main folder the rules of a working folder do not hold: no land is asked there.
+            let folder = find_folder(&cwd).filter(|f| !is_main(&f.root));
             let (lang, patterns) = folder
                 .as_ref()
                 .map_or((Lang::Es, Vec::new()), |f| kit_info(&f.root));
@@ -600,7 +650,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
             if let Some(command) = input["tool_input"]["command"].as_str()
                 && input["tool_name"].as_str().is_none_or(|t| t == "Bash")
             {
-                let is_jig = |p: &Path| find_folder(p).is_some();
+                let is_jig = |p: &Path| find_folder(p).is_some_and(|f| !is_main(&f.root));
                 let answer_in =
                     |p: &Path| trusted_folder(p).and_then(|f| answer_for_denial(&f, deadline));
                 let ctx = PreCtx {
@@ -734,6 +784,16 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
             let folder = trusted_folder(&cwd)?;
             let (lang, _) = kit_info(&folder.root);
             let _spoken = speak(lang);
+            let said = |text: &str| {
+                if from_cursor {
+                    jig_agentkit::cursor::context_output(text)
+                } else {
+                    hooks::context_output(text)
+                }
+            };
+            if is_main(&folder.root) {
+                return Some(said(texts::main_folder(lang)));
+            }
             if subagent_settings(&folder.root).enabled {
                 export_identity(input["session_id"].as_str());
             }
@@ -755,14 +815,13 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                     folder.folder, folder.project
                 ),
             };
-            Some(if from_cursor {
-                jig_agentkit::cursor::context_output(&text)
-            } else {
-                hooks::context_output(&text)
-            })
+            Some(said(&text))
         }
         "stop" => {
             let folder = trusted_folder(&cwd)?;
+            if is_main(&folder.root) {
+                return None;
+            }
             let (lang, _) = kit_info(&folder.root);
             let _spoken = speak(lang);
             let status = status_of(&folder, deadline)?;

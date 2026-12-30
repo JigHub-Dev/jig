@@ -35,6 +35,17 @@ The large choices visible in the code. Each: context, chosen, rejected, cost.
 - **Rejected:** a virtual filesystem; one shared checkout.
 - **Cost:** best on filesystems with reflinks; elsewhere files are copied.
 
+## The person's folder stays, and the history does not live in it
+
+- **Context:** a person wants to keep working in the folder where the project was created, while agents work in
+  their own.
+- **Chosen:** that folder is the main folder. It follows the trunk only while nothing in it is unfinished, and
+  jig never deletes, moves or empties it. The history stays in the jig home; the folder holds only `.jig/`.
+- **Rejected:** keeping the history inside the folder. An accidental delete would take it too; a synced folder
+  (iCloud, Dropbox) could corrupt it; and a copied folder would look like the same project twice.
+- **Cost:** copying the folder does not copy the project (`clone`, `copy` and `backup` do). Another program has
+  to read `.jig/folder.json` to know the folder is jig's ([03-concepts.md](03-concepts.md#main-folder)).
+
 ## Verify after entering, and revert
 
 - **Context:** running the whole battery before each `land`, in each folder, does not scale with agents.

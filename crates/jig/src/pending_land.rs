@@ -125,10 +125,13 @@ pub(crate) fn resume(file: &Path, send: &mut SendLand<'_>) -> Result<Option<Valu
 /// The reasons of the `land`s of a folder still without an answer: the request kept in `file`, and
 /// beside it the one a copy keeps for its server. Only read.
 pub(crate) fn waiting_reasons(file: &Path) -> Vec<String> {
+    let in_queue = file.parent().map(queued).unwrap_or_default();
     [file.to_path_buf(), file.with_file_name("pending.json")]
         .iter()
         .filter_map(|kept| read(kept))
         .filter_map(|(_, args)| args["motive"].as_str().map(str::to_string))
+        // The head of a queue is the one in `pending.json` too.
+        .chain(in_queue.into_iter().skip(1).map(|(_, motive)| motive))
         .collect()
 }
 
@@ -158,6 +161,41 @@ pub(crate) fn say_entered(earlier: &Value) {
             &tr!(es: "tu jig land anterior (la respuesta no llegó); {folder}", en: "your previous jig land (the answer did not arrive); {folder}"),
         ));
     }
+}
+
+/// The `land`s a folder of a copy has queued (`.jig/queue/L<n>.json` under `dot_jig`), in order,
+/// with their reasons. Only read.
+pub(crate) fn queued(dot_jig: &Path) -> Vec<(u64, String)> {
+    let mut all: Vec<(u64, String)> = queue_files(dot_jig)
+        .into_iter()
+        .filter_map(|(number, file)| {
+            let entry: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            let motive = entry["pending"]["args"]["motive"]
+                .as_str()
+                .unwrap_or_default();
+            Some((
+                number,
+                motive.lines().next().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect();
+    all.sort_by_key(|(number, _)| *number);
+    all
+}
+
+/// The files of the queue under `dot_jig`, with their numbers.
+pub(crate) fn queue_files(dot_jig: &Path) -> Vec<(u64, std::path::PathBuf)> {
+    let listed = std::fs::read_dir(dot_jig.join("queue"));
+    listed
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|found| {
+            let name = found.file_name();
+            let number = name.to_str()?.strip_prefix('L')?.strip_suffix(".json")?;
+            Some((number.parse().ok()?, found.path()))
+        })
+        .collect()
 }
 
 pub(crate) fn forget(file: &Path) {

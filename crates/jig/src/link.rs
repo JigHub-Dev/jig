@@ -1,5 +1,5 @@
 // lang:file
-//! The link `jig clone` leaves for a person: `./<project>` leads to the working folder it started.
+//! The link `jig start --link <dir>` leaves for a person: it leads to the working folder it started.
 //! Each one is recorded under `<home>/links/`, outside the folder, so that `release` can take it away
 //! and a link left pointing at nothing can be explained.
 

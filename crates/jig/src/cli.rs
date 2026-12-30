@@ -276,6 +276,10 @@ pub enum Command {
     },
     /// `jig leftovers`.
     Leftovers,
+    /// `jig history get`: the history of a copy, brought to this computer.
+    HistoryGet,
+    /// `jig history drop`: takes it out again.
+    HistoryDrop,
     /// `jig runner revoke <iss-url> <sub>`.
     RunnerRevoke { issuer: String, id: String },
     /// `jig runner allow|deny <iss-url> <id>`.
@@ -286,6 +290,12 @@ pub enum Command {
     },
     /// `jig folders`.
     Folders,
+    /// `jig main [<dir>] | --follow on|off | --forget`: the main folder of a project.
+    Main {
+        dir: Option<String>,
+        follow: Option<bool>,
+        forget: bool,
+    },
     /// `jig board`.
     Board,
     /// `jig approvals`, `approve`, `reject`, `reclaim` or `dash` (contract F5).
@@ -300,7 +310,7 @@ pub enum Command {
     Trunk(crate::trunk_cmd::TrunkCmd),
     /// `jig stats` (reversion rate by agent and model) and `jig cuts` (the stumbles agents had).
     Metrics(crate::metrics_cmd::MetricsCmd),
-    /// `jig init [<dir>] [--template]`: a new project from a directory, and a folder of it.
+    /// `jig init [<dir>] [--template]`: a new project from a directory, which is its main folder.
     Init { dir: Option<String>, template: bool },
     /// `jig open [<task or folder>] [--code]`: where a folder is, and open it in an editor.
     Open {
@@ -322,6 +332,8 @@ pub struct SplitGroupArg {
     pub task: Option<String>,
     pub motive: Option<String>,
 }
+
+const MAIN_USAGE: Text = msg!(es: "uso: jig main [<carpeta>] [--project P]  ·  jig main --follow on|off  ·  jig main --forget", en: "usage: jig main [<folder>] [--project P]  ·  jig main --follow on|off  ·  jig main --forget");
 
 const HOOK_USAGE: Text = msg!(es: "uso: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>", en: "usage: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>");
 
@@ -425,7 +437,7 @@ macro_rules! usage {
     ($head:literal, $tail:literal) => {
         concat!(
             $head,
-            "<init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|config|version|update|remove|help>",
+            "<init|start|open|status|projects|land|test|sync|resolve|undo|discard|photos|release|log|events|mark|blame|queue|tests|runs|zones|tree|show|diff|why|search|note|cat|export|git|folders|verify|reapply|repair|gc|board|approvals|approve|reject|reclaim|dash|copy|derivatives|project|backup|restore|health|service|disco|stats|cuts|import|agent-kit|split|adopt|trunk|graft|watch|trust|login|clone|main|history|config|version|update|remove|help>",
             $tail
         )
     };
@@ -679,6 +691,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut trunk_flags = crate::trunk_cmd::Flags::default();
     let mut trunk_flag: Option<String> = None;
     let mut link_flag: Option<String> = None;
+    let (mut main_follow, mut main_forget): (Option<bool>, bool) = (None, false);
     let mut metrics_flags = crate::metrics_cmd::Flags::default();
     let mut green = false;
     let mut push_remote: Option<String> = None;
@@ -831,7 +844,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
                 inline_flag = true;
             }
+            "--follow" if positional.first().is_some_and(|c| c == "main") => {
+                main_follow = Some(match value(&mut iter, "--follow")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(MAIN_USAGE.get().into()),
+                });
+            }
             "--follow" => follow_flag = true,
+            "--forget" if positional.first().is_some_and(|c| c == "main") => main_forget = true,
             "--wait-ms" => {
                 wait_ms_flag = Some(
                     value(&mut iter, "--wait-ms")?
@@ -1112,6 +1133,19 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             no_args(&rest, trust, "trust")?
         }
         Some("folders") => no_args(&rest, Command::Folders, "folders")?,
+        Some("main") => match (rest.as_slice(), main_follow, main_forget) {
+            ([], follow, forget) if follow.is_none() || !forget => Command::Main {
+                dir: None,
+                follow,
+                forget,
+            },
+            ([dir], None, false) => Command::Main {
+                dir: Some(dir.clone()),
+                follow: None,
+                forget: false,
+            },
+            _ => return Err(MAIN_USAGE.get().into()),
+        },
         Some("board") => no_args(&rest, Command::Board, "board")?,
         Some("test") => {
             if !rest.is_empty() {
@@ -1605,6 +1639,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 );
             }
         },
+        Some("history") => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["get"] => Command::HistoryGet,
+            ["drop"] => Command::HistoryDrop,
+            _ => {
+                return Err(
+                    msg!(es: "uso: jig history get | drop (la historia de una copia: bajarla a este equipo o quitarla)", en: "usage: jig history get | drop (the history of a copy: bring it to this computer or take it out)").get().into(),
+                );
+            }
+        },
         Some("leftovers") => no_args(&rest, Command::Leftovers, "leftovers")?,
         Some("gc") => no_args(
             &rest,
@@ -1878,6 +1921,33 @@ mod tests {
         let checking = p(&["update", "--check", "--json"]).unwrap();
         assert_eq!(checking.command, Command::Update { check: true });
         assert!(checking.json && p(&["update", "ya"]).is_err());
+    }
+
+    #[test]
+    fn main_takes_one_thing_at_a_time() {
+        let main = |args: &[&str]| p(args).map(|c| c.command);
+        let is = |dir: Option<&str>, follow, forget| Command::Main {
+            dir: dir.map(str::to_string),
+            follow,
+            forget,
+        };
+        assert_eq!(main(&["main"]).unwrap(), is(None, None, false));
+        assert_eq!(main(&["main", "d"]).unwrap(), is(Some("d"), None, false));
+        assert_eq!(
+            main(&["main", "--follow", "off"]).unwrap(),
+            is(None, Some(false), false)
+        );
+        assert_eq!(main(&["main", "--forget"]).unwrap(), is(None, None, true));
+        for bad in [
+            &["main", "a", "b"][..],
+            &["main", "d", "--forget"],
+            &["main", "--follow", "si"],
+            &["main", "--follow", "on", "--forget"],
+        ] {
+            assert!(main(bad).is_err(), "{bad:?}");
+        }
+        assert!(main(&["blame", "a", "--follow"]).is_ok());
+        assert!(main(&["status", "--forget"]).is_err());
     }
 
     #[test]

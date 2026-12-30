@@ -558,7 +558,8 @@ impl Server {
         }
         let working: Vec<&str> = folders
             .iter()
-            .filter(|c| c.state != FolderState::Free)
+            // The main folder does not hold the project: it is separated, its files stay.
+            .filter(|c| c.state != FolderState::Free && !c.main)
             .map(|c| c.id.as_str())
             .collect();
         if !working.is_empty() {
@@ -580,6 +581,11 @@ impl Server {
         if let Some(id) = &root.store.info().project_id {
             self.forget_runner_exceptions(id)?;
         }
+        // Read while the store is there: what taking jig out of the main folder needs.
+        let main_tip = match folders.iter().any(|c| c.main) {
+            true => root.tip_state().ok(),
+            false => None,
+        };
         set_retired(true);
         // A collection that is removing files looks at the mark before each few.
         drop(lock(&root.family.removing));
@@ -614,7 +620,7 @@ impl Server {
                 &p.mirror_dir_as(jig_git::ObjectFormat::Sha256),
             ));
             note(remove_if_there(&self.home.join("search").join(key)));
-            for card in &folders {
+            for card in folders.iter().filter(|c| !c.main) {
                 note(remove_folder(&card.path, &card.id));
             }
             note(remove_work_dir(&p.work_default, key));
@@ -626,6 +632,12 @@ impl Server {
         drop(quiet);
         for (key, _) in &instances {
             crate::history::drop_uploads_of_deleted(&self.home, key);
+        }
+        // After the commit locks are let go: it waits for the folder.
+        if let Some((_, tip, cfg)) = &main_tip {
+            for card in folders.iter().filter(|c| c.main) {
+                note(root.leave_main_folder(card.clone(), cfg, tip));
+            }
         }
         for (_, p) in &instances {
             // Wakes the background threads so that they see the project is gone and end.

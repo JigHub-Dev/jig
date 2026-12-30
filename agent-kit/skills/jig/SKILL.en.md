@@ -11,9 +11,18 @@ Build and test as your project asks. The server also verifies what has entered.
 This skill covers the rest. Every command takes `--json`. The output of each command ends with the possible next
 step: read it before trying something else. In a copy of a server's project, `jig land` leaves what others landed for
 `jig sync`. When the task is done: `jig release` (`jig land` does not free the folder; `jig land "why" --release` lands and frees it).
+Without a connection, `jig land` in a copy answers “queued as L3, not in the trunk yet”: keep working, it is sent by
+itself once the connection is back, even if you run nothing. Do not say it landed until you see its `@N` (`jig status`). If
+the queue stops, fix what it says and run `jig land` again; `jig folders` says which folders have changes that did not land.
+In a copy, `why`, `blame` and `log` ask the server. For them to answer without a network too, `jig history get` brings the
+whole history (once; it keeps itself up to date from then on) and the answers say up to which `@N` they know;
+`jig history drop` takes it out.
 
 The task of `jig start` says in a few words what changes for whoever uses the product, without names of files or functions (bad: “approvals: the reason also counts in what is held”; good: “See all the changes of one task together”), so it is understood when reading `jig log`.
 Sub-agents put the name of the main agent first, `JIG_AGENT=<main>/<name>`, so that their work shows together.
+
+If `.jig/folder.json` says `"main": true`, it is the person's main folder: do not edit there; run
+`jig start "task"` and work in the path it prints.
 
 ## Exit codes
 

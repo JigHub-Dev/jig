@@ -573,6 +573,7 @@ pub fn import(r: &Value, dir: &str) -> String {
     if r.get("template").and_then(Value::as_bool) == Some(true) {
         out.push_str(&detail(msg!(es: "esa carpeta es ahora la plantilla de las carpetas nuevas", en: "that folder is now the template for new folders").get()));
     }
+    out.push_str(&detail(&tr!(es: "para hacerla la carpeta principal: jig main <carpeta> --project {project}", en: "to make it the main folder: jig main <folder> --project {project}")));
     out.push_str(&next(&tr!(
         es: "jig start \"tarea\" --project {project}",
         en: "jig start \"task\" --project {project}"
@@ -627,6 +628,7 @@ pub fn start(r: &Value) -> String {
         (false, false) => {}
     }
     out.push_str(&busy_folders(r));
+    out.push_str(&notice_lines(r));
     out.push_str(&crate::approval_cmd::notices(r));
     out.push_str(&crate::dossier_cmd::concerns(r));
     out
@@ -657,7 +659,10 @@ pub fn status(r: &Value) -> String {
     let conflicts = &r["conflicts"];
     let clashing = conflicts.as_array().map_or(0, Vec::len) as u64;
     let mut name = s(r, "folder").to_string();
-    if let Some(task) = r.get("task").and_then(Value::as_str) {
+    // Stored in Spanish, and nobody's words.
+    let of_main = msg!(es: "carpeta principal", en: "main folder").get();
+    let task = r.get("task").and_then(Value::as_str);
+    if let Some(task) = task.map(|t| if r["main"] == true { of_main } else { t }) {
         name.push_str(&format!(" · {task}"));
     }
     let mut out = if clashing > 0 {
@@ -718,6 +723,16 @@ pub fn status(r: &Value) -> String {
         facts.push(tr!(es: "estado {}", en: "state {}", s(r, "state")));
     }
     out.push_str(&detail(&facts.join(" · ")));
+    if r["main"] == true {
+        out.push_str(&plain(if r["follow"] == false {
+            msg!(es: "es tu carpeta principal: no se pone al día sola (jig main --follow on)", en: "this is your main folder: it does not update itself (jig main --follow on)").get()
+        } else {
+            msg!(es: "es tu carpeta principal: se pone al día sola", en: "this is your main folder: it updates itself").get()
+        }));
+        if behind > 0 && (total > 0 || clashing > 0) {
+            out.push_str(&plain(msg!(es: "con algo a medias no se pone al día: jig sync trae lo que falta", en: "with something half done it does not update: jig sync brings what is missing").get()));
+        }
+    }
     let mut who: Vec<String> = [
         (msg!(es: "modelo", en: "model").get(), "model"),
         (msg!(es: "persona", en: "person").get(), "human"),
@@ -748,6 +763,13 @@ pub fn status(r: &Value) -> String {
     }
     if r["unanswered_land"] == true {
         out.push_str(&plain(msg!(es: "hay un land sin respuesta: repite jig land (no entra dos veces)", en: "a land got no answer: run jig land again (it does not land twice)").get()));
+    }
+    let queued = queued_names(&r["queued"]);
+    if !queued.is_empty() {
+        match r["queue_stopped"].as_str() {
+            Some(why) => out.push_str(&plain(&tr!(es: "la cola se detuvo ({why}). Sin entrar y como borrador: {queued}; arregla lo que dice y jig land \"por qué\" lo mete", en: "the queue stopped ({why}). Not landed, back to draft: {queued}; fix what it says and jig land \"why\" lands it"))),
+            None => out.push_str(&plain(&tr!(es: "en cola, todavía no están en el tronco: {queued}; se envían solos al volver la conexión", en: "queued, not in the trunk yet: {queued}; they are sent by themselves once the connection is back"))),
+        }
     }
     if clashing > 0 {
         out.push_str(&conflict_lines(conflicts));
@@ -851,6 +873,7 @@ pub fn sync(r: &Value) -> String {
             ignored.join(", ")
         )));
     }
+    out.push_str(&notice_lines(r));
     out
 }
 
@@ -987,6 +1010,9 @@ pub fn land(r: &Value) -> String {
     if r.get("pending").and_then(Value::as_bool) == Some(true) {
         return crate::approval_cmd::render_pending(r) + &notice_lines(r);
     }
+    if r["queued"] == true {
+        return queued_land(r);
+    }
     if r.get("landed").and_then(Value::as_bool) != Some(true) {
         let mut out = if r.get("already_in_trunk").and_then(Value::as_bool) == Some(true) {
             head(
@@ -1084,11 +1110,57 @@ pub fn land(r: &Value) -> String {
     out
 }
 
+/// `L1 «reason», L2 «reason»` of the `queued` of a `status`.
+fn queued_names(queued: &Value) -> String {
+    (queued.as_array().into_iter().flatten())
+        .map(|q| {
+            let (local, motive) = (s(q, "local"), short(s(q, "motive"), 40));
+            tr!(es: "{local} «{motive}»", en: "{local} “{motive}”")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A `land` that waits for the connection.
+fn queued_land(r: &Value) -> String {
+    let waiting = (r["waiting"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let local = s(r, "local");
+    let mut out = if r["nothing_to_land"] == true {
+        head(
+            good(msg!(es: "Nada nuevo que encolar", en: "Nothing new to queue").get()),
+            &tr!(es: "en cola, todavía no están en el tronco: {waiting}", en: "queued, not in the trunk yet: {waiting}"),
+        )
+    } else {
+        head(
+            good(
+                &tr!(es: "En cola {local}, todavía no está en el tronco", en: "Queued as {local}, not in the trunk yet"),
+            ),
+            s(r, "motive"),
+        )
+    };
+    out.push_str(&detail(msg!(es: "se envía solo al volver la conexión, aunque no ejecutes nada", en: "it is sent by itself once the connection is back, even if you run nothing").get()));
+    if r["release_waits"] == true {
+        out.push_str(&plain(msg!(es: "la carpeta no se soltó: tiene lands en cola", en: "the folder was not released: it has queued lands").get()));
+    }
+    out.push_str(&notice_lines(r));
+    out
+}
+
 /// The last line of `land`: what to do next, said once and kept at the very end of the answer so the
 /// trunk's health does not bury it (contract F9 §1).
 pub fn land_next(r: &Value) -> String {
     if r.get("landed").and_then(Value::as_bool) != Some(true) {
         return String::new();
+    }
+    // The main folder is not released.
+    if r["main"] == true {
+        return match r["with_dossier"] == true {
+            true => next(&format!("jig show @{}", n(r, "tx"))),
+            false => String::new(),
+        };
     }
     let release =
         msg!(es: "jig release cuando termines la tarea, o entra con --release", en: "jig release when the task is done, or land with --release")
@@ -2016,6 +2088,7 @@ pub fn release(r: &Value) -> String {
             files(pending)
         )));
     }
+    out.push_str(&notice_lines(r));
     out
 }
 
@@ -2275,6 +2348,13 @@ pub fn projects(r: &Value) -> String {
                 en: "could not ask: {}",
                 crate::term::line(error)
             )));
+            // What is queued here is known without the server.
+            let here = server["queued"].as_object();
+            let listed: Vec<&String> = here.into_iter().flat_map(|m| m.keys()).collect();
+            out.push_str(&names(
+                &serde_json::json!({"projects": listed, "queued": server["queued"]}),
+                "  ",
+            ));
             continue;
         }
         let there = names(server, "  ");
@@ -2314,7 +2394,23 @@ fn names(r: &Value, indent: &str) -> String {
         } else {
             ""
         };
-        out.push_str(&format!("{indent}{}{mark}\n", crate::term::line(name)));
+        let stopped = match r["queue_stopped"][name].as_u64() {
+            Some(1) => msg!(es: "  1 carpeta con cambios sin entrar", en: "  1 folder with changes not landed").get().to_string(),
+            Some(n) => tr!(es: "  {n} carpetas con cambios sin entrar", en: "  {n} folders with changes not landed", n = n),
+            None => String::new(),
+        };
+        // Read from disk for a server's copy, where waiting and stopped are not told apart.
+        let queued = match r["queued"][name].as_u64() {
+            Some(1) => msg!(es: "  1 carpeta con cola", en: "  1 folder with a queue")
+                .get()
+                .to_string(),
+            Some(n) => tr!(es: "  {n} carpetas con cola", en: "  {n} folders with a queue", n = n),
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "{indent}{}{mark}{stopped}{queued}\n",
+            crate::term::line(name)
+        ));
     }
     out
 }
@@ -2371,12 +2467,33 @@ pub fn folders(r: &Value) -> String {
         good(&format!("{} @{}", s(r, "project"), n(r, "tip"))),
         msg!(es: "carpetas", en: "folders").get(),
     );
-    for f in r["folders"].as_array().into_iter().flatten() {
+    let mut rows: Vec<&Value> = r["folders"].as_array().into_iter().flatten().collect();
+    rows.sort_by_key(|f| f["main"] != true);
+    for f in rows {
         let task = f
             .get("task")
             .and_then(Value::as_str)
             .map(|t| format!(" \"{t}\""))
             .unwrap_or_default();
+        if f["main"] == true {
+            let held = match f["follow"] == false {
+                true => {
+                    msg!(es: " (no se pone al día sola)", en: " (does not update itself)").get()
+                }
+                false => "",
+            };
+            out.push_str(&tr!(
+                es: "  {}  PRINCIPAL{held}  base @{}  {} sin entrar  {}\n",
+                en: "  {}  MAIN{held}  base @{}  {} not landed  {}\n",
+                s(f, "folder"),
+                n(f, "base_tx"),
+                files(n(f, "draft_total")),
+                s(f, "path")
+            ));
+            out.push_str(&folder_queue(f));
+            out.push_str(&folder_files(f));
+            continue;
+        }
         out.push_str(&tr!(
             es: "  {}  {}{}  base @{}  {} sin entrar  {}\n",
             en: "  {}  {}{}  base @{}  {} not landed  {}\n",
@@ -2387,9 +2504,26 @@ pub fn folders(r: &Value) -> String {
             files(n(f, "draft_total")),
             s(f, "path")
         ));
+        out.push_str(&folder_queue(f));
         out.push_str(&folder_files(f));
     }
     out
+}
+
+/// The `land`s of a folder of `jig folders` that are not in the trunk, and why they stopped.
+fn folder_queue(f: &Value) -> String {
+    let queued = queued_names(&f["queued"]);
+    if queued.is_empty() {
+        return String::new();
+    }
+    plain(&match f["queue_stopped"].as_str() {
+        Some(why) => {
+            tr!(es: "  PARADA, no entró: {queued} · {why}", en: "  STOPPED, not landed: {queued} · {why}", queued = queued, why = why)
+        }
+        None => {
+            tr!(es: "  en cola, esperando la conexión: {queued}", en: "  queued, waiting for the connection: {queued}", queued = queued)
+        }
+    })
 }
 
 /// Files named under a folder of `jig folders`.
@@ -2484,6 +2618,8 @@ pub fn status_next(r: &Value) -> String {
         next(msg!(es: "jig land \"por qué\"", en: "jig land \"why\"").get())
     } else if to_land {
         next(&land_step(r))
+    } else if r["queued"].is_array() && r["queue_stopped"].is_null() {
+        next("jig status")
     } else if n(r, "behind_total") > 0 {
         next("jig sync")
     } else {

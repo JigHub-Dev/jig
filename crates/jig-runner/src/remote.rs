@@ -119,6 +119,7 @@ fn only_reads(op: &str) -> bool {
             | "trunk_tree"
             | "trunk_records"
             | "trunk_blobs"
+            | "trunk_history"
             | "log"
             | "show"
             | "diff"

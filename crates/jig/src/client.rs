@@ -21,7 +21,7 @@ use jig_types::{msg, tr};
 /// The file that marks a jig home as the one of a server's clones, with the server's URL.
 pub const SERVER_FILE: &str = "server.url";
 /// After this long with nobody connected, the `jigd` of a server's clones stops.
-pub(crate) const IDLE_EXIT_S: &str = "900";
+pub(crate) const IDLE_EXIT_S: &str = jig_types::CLONE_IDLE_EXIT_S;
 /// How many times a request is sent before giving up.
 const ATTEMPTS: u32 = 6;
 /// How long to wait for a freshly started `jigd` to listen.

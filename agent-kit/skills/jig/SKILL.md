@@ -11,9 +11,17 @@ Compila y prueba como lo pida tu proyecto. Además el servidor verifica lo que y
 Esta skill cubre lo demás. Todo comando acepta `--json`. La salida de cada comando termina con el siguiente paso
 posible: léela antes de probar otra cosa. En una copia de un servidor, `jig land` deja lo que entraron otros para
 `jig sync`. Al terminar la tarea: `jig release` (`jig land` no libera la carpeta; `jig land "por qué" --release` entra y la libera).
+Sin conexión, `jig land` de una copia contesta «en cola L3, todavía no está en el tronco»: sigue trabajando, se envía solo
+al volver la conexión aunque no ejecutes nada. No digas que entró hasta ver su `@N` (`jig status`). Si la cola se detiene,
+arregla y repite `jig land`; `jig folders` dice qué carpetas tienen cambios que no entraron.
+En una copia, `why`, `blame` y `log` preguntan al servidor. Para que contesten también sin red, `jig history get` baja la
+historia entera (una vez; luego se mantiene sola) y las respuestas dicen hasta qué `@N` llegan; `jig history drop` la quita.
 
 La tarea de `jig start` dice en pocas palabras qué cambia para quien usa el producto, sin nombres de archivos ni de funciones (mal: «aprobaciones: el motivo también cuenta en lo retenido»; bien: «Ver juntos todos los cambios de un encargo»), así se entiende al leer `jig log`.
 Los subagentes llevan delante el nombre del agente principal, `JIG_AGENT=<principal>/<nombre>`, para que su trabajo se vea junto.
+
+Si `.jig/folder.json` dice `"main": true`, es la carpeta principal de la persona: no edites ahí; corre
+`jig start "tarea"` y trabaja en la ruta que imprime.
 
 ## Códigos de salida
 

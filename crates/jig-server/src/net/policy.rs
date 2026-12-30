@@ -654,11 +654,13 @@ pub(crate) fn needs_server_files(op: &str, args: &Value) -> bool {
         // A working folder.
         "start" | "photo" | "sync" | "resolve" | "release" | "undo" | "restore_paths"
         | "discard" | "photos" | "status" | "split" | "adopt" | "child" | "kit" | "test_result"
-        | "reclaim" | "authorship" | "reapply" | "repair" => true,
+        | "reclaim" | "authorship" | "reapply" | "repair" | "main_folder" => true,
         // Without the files in the request, `land` takes them from a folder.
         "land" => !has("files"),
         // A directory or a repository of the server's disk.
         "export" | "git_export" => true,
+        // The copy of another server's trunk that this disk keeps.
+        "history_get" | "history_drop" => true,
         // Only read, and bound to `[intake] import_roots` by the server.
         "import" | "git_push" => args.get("server_admin").and_then(Value::as_bool) != Some(true),
         _ => false,

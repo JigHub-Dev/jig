@@ -95,6 +95,35 @@ fn would_drop(folder: &str, motive: &str, files: &[String]) -> JigError {
         "next": "jig land"}))
 }
 
+/// `release` of a folder with `land`s queued: says what would be lost.
+fn would_drop_queue(folder: &str, waiting: &[Value]) -> JigError {
+    let listed = waiting
+        .iter()
+        .map(|q| {
+            let files: Vec<&str> = (q["files"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect();
+            let named: Vec<&str> = files.iter().take(UNLANDED_NAMED).copied().collect();
+            let more = match files.len() - named.len() {
+                0 => String::new(),
+                n => tr!(es: " y {n} más", en: " and {n} more"),
+            };
+            let (local, motive) = (
+                q["local"].as_str().unwrap_or_default(),
+                q["motive"].as_str().unwrap_or_default(),
+            );
+            let named = named.join(", ");
+            tr!(es: "{local} «{motive}» ({named}{more})", en: "{local} “{motive}” ({named}{more})")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    JigError::new(
+        ErrorCode::Unlanded,
+        tr!(es: "no se soltó {folder}: tiene lands en cola que no están en el tronco: {listed}. Con conexión se envían solos (jig status); si de verdad quieres perderlos, jig release --discard --drop-pending", en: "{folder} was not released: it has queued lands that are not in the trunk: {listed}. With a connection they are sent by themselves (jig status); if you really want to lose them, jig release --discard --drop-pending"),
+    )
+    .with_details(json!({"reason": "pending_land", "queued": waiting, "next": "jig status"}))
+}
+
 /// Not even the card of a released folder could be written.
 fn still_full(folder: &str, deleted: bool, discard: bool) -> JigError {
     let message = match (deleted, discard) {
@@ -362,7 +391,16 @@ impl FolderCtx<'_> {
     }
 
     /// Safety photo, then brings the folder to the trunk tip; the task was reserved in the card.
+    /// Refuses what would set aside, empty or refill a folder, for the person's own.
+    fn refuse_main(&self) -> Result<()> {
+        match self.card.main {
+            true => Err(crate::main_folder::not_released()),
+            false => Ok(()),
+        }
+    }
+
     pub(crate) fn reset_for(&mut self) -> Result<()> {
+        self.refuse_main()?;
         let path = self.path();
         std::fs::create_dir_all(&path)?;
         let photo = match self.photo("start") {
@@ -406,6 +444,7 @@ impl FolderCtx<'_> {
     /// in a photo it is made at the base it had, so that `undo` of that photo brings back exactly
     /// that work (over the tip it would also take back what others landed meanwhile).
     fn recreate(&mut self) -> Result<Value> {
+        self.refuse_main()?;
         let Some((photo, pending)) = self.lost_work()? else {
             self.reset_for()?;
             return Ok(json!({
@@ -477,7 +516,8 @@ impl FolderCtx<'_> {
     /// safety photo. What the folder's rules or the base's rules ignore is never touched.
     fn discard(&mut self, named: &[RelPath]) -> Result<Value> {
         let photo = self.photo("discard")?;
-        let base = self.base()?;
+        // With `land`s waiting, «discard» goes back to what they left.
+        let base = self.draft_base()?;
         let folds = self.folds();
         // Where the disk folds names, both spellings are one file.
         let key = |p: &RelPath| match folds {
@@ -597,6 +637,7 @@ impl FolderCtx<'_> {
 
     /// Fills a freshly allocated folder: template clone (or trunk materialization) up to the tip.
     pub(crate) fn populate(&mut self) -> Result<()> {
+        self.refuse_main()?;
         let before = jig_fs::clone_totals();
         let (tip, mut tip_manifest, cfg) = self.p.tip_state()?;
         let path = self.path();
@@ -722,6 +763,7 @@ impl FolderCtx<'_> {
     /// photo to mark the conflicts this returns).
     pub(crate) fn sync_at(&mut self, reason: &str, snap: &TipState) -> Result<Value> {
         self.require_busy()?;
+        self.refuse_sync_with_queue()?;
         let (tip, tip_manifest) = (snap.0, &snap.1);
         // What the folder landed without being brought to the tip is not in an older copy: joining
         // with that one would take it out of the folder.
@@ -1235,6 +1277,7 @@ impl Project {
             photos: Vec::new(),
             next_photo: 1,
             landed_tx: 0,
+            queued: Vec::new(),
             created_unix_ms: now_ms(),
             pending: None,
             task_started_ms: None,
@@ -1242,6 +1285,9 @@ impl Project {
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
+            main: false,
+            follow: false,
+            main_token: None,
         };
         who.write_to(&mut card);
         self.store.sync_blobs()?;
@@ -1535,6 +1581,7 @@ impl Project {
             let out = ctx.apply(&safety.manifest, &wanted)?;
             ctx.forget_marks_undone(&out.written, &wanted);
             ctx.save()?;
+            crate::main_folder::moved(&self.follow_hook);
             let skipped: Vec<&str> = out
                 .skipped_dirty
                 .iter()
@@ -1575,7 +1622,9 @@ impl Project {
                 .iter()
                 .map(|p| ctx.inside(p))
                 .collect::<Result<Vec<_>>>()?;
-            ctx.discard(&named)
+            let done = ctx.discard(&named)?;
+            crate::main_folder::moved(&self.follow_hook);
+            Ok(done)
         })
     }
 
@@ -1584,7 +1633,7 @@ impl Project {
         self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
             let path = ctx.inside(path)?;
-            let base = ctx.base()?;
+            let base = ctx.draft_base()?;
             let entry = base.get(&path).ok_or_else(|| {
                 JigError::not_found(tr!(es: "{path} no está en la base de la carpeta (@{}): es nuevo, está ignorado o la ruta no es esa", en: "{path} is not in the folder’s base (@{}): it is new, it is ignored or that is not the path",
                     ctx.card.base_tx
@@ -1637,6 +1686,9 @@ impl Project {
     ) -> Result<Value> {
         let trial = jig_store::Trial::new(false);
         let mut unsaved = false;
+        if FolderCard::load(&self.cards_dir(), folder).is_ok_and(|c| c.main) {
+            return Err(crate::main_folder::not_released());
+        }
         // What could not be kept or had to be deleted for lack of room, said to who released.
         let mut deleted = false;
         let released = trial.run(|| self.with_folder_letting_go(folder, scratch, |ctx| {
@@ -1678,6 +1730,13 @@ impl Project {
                 .iter()
                 .filter(|c| !is_scratch_notes(c.path.as_str()))
                 .collect();
+            // Letting go would forget the `land`s waiting: only dropped when asked by name.
+            if keeps_pending {
+                let waiting = ctx.queue_view()?;
+                if !waiting.is_empty() {
+                    return Err(would_drop_queue(&ctx.card.id, &waiting));
+                }
+            }
             // Without `discard`, a draft is refused below with what to do with it.
             if keeps_pending
                 && (discard || held.is_empty())
@@ -1701,7 +1760,7 @@ impl Project {
                 ));
             }
             // The card needs room to be written, and what was asked to be thrown away gives it.
-            if full && discard {
+            if full && discard && !ctx.card.main {
                 match std::fs::remove_dir_all(ctx.path()) {
                     Ok(()) => deleted = true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1718,6 +1777,9 @@ impl Project {
             ctx.authorship_forget(None);
             // An unanswered `land` of a replica goes with the task: the next one must not send it.
             ctx.forget_pending();
+            // Saved with the card, below.
+            ctx.card.queued.clear();
+            ctx.drop_queue()?;
             crate::util::crash_point("release_before_save");
             ctx.card.free();
             if let Err(e) = ctx.save() {
@@ -1878,31 +1940,43 @@ impl Project {
             Some(false) => ctx.photo_shared("status")?.manifest,
             None => Arc::new(ctx.look()?),
         };
-        let base = ctx.base_shared()?;
+        let base = ctx.draft_base_shared()?;
         let (tip, tip_manifest, cfg) = self.tip_state()?;
         let drafted = draft(&base, &manifest);
+        let queued = ctx.queue_view()?;
+        let stopped = ctx.queue_stopped();
+        // While they wait, the trunk lacks them: joining with it would read as taking them back.
+        let waiting = !queued.is_empty() && stopped.is_none();
         // A clean folder whose base is the tip, with nothing marked, has nothing to join: all of
         // what the join reports would come out empty.
         let nothing_to_join =
-            drafted.is_empty() && ctx.card.marked.is_empty() && base == tip_manifest;
+            waiting || (drafted.is_empty() && ctx.card.marked.is_empty() && base == tip_manifest);
+        // A trunk that has not moved since the folder's base joins nothing with a draft either:
+        // merging `mine` over `base` with `base` gives `mine`, with nothing to report.
+        let trunk_unmoved =
+            ctx.card.marked.is_empty() && ctx.card.base_tx == tip.0 && base == tip_manifest;
         // Joining the draft with the trunk reads what the draft holds from the store.
         let (cfg, behind, behind_total, conflicts, joined) = if saving.is_some() && !nothing_to_join
         {
             let cfg = draft_config(&self.store, &base, &manifest, &tip_manifest, &cfg)?;
-            let kit = MergeKit::new(&self.store, &cfg)?
-                .by_hand(!self.runs_commands())
-                .following(self);
-            let seen = ctx.plan_photo(&manifest, &tip_manifest)?;
-            let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
-            let mut conflicts = self.conflict_list(ctx.card.base_tx, &merged.conflicts);
-            ctx.annotate_marks(&mut conflicts, &seen);
-            (
-                cfg,
-                change_list(&diff(&manifest, &merged.merged), LIST_CAP),
-                merged.taken_from_theirs.len(),
-                conflicts,
-                joined_list(&merged.joined),
-            )
+            if trunk_unmoved {
+                (cfg, json!([]), 0, json!([]), json!([]))
+            } else {
+                let kit = MergeKit::new(&self.store, &cfg)?
+                    .by_hand(!self.runs_commands())
+                    .following(self);
+                let seen = ctx.plan_photo(&manifest, &tip_manifest)?;
+                let merged = merge_files(&base, &seen.manifest, &tip_manifest, &kit.merger());
+                let mut conflicts = self.conflict_list(ctx.card.base_tx, &merged.conflicts);
+                ctx.annotate_marks(&mut conflicts, &seen);
+                (
+                    cfg,
+                    change_list(&diff(&manifest, &merged.merged), LIST_CAP),
+                    merged.taken_from_theirs.len(),
+                    conflicts,
+                    joined_list(&merged.joined),
+                )
+            }
         } else {
             (cfg, json!([]), 0, json!([]), json!([]))
         };
@@ -1947,6 +2021,28 @@ impl Project {
                 .collect::<Vec<_>>(),
             "approvals": self.approval_notices(c.agent.as_deref().filter(|_| c.agent_explicit)),
         });
+        if ctx.card.main {
+            status["main"] = json!(true);
+            status["follow"] = json!(ctx.card.follow);
+            // Clean again, and the trunk moved while it was not: there may be no other notice.
+            if ctx.card.follow
+                && ctx.card.base_tx < tip.0
+                && crate::main_folder::own_work(drafted.clone()).is_empty()
+            {
+                crate::main_folder::moved(&self.follow_hook);
+            }
+        }
+        if !queued.is_empty() {
+            status["queued"] = json!(queued);
+            if let Some(why) = stopped {
+                status["queue_stopped"] = json!(crate::stored::said_again(&why));
+            } else if let Some(why) = self.queue_of(&ctx.card).and_then(|q| q.stopped)
+                && let Some(notices) = status["notices"].as_array_mut()
+            {
+                // Still queued, but only a person sends it now.
+                notices.push(json!(why));
+            }
+        }
         self.warn_repeated_in_status(&mut status, saving, &ctx.card, &manifest, &drafted);
         if saving.is_none() {
             let said =msg!(es: "no queda sitio en el disco: esto se leyó sin guardar foto y sin comparar con el tronco. Libera espacio (jig release --discard suelta la carpeta y la borra, con su borrador)", en: "the disk is full: this was read without saving a snapshot and without comparing with the trunk. Free some space (jig release --discard releases the folder and deletes it, draft included)").get();
@@ -1974,7 +2070,17 @@ impl Project {
                 .find(|p| p.reason == "start")
                 .map_or(card.created_unix_ms, |p| p.time);
             let last_photo = card.photos.last().map(|p| p.time);
-            list.push(json!({
+            let queue = (!card.queued.is_empty())
+                .then(|| self.queue_of(&card))
+                .flatten();
+            // The main folder first, then stopped queues, then those waiting for the connection.
+            let rank = match &queue {
+                _ if card.main => 0,
+                Some(q) if q.stopped.is_some() => 1,
+                Some(_) => 2,
+                None => 3,
+            };
+            let mut row = json!({
                 "id": card.id,
                 "parent": card.lineage.parent,
                 "base": card.base_tx,
@@ -2001,8 +2107,21 @@ impl Project {
                 "responsible": card.responsible,
                 "busy_since_ms": start,
                 "last_photo_ms": last_photo,
-            }));
+            });
+            if card.main {
+                row["main"] = json!(true);
+                row["follow"] = json!(card.follow);
+            }
+            if let Some(queue) = queue {
+                row["queued"] = json!(queue.view);
+                if let Some(why) = queue.stopped {
+                    row["queue_stopped"] = json!(why);
+                }
+            }
+            list.push((rank, row));
         }
+        list.sort_by_key(|(rank, _)| *rank);
+        let mut list: Vec<Value> = list.into_iter().map(|(_, row)| row).collect();
         list.extend(self.presence_rows().iter().map(|r| json!(r)));
         Ok(json!({"project": self.name, "tip": self.store.tip().0, "folders": list}))
     }

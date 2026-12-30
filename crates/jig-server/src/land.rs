@@ -254,11 +254,15 @@ impl Project {
         let _coming = self.batcher.announce();
         let mut waited = None;
         let mut unsent = None;
+        let mut queue_said = Vec::new();
         let landed = trial.run(|| {
             self.with_folder(folder, |ctx| {
                 ctx.check_owner(caller)?;
                 if let Some(replayed) = ctx.replay(request_id)? {
                     return Ok(replayed);
+                }
+                if let Some(queued) = ctx.queued_answer(request_id)? {
+                    return Ok(queued);
                 }
                 // A closed trunk takes no change, but a land that already entered still answers its retry.
                 self.ensure_open()?;
@@ -288,17 +292,61 @@ impl Project {
                 // A dry run enters nothing, so the waiting one stays where it is and is only named.
                 if asked.dry_run {
                     unsent = ctx.waiting_reason()?;
-                } else if let Some(replica) = self.replica()
-                    && let Some((reason, answered)) =
-                        ctx.resume_land(&replica, asked.clobber_guard, asked.author.as_deref())?
-                {
-                    if answered["landed"] == true {
-                        waited = answered["tx"].as_u64().map(|tx| (tx, reason));
+                } else if let Some(replica) = self.replica() {
+                    // The queue goes first, in order. Without a connection it stays, and this one
+                    // goes behind it.
+                    if ctx.queue_active()? {
+                        // With nothing new, this command only sends what waits: as it was written.
+                        if let Some(author) = asked.author.as_deref()
+                            && ctx.queue_lacks_author(author)?
+                        {
+                            let photo = ctx.photo("land")?;
+                            if jig_core::draft(&ctx.draft_base()?, &photo.manifest).is_empty() {
+                                return Err(crate::replica::pending_author(author));
+                            }
+                        }
+                        let run = ctx.send_queue(&replica, asked.clobber_guard)?;
+                        queue_said = run.said;
+                        match run.failed {
+                            Some(e) if e.details["reason"] != "offline" => return Err(e),
+                            Some(_) => {}
+                            // Nothing but what was waiting: its answer is this one's.
+                            None => {
+                                if let Some(answered) = run.last {
+                                    let photo = ctx.photo("land")?;
+                                    if jig_core::draft(&ctx.base()?, &photo.manifest).is_empty() {
+                                        return Ok(answered);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let photo = ctx.photo("land")?;
-                    if jig_core::draft(&ctx.base()?, &photo.manifest).is_empty() {
-                        waited = None;
-                        return Ok(answered);
+                    if !ctx.queue_active()? {
+                        let resumed = ctx.resume_land(
+                            &replica,
+                            asked.clobber_guard,
+                            asked.author.as_deref(),
+                        );
+                        match resumed {
+                            Ok(Some((reason, answered))) => {
+                                if answered["landed"] == true {
+                                    waited = answered["tx"].as_u64().map(|tx| (tx, reason));
+                                }
+                                let photo = ctx.photo("land")?;
+                                if jig_core::draft(&ctx.base()?, &photo.manifest).is_empty() {
+                                    waited = None;
+                                    return Ok(answered);
+                                }
+                            }
+                            Ok(None) => {}
+                            // No connection: the one waiting opens the queue and this one follows.
+                            Err(e) if e.details["reason"] == "offline" => {
+                                if !ctx.queue_waiting()? {
+                                    return Err(e);
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 ctx.land_with_resolver(request_id, motive, allow_mass_delete, retry_resolver)
@@ -311,6 +359,9 @@ impl Project {
         }
         if let Some(reason) = unsent {
             say(&mut landed, &jig_types::lang::waiting_unsent(&reason));
+        }
+        for said in &queue_said {
+            say(&mut landed, said);
         }
         // A refusal for room leaves nothing stored.
         if matches!(&landed, Err(e) if e.code == ErrorCode::QuotaExceeded) {
@@ -332,7 +383,10 @@ impl Project {
     ) -> Result<Value> {
         let found = self.with_folder(folder, |ctx| {
             ctx.check_owner(caller)?;
-            ctx.replay(request_id)
+            match ctx.queued_answer(request_id)? {
+                Some(queued) => Ok(Some(queued)),
+                None => ctx.replay(request_id),
+            }
         });
         match found {
             Ok(found) => Ok(found.unwrap_or_else(|| json!({"resumed": false}))),
@@ -615,6 +669,12 @@ impl FolderCtx<'_> {
         Ok(())
     }
 
+    fn holds_photo_of(&self, entry: &ledger::LedgerEntry) -> bool {
+        let taken = entry.check.as_ref().and_then(|c| c["photo"].as_str());
+        let taken = taken.and_then(|h| Hash::from_hex(h).ok());
+        taken.is_some_and(|hash| self.card.photos.iter().any(|p| p.manifest == hash))
+    }
+
     /// After a restart: a `land` of this folder whose record is in the trunk and whose folder was
     /// never written is finished now, so that the next command does not send the change again.
     pub(crate) fn finish_interrupted_land(&mut self) -> Result<()> {
@@ -640,7 +700,12 @@ impl FolderCtx<'_> {
         // Only a `land` of what this folder held: a `graft` or an approved change names a folder
         // without taking its files.
         match entry {
-            Some(entry) => self.finish_land(&entry, record),
+            // A main folder separated and adopted again has the id of the one before: what that
+            // one landed is finished only with a photo this one holds.
+            Some(entry) if !self.card.main || self.holds_photo_of(&entry) => {
+                self.finish_land(&entry, record)
+            }
+            Some(_) => Ok(()),
             None => Ok(()),
         }
     }
@@ -744,7 +809,7 @@ impl FolderCtx<'_> {
             )
             .with_details(json!({"reason": "marks_left", "paths": left})).with_next(msg!(es: "jig resolve <ruta>", en: "jig resolve <path>").get()));
         }
-        let base = self.base()?;
+        let base = self.draft_base()?;
         // Entering brings the trunk's changes into the folder afterwards: refused now if it cannot.
         self.check_respelling(&base, &self.p.store.tip_manifest_shared()?.1)?;
         let notes_file = self.leave_out_notes_file(&mut photo, &base)?;
@@ -920,6 +985,7 @@ impl FolderCtx<'_> {
                 author: extras.author.as_deref(),
                 expect: &expect,
                 dossier: &dossier,
+                request: request_id,
             };
             let mut response = self.land_replica(&replica, &mine, out)?;
             crate::draft_names::add_warnings(&mut response, in_drafts);
@@ -961,6 +1027,7 @@ impl FolderCtx<'_> {
                         .clone()
                         .filter(|who| !who.trim().is_empty())
                         .or_else(|| self.card.agent.clone())
+                        .or_else(|| extras.caller.clone().filter(|_| self.card.main))
                         .unwrap_or_else(|| "agent".into()),
                     model: self.card.model.clone(),
                     human: extras

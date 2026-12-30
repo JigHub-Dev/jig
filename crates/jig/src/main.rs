@@ -19,12 +19,14 @@ mod git_cmd;
 mod git_history;
 mod git_remote_export;
 mod help;
+mod history_cmd;
 mod hook_cmd;
 mod hook_install;
 mod hook_probe;
 mod language;
 mod link;
 mod login_cmd;
+mod main_cmd;
 mod mark_cmd;
 mod metrics_cmd;
 mod newcomer;
@@ -155,33 +157,6 @@ fn main() -> ExitCode {
     ExitCode::from(run(&args))
 }
 
-/// The `jig start` of a person's `clone`, with the same questions as one typed by hand; the folder.
-/// `None` once the refusal has been said.
-pub(crate) fn start_linked(client: Client, project: &str) -> Option<std::path::PathBuf> {
-    // lang:end
-    // The task is stored with the folder.
-    let task = format!("trabajo en {project}");
-    // lang:begin
-    let args = ["--project", project, "start", &task].map(str::to_string);
-    let cli = cli::parse(&args).ok()?;
-    let app = App {
-        client,
-        cli,
-        folder: None,
-    };
-    let agent = app.start_agent();
-    match app.request(
-        "start",
-        json!({"project": project, "task": task, "agent": agent}),
-    ) {
-        Ok(r) => r["result"]["path"].as_str().map(Into::into),
-        Err(fail) => {
-            app.report(fail);
-            None
-        }
-    }
-}
-
 /// `file` (relative to the current directory or absolute) as a path inside `root`, when it is one.
 fn path_inside(root: &std::path::Path, file: &str) -> Option<String> {
     let abs = jig_fs::canonicalize(file).ok()?;
@@ -268,7 +243,7 @@ fn run(args: &[String]) -> u8 {
     if let Command::Disco(cmd) = &cli.command {
         return disco::run_cmd(cmd, cli.home.as_deref(), cli.json);
     }
-    // A link of `jig clone` whose folder is gone: from inside it, or `status` next to it.
+    // A link of `jig start --link` whose folder is gone: from inside it, or `status` next to it.
     if link::for_people()
         && let Some(base) = default_home(cli.home.as_deref())
     {
@@ -641,6 +616,8 @@ impl App {
                     | Command::Hook { .. }
                     | Command::Watch
                     | Command::Start { .. }
+                    // Nothing is written back into a folder just detached.
+                    | Command::Main { forget: true, .. }
             )
         {
             return;
@@ -759,6 +736,11 @@ impl App {
             Command::Update { check } => self.update(*check),
             Command::Init { dir, template } => self.init(dir.as_deref(), *template),
             Command::Open { target, editor } => self.open(target.as_deref(), *editor),
+            Command::Main {
+                dir,
+                follow,
+                forget,
+            } => self.main_cmd(dir.as_deref(), *follow, *forget),
             Command::Watch => self.with_project(|p| self.run_watch(p)),
             Command::Approval(cmd) => self.approval(cmd),
             Command::Derive(cmd) => self.derive(cmd),
@@ -943,8 +925,16 @@ impl App {
                     let reason = kept.as_deref().unwrap_or(motive);
                     v["motive"] = json!(render::short(&term::line(reason), 60));
                     v["with_dossier"] = json!(dossier);
+                    if self.cli.folder.is_none()
+                        && folder.is_some_and(|f| discover::is_main(&f.root))
+                    {
+                        v["main"] = json!(true);
+                    }
                     if v["landed"] == true && v["base_tx"].is_u64() {
                         SAID_BEHIND.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if v["queued"] == true && *release {
+                        v["release_waits"] = json!(true);
                     }
                     render_verify::land(&v)
                 });
@@ -1471,6 +1461,11 @@ impl App {
                 let r = self.request("gc", args);
                 self.finish(r, render_verify::gc)
             }),
+            Command::HistoryGet => self.with_project(|p| history_cmd::get(self, p)),
+            Command::HistoryDrop => self.with_project(|p| {
+                let r = self.request("history_drop", json!({"project": p}));
+                self.finish(r, history_cmd::dropped)
+            }),
             Command::Leftovers => {
                 let r = self.request("leftovers", json!({}));
                 self.finish(r, render_verify::leftovers)
@@ -1707,7 +1702,7 @@ impl App {
     fn request_with_id(&self, id: &str, op: &str, mut args: Value) -> Result<Value, Fail> {
         // Reads and settings that name a project are about the trunk of the context; what is about the
         // project as a whole, or about the trunks themselves, is not.
-        const WHOLE_PROJECT: [&str; 23] = [
+        const WHOLE_PROJECT: [&str; 24] = [
             "history_base",
             "history_missing",
             "history_put",
@@ -1731,6 +1726,7 @@ impl App {
             "trunks",
             "trunk_create",
             "trunk_close",
+            "main_folder",
         ];
         if let Some(trunk) = self.trunk_in_context()
             && !WHOLE_PROJECT.contains(&op)
@@ -1765,6 +1761,7 @@ impl App {
             }
             Some(folder) if op == "sync" => {
                 let file = self.pending_land_file(&folder);
+                self.confirm_old_pending(&file.with_file_name("pending.json"));
                 let send = &mut |id: &str, args: Value| self.send(id, "land", args);
                 if let Some(earlier) = pending_land::resume(&file, send)? {
                     pending_land::say_entered(&earlier);
@@ -1778,13 +1775,36 @@ impl App {
                     .pending_land_file(&folder)
                     .with_file_name("pending.json");
                 let aside = kept.with_extension("dropped");
+                let queue = kept.with_file_name("queue");
+                let queue_aside = kept.with_file_name(format!("queue.dropped-{id}"));
+                let listed = match self.cli.drop_pending {
+                    true => pending_land::queued(queue.parent().unwrap_or(&queue)),
+                    false => Vec::new(),
+                };
                 let dropping = self.cli.drop_pending && std::fs::rename(&kept, &aside).is_ok();
-                let released = self.send(id, op, args);
+                let dropping_queue =
+                    self.cli.drop_pending && std::fs::rename(&queue, &queue_aside).is_ok();
+                let mut released = self.send(id, op, args);
                 if dropping {
                     let _ = match &released {
                         Ok(_) => std::fs::remove_file(&aside),
                         Err(_) => std::fs::rename(&aside, &kept),
                     };
+                }
+                if dropping_queue {
+                    let _ = match &released {
+                        Ok(_) => std::fs::remove_dir_all(&queue_aside),
+                        Err(_) => std::fs::rename(&queue_aside, &queue),
+                    };
+                }
+                if released.is_ok() && !listed.is_empty() {
+                    let lost = listed
+                        .iter()
+                        .map(|(n, motive)| tr!(es: "L{n} «{motive}»", en: "L{n} “{motive}”"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let said = tr!(es: "se borraron de la cola, sin entrar al tronco: {lost}", en: "dropped from the queue, never landed: {lost}");
+                    pending_land::also_say(&mut released, &said);
                 }
                 let released = released?;
                 pending_land::forget(&self.pending_land_file(&folder));
@@ -1823,25 +1843,33 @@ impl App {
     /// A `land` saved for longer than its server remembers is only sent again when a person says
     /// so: `jigd` refuses it otherwise. The yes is noted as the time of the saved file.
     fn confirm_old_pending(&self, kept: &std::path::Path) {
-        let waited = std::fs::metadata(kept)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok());
-        let Some(age) = waited else {
+        // The one waiting and, when there is a queue, every entry of it.
+        let mut files = vec![kept.to_path_buf()];
+        if let Some(dir) = kept.parent() {
+            files.extend(pending_land::queue_files(dir).into_iter().map(|(_, f)| f));
+        }
+        let waited = |file: &std::path::PathBuf| {
+            let at = std::fs::metadata(file).and_then(|m| m.modified());
+            at.ok().and_then(|at| at.elapsed().ok())
+        };
+        files.retain(|f| waited(f).is_some_and(jig_types::land_answer_forgotten));
+        let Some(age) = files.iter().filter_map(waited).max() else {
             return;
         };
-        if !jig_types::land_answer_forgotten(age) || !self.can_ask() {
+        if !self.can_ask() {
             return;
         }
         let days = age.as_secs() / (24 * 3600);
         let question = tr!(es: "Hay un envío pendiente guardado hace {days} días, más de lo que el servidor recuerda: si ya había entrado, enviarlo otra vez podría repetir líneas (míralo con jig log). ¿Enviarlo? [s/N] ", en: "A land has been waiting for {days} days, longer than the server remembers: if it had already landed, sending it again could repeat lines (check with jig log). Send it? [y/N] ");
         if trust_cmd::confirm(&question) {
-            let noted = std::fs::File::options()
-                .write(true)
-                .open(kept)
-                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-            if let Err(e) = noted {
-                err(&format!("{}: {e}\n", kept.display()));
+            for file in &files {
+                let noted = std::fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                if let Err(e) = noted {
+                    err(&format!("{}: {e}\n", file.display()));
+                }
             }
         }
     }
@@ -1880,7 +1908,9 @@ impl App {
         if response.get("ok").and_then(Value::as_bool) == Some(true) {
             client_config::warn(&response["result"]);
             // What `cat` and `tree` print is the content itself: where it came from goes apart.
-            if matches!(op, "cat" | "tree") && !self.cli.json {
+            // The same for history read from the copy: no rendering of it has to remember to say it.
+            let from_the_copy = response["result"].get("history_upto").is_some();
+            if (matches!(op, "cat" | "tree") || from_the_copy) && !self.cli.json {
                 for notice in response["result"]["notices"]
                     .as_array()
                     .into_iter()
@@ -1904,6 +1934,8 @@ impl App {
         if !self.cli.json
             && let Some(folder) = &self.folder
             && folder.root.join(".jig").join("pending.json").is_file()
+            // A queue is told by the answer itself, and is sent by itself.
+            && pending_land::queued(&folder.root.join(".jig")).is_empty()
         {
             err(
                 &style::plain(msg!(es: "aviso: hay un jig land sin respuesta; repite jig land \"por qué\" (no entra dos veces)", en: "warning: a jig land got no answer; run jig land \"why\" again (it does not land twice)").get()),

@@ -245,6 +245,59 @@ fn pre_tool_use_blocks_git_in_a_folder_and_says_the_jig_equivalent() {
 }
 
 #[test]
+fn an_agent_reads_and_builds_in_the_main_folder_and_writes_in_its_own() {
+    let env = Env::new();
+    let dirs = tempfile::tempdir().unwrap();
+    let (main, own) = (dirs.path().join("main"), dirs.path().join("own"));
+    for (root, info) in [(&main, r#"{"main":true}"#), (&own, "{}")] {
+        let marker = json!({"folder": "p-00", "project": "p", "home": env.home.path()});
+        write(root, ".jig/folder.json", &marker.to_string());
+        write(root, ".jig/agent-kit.json", info);
+    }
+    write(&main, ".gitignore", "target/\n");
+    let call = |tool: &str, input: Value| {
+        let event = json!({"cwd": main, "tool_name": tool, "tool_input": input});
+        denied(&env.hook("pre-tool-use", &event.to_string(), false).0)
+    };
+    let why = call("Edit", json!({"file_path": main.join("a.rs")})).unwrap();
+    assert!(why.contains("jig start"), "{why}");
+    assert!(call("Edit", json!({"file_path": own.join("a.rs")})).is_none());
+    assert!(call("Write", json!({"file_path": main.join("target/x")})).is_none());
+    for command in [
+        "echo x > a.rs",
+        "sed -i '' s/a/b/ a.rs",
+        "rm a.rs",
+        "cargo fmt",
+        "git checkout .",
+    ] {
+        assert!(
+            call("Bash", json!({"command": command})).is_some(),
+            "{command}"
+        );
+    }
+    let there = format!("cd {} && echo x > a.rs", own.display());
+    for command in [
+        there.as_str(),
+        "rg x",
+        "jig start \"t\"",
+        "cargo build",
+        "python3 guion.py",
+        "./guion.sh",
+        "gh pr list",
+        "docker ps",
+    ] {
+        assert!(
+            call("Bash", json!({"command": command})).is_none(),
+            "{command}"
+        );
+    }
+    let input = json!({"cwd": main}).to_string();
+    let (start, _) = env.hook("session-start", &input, false);
+    assert!(start.stdout.contains("jig start") && !start.stdout.contains("jig land"));
+    assert_eq!(env.hook("stop", &input, false).0.stdout, "");
+}
+
+#[test]
 fn the_hook_never_approves_a_command_by_itself() {
     let env = Env::new();
     let (_p, folder) = env.folder(&[], "algo");

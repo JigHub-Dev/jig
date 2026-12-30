@@ -114,6 +114,12 @@ impl App {
                 ),
             );
         };
+        if card["main"] == true {
+            return refused(
+                "main_folder",
+                msg!(es: "la carpeta principal no se suelta; jig main --forget la separa de jig sin borrar nada", en: "the main folder is not released; jig main --forget detaches it from jig without deleting anything").get().to_string(),
+            );
+        }
         if card["state"] == "free" {
             let nothing = json!({"ok": true, "result": {"folder": folder, "already": true}});
             return self.finish(Ok(nothing), render::release);
@@ -148,7 +154,7 @@ impl App {
         )
     }
 
-    /// The links of `jig clone` that pointed to a folder that has just been released.
+    /// The links of `jig start --link` that pointed to a folder that has just been released.
     fn drop_links(&self, released: &Result<Value, Fail>) -> Vec<std::path::PathBuf> {
         match released {
             Ok(v) if v["result"]["already"] != true => v["result"]["folder"]

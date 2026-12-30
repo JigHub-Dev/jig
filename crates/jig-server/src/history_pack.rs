@@ -72,8 +72,29 @@ fn unreadable(text: impl Into<String>) -> JigError {
     bad("pack_unreadable", text)
 }
 
+/// `record` of the content `hash` as it travels: the shape [`parse`] reads.
+pub(crate) fn framed(hash: &Hash, record: &Record) -> Result<Vec<u8>> {
+    let length = u32::try_from(record.payload.len()).map_err(|_| {
+        JigError::new(
+            ErrorCode::Unsupported,
+            tr!(es: "un contenido de 4 GiB o más no viaja en un registro", en: "a content of 4 GiB or more does not travel in a record"),
+        )
+    })?;
+    let mut out = Vec::with_capacity(77 + record.payload.len());
+    let delta = if record.base.is_some() { DELTA } else { 0 };
+    out.push(delta | if record.zstd { ZSTD } else { 0 });
+    out.extend_from_slice(&hash.0);
+    if let Some(base) = record.base {
+        out.extend_from_slice(&base.0);
+    }
+    out.extend_from_slice(&record.size.to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&record.payload);
+    Ok(out)
+}
+
 /// The record at the start of `left`, which is left after it.
-fn parse(left: &mut &[u8]) -> Result<(Hash, Record)> {
+pub(crate) fn parse(left: &mut &[u8]) -> Result<(Hash, Record)> {
     fn take<'a>(left: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         let (head, tail) = left.split_at_checked(n).ok_or_else(|| {
             unreadable(tr!(es: "el lote está cortado", en: "the batch is cut off"))

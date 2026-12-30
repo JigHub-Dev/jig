@@ -47,6 +47,8 @@ HTTPS with rustls; plain HTTP only on loopback or behind a proxy.
 - `GET /v1/health` and `GET /v1/auth-info` need no credentials. `GET /v1/tip` is a cheap «did the trunk move».
 - Operations on the server's working folders make sense only where folders are. A `host_only` server refuses them over
   the network; a client uses `jig clone` and `land` with `files`.
+- `main_folder`, behind `jig main` ([05-flows](05-flows.md#the-main-folder)), is local only: it is never taken over the
+  network.
 - Network requests are written to `<home>/access.log`. Tokens and proofs are never written there.
 
 ## Sessions

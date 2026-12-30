@@ -1152,3 +1152,18 @@ fn after_a_cut_the_count_runs_behind_and_a_write_without_a_ceiling_does_not_wait
     blobs.put_bytes(&[5; 100]).unwrap();
     assert!(blobs.put_bytes(&[6; 1]).is_err());
 }
+
+#[test]
+fn the_mark_of_a_full_history_keeps_its_shape() {
+    let mark = crate::FullHistory {
+        version: 1,
+        upto: 830,
+    };
+    let text = serde_json::to_string(&mark).unwrap();
+    assert_eq!(text, r#"{"version":1,"upto":830}"#);
+    assert_eq!(
+        serde_json::from_str::<crate::FullHistory>(&text).unwrap(),
+        mark
+    );
+    assert_eq!(crate::FULL_HISTORY_FILE, "history_full.json");
+}

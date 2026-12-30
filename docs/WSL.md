@@ -71,14 +71,17 @@ jig release
 ```
 
 - `jig login` muestra un código que se aprueba en el navegador (vale el de Windows). **[sin probar en WSL]**
-- Sin terminal interactiva o con `JIG_AGENT` puesto, `clone` solo dice la orden de `start`. Una persona en una terminal
-  recibe además un enlace `./<proyecto>` a su carpeta. **[sin probar en WSL]**
-- La carpeta queda bajo `~/.jig/remotes/<servidor>/work/…`. Usa la ruta que imprime `start`, no la escribas a mano.
+- Sin carpeta, y sin terminal interactiva o con `JIG_AGENT` puesto, `clone` solo dice la orden de `start`. Una persona
+  en una terminal recibe además su carpeta principal, `./<proyecto>`: ahí trabaja, y se pone al día sola mientras no
+  tenga nada a medias. **[sin probar en WSL]**
+- La carpeta de `start` queda bajo `~/.jig/remotes/<servidor>/work/…`. Usa la ruta que imprime, no la escribas a mano.
 
 En un disco de WSL corriente (ext4) `jig start` avisa de `Archivos: copia normal`: funciona, cada carpeta ocupa su
 tamaño completo. `jig disco` puede dar copia instantánea ([LINUX.md](LINUX.md)). **[`jig disco` sin probar en WSL]**
 
 ## 5. Dónde poner las cosas: `~/`, no `/mnt/c`
+
+Esto vale también para tu carpeta principal (la de `jig init` o `jig clone`): créala dentro de `~/`.
 
 `C:\` se ve dentro de Linux como `/mnt/c`, pero no es un disco de Linux: cada operación sobre cada archivo cruza hasta
 Windows (un sistema de archivos `9p`). Medido en el mismo equipo, con un proyecto de 2000 archivos de 4 KiB, tres veces:

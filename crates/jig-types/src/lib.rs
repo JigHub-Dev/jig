@@ -39,6 +39,9 @@ pub use secrets::secret_like;
 /// that very request again that long after. An older one is not sent without asking a person.
 pub const LAND_ANSWERS_KEPT_DAYS: u64 = 90;
 
+/// The `--idle-exit` of the `jigd` of a copy of a server, whoever starts it.
+pub const CLONE_IDLE_EXIT_S: &str = "900";
+
 /// Whether a `land` saved this long ago may no longer be remembered by its server (a day early).
 pub fn land_answer_forgotten(waited: std::time::Duration) -> bool {
     waited.as_secs() >= (LAND_ANSWERS_KEPT_DAYS - 1) * 24 * 3600

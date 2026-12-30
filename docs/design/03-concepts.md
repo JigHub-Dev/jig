@@ -39,6 +39,27 @@ The `.jig/` directory inside a folder is jig's own. It never enters the trunk.
 `jig release` frees the folder for another task. It refuses while there is work that did not land, unless you
 pass `--discard`.
 
+## Main folder
+
+The **main folder** is the person's own folder of a project: the one where `jig init` created it, or the one
+`jig clone` made. The person edits there and lands from it. Agents still get one folder per task with
+`jig start`. A project has at most one, named `<project>-00`, on the principal trunk. It is never handed out by
+`start` and cannot be released. jig does not delete, move, rename or empty it.
+
+- **Kept up to date.** While it is clean (no draft, no conflict marks, nothing queued or half written), what
+  enters the trunk is written into it, the same way `sync` does. If it has anything unfinished, it is left as it
+  is and `jig sync` brings the new changes. `jig main --follow off` turns this off.
+- **History is elsewhere.** It lives in the jig home (`~/.jig`). Deleting the folder loses what had not landed
+  and what jig does not keep (for example `.env`, when `[scan]` blocks it), not the history.
+- **Adopting.** `jig main <folder> --project P` makes a folder you already had the main one without changing
+  any of its files. Differences become the draft.
+- **Separating.** `jig main --forget` removes `.jig/` and what the agent kit added, and nothing else.
+
+### Telling that a folder is jig's
+
+From another program: look for the nearest `.jig/folder.json`, going up from the path. It has `project` and
+`folder`; the main folder also has `"main": true`.
+
 ## Photo
 
 A **photo** (snapshot) is a saved state of one folder. jig takes them on its own at risky moments, and
@@ -189,6 +210,7 @@ Messages, help topics and some names are in Spanish.
 | borrador | draft | `status`, `diff` |
 | buscar | search | help topic |
 | carpeta | working folder | `start`, `folders` |
+| carpeta principal | main folder | `init`, `main`, `folders` |
 | choque, conflicto | clash, conflict | `land`, `sync` |
 | ciclo | the daily cycle | help topic |
 | códigos | exit codes | help topic |

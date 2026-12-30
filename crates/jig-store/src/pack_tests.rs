@@ -869,6 +869,37 @@ fn a_series_packs_what_is_loose_and_removes_the_loose_copy() {
 }
 
 #[test]
+fn a_new_pack_cut_before_its_index_does_not_count_and_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let contents: Vec<Vec<u8>> = (0..70).map(|n| text(2_000, n)).collect();
+    let fill = |store: &BlobStore| {
+        let mut series = store.series().unwrap();
+        // The same content twice is one record.
+        for v in contents.iter().chain(&contents[..1]) {
+            series.add_new(Hash::of(v), v).unwrap();
+        }
+        series.publish_new().unwrap();
+    };
+    fill(&store);
+    assert_eq!(store.pack_stats().objects, 70);
+    assert_reads(&store, &contents);
+    // The cut: the pack has its name, its index never got written.
+    for entry in std::fs::read_dir(store.packs_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "idx") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let again = BlobStore::open(dir.path()).unwrap();
+    again.reset_tmp().unwrap();
+    assert!(!again.contains(&Hash::of(&contents[1])));
+    assert_eq!(std::fs::read_dir(again.packs_dir()).unwrap().count(), 0);
+    fill(&again);
+    assert_reads(&again, &contents);
+}
+
+#[test]
 fn a_record_whose_frame_asks_for_a_large_window_is_refused() {
     // A header declaring a window of 2^27 and one raw last block of 4 bytes.
     let wide = [

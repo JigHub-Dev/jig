@@ -340,6 +340,10 @@ pub struct Project {
     /// `folders` asks for the draft of every busy folder, and both trees of a large project cost
     /// more to read than all the rest of the request.
     pub(crate) drafts: Mutex<Drafts>,
+    /// The queued `land`s of a copy (`land_queue`).
+    pub(crate) queues: crate::land_queue::Queues,
+    /// Told when the trunk moves, for the main folder.
+    pub(crate) follow_hook: crate::main_folder::FollowHook,
     runtimes: Mutex<HashMap<String, Arc<Mutex<FolderRuntime>>>>,
 }
 
@@ -439,10 +443,15 @@ impl Project {
             family.name.clone(),
             store.trunk().to_string(),
         );
+        let follow_hook = crate::main_folder::FollowHook::default();
+        let hook = Arc::clone(&follow_hook);
         store.guard_appends(move |record| {
             let writer = crate::writer::Writer::current();
             writer.admit(&of, &base, &trunk)?;
-            writer.admit_paths(record.changes.iter().map(|c| &c.path))
+            writer.admit_paths(record.changes.iter().map(|c| &c.path))?;
+            // The thread that looks waits for the trunk to settle, so the append is in by then.
+            crate::main_folder::moved(&hook);
+            Ok(())
         });
         let settings = settings_cell(store.root_dir());
         {
@@ -477,6 +486,8 @@ impl Project {
             presence: Mutex::default(),
             inbox: Mutex::default(),
             drafts: Mutex::default(),
+            queues: Default::default(),
+            follow_hook,
             tip_cfg: Mutex::new(None),
             recent: Mutex::new(None),
             runtimes: Mutex::new(HashMap::new()),
@@ -601,7 +612,8 @@ impl Project {
             }
             let at = now_ms();
             // The server's own folders are made again from nothing.
-            if id != BATCH_ID && id != crate::verify::VERIFY_ID {
+            // The main folder (slot 0) is not where jig puts folders: nothing of it is renamed.
+            if id != BATCH_ID && id != crate::verify::VERIFY_ID && !id.ends_with("-00") {
                 let folder = self.work_default.join(&self.name).join(id);
                 if std::fs::symlink_metadata(&folder).is_ok() {
                     reap_leftovers(&folder);
@@ -760,7 +772,10 @@ impl Project {
             }
             match card.state {
                 FolderState::Creating => {
-                    let _ = std::fs::remove_dir_all(&card.path);
+                    // The main folder is the person's: only its card goes.
+                    if !card.main {
+                        let _ = std::fs::remove_dir_all(&card.path);
+                    }
                     std::fs::remove_file(self.cards_dir().join(format!("{}.json", card.id)))?;
                     removed += 1;
                 }
@@ -922,6 +937,27 @@ impl Project {
         self.with_guard(id, guard, f)
     }
 
+    /// The folder of `card` with its lock held, as the card says: no write is finished and nothing
+    /// is read from disk. For a main folder that moved, or whose project is going.
+    pub(crate) fn with_card<T>(
+        &self,
+        card: FolderCard,
+        f: impl FnOnce(&mut FolderCtx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.runtime_slot(&card.id);
+        let rt = lock(&slot);
+        let mut ctx = FolderCtx {
+            p: self,
+            card,
+            preapproved: None,
+            scratch: false,
+            stuck: None,
+            leave_files: false,
+            rt,
+        };
+        f(&mut ctx)
+    }
+
     /// Like [`Project::with_folder`], to let a folder go: a write that cannot be finished is dropped
     /// (and left in [`FolderCtx::stuck`]) instead of standing in the way. With `scratch` the folder
     /// is one the server took for a request's own files.
@@ -973,6 +1009,7 @@ impl Project {
             preapproved: None,
             scratch: let_go == Some(true),
             stuck: None,
+            leave_files: false,
             rt: guard,
         };
         if let Some(pending) = ctx.card.pending.clone()
@@ -1003,6 +1040,10 @@ pub struct FolderCtx<'a> {
     /// The write (the trunk transaction it was bringing, and why it failed) that was dropped to let
     /// the folder go.
     pub(crate) stuck: Option<(u64, JigError)>,
+    /// Set while the folder's queue is sent by something that is not an order of it (the tick,
+    /// another folder's order): no file of the folder is changed, only its card and what `.jig`
+    /// keeps of the queue.
+    pub(crate) leave_files: bool,
     rt: MutexGuard<'a, FolderRuntime>,
 }
 
@@ -1085,6 +1126,7 @@ impl FolderCtx<'_> {
         SCANS.with(|n| n.set(n.get() + 1));
         let cache_path = self.p.cache_dir().join(format!("{}.json", self.card.id));
         let folder = self.path();
+        self.ensure_main_there()?;
         self.release_changed_kit_files()?;
         // A rename that was cut is ended first: half done, its files would read as deleted.
         let record = self.rename_record();
@@ -1343,10 +1385,12 @@ impl FolderCtx<'_> {
     /// given to one) has had its draft photographed, and a folder taken for a request's own files is
     /// `scratch`: what is in them is nobody's work.
     fn holds_nobodys_work(&self) -> bool {
-        self.scratch
-            || self.card.id == crate::batch::BATCH_ID
-            || self.card.id == crate::verify::VERIFY_ID
-            || self.card.state != FolderState::Busy
+        // What the main folder holds is the person's in any state.
+        !self.card.main
+            && (self.scratch
+                || self.card.id == crate::batch::BATCH_ID
+                || self.card.id == crate::verify::VERIFY_ID
+                || self.card.state != FolderState::Busy)
     }
 
     /// Fails, before anything is written or recorded as to be written, when a directory the trunk
@@ -1484,6 +1528,7 @@ impl FolderCtx<'_> {
         // Copied only if the folder keeps something of its own out of it.
         let mut new_base = std::borrow::Cow::Borrowed(new_base);
         let old_base = self.p.store.manifest_shared(&self.card.base)?;
+        self.ensure_main_there()?;
         self.make_way_for_trunk(to)?;
         let mut out = self.apply(from, to)?;
         self.seed_scan(&out);
@@ -1627,6 +1672,10 @@ impl FolderCtx<'_> {
             "home": self.p.home.to_string_lossy(),
             "socket": self.p.socket_path().to_string_lossy(),
         });
+        if self.card.main {
+            info["main"] = serde_json::json!(true);
+            info["main_token"] = serde_json::json!(self.card.main_token);
+        }
         // A sub-agent's folder names its agent: the folder is the identity when the environment is not (P14).
         if self.card.lineage.parent.is_some()
             && let Some(agent) = &self.card.agent
@@ -1695,6 +1744,7 @@ mod tests {
             photos: Vec::new(),
             next_photo: 1,
             landed_tx: 0,
+            queued: Vec::new(),
             created_unix_ms: 0,
             pending: None,
             task_started_ms: None,
@@ -1702,6 +1752,9 @@ mod tests {
             clone_mode: None,
             marked: Vec::new(),
             lineage: Default::default(),
+            main: false,
+            follow: false,
+            main_token: None,
         };
         project.store.sync_blobs().unwrap();
         card.save(&project.cards_dir()).unwrap();

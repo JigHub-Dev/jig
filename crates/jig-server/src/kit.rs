@@ -3,6 +3,8 @@
 //! Everything generated is listed in `<folder>/.jig/generated-ignore`, which the scanner honours: the
 //! files are never photographed, never "new files" and never enter the trunk. A path the trunk tracks is
 //! never written. Anything that goes wrong is reported in the activity log and never fails `start`.
+//!
+//! The main folder is the person's: there only the hooks go in, and nothing jig did not write goes out.
 
 // lang:file
 
@@ -107,6 +109,10 @@ impl FolderCtx<'_> {
     /// Takes off the list, before the folder is read, the generated files somebody changed: they are
     /// theirs from here on, without the kit's marks.
     pub(crate) fn release_changed_kit_files(&self) -> Result<()> {
+        // No file with marks is the kit's there: one that has them is left as the person has it.
+        if self.card.main {
+            return Ok(());
+        }
         let root: PathBuf = self.path();
         let list = listed(&root);
         if list.is_empty() {
@@ -161,14 +167,20 @@ impl FolderCtx<'_> {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            // Those that hold somebody's too stay where they are.
+            // Those that hold somebody's too stay where they are; in the main folder also those
+            // without a hook of jig's.
+            let main = self.card.main;
             let only_jigs = match rel {
-                SETTINGS_FILE => matches!(merge_settings(Some(&text), &bin, false), Ok(None)),
+                SETTINGS_FILE => {
+                    (!main || text.contains(" hook session-start"))
+                        && matches!(merge_settings(Some(&text), &bin, false), Ok(None))
+                }
                 cursor::HOOKS_FILE => {
-                    matches!(cursor::merge_hooks(Some(&text), &bin, false), Ok(None))
+                    (!main || cursor::has_hook(&text))
+                        && matches!(cursor::merge_hooks(Some(&text), &bin, false), Ok(None))
                 }
                 // A changed one was taken off the list when the folder was read.
-                _ => true,
+                _ => !main,
             };
             if only_jigs {
                 std::fs::remove_file(&path)?;
@@ -220,17 +232,18 @@ impl FolderCtx<'_> {
         };
         let lang = kit.lang();
         let bin = jig_bin();
+        let main = self.card.main;
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         let mut files: Vec<(&str, String)> = Vec::new();
 
-        if kit.has("instructions") {
+        if !main && kit.has("instructions") {
             let block = texts::block(lang, &kit.block_test_commands, agents);
             files.push((RULES_FILE, block.clone()));
             let own_exists = tracked(tip, AGENTS_OWN)
                 || (root.join(AGENTS_OWN).exists() && !previous.contains(AGENTS_OWN));
             files.push((if own_exists { AGENTS_SIDE } else { AGENTS_OWN }, block));
         }
-        if kit.has("skill") && !tracked(tip, SKILL_DIR) {
+        if !main && kit.has("skill") && !tracked(tip, SKILL_DIR) {
             files.push((SKILL_FILE, texts::skill_file_in(lang, agents)));
         }
         // Skip what the trunk tracks (that path belongs to the project) and what is somebody's.
@@ -251,10 +264,16 @@ impl FolderCtx<'_> {
         let settings_path = root.join(SETTINGS_FILE);
         let existing = std::fs::read_to_string(&settings_path).ok();
         let settings_tracked = tracked(tip, SETTINGS_FILE) || through_link(&root, SETTINGS_FILE);
-        let hooks_text = if kit.has("hooks") && !settings_tracked {
-            let (extended, clash) = (cfg.subagents.on(), cfg.clash.notices == Some(true));
-            let card = cfg.memory.file_card == Some(true);
-            match merge_settings_for(existing.as_deref(), &bin, true, extended, clash, card) {
+        // One that is there and cannot be read is not written over.
+        let unread = existing.is_none() && std::fs::symlink_metadata(&settings_path).is_ok();
+        let hooks_text = if kit.has("hooks") && !settings_tracked && !unread {
+            // The main folder has no folders of sub-agents or notices; its guard watches the edits.
+            let extended = !main && cfg.subagents.on();
+            let clash = !main && cfg.clash.notices == Some(true);
+            let edits = main || cfg.memory.file_card == Some(true);
+            match merge_settings_for(existing.as_deref(), &bin, true, extended, clash, edits) {
+                // Nothing to add: the person's file keeps its own layout.
+                Ok(Some(text)) if main && same_json(existing.as_deref(), &text) => None,
                 Ok(text) => text,
                 Err(message) => {
                     self.p.ext.event(json!({
@@ -273,7 +292,16 @@ impl FolderCtx<'_> {
                 .as_deref()
                 .is_some_and(|t| t.contains(" hook session-start"));
 
-        let cursor = cursor_plan(&root, tip, kit, agents, &bin, &previous, cursor_asked);
+        let cursor = cursor_plan(
+            &root,
+            tip,
+            kit,
+            agents,
+            &bin,
+            &previous,
+            cursor_asked && !main,
+            main,
+        );
         wanted.extend(cursor.listed.iter().map(|r| (*r).to_string()));
 
         // The list first, so a scan never sees a generated file that is not listed.
@@ -294,7 +322,7 @@ impl FolderCtx<'_> {
         }
         if let Some(text) = &hooks_text {
             write_if_changed(&settings_path, text)?;
-        } else if had_settings && !settings_tracked {
+        } else if had_settings && !settings_tracked && !(main && kit.has("hooks")) {
             // Switched off (or the file became unreadable): take jig's hooks out, keep the rest.
             if let Some(old) = &existing
                 && let Ok(rest) = merge_settings(Some(old), &bin, false)
@@ -328,8 +356,9 @@ impl FolderCtx<'_> {
                 "message": message,
             }));
         }
-        // What an earlier install made and this one no longer wants.
-        for old in previous.difference(&wanted) {
+        // What an earlier install made and this one no longer wants. Nothing is taken out of the
+        // main folder this way: jig wrote no file of those there.
+        for old in previous.difference(&wanted).filter(|_| !main) {
             if old == SETTINGS_FILE
                 || old == cursor::HOOKS_FILE
                 || (old == cursor::RULE_FILE && tracked(tip, old))
@@ -347,22 +376,31 @@ impl FolderCtx<'_> {
             }
         }
         // What the hooks read.
-        let info = json!({
-            "language": if lang == jig_agentkit::Lang::En { "en" } else { "es" },
-            "block_test_commands": kit.block_test_commands,
-            "subagents": cfg.subagents.for_hooks(),
-            "inject_identity": kit.injects_identity(),
-            "file_card": cfg.memory.file_card == Some(true),
-            "clash_notices": cfg.clash.notices == Some(true),
-        });
+        let language = if lang == jig_agentkit::Lang::En {
+            "en"
+        } else {
+            "es"
+        };
+        let info = if main {
+            json!({"language": language, "main": true})
+        } else {
+            json!({
+                "language": language,
+                "block_test_commands": kit.block_test_commands,
+                "subagents": cfg.subagents.for_hooks(),
+                "inject_identity": kit.injects_identity(),
+                "file_card": cfg.memory.file_card == Some(true),
+                "clash_notices": cfg.clash.notices == Some(true),
+            })
+        };
         let info_text = serde_json::to_string_pretty(&info).map_err(jig_types::JigError::from)?;
         write_if_changed(&root.join(".jig").join("agent-kit.json"), &info_text)?;
         Ok(cursor.refused)
     }
 
     /// Takes out of the folder what carries jig's mark and nobody changed; returns what was removed
-    /// and what was left.
-    fn uninstall_kit(
+    /// and what was left. In the main folder only the hooks can be jig's, and no directory goes.
+    pub(crate) fn uninstall_kit(
         &self,
         cfg: &ProjectConfig,
         tip: &Manifest,
@@ -383,6 +421,9 @@ impl FolderCtx<'_> {
             cursor::RULE_FILE,
             cursor::HOOKS_FILE,
         ] {
+            if self.card.main && OWNED.contains(&rel) {
+                continue;
+            }
             if tracked(tip, rel) || through_link(&root, rel) {
                 continue;
             }
@@ -414,7 +455,8 @@ impl FolderCtx<'_> {
                     std::fs::remove_file(&path)?;
                     removed.push(rel);
                     // Only the directories left empty; `remove_dir` refuses the others.
-                    for dir in path.ancestors().skip(1).take_while(|d| *d != root) {
+                    let parents = path.ancestors().skip(1).take_while(|d| *d != root);
+                    for dir in parents.filter(|_| !self.card.main) {
                         if std::fs::remove_dir(dir).is_err() {
                             break;
                         }
@@ -453,6 +495,13 @@ struct CursorPlan {
     refused: Vec<String>,
 }
 
+/// Whether `text` says the same as the JSON there is.
+fn same_json(existing: Option<&str>, text: &str) -> bool {
+    let read = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+    existing.and_then(read) == read(text)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cursor_plan(
     root: &Path,
     tip: &Manifest,
@@ -461,12 +510,14 @@ fn cursor_plan(
     bin: &str,
     previous: &BTreeSet<String>,
     asked: bool,
+    main: bool,
 ) -> CursorPlan {
     let mut plan = CursorPlan::default();
     let wanted = asked || root.join(".cursor").is_dir();
     let ours = |rel: &str| !tracked(tip, rel) && !through_link(root, rel);
 
-    if ours(cursor::RULE_FILE) {
+    // The main folder gets no rule: only the hooks.
+    if !main && ours(cursor::RULE_FILE) {
         let path = root.join(cursor::RULE_FILE);
         let found = path
             .exists()

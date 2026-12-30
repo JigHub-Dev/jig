@@ -60,6 +60,7 @@ nobody connected.
 
 - The server owns the trunk. The replica only pulls what entered there.
 - `start`, `status`, `sync` and `release` work locally. `land` sends the change and the server merges it.
+- The folder given to `clone` is the copy's [main folder](03-concepts.md#main-folder).
 - History is not copied: `log`, `diff` and similar ask the server.
 
 The logic is in `crates/jig-server/src/replica.rs` and `crates/jig/src/clone_cmd.rs`.

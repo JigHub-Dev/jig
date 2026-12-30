@@ -478,7 +478,7 @@ mod tests {
             let mut answer = match form {
                 "plain" => project.log(None, None, 20, false, &mut seen),
                 "query" => project.log_query(&Args(&json!({"order": "asc"})), &mut seen),
-                _ => project.log_filtered(Some("a.txt"), None, None, 20, false, &mut seen),
+                _ => project.log_filtered(Some("a.txt"), None, None, 20, false, None, &mut seen),
             }
             .unwrap();
             assert_eq!(seen.len(), 2, "{form}");

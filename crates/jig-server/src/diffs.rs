@@ -852,7 +852,7 @@ impl FolderCtx<'_> {
                 (scan.manifest, scan.hash)
             }
         };
-        let base = self.base_shared()?;
+        let base = self.draft_base_shared()?;
         let label = json!({"kind": "draft", "base_tx": self.card.base_tx});
         let mut out = self.p.diff_of(label, &draft(&base, &manifest), only, opts);
         out["snapshot"] = json!(hash.to_hex());
@@ -1065,6 +1065,26 @@ mod tests {
         let behind = status();
         assert_eq!(behind["behind_total"], 1, "{behind}");
         assert_eq!(behind["behind"][0]["path"], "doc.txt", "{behind}");
+    }
+
+    #[test]
+    fn status_of_a_draft_over_a_trunk_that_has_not_moved_joins_nothing() {
+        let fx = fx();
+        trunk_goes_to(&fx.project, 1, &[("doc.txt", "one\n")]);
+        let (folder, dir) = start(&fx.project);
+        std::fs::write(dir.join("new.txt"), "mine\n").unwrap();
+        let status = || fx.project.status(&folder, Some("a1"), true).unwrap();
+        let dirty = status();
+        for key in ["behind", "conflicts", "joined"] {
+            assert_eq!(dirty[key], json!([]), "{key}: {dirty}");
+        }
+        assert_eq!(dirty["behind_total"], 0);
+        assert_eq!(dirty["draft"]["total"], 1, "{dirty}");
+        // Once the trunk moves, the draft is joined with it again.
+        trunk_goes_to(&fx.project, 2, &[("doc.txt", "two\n")]);
+        let behind = status();
+        assert_eq!(behind["behind_total"], 1, "{behind}");
+        assert_eq!(behind["draft"]["total"], 1, "{behind}");
     }
 
     #[test]

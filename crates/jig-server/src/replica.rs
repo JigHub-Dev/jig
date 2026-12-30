@@ -32,7 +32,7 @@ use base64::engine::general_purpose::STANDARD;
 use jig_runner::remote::{
     Remote, SILENT_LIMIT, answered_lately, forget_local_reasons, has_session, server_url,
 };
-use jig_store::Store;
+use jig_store::{Series, Store};
 use jig_types::{
     Author, Change, ChangeOp, Dossier, Entry, EntryKind, ErrorCode, Hash, JigError, LinkKind,
     Manifest, TxId, TxKind, TxRecord,
@@ -48,11 +48,14 @@ use crate::server::Server;
 use crate::trust::SERVER_FILE;
 use crate::util::{Args, Result, now_ms};
 
+pub(crate) mod full_history;
+
 /// What a copy asks the server without a session. Anything else writes, and needs one.
-const PUBLIC_READS: [&str; 10] = [
+const PUBLIC_READS: [&str; 11] = [
     "trunk_tree",
     "trunk_records",
     "trunk_blobs",
+    "trunk_history",
     "log",
     "show",
     "diff",
@@ -64,7 +67,7 @@ const PUBLIC_READS: [&str; 10] = [
 /// The file of a replica's project directory that says where its trunk is.
 const REPLICA_FILE: &str = "remote.json";
 /// The request of a `land` whose answer has not arrived, inside the folder.
-const PENDING_FILE: &str = ".jig/pending.json";
+pub(crate) const PENDING_FILE: &str = ".jig/pending.json";
 /// How long a copy waits for a turn on a busy server.
 const BUSY_WAIT: Duration = Duration::from_secs(300);
 /// How long the question about the tip waits: `status` must not hang on a network that leads nowhere.
@@ -107,11 +110,11 @@ pub(crate) struct Replica {
 }
 
 /// A `land` sent and not yet answered: the exact request, and what it carries.
-#[derive(Debug, Serialize, Deserialize)]
-struct Pending {
-    id: String,
-    args: Value,
-    sent: Vec<Change>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub(crate) id: String,
+    pub(crate) args: Value,
+    pub(crate) sent: Vec<Change>,
 }
 
 fn request_id() -> String {
@@ -486,15 +489,18 @@ fn fetch_tree(
     }
 }
 
-/// Downloads what `tree` (the one of `@tx`) has and this store does not.
-fn fetch_blobs(source: &Source<'_>, store: &Store, tx: u64, tree: &Manifest) -> Result<()> {
-    let missing: BTreeMap<String, u64> = tree
-        .entries
+/// The contents `tree` has and this store does not, with their sizes.
+fn absent(store: &Store, tree: &Manifest) -> BTreeMap<String, u64> {
+    tree.entries
         .values()
         .filter(|e| e.kind != EntryKind::Dir && !store.has_content(&e.hash, e.size))
         .map(|e| (e.hash.to_hex(), e.size))
-        .collect();
-    fetch_these(source, store, tx, missing)
+        .collect()
+}
+
+/// Downloads what `tree` (the one of `@tx`) has and this store does not.
+fn fetch_blobs(source: &Source<'_>, store: &Store, tx: u64, tree: &Manifest) -> Result<()> {
+    fetch_these(source, store, tx, absent(store, tree), false)
 }
 
 /// The stores whose tip [`repair_once`] has read whole.
@@ -517,7 +523,7 @@ fn repair_once(source: &Source<'_>, store: &Store) -> Result<()> {
         .filter(|e| e.kind != EntryKind::Dir && store.read(&e.hash).is_err())
         .map(|e| (e.hash.to_hex(), e.size))
         .collect();
-    fetch_these(source, store, tip, damaged)?;
+    fetch_these(source, store, tip, damaged, false)?;
     store.sync_blobs()?;
     checked().get_or_insert_default().insert(root.to_path_buf());
     Ok(())
@@ -546,16 +552,57 @@ fn shared_out(missing: BTreeMap<String, u64>) -> (Vec<Vec<String>>, Vec<Vec<Stri
     (alone, pages)
 }
 
+/// What one page brought: each content with the hash it was checked against.
+type Arrived = Result<Vec<(Hash, Vec<u8>)>>;
+
+/// The most content one pack of a first copy takes before the next one is begun.
+const PACK_HELD: u64 = 64 << 20;
+
+/// Stores a content that arrived, already checked against `hash`: in the lane's pack when `packs`
+/// and it fits a page, else as a file of its own.
+fn keep<'s>(
+    store: &'s Store,
+    pack: &mut Option<Series<'s>>,
+    packs: bool,
+    hash: Hash,
+    bytes: &[u8],
+) -> Result<()> {
+    if !packs || bytes.len() as u64 > BLOB_PAGE {
+        store.put_bytes(bytes)?;
+        return Ok(());
+    }
+    let series = match pack {
+        Some(series) => series,
+        None => pack.insert(store.blobs().series()?),
+    };
+    series.add_new(hash, bytes)?;
+    if series.held() >= PACK_HELD {
+        publish(pack.take())?;
+    }
+    Ok(())
+}
+
+fn publish(pack: Option<Series<'_>>) -> Result<()> {
+    pack.map_or(Ok(()), Series::publish_new)
+}
+
 /// Asks for the contents in [`LANES`] pages at once. Each lane has a thread that stores what it
 /// brings, so one content's file does not wait for another's; the writers run under the operation's
 /// trial (`jig_store::Trial`, which follows the thread). The first failure stops the lanes and is the
 /// answer.
+///
+/// With `packs`, for a store nobody else has yet (a first copy), what arrives is written straight
+/// into packs: one wait for the disk per pack instead of one file and one wait per content.
 fn fetch_these(
     source: &Source<'_>,
     store: &Store,
     tx: u64,
     missing: BTreeMap<String, u64>,
+    packs: bool,
 ) -> Result<()> {
+    if packs {
+        store.mark_packs_allowed()?;
+    }
     let (alone, pages) = shared_out(missing);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -567,17 +614,19 @@ fn fetch_these(
         // What is bigger than a page goes by the first lane only, one after another.
         let mut first = alone.as_slice();
         for _ in 0..LANES.min(alone.len() + pages.len()) {
-            let (hand, arrived) = sync_channel::<Result<Vec<Vec<u8>>>>(0);
+            let (hand, arrived) = sync_channel::<Arrived>(0);
             let (trial, alone) = (trial.clone(), std::mem::take(&mut first));
             scope.spawn(move || {
                 let _lang = jig_types::lang::enter(Some(lang));
                 // Leaving drops `arrived`, so the lane waiting to hand over is let go.
                 let store_all = move || -> Result<()> {
-                    arrived.into_iter().try_for_each(|contents| {
-                        contents?
-                            .iter()
-                            .try_for_each(|bytes| store.put_bytes(bytes).map(drop))
-                    })
+                    let mut pack = None;
+                    for contents in arrived {
+                        for (hash, bytes) in &contents? {
+                            keep(store, &mut pack, packs, *hash, bytes)?;
+                        }
+                    }
+                    publish(pack)
                 };
                 let done = match &trial {
                     Some(trial) => trial.run(store_all),
@@ -620,7 +669,7 @@ fn fetch_page(
     tx: u64,
     wanted: &[String],
     stop: &AtomicBool,
-    hand: &SyncSender<Result<Vec<Vec<u8>>>>,
+    hand: &SyncSender<Arrived>,
 ) -> Result<()> {
     let (mut at, mut offset, mut bytes) = (0usize, 0u64, Vec::new());
     while at < wanted.len() && !stop.load(Ordering::Relaxed) {
@@ -637,15 +686,13 @@ fn fetch_page(
                 offset = next;
                 break;
             }
-            if wanted
-                .get(at)
-                .is_none_or(|hash| Hash::of(&bytes).to_hex() != *hash)
-            {
+            let got = Hash::of(&bytes);
+            if wanted.get(at).is_none_or(|hash| got.to_hex() != *hash) {
                 return Err(JigError::corrupt(
                     tr!(es: "un contenido llegó distinto del pedido", en: "a content arrived different from the one asked for"),
                 ));
             }
-            whole.push(std::mem::take(&mut bytes));
+            whole.push((got, std::mem::take(&mut bytes)));
             offset = 0;
             at += 1;
         }
@@ -664,6 +711,9 @@ fn fetch_page(
 }
 // lang:end
 
+/// The motive of a [`placeholder`].
+const STAND_IN: &str = "(la historia está en el servidor: jig log)";
+
 /// Stands for a change whose history stays in the server: it keeps the `@N` of both the same.
 fn placeholder(id: u64, manifest: Hash) -> TxRecord {
     TxRecord {
@@ -677,7 +727,7 @@ fn placeholder(id: u64, manifest: Hash) -> TxRecord {
         } else {
             TxKind::Land
         },
-        motive: "(la historia está en el servidor: jig log)".into(),
+        motive: STAND_IN.into(),
         task: String::new(),
         author: Author {
             agent: "jig".into(),
@@ -697,7 +747,7 @@ const RECORD_RUN: usize = 4096;
 /// The first copy: the tree of the server's tip, under the server's `@N`.
 fn first_copy(source: &Source<'_>, store: &Store, first: Value) -> Result<()> {
     let (tip, tree) = fetch_tree(source, None, Some(first))?;
-    fetch_blobs(source, store, tip, &tree)?;
+    fetch_these(source, store, tip, absent(store, &tree), true)?;
     store.put_bytes(&[])?;
     let hash = store.put_manifest(&tree)?;
     store.sync_blobs()?;
@@ -720,7 +770,7 @@ fn first_copy(source: &Source<'_>, store: &Store, first: Value) -> Result<()> {
     store.sync_log()
 }
 
-fn applied(mut tree: Manifest, changes: &[Change]) -> Manifest {
+pub(crate) fn applied(mut tree: Manifest, changes: &[Change]) -> Manifest {
     for change in changes {
         match &change.op {
             ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } => {
@@ -928,11 +978,17 @@ impl Project {
         let Some(replica) = self.replica() else {
             return Ok(());
         };
-        Writers::of(self.store.dir()).pull(|| {
+        let before = self.store.tip();
+        let pulled = Writers::of(self.store.dir()).pull(|| {
             let source = Source::new(&self.home, &replica);
             catch_up(&source, &self.store)?;
             repair_once(&source, &self.store)
-        })
+        });
+        // A copy takes changes in past the guard of the trunk.
+        if self.store.tip() != before {
+            crate::main_folder::moved(&self.follow_hook);
+        }
+        pulled
     }
 
     /// [`Project::pull`], asking at the same time for the health of the trunk that the answer to
@@ -1024,6 +1080,7 @@ impl Project {
         self.store.append_unsynced(&record)?;
         self.store.sync_log()?;
         crate::util::crash_point("copy_change_kept");
+        crate::main_folder::moved(&self.follow_hook);
         Ok(true)
     }
 
@@ -1083,17 +1140,19 @@ impl Project {
     }
 
     /// What the tick does for a copy. One without a session is left alone: its reads are counted.
-    pub(crate) fn follow_tick(&self) {
+    pub(crate) fn follow_tick(self: &Arc<Self>) {
         if self.replica().is_none() || !has_session(&self.home) {
             return;
         }
-        let _ = self.pull_if_moved();
+        let answered = self.pull_if_moved().is_ok();
         self.announce(None);
+        self.queues_tick(answered);
     }
 
     fn busy_cards(&self) -> Vec<FolderCard> {
         let mut cards = self.list_cards().unwrap_or_default();
-        cards.retain(|c| c.state == FolderState::Busy);
+        // The main folder is the person's: it is not an agent's row.
+        cards.retain(|c| c.state == FolderState::Busy && !c.main);
         cards
     }
 
@@ -1217,12 +1276,16 @@ impl Project {
     pub(crate) fn status_following(&self, folder: &str, caller: Option<&str>) -> Result<Value> {
         let mut warning = self.pull_if_moved().err().map(|e| e.message);
         let mut status = self.status(folder, caller, false)?;
-        let unanswered = status["path"]
-            .as_str()
-            .is_some_and(|p| Path::new(p).join(PENDING_FILE).is_file());
+        // The first of a queue is kept as the one waiting too: `queued` says it better.
+        let queued = status["queued"].is_array();
+        let unanswered = !queued
+            && status["path"]
+                .as_str()
+                .is_some_and(|p| Path::new(p).join(PENDING_FILE).is_file());
+        let waiting = queued && status["queue_stopped"].is_null();
         let clean = status["conflicts"].as_array().is_none_or(Vec::is_empty);
         let behind = status["base_tx"].as_u64() < status["tip"].as_u64();
-        if behind && clean && !unanswered && status["state"] == "busy" {
+        if behind && clean && !unanswered && !waiting && status["state"] == "busy" {
             let before = status["base_tx"].clone();
             match self.sync(folder, caller, false) {
                 Ok(synced) => {
@@ -1286,14 +1349,24 @@ impl Project {
         Ok((records, before, after))
     }
 
-    /// The tree of `@tx`, with its contents here. A copy keeps no history: what it has for an `@N`
-    /// behind its tip is not that tree, so it is asked to the server.
+    /// The tree of `@tx`, with its contents here. What a copy has for an `@N` behind its tip is
+    /// that tree only if it brought the history down, so it is asked to the server, and read here
+    /// when the server does not answer.
     pub(crate) fn tree_at(&self, tx: TxId) -> Result<std::sync::Arc<Manifest>> {
         let Some(replica) = self.replica().filter(|_| tx != self.store.tip()) else {
             return self.store.manifest_at(tx);
         };
         let source = Source::new(&self.home, &replica);
-        let tree = fetch_tree(&source, Some(tx.0), None)?.1;
+        let tree = match fetch_tree(&source, Some(tx.0), None) {
+            Ok((_, tree)) => tree,
+            Err(e)
+                if e.details["reason"] == "offline"
+                    && full_history::full_upto(&self.store).is_some_and(|n| tx.0 <= n) =>
+            {
+                return self.store.manifest_at(tx);
+            }
+            Err(e) => return Err(e),
+        };
         fetch_blobs(&source, &self.store, tx.0, &tree)?;
         self.store.sync_blobs()?;
         Ok(std::sync::Arc::new(tree))
@@ -1340,7 +1413,18 @@ pub(crate) struct Outgoing<'a> {
     pub author: Option<&'a str>,
     pub expect: &'a [(jig_types::RelPath, u64)],
     pub dossier: &'a Dossier,
+    /// The id `jig` asked with: a `land` that ends up queued is found by it.
+    pub request: &'a str,
 }
+
+// lang:begin
+/// A `land` still waiting does not carry the author asked for now.
+pub(crate) fn pending_author(author: &str) -> JigError {
+    JigError::invalid(tr!(es: "un land anterior sigue esperando la respuesta del servidor y no declara al autor «{author}»: no se ha enviado nada. Ejecuta jig land sin --author para enviarlo tal como estaba", en: "an earlier land is still waiting for the server’s answer and it does not declare the author “{author}”: nothing was sent. Run jig land without --author to send it as it was"))
+        .with_details(json!({"reason": "pending_author"}))
+        .with_next("jig land")
+}
+// lang:end
 
 /// The name of a folder's agent, when somebody gave one: the `start` of a person in a terminal puts
 /// their system user, which names no agent.
@@ -1378,7 +1462,12 @@ impl FolderCtx<'_> {
                 sent.push(change.clone());
             }
         }
+        // With `land`s still waiting, this one goes behind them and nothing is sent.
+        let queued = self.queue_active()?;
         if files.is_empty() {
+            if queued {
+                return self.nothing_to_queue();
+            }
             self.p.pull()?;
             return self.nothing_to_land(&[]);
         }
@@ -1433,13 +1522,27 @@ impl FolderCtx<'_> {
         if let Some(author) = out.author {
             pending.args["author"] = json!(author);
         }
+        if queued {
+            return self.enqueue(pending, out.request);
+        }
         let file = self.pending_file();
         let durable = jig_fs::WriteOptions {
             mode: 0o644,
             durable: true,
         };
         jig_fs::write_atomic(&file, &serde_json::to_vec(&pending)?, durable)?;
-        let answer = self.send(replica, &pending);
+        let answer = self.send(replica, &pending, false);
+        match &answer {
+            // No connection: it waits its turn and is sent by itself.
+            Err(e) if e.details["reason"] == "offline" => {
+                return self.enqueue(pending, out.request);
+            }
+            // Entered: what is left over in a queue must not turn it into a failure.
+            Ok(_) => {
+                let _ = self.drop_stopped_queue();
+            }
+            Err(_) => {}
+        }
         // A refusal of the session answers this request, sent for the first time: nothing entered.
         // For one sent again it says nothing of the first time, and that one stays.
         if let Err(e) = &answer
@@ -1478,17 +1581,15 @@ impl FolderCtx<'_> {
         if let Some(author) = author
             && pending.args["author"].as_str() != Some(author)
         {
-            return Err(JigError::invalid(tr!(es: "un land anterior sigue esperando la respuesta del servidor y no declara al autor «{author}»: no se ha enviado nada. Ejecuta jig land sin --author para enviarlo tal como estaba", en: "an earlier land is still waiting for the server’s answer and it does not declare the author “{author}”: nothing was sent. Run jig land without --author to send it as it was"
-            ))
-            .with_details(json!({"reason": "pending_author"}))
-            .with_next("jig land"));
+            return Err(pending_author(author));
         }
         if guarded {
             pending.args["clobber_guard"] = json!(true);
         }
         let reason = pending.args["motive"].as_str().unwrap_or_default();
-        let answer = self.send(replica, &pending)?;
-        Ok(Some((reason.to_string(), answer)))
+        let reason = reason.to_string();
+        let answer = self.send(replica, &pending, false)?;
+        Ok(Some((reason, answer)))
     }
 
     /// The reason of the saved `land`, when there is one. Only read.
@@ -1525,7 +1626,14 @@ impl FolderCtx<'_> {
     }
 
     // lang:begin
-    fn send(&mut self, replica: &Replica, pending: &Pending) -> Result<Value> {
+    /// Sends one saved `land`. A `queued` one leaves the folder where it is: it is brought up once
+    /// the whole queue is in.
+    pub(crate) fn send(
+        &mut self,
+        replica: &Replica,
+        pending: &Pending,
+        queued: bool,
+    ) -> Result<Value> {
         // Uploaded again if the server dropped them while the `land` went unanswered.
         let answer = upload(&self.p.home, replica, &self.p.store, &pending.args)
             .and_then(|()| ask(&self.p.home, replica, &pending.id, "land", &pending.args));
@@ -1564,7 +1672,11 @@ impl FolderCtx<'_> {
             Err(e) if e.details["reason"] == "access" => return Err(e),
             Err(e) => {
                 self.forget_pending();
-                if e.details["reason"] == "merge" {
+                // Before any mark: from here on the folder is draft again, and `sync` may run.
+                if queued {
+                    self.stop_queue(&e.message)?;
+                }
+                if e.details["reason"] == "merge" && !self.leave_files {
                     return Err(self.mark_clash(e));
                 }
                 return Err(e);
@@ -1587,7 +1699,10 @@ impl FolderCtx<'_> {
                     ChangeOp::Modify { from, .. } => Some(from),
                     ChangeOp::Delete(e) => Some(e),
                 };
-                current.get(&c.path) == before
+                match queued {
+                    true => crate::land_queue::same_file(current.get(&c.path), before),
+                    false => current.get(&c.path) == before,
+                }
             })
             .cloned()
             .collect();
@@ -1596,17 +1711,24 @@ impl FolderCtx<'_> {
         #[cfg_attr(windows, expect(unused_mut))]
         let mut still = still;
         #[cfg(unix)]
-        for change in &mut still {
+        // With `leave_files` the file stays as it is, and the base with its mode: a `sync` brings it.
+        for change in still.iter_mut().filter(|_| !self.leave_files) {
             use jig_fs::os::PermissionsExt;
             if let ChangeOp::Add(e) | ChangeOp::Modify { to: e, .. } = &mut change.op
                 && let EntryKind::File { executable } = e.kind
                 && e.mode.take().is_some()
             {
                 let mode = if executable { 0o755 } else { 0o644 };
-                std::fs::set_permissions(
-                    self.path().join(change.path.as_str()),
-                    std::fs::Permissions::from_mode(mode),
-                )?;
+                let file = self.path().join(change.path.as_str());
+                // A queued change may have been edited or removed since: its file is left alone then.
+                if queued
+                    && !std::fs::symlink_metadata(&file).is_ok_and(|m| {
+                        m.is_file() && (m.permissions().mode() & 0o111 != 0) == executable
+                    })
+                {
+                    continue;
+                }
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))?;
             }
         }
         let base = applied(current, &still);
@@ -1622,6 +1744,10 @@ impl FolderCtx<'_> {
         // The copy was right behind it and the tree still differs: the server made something else
         // of what it was sent.
         let differs = matches!(taken, Ok(false)) && self.p.store.tip().0 + 1 == tx;
+        if queued {
+            response["base_tx"] = json!(self.card.base_tx);
+            return Ok(response);
+        }
         let brought = if entered_as_sent(&response, &pending.sent) && !differs {
             self.stay_after_land(matches!(taken, Ok(true)), &mut response)
         } else {
@@ -1781,7 +1907,7 @@ const FORWARDED: [&str; 9] = [
 ];
 
 /// The reads of history, answered by the server when they name the project and no folder.
-const HISTORY: [&str; 10] = [
+const HISTORY: [&str; 11] = [
     "log",
     "show",
     "diff",
@@ -1792,6 +1918,7 @@ const HISTORY: [&str; 10] = [
     "trunk_tree",
     "trunk_records",
     "trunk_blobs",
+    "trunk_history",
 ];
 
 impl Server {

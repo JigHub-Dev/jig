@@ -47,6 +47,19 @@ fn no_tests(lang: Lang, check: Option<&str>) -> String {
     }
 }
 
+/// All an agent is told in a person's main folder: when its session starts and when it tries to
+/// write there.
+pub fn main_folder(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Es => {
+            "Esta es la carpeta principal de la persona: no escribas en ella.\nCorre `jig start \"tarea\"` y trabaja en la ruta que imprime."
+        }
+        Lang::En => {
+            "This is the person's main folder: do not write in it.\nRun `jig start \"task\"` and work in the path it prints."
+        }
+    }
+}
+
 /// The instruction block, marks included, for a folder.
 pub fn block(lang: Lang, block_tests: &[String], agents: Agents<'_>) -> String {
     let mut s = match lang {

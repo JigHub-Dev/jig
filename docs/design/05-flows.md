@@ -34,6 +34,35 @@ la carpeta {id} ocupada con otra tarea: …» (*you already hold a folder*, only
 tiene {N} carpetas y todas están ocupadas» (*all folders busy*, `Busy`); «{path} ya existe y no es una carpeta de jig»
 (*the path exists and is not a jig folder*). A failed creation removes the folder and its card.
 
+## The main folder
+
+What it is: [03-concepts](03-concepts.md#main-folder).
+
+`jig init` creates the project from the folder (it may be empty) and leaves that folder as the main one. It does
+not call `start`.
+
+`jig main <folder> --project P` adopts a folder. An empty or missing one is filled with the tip. In one with
+files, only `.jig/` and the agent kit are written:
+
+1. The base is the change `@M` whose tree differs from the folder in the fewest paths (the newest on a tie).
+2. A path whose content the trunk once had at that path has that content as its base: it is not unlanded work.
+3. Any other difference, a missing file included, is part of the draft, and `sync` merges it three ways.
+4. A photo is saved first. Files that `land` would not take and the trunk does not have are listed in
+   `.jig/local-ignore` and left alone.
+
+It refuses if the project already has a main folder that exists, and for the home directory, `/`, and folders
+inside jig's home, the work root or another jig folder. With `.git` present, jig's files are added to
+`.git/info/exclude`.
+
+**Following the trunk.** After a change enters (land, revert, or a pull into a copy) and when `jigd` starts, one
+thread waits a few seconds to gather notices, then syncs each main folder that follows and is clean. It does not
+poll. If the folder is locked, it tries again on the next notice. A copy of a server learns of other people's
+changes only while its `jigd` is running.
+
+**Moved, copied, deleted.** A main folder moved on the same machine is recognized by a token in its marker and
+its new path is recorded. A copy made while the original is still there is refused, naming the main one. A
+deleted main folder is not created again on its own; `jig main <folder>` fills it.
+
 ## sync
 
 `jig sync` brings the trunk into the folder (`Project::sync`, `FolderCtx::sync_at`).
@@ -147,6 +176,46 @@ until `status`, `sync`, `start` or `jig test` brings the rest (the CLI says so i
 brought up before answering. A copy that does not hold the landed `@N` yet is not joined into the folder (`landed_tx`
 in the folder card): that `sync` fails until the server answers.
 
+### land without a connection
+
+A `land` that gets no answer is queued in the folder (`land_queue.rs`, `.jig/queue/L<n>.json`) and answers
+`landed: false, queued: true, local: "L3"`. `L` numbers count up per copy, are never reused and are not `@N`.
+
+- The folder's base does not move. Each entry records the tree after it; `status`, `diff`, `discard`, `cat --base` and
+  the next `land` measure from the last one. `sync` is refused while the queue waits.
+- The first entry is also `.jig/pending.json`, so a jig that does not know the queue sends that same request before
+  anything of its own. If such a jig moved the base, the queue is not sent blindly: entries the base already holds are
+  dropped, and otherwise the queue stops.
+- `status`, `sync`, `start` and `land` send the queues of every folder of the copy, oldest first. A folder that is stuck
+  does not hold the others. With something to send they try the server again, even right after a failed connection.
+- The minute tick of the copy's `jigd` sends them too, with a session, so nobody has to run anything in the folder. It
+  uses the same path under the same folder lock (a folder an order holds waits for the next tick).
+- After a reboot the home's `jigd`, when launchd or systemd runs it (`jig service`), starts the `jigd` of each copy
+  with a queue waiting for the network (`wake.rs`), as `jig` does: the same binary with
+  `--work <copy>/work --idle-exit 900 --home <copy>`. It decides from the index on disk, one copy at a time, a minute
+  after starting and 30 s apart. A stopped queue, one of 89 days or more, or a copy with no saved session is not
+  woken; one that fails to start is noted in `jigd.err` and left until that `jigd` starts again. Without the service,
+  a copy's `jigd` starts with the next command on it.
+- Only an order of the folder changes its files: it brings the folder up to date once its queue is empty, and marks a
+  clash. The tick, and an order of another folder, change no file of it (no `sync`, no conflict marks) and leave the
+  base behind: what entered is in the base and in `landed_tx`, and the next `status`, `start` or `sync` there brings the
+  trunk. A try of the tick that fails is repeated after 1, 2, 4 … 30 minutes,
+  starting over when the server stops answering and answers again. `jigd` does not exit for idleness while something
+  waits.
+- What entered or stopped while its owner was not asking is kept (`land-queue-said/<folder>` in the store) and said once
+  at the folder's next command.
+- A stopped queue (or one too old to be sent by itself) shows outside its folder until it is fixed or dropped: first in
+  `jig folders` (`queued`, `queue_stopped`), as one line in `status` and `start` of any folder of the copy, and as a
+  count per project in `jig projects`. The folders with a queue are listed in the store (`land-queues/`); for the
+  copies of each server, `jig projects` counts that list from disk without starting a `jigd`, waiting and stopped
+  together (`queued`).
+- Each entry keeps its request id, so a request cut halfway does not enter twice. After 90 days a person is asked first.
+- A clash, a refusal or a pending approval at one entry stops that queue: what had entered stays, the rest is draft
+  again (clashes are marked, then or by the next `sync` or `land` of the folder) and the next `land` takes it all.
+- An expired session or a withdrawn permission keeps the queue: sign in with `jig login`.
+- `release` refuses while there is a queue; `jig release --discard --drop-pending` drops it.
+- The card lists the queued trees (`queued`), which keeps their contents from garbage collection.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -225,8 +294,10 @@ them, it makes no folder without `--grown`.
 2. Refuse if the target folder name already exists.
 3. Record the server URL in `~/.jig/remotes/<server>/` and start a `jigd` for that home.
 4. That `jigd` fetches the tree of the tip and its content (`remote_clone`). **History is not copied**; `log`, `diff` and
-   `blame` ask the server.
-5. Link a working folder, unless `--no-link`.
+   `blame` ask the server. `jig history get` brings the history down afterwards, on request: from then on those reads
+   answer without a connection too, saying up to which `@N`.
+5. Make `[folder]` (or `./<project>`) the main folder: a real folder, not a link. With no folder given, and no
+   terminal or with `JIG_AGENT` set, none is created.
 
 A public project can be cloned without a session; the copy reads and syncs, and `land` is refused until `jig login`. The
 copy follows the server on `start`, `status`, `sync` and a tick every minute.

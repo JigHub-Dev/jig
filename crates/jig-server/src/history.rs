@@ -38,7 +38,9 @@ mod pack;
 mod push;
 #[path = "history_staging.rs"]
 mod staging;
-pub(crate) use pack::PACK_MAX_BYTES;
+pub(crate) use pack::{PACK_MAX_BYTES, framed};
+// The reading side of `trunk_history`: a copy that brings the history down.
+pub(crate) use pack::parse as unframe;
 pub(crate) use push::{only_receives, receive_only};
 
 /// Commits `history_base` takes in one question.

@@ -83,7 +83,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "git_bundle" | "history_base" | "push_state"
         | "markers" | "derivatives" | "project_info" | "project_copy" | "stats" | "cuts"
         | "cuts_report" | "trunks" | "import_status" | "usage" | "trunk_tree" | "trunk_records"
-        | "trunk_blobs" | "freezes" | "task_list" => Class::Read,
+        | "trunk_blobs" | "trunk_history" | "freezes" | "task_list" => Class::Read,
         "job_submit" | "job_status" | "job_cancel" => Class::Jobs,
         "blob_missing" | "blob_put" => Class::Land,
         "runner_list" | "notices" => Class::Read,
@@ -106,7 +106,7 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         "approve" | "reject" => Class::Approve,
         "start" | "photo" | "sync" | "resolve" | "land" | "revert" | "undo" | "restore_paths" | "discard" | "release"
         | "test_result" | "kit" | "reclaim" | "child" | "adopt" | "split" | "authorship"
-        | "cuts_resolve" | "presence" | "notice_claim" | "notice_close" => Class::Land,
+        | "cuts_resolve" | "presence" | "notice_claim" | "notice_close" | "main_folder" => Class::Land,
         "git_push"
         | "git_export"
         | "export"
@@ -118,6 +118,8 @@ pub(crate) fn class_of(op: &str) -> Option<Class> {
         | "repair"
         | "reapply"
         | "gc"
+        | "history_get"
+        | "history_drop"
         | "leftovers"
         | "freeze_set"
         | "freeze_remove"
@@ -207,7 +209,7 @@ pub(crate) fn anonymous_cost(op: &str, args: &serde_json::Value) -> Option<u32> 
         "why" => 4,
         "blame" => 8,
         // What a clone downloads; each answer is a page of at most 2 MiB.
-        "trunk_tree" | "trunk_records" | "trunk_blobs" => 4,
+        "trunk_tree" | "trunk_records" | "trunk_blobs" | "trunk_history" => 4,
         _ => return None,
     })
 }
@@ -226,7 +228,7 @@ pub(crate) fn read_cost(op: &str, args: &serde_json::Value) -> u32 {
         "search" | "stats" => 10,
         "git_bundle" if given("offset") => 4,
         "git_bundle" => 10,
-        "trunk_records" | "trunk_tree" | "trunk_blobs" => 4,
+        "trunk_records" | "trunk_tree" | "trunk_blobs" | "trunk_history" => 4,
         "diff" | "why" | "blame" => anonymous_cost(op, args).unwrap_or(0),
         "show" if given("diff") => anonymous_cost(op, args).unwrap_or(0),
         "cat" if given("inline") || given("offset") || given("no_copy") => 4,
@@ -254,7 +256,13 @@ pub(crate) fn writes_on(scopes: &[String], project: &str) -> bool {
 pub(crate) fn local_only(op: &str) -> bool {
     matches!(
         op,
-        "dash" | "remote_clone" | "export" | "git_export" | "trust" | "runner_revoked"
+        "dash"
+            | "remote_clone"
+            | "export"
+            | "git_export"
+            | "trust"
+            | "runner_revoked"
+            | "main_folder"
     )
 }
 
@@ -345,6 +353,7 @@ mod tests {
         "trunk_tree",
         "trunk_records",
         "trunk_blobs",
+        "trunk_history",
     ];
     /// Reads whose answer needs no filter to reach an outsider. None today.
     const PUBLIC_SAFE: &[&str] = &[];

@@ -36,13 +36,19 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "init",
         msg!(es: "jig init [<carpeta>] [--project <nombre>] [--template]", en: "jig init [<folder>] [--project <name>] [--template]"),
-        msg!(es: "crea un proyecto con lo que hay en la carpeta (por omisión, la actual; puede estar vacía) y te da tu carpeta de trabajo.", en: "creates a project from what is in the folder (the current one by default; it may be empty) and gives you your work folder."),
+        msg!(es: "crea un proyecto con lo que hay en la carpeta (por omisión, la actual; puede estar vacía), que queda como su carpeta principal.", en: "creates a project from what is in the folder (the current one by default; it may be empty), which becomes its main folder."),
         "ciclo",
     ),
     (
         "start",
         msg!(es: "jig start \"tarea\" [--project P] [--trunk T] [--link D]", en: "jig start \"task\" [--project P] [--trunk T] [--link D]"),
         msg!(es: "te da una carpeta propia en la punta del tronco; la primera línea es su ruta.", en: "gives you a folder of your own at the tip of the trunk; the first line is its path."),
+        "ciclo",
+    ),
+    (
+        "main",
+        msg!(es: "jig main [<carpeta>] [--project P] | --follow on|off | --forget", en: "jig main [<folder>] [--project P] | --follow on|off | --forget"),
+        msg!(es: "la carpeta principal del proyecto, la tuya: se pone al día sola y jig nunca la borra. Con <carpeta> la adopta sin cambiar tus archivos (vacía, la rellena); sin nada, informa; --forget la separa sin borrar nada.", en: "the main folder of the project, yours: it updates itself and jig never deletes it. With <folder> adopts it without changing your files (empty, fills it); with nothing, reports; --forget detaches it without deleting anything."),
         "ciclo",
     ),
     (
@@ -108,7 +114,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "release",
         msg!(es: "jig release [<carpeta>] [--discard] [--drop-pending]", en: "jig release [<folder>] [--discard] [--drop-pending]"),
-        msg!(es: "suelta tu carpeta al terminar; <carpeta> (id o ruta) suelta otra tuya, sin --discard. --drop-pending además olvida un land sin respuesta.", en: "releases your folder when you are done; <folder> (id or path) releases another of yours, without --discard. --drop-pending also forgets a land with no answer."),
+        msg!(es: "suelta tu carpeta al terminar; <carpeta> (id o ruta) suelta otra tuya, sin --discard. --drop-pending además olvida un land sin respuesta y borra los lands en cola.", en: "releases your folder when you are done; <folder> (id or path) releases another of yours, without --discard. --drop-pending also forgets a land with no answer and drops the queued lands."),
         "ciclo",
     ),
     (
@@ -222,7 +228,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "folders",
         same("jig folders"),
-        msg!(es: "las carpetas de trabajo del proyecto.", en: "the work folders of the project."),
+        msg!(es: "las carpetas de trabajo del proyecto; primero las que tienen lands en cola parados o esperando conexión.", en: "the work folders of the project; first those with queued lands that stopped or wait for the connection."),
         "subagentes",
     ),
     (
@@ -366,7 +372,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "import",
         msg!(es: "jig import <carpeta> --project <nombre> [--template]", en: "jig import <folder> --project <name> [--template]"),
-        msg!(es: "crea un proyecto desde una carpeta (jig init hace además tu carpeta).", en: "creates a project from a folder (jig init also makes your folder)."),
+        msg!(es: "crea un proyecto desde una carpeta, que no toca (jig init la deja además como principal; después, jig main <carpeta>).", en: "creates a project from a folder, which it leaves alone (jig init also makes it the main folder; afterwards, jig main <folder>)."),
         "ciclo",
     ),
     (
@@ -426,6 +432,12 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
         "operacion",
     ),
     (
+        "history",
+        same("jig history get | drop"),
+        msg!(es: "en una copia, get baja la historia entera para que why, blame y log funcionen también sin red, y la mantiene al día; drop la quita y libera el disco.", en: "in a copy, get brings the whole history so that why, blame and log work without a network too, and keeps it up to date; drop takes it out and frees the disk."),
+        "operacion",
+    ),
+    (
         "runner",
         same("jig runner allow|deny|revoke <iss-url> <id>"),
         msg!(es: "qué runners atienden este proyecto.", en: "which runners serve this project."),
@@ -482,6 +494,7 @@ const OVERVIEW: jig_types::lang::Text = msg!(es: "jig es el control de versiones
   2. edita ahí              con tus herramientas de siempre
   3. jig land \"por qué\"    entra tu cambio como @N; el servidor lo une con el tronco
 Proyecto nuevo: jig init (desde su carpeta). jig open dice dónde está tu carpeta. De otra máquina: jig login y jig clone.
+La carpeta de jig init o jig clone es la principal: siempre al día; la persona trabaja ahí y entra con jig land, y cada agente usa jig start (jig help main).
 Subir el proyecto a otro servidor jig: jig push <url> <destino> (jig help push). No hace falta Git.
 jig <comando> --help explica cada comando; jig --version, la versión. ¿Vienes de Git o quieres seguir usándolo? jig help git.
 El servidor verifica lo que entra, después de entrar, según el modo del proyecto (jig verify lo dice), y solo si el proyecto tiene verificación ([verify] en jig.toml); con [verify] agents_test = false no corras pruebas: las corre el servidor.
@@ -493,6 +506,7 @@ en: "jig is the version control of this project (there is no Git). The cycle:
   2. edit there            with your usual tools
   3. jig land \"why\"       your change lands as @N; the server merges it with the trunk
 New project: jig init (from its folder). jig open says where your folder is. From another machine: jig login and jig clone.
+The folder of jig init or jig clone is the main one: always up to date; the person works there and lands with jig land, and each agent uses jig start (jig help main).
 Push the project to another jig server: jig push <url> <destination> (jig help push). Git is not needed.
 jig <command> --help explains each command; jig --version, the version. Coming from Git, or want to keep using it? jig help git.
 The server verifies what lands, after it lands, as the project's mode says (jig verify tells), and only if the project has verification ([verify] in jig.toml); with [verify] agents_test = false do not run tests: the server runs them.
@@ -512,6 +526,7 @@ pub fn text(topic: Option<&str>) -> String {
                 Some("ciclo") => msg!(es: "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta; jig land \"por qué\" --release entra y la suelta; jig release se niega si algo no entró, y --discard lo suelta: el borrador queda en una foto).
 jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo no guarda foto de la carpeta (para programas que refrescan a menudo). jig sync trae lo nuevo del tronco.
 jig projects lista los proyectos que puedes ver.
+La carpeta principal (la de jig init o jig clone, o la que adoptes con jig main <carpeta>) es de la persona: se pone al día sola cuando no hay nada a medias, no se suelta con jig release y jig nunca la borra. Los agentes no escriben en ella.
 Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
 jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Además, jigd guarda solo una foto cuando tu carpeta deja de cambiar (en jig photos, «automática»; jig config auto-photos off las apaga). En un clon, tras reiniciar el equipo vuelve a guardarlas desde tu siguiente orden de jig. Lo ya
 entrado se deshace con jig revert @N --reason \"motivo\". Nunca edites fuera de tu carpeta.
@@ -520,6 +535,7 @@ Un motivo de más de 500 caracteres no se rechaza: lo que no cabe queda entero a
 Siguiente paso: jig start \"tarea\".\n", en: "The cycle: jig start \"task\" → edit in your folder → jig land \"why\" → jig release when done (jig land does not release your folder; jig land \"why\" --release lands and releases it; jig release refuses if something did not land, and --discard lets it go: the draft stays in a snapshot).
 jig status says what you carry (draft, clashes, distance to the trunk); --no-photo takes no snapshot of the folder (for programs that refresh often). jig sync brings what is new in the trunk.
 jig projects lists the projects you can see.
+The main folder (that of jig init or jig clone, or the one you adopt with jig main <folder>) is the person's: it updates itself when nothing is half done, jig release does not release it and jig never deletes it. Agents do not write in it.
 Undoing in your folder: jig discard <path>... (or --all) puts files back to your base (like git restore / git checkout -- .) and takes a snapshot first;
 jig photos / jig undo <snapshot> go back to an earlier state (like git reset --hard to a snapshot); jig cat --base <path> shows how it was. jigd also keeps a snapshot by itself when your folder stops changing (“automatic” in jig photos; jig config auto-photos off turns them off). In a clone, after the computer restarts it takes them again from your next jig command. What has
 already landed is undone with jig revert @N --reason \"reason\". Never edit outside your folder.
@@ -772,8 +788,9 @@ trunk permission (Forbidden, exit 10); going over the maximum is TrunkLimit (exi
         compilada) y el sha256 de cada binario; lo anterior queda como .old y solo reinicia jigd si lo lleva jig service.
   jig login <https://servidor>          entra en el servidor de otra máquina; después --server <url> o JIG_REMOTE para log, show, diff, cat
   jig push <url> <destino> [--new]      sube el proyecto a otro servidor jig, sin Git: primero --dry-run y repite con --confirm <id>; luego, solo lo nuevo
-  jig clone <https://servidor/proyecto> [<carpeta>] [--no-link]   copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor; uno público se clona sin jig login, de solo lectura
-        En una terminal y sin JIG_AGENT, además hace start y deja ./<proyecto> (o <carpeta>) como enlace a la carpeta: cd ahí, edita, jig land; jig release quita el enlace.
+  jig clone <https://servidor/proyecto> [<carpeta>]   copia del proyecto para trabajar aquí (start, sync, land, release); el land entra en el servidor; uno público se clona sin jig login, de solo lectura
+        <carpeta> (nueva o vacía; sin ella, ./<proyecto>, solo en una terminal y sin JIG_AGENT) queda como carpeta principal: cd ahí, edita, jig land.
+  jig history get | drop                en una copia: baja la historia entera (why, blame y log funcionan entonces sin red) o la quita; get dice antes cuánto falta y, si se corta, repetirlo sigue por donde iba.
   jig service install|uninstall|status|print [--label L] [--work D] [--dash P] [--takeover] [--no-start] [--system] [--linger]
         jigd como servicio: LaunchAgent en macOS, unidad de systemd en Linux, con reinicio automático y logs en <hogar>/jigd.out y jigd.err.
   jig health [--json] [--backups <carpeta>] [--max-backup-age 36h]   servidor, proyectos, cola de land, @verde y @verde-completo con su edad,
@@ -808,8 +825,9 @@ trunk permission (Forbidden, exit 10); going over the maximum is TrunkLimit (exi
         built-in one) and the sha256 of each binary; the previous one stays as .old and it only restarts jigd if jig service runs it.
   jig login <https://server>            signs in to another machine's server; then --server <url> or JIG_REMOTE for log, show, diff, cat
   jig push <url> <destination> [--new]  pushes the project to another jig server, without Git: first --dry-run and repeat with --confirm <id>; then, only what is new
-  jig clone <https://server/project> [<folder>] [--no-link]   copy of the project to work here (start, sync, land, release); the land goes to the server; a public one is cloned without jig login, read only
-        In a terminal and without JIG_AGENT, it also runs start and leaves ./<project> (or <folder>) as a link to the folder: cd there, edit, jig land; jig release removes the link.
+  jig clone <https://server/project> [<folder>]   copy of the project to work here (start, sync, land, release); the land goes to the server; a public one is cloned without jig login, read only
+        <folder> (new or empty; without it, ./<project>, only in a terminal and without JIG_AGENT) becomes the main folder: cd there, edit, jig land.
+  jig history get | drop                in a copy: bring the whole history here (why, blame and log then work without a network) or take it out; get says first how much is coming, and running it again goes on where it was.
   jig service install|uninstall|status|print [--label L] [--work D] [--dash P] [--takeover] [--no-start] [--system] [--linger]
         jigd as a service: LaunchAgent on macOS, systemd unit on Linux, with automatic restart and logs in <home>/jigd.out and jigd.err.
   jig health [--json] [--backups <folder>] [--max-backup-age 36h]   server, projects, land queue, @verde and @verde-completo with their age,

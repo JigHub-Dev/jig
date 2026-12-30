@@ -45,7 +45,7 @@ const MARKER_WINDOW: usize = 2048;
 const LIST_CAP: usize = 20;
 /// The longest target of a symbolic link.
 pub(crate) use jig_scan::MAX_LINK;
-const BUILD_DIRS: [&str; 3] = ["node_modules", "target", ".venv"];
+pub(crate) const BUILD_DIRS: [&str; 3] = ["node_modules", "target", ".venv"];
 const LOCKFILES: [&str; 18] = [
     "Cargo.lock",
     "go.sum",

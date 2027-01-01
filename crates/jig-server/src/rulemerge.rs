@@ -24,7 +24,9 @@ use crate::util::{Result, conflict_kind};
 /// The refusal of a change that needs files regenerated where the server runs no command; `off` is
 /// why (`Project::exec_off`).
 pub(crate) fn no_regeneration(off: &str, requests: &[RegenRequest]) -> JigError {
-    let why = if off == "host_only" {
+    let why = if off == "windows" {
+        msg!(es: "jig en Windows todavía no ejecuta los comandos de un proyecto", en: "jig on Windows does not run a project's commands yet").get()
+    } else if off == "host_only" {
         msg!(es: "este jigd solo aloja (host_only)", en: "this jigd only hosts (host_only)").get()
     } else {
         msg!(

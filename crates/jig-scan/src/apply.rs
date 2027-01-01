@@ -62,6 +62,32 @@ pub struct ApplyOptions {
     /// what `to` holds although its own rule files ignore it. What only a local rule hides, the
     /// built-in names and what jig generated in the folder stay untouched.
     pub versioned: bool,
+    /// A directory that holds nothing but directories gives way to a file or link of `to`. For a
+    /// folder whose manifests leave out the person's empty directories.
+    pub clear_empty_dirs: bool,
+}
+
+/// Whether there is nothing but directories below the directory `dir`; false if it cannot be read.
+fn only_directories(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|e| {
+            e.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_dir()) && only_directories(&e.path()))
+        })
+    })
+}
+
+/// Removes `dir` and the directories below it. It never removes anything else: the removal of one
+/// that is not empty fails.
+fn remove_directories(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        remove_directories(&entry?.path())?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Whether `path` is a directory that holds something other than directories, ignored or not.
+pub fn is_occupied_dir(path: &Path) -> bool {
+    lstat(path).is_ok_and(|st| st.kind == FileKind::Dir) && !only_directories(path)
 }
 
 /// What [`apply`] did.
@@ -153,6 +179,27 @@ pub fn check_writable(folder: &Path, to: &Manifest) -> Result<()> {
     }
 }
 
+/// Fails, naming it, when one of `paths` of `folder` cannot be replaced or removed now.
+fn check_unblocked<'a>(folder: &Path, paths: impl Iterator<Item = &'a RelPath>) -> Result<()> {
+    for path in paths {
+        let Some(why) = jig_fs::blocked(&path.to_fs_path(folder))? else {
+            continue;
+        };
+        let why = match why {
+            jig_fs::Blocked::Held => {
+                tr!(es: "otro programa lo tiene abierto (un editor o el antivirus): ciérralo", en: "another program has it open (an editor or the antivirus): close it")
+            }
+            jig_fs::Blocked::ReadOnly => {
+                tr!(es: "es de solo lectura: quita ese atributo", en: "it is read-only: clear that attribute")
+            }
+        };
+        return Err(JigError::invalid(
+            tr!(es: "{path}: {why} y repite. No se escribió ningún archivo", en: "{path}: {why} and try again. No file was written"),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes into `folder` only what differs between `from` (what the folder holds) and `to`.
 ///
 /// Files are written atomically (the blob is cloned to a temporary file in the destination directory,
@@ -211,6 +258,8 @@ pub fn apply_with(
     for (path, entry) in deletes.iter().chain(&writes) {
         ctx.rules.is_ignored(path, entry.kind == EntryKind::Dir)?;
     }
+    // All or nothing where another program can hold a file: asked before the first write.
+    check_unblocked(folder, deletes.iter().chain(&writes).map(|(p, _)| *p))?;
     let generated = (options.versioned).then(|| crate::generated::Generated::load(folder));
     let versioned = |path: &RelPath| {
         generated.as_ref().is_some_and(|g| {
@@ -261,7 +310,7 @@ pub fn apply_with(
                     out.skipped_dirty.push(path.clone());
                     continue;
                 }
-                std::fs::remove_file(&target)?;
+                jig_fs::remove_file(&target)?;
                 out.deleted.push(path.clone());
             }
             Some(_) => out.skipped_dirty.push(path.clone()),
@@ -317,7 +366,7 @@ pub fn apply_with(
             None => false,
         };
         let target = path.to_fs_path(folder);
-        let seen = match aliased_parent {
+        let mut seen = match aliased_parent {
             true => None,
             false => inspect(&target)?,
         };
@@ -337,6 +386,21 @@ pub fn apply_with(
             }
             continue;
         }
+        let mut cleared = false;
+        if options.clear_empty_dirs
+            && seen.as_ref().is_some_and(|st| st.0.kind == FileKind::Dir)
+            && from
+                .entries
+                .get(path)
+                .is_none_or(|e| e.kind == EntryKind::Dir)
+            && only_directories(&target)
+            && remove_directories(&target).is_ok()
+        {
+            cleared = true;
+            seen = None;
+            // What was remembered of the directories that were here no longer holds.
+            ctx.chains.clear();
+        }
         // The file is read once, however many of the two entries it is compared with. A write after
         // that read changes what `write_entry` inspects before the rename.
         let mut on_disk = None;
@@ -349,7 +413,7 @@ pub fn apply_with(
             (Some(old), Some(st)) => matches_entry(&target, st, old, &mut on_disk)?,
             (Some(_), None) => false,
             (None, seen) => seen.is_none(),
-        };
+        } || cleared;
         if !expected_present {
             out.skipped_dirty.push(path.clone());
             continue;
@@ -547,7 +611,7 @@ pub(crate) fn write_entry(
         if inspect(target)? != *seen {
             return Ok(None);
         }
-        std::fs::rename(&tmp, target)?;
+        jig_fs::rename(&tmp, target)?;
         // Anything that wrote over it since would show another time or size.
         let stamp = written_at.and_then(|when| {
             lstat(target).ok().filter(|st| {
@@ -568,6 +632,44 @@ fn now_ns() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, windows))]
+mod held_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn with_one_file_held_open_none_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::create(home.path(), "p").unwrap();
+        let tree = |text: &str| {
+            let mut tree = Manifest::new();
+            for name in ["a", "b"] {
+                let entry = Entry {
+                    kind: EntryKind::File { executable: false },
+                    hash: store.put_bytes(text.as_bytes()).unwrap(),
+                    size: text.len() as u64,
+                    mode: None,
+                };
+                tree.entries.insert(RelPath::new(name).unwrap(), entry);
+            }
+            tree
+        };
+        let (old, new) = (tree("old"), tree("newer"));
+        apply(tmp.path(), &Manifest::new(), &old, &store).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(tmp.path().join("b"))
+            .unwrap();
+        assert!(apply(tmp.path(), &old, &new, &store).is_err());
+        assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"old");
+        drop(held);
+        apply(tmp.path(), &old, &new, &store).unwrap();
+        assert_eq!(std::fs::read(tmp.path().join("b")).unwrap(), b"newer");
+    }
 }
 
 #[cfg(test)]

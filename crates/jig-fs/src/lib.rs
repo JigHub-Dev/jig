@@ -4,6 +4,7 @@
 //! On other platforms the same API compiles with portable fallbacks (copy, `fsync`).
 
 mod atomic;
+mod busy;
 #[cfg_attr(windows, path = "win/childcaps.rs")]
 mod childcaps;
 mod clone;
@@ -37,6 +38,7 @@ mod win;
 mod winmount;
 
 pub use atomic::{WriteOptions, write_atomic};
+pub use busy::{Blocked, blocked, remove_file, rename};
 pub use childcaps::{ChildCaps, ChildScope};
 pub use clone::{
     CloneStats, clone_dir, clone_entry, clone_file, clone_or_copy_file, clone_totals, count_copied,
@@ -68,6 +70,10 @@ pub use sys::{
     terminate, thread_cpu_time, try_lock_exclusive, unreadable,
 };
 pub use volume::{VOLUME_MARKER, Volume, beside, check_volume, record_path};
+#[cfg(windows)]
+pub use win::os::{keep_std_handles, ui_is_spanish};
+#[cfg(windows)]
+pub use win::roots::system_roots;
 pub use winmount::{WSL_GUIDE, check_home_mount, windows_mount, windows_mount_refusal};
 
 /// Waits until the clock shows a later second than `last` (about one second at most).

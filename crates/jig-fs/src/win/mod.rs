@@ -2,6 +2,7 @@
 
 pub(crate) mod copy;
 pub(crate) mod os;
+pub(crate) mod roots;
 
 /// A path as NUL-terminated UTF-16.
 pub(crate) fn wide(path: &std::path::Path) -> Vec<u16> {

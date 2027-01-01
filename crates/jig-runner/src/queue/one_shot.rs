@@ -469,6 +469,7 @@ mod tests {
             runs_on: Vec::new(),
             level: "task".into(),
             queued_ms: 0,
+            rank: 0,
         }
     }
 

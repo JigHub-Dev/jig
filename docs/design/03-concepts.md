@@ -53,6 +53,14 @@ The **main folder** is the person's own folder of a project: the one where `jig 
   and what jig does not keep (for example `.env`, when `[scan]` blocks it), not the history.
 - **Adopting.** `jig main <folder> --project P` makes a folder you already had the main one without changing
   any of its files. Differences become the draft.
+- **Agents stay out.** The hook an agent tool runs before writing refuses it there, sends it to `jig start`
+  and leaves paths jig ignores alone. It exists only in tools with such a hook ([05-flows](05-flows.md#the-main-folder));
+  it is not a file lock. `jig main --guard off`, typed by a person, turns it off for the folder.
+- **Empty directories.** One the person has there and the trunk does not is no change: it is not listed or
+  counted, `jig land` leaves it out, and it stays on disk. In an agent's folder a new empty directory is a change.
+  Where the trunk brings a file or link of the same name, a directory holding only directories gives way to it.
+  One holding anything else, ignored or not, stays: `sync` and `status` name what is missing, and the folder does
+  not count as up to date.
 - **Separating.** `jig main --forget` removes `.jig/` and what the agent kit added, and nothing else.
 
 ### Telling that a folder is jig's

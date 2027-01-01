@@ -952,7 +952,7 @@ fn a_held_change_is_reverted_by_hand_after_showing_what_touches_it() {
     );
 }
 
-/// A runner that only heartbeats loses the job: the turn is free for other projects, and what it
+/// A runner that only heartbeats loses the job: other projects are verified meanwhile, and what it
 /// answers afterwards is refused.
 #[test]
 fn a_job_nobody_finishes_is_taken_back() {
@@ -980,12 +980,13 @@ fn a_job_nobody_finishes_is_taken_back() {
     let other = Key::load_or_create(&lab.path("other-key")).unwrap();
     let ask =
         |op: &str, args: Value| lab.send_owned("runner:two", "bo", &other, "all:run", op, args);
-    while lab.ok("verify_status", json!({"project": "two"}))["green"]["tx"] != 1 {
-        assert!(Instant::now() < deadline, "the other project waits");
-        let waiting = beat()["result"]["cancel"] == true;
-        if waiting {
-            assert!(lab.claim(0)["job"].is_null(), "a job while cooling");
+    // The other project turns green without waiting for this job, which is taken back later.
+    loop {
+        let green = lab.ok("verify_status", json!({"project": "two"}))["green"]["tx"] == 1;
+        if green && beat()["result"]["cancel"] == true {
+            break;
         }
+        assert!(Instant::now() < deadline, "green {green}: {}", lab.status());
         let claimed = ask("runner_claim", json!({"wait_ms": 0}));
         if !claimed["job"].is_null() {
             ask(
@@ -995,8 +996,8 @@ fn a_job_nobody_finishes_is_taken_back() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Nobody else could take it: the job is gone, and its runner is told to stop.
-    assert_eq!(beat()["result"]["cancel"], true);
+    // The job is done or gone: its runner was told to stop and gets nothing while it cools.
+    assert!(lab.claim(0)["job"].is_null(), "a job while cooling");
     let late = lab
         .server
         .handle_value(json!({"id": "", "op": "runner_result",

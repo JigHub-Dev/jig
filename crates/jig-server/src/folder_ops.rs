@@ -711,6 +711,15 @@ impl FolderCtx<'_> {
         {
             return Ok(false);
         }
+        // A name Windows cannot take is refused, saying which, by the write file by file.
+        if cfg!(windows)
+            && tree
+                .entries
+                .keys()
+                .any(|p| jig_types::windows_name_problem(p.as_str()).is_some())
+        {
+            return Ok(false);
+        }
         let of = self.p.store.record_head(tip)?.manifest;
         let cache = self.p.cache_dir().join("trees");
         let preserve = cfg.preserve_mtime();
@@ -855,8 +864,15 @@ impl FolderCtx<'_> {
             true => Vec::new(),
             false => came_back(&base, &seen.manifest, tip_manifest),
         };
+        let blocked = self.blocked_paths(&out.skipped_dirty, &plan.to_apply_to);
+        let notices: Vec<String> = (!blocked.is_empty())
+            .then(|| crate::main_folder::blocked_notice(&blocked))
+            .into_iter()
+            .collect();
         Ok(json!({
             "folder": self.card.id,
+            "blocked": blocked,
+            "notices": notices,
             "came_back": came_back,
             "tip": tip.0,
             "base_tx_before": before,
@@ -2025,11 +2041,18 @@ impl Project {
             status["main"] = json!(true);
             status["follow"] = json!(ctx.card.follow);
             // Clean again, and the trunk moved while it was not: there may be no other notice.
-            if ctx.card.follow
-                && ctx.card.base_tx < tip.0
-                && crate::main_folder::own_work(drafted.clone()).is_empty()
-            {
+            if ctx.card.follow && ctx.card.base_tx < tip.0 && drafted.is_empty() {
                 crate::main_folder::moved(&self.follow_hook);
+            }
+            if ctx.card.base_tx < tip.0 {
+                let incoming = diff(&base, &tip_manifest);
+                let blocked = ctx.blocked_paths(incoming.iter().map(|c| &c.path), &tip_manifest);
+                if !blocked.is_empty() {
+                    status["blocked"] = json!(blocked);
+                    if let Some(notices) = status["notices"].as_array_mut() {
+                        notices.push(json!(crate::main_folder::blocked_notice(&blocked)));
+                    }
+                }
             }
         }
         if !queued.is_empty() {

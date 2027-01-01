@@ -24,6 +24,9 @@ fn die_with(pid: String) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            #[cfg(windows)]
+            let alive = pid.parse().is_ok_and(jig_fs::process_alive);
+            #[cfg(not(windows))]
             let alive = std::process::Command::new("kill")
                 .args(["-0", &pid])
                 .stderr(std::process::Stdio::null())

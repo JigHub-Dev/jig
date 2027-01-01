@@ -1025,6 +1025,12 @@ impl Project {
             runs_on,
             level: if given == "full" { "full" } else { "fast" }.to_string(),
             queued_ms: now_ms(),
+            // A confirmation holds a reversion and gives up in a while: it goes first. Then the trunks
+            // in the order of their turns.
+            rank: match limit {
+                Some(_) => 0,
+                None => 1 + crate::trunks::rank_of(self.trunk()),
+            },
         };
         let id = queue.submit_excluding(job, excluded.to_vec());
         let tx = self.store.tip().0;
@@ -1050,8 +1056,8 @@ impl Project {
             env: String::new(),
             by: None,
         };
-        // Only the runner's machine is busy while this waits.
-        let _other_trunks_go_on = limit.map(|_| crate::trunks::HeavyTurn::pause());
+        // Only the runner's machine is busy while this waits: other projects queue theirs meanwhile.
+        let _other_trunks_go_on = crate::trunks::HeavyTurn::pause();
         let submitted = Instant::now();
         loop {
             if let Err(cancelled) = self.cancel_point() {
@@ -1603,7 +1609,7 @@ impl Project {
     fn verifier_step(&self) -> Next {
         let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // One verifier looks at a tip at a time across the trunks of the machine (P1).
-            // The tick first: a round gives its turn away while a confirmation waits.
+            // The tick first: a round gives its turn away while it waits for a runner.
             let _tick = lock(&self.tick);
             let _turn = crate::trunks::HeavyTurn::wait(crate::trunks::rank_of(self.trunk()));
             if self.is_retired() {

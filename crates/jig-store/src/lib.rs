@@ -451,7 +451,7 @@ impl Store {
             return Err(e);
         }
         let moved = jig_fs::sync_dir(&staging)
-            .and_then(|()| std::fs::rename(&staging, &dest))
+            .and_then(|()| jig_fs::rename(&staging, &dest))
             .and_then(|()| jig_fs::sync_dir(&projects));
         match moved {
             Ok(()) => Store::open_dir(dest, &name),

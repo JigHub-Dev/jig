@@ -212,7 +212,7 @@ mod tests {
     }
 
     /// Every command that only a person may run: none may be let through by a proposed rule.
-    const PERSON_ONLY: [&str; 18] = [
+    const PERSON_ONLY: [&str; 19] = [
         "trust",
         "trust --always",
         "verify --accept-rules @2 --reason x",
@@ -229,6 +229,7 @@ mod tests {
         "project public demo",
         "service install",
         "agent-kit install --global",
+        "agent-kit uninstall --global",
         "test --full",
         "git mirror set /r.git",
     ];

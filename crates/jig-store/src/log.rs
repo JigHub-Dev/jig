@@ -815,7 +815,7 @@ impl TrunkLog {
         file.write_all_at(&bytes, 0)?;
         jig_fs::full_fsync(&file)?;
         let mut ix = self.index.write().unwrap_or_else(|e| e.into_inner());
-        std::fs::rename(&new, &self.path)?;
+        jig_fs::rename(&new, &self.path)?;
         *self.file.write().unwrap_or_else(|e| e.into_inner()) = file;
         ix.offsets = offsets;
         *self.head.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -101,7 +102,13 @@ impl UnixStream {
 
     /// Two ends joined, through a socket file that lasts as long as this call.
     pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
-        let path = std::env::temp_dir().join(format!("jig-pair-{}.sock", std::process::id()));
+        static PAIRS: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "jig-pair-{}-{}.sock",
+            std::process::id(),
+            PAIRS.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         let one = UnixStream::connect(&path)?;

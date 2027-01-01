@@ -929,7 +929,7 @@ impl PackSet {
         }
         let (bytes, hash, entries) = out.finish()?;
         let name = hash.to_hex()[..16].to_string();
-        fs::rename(&tmp, dir.join(format!("{name}.pack")))?;
+        jig_fs::rename(&tmp, dir.join(format!("{name}.pack")))?;
         jig_fs::write_atomic(
             &dir.join(format!("{name}.idx")),
             &encode_idx(bytes, &hash, &entries),
@@ -1829,7 +1829,7 @@ impl BlobStore {
             .open(&tmp)?;
         f.write_all(&bytes)?;
         drop(f);
-        fs::rename(&tmp, &path)?;
+        jig_fs::rename(&tmp, &path)?;
         let first_owed = copies.due.is_none();
         if first_owed {
             copies.due = Some(Instant::now() + copies.kept);
@@ -2227,7 +2227,7 @@ impl BlobStore {
     ) -> Result<String> {
         let packs_dir = self.packs_dir();
         let name = pack_hash.to_hex()[..16].to_string();
-        fs::rename(tmp_pack, packs_dir.join(format!("{name}.pack")))?;
+        jig_fs::rename(tmp_pack, packs_dir.join(format!("{name}.pack")))?;
         jig_fs::sync_dir(&packs_dir)?;
         // The folder itself may be new: without its own entry, a power cut would take it whole.
         jig_fs::sync_dir(&self.root)?;

@@ -398,6 +398,7 @@ impl Server {
             runs_on,
             level: "task".to_string(),
             queued_ms: now_ms(),
+            rank: 0,
         };
         // Without a network there is no `[net.limits]`: the defaults hold.
         let caps = self.net_limits.get().map(|l| l.jobs).unwrap_or_default();

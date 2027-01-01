@@ -63,7 +63,8 @@ pub fn forget_local_reasons(details: &mut Value) {
 /// Where the session with the server of `url` (as [`server_url`] gives it) is kept. A `home` that is
 /// already that directory, as the one of a folder of its clone is, is used as it is.
 pub fn session_dir(home: &Path, url: &str) -> PathBuf {
-    let host = url.trim_start_matches("https://");
+    let host = dir_name(url.trim_start_matches("https://"), cfg!(windows));
+    let host = host.as_ref();
     let of_that_server = home
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(host))
@@ -75,6 +76,14 @@ pub fn session_dir(home: &Path, url: &str) -> PathBuf {
         return home.to_path_buf();
     }
     home.join("remotes").join(host)
+}
+
+/// `host[:port]` as the name of a directory. NTFS takes a `:` for something else; `+` is in no host.
+fn dir_name(host: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    match windows {
+        true => host.replace(':', "+").into(),
+        false => host.into(),
+    }
 }
 
 /// The key of this machine for that server.
@@ -440,6 +449,12 @@ pub fn pause_after(op: &str, attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_port_is_not_written_with_a_colon_in_a_directory_of_windows() {
+        assert_eq!(dir_name("a.dev:7443", true), "a.dev+7443");
+        assert_eq!(dir_name("a.dev:7443", false), "a.dev:7443");
+    }
 
     use super::*;
 

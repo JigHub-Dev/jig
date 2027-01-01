@@ -47,8 +47,8 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     ),
     (
         "main",
-        msg!(es: "jig main [<carpeta>] [--project P] | --follow on|off | --forget", en: "jig main [<folder>] [--project P] | --follow on|off | --forget"),
-        msg!(es: "la carpeta principal del proyecto, la tuya: se pone al día sola y jig nunca la borra. Con <carpeta> la adopta sin cambiar tus archivos (vacía, la rellena); sin nada, informa; --forget la separa sin borrar nada.", en: "the main folder of the project, yours: it updates itself and jig never deletes it. With <folder> adopts it without changing your files (empty, fills it); with nothing, reports; --forget detaches it without deleting anything."),
+        msg!(es: "jig main [<carpeta>] [--project P] | --follow on|off | --guard on|off | --forget", en: "jig main [<folder>] [--project P] | --follow on|off | --guard on|off | --forget"),
+        msg!(es: "la carpeta principal del proyecto, la tuya: se pone al día sola y jig nunca la borra. Con <carpeta> la adopta sin cambiar tus archivos (vacía, la rellena); sin nada, informa; --guard off deja que los agentes escriban en ella (solo una persona en una terminal); --forget la separa sin borrar nada.", en: "the main folder of the project, yours: it updates itself and jig never deletes it. With <folder> adopts it without changing your files (empty, fills it); with nothing, reports; --guard off lets agents write in it (only a person at a terminal); --forget detaches it without deleting anything."),
         "ciclo",
     ),
     (
@@ -378,7 +378,7 @@ const COMMANDS: &[(&str, Text, Text, &str)] = &[
     (
         "agent-kit",
         same(
-            "jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show",
+            "jig agent-kit install [--global | --cursor | --print-permissions] | uninstall [--global] | show",
         ),
         msg!(es: "las instrucciones y hooks para agentes.", en: "the instructions and hooks for agents."),
         "kit",
@@ -526,7 +526,7 @@ pub fn text(topic: Option<&str>) -> String {
                 Some("ciclo") => msg!(es: "El ciclo: jig start \"tarea\" → editar en tu carpeta → jig land \"por qué\" → jig release al terminar (jig land no libera tu carpeta; jig land \"por qué\" --release entra y la suelta; jig release se niega si algo no entró, y --discard lo suelta: el borrador queda en una foto).
 jig status dice qué llevas (borrador, choques, distancia al tronco); --no-photo no guarda foto de la carpeta (para programas que refrescan a menudo). jig sync trae lo nuevo del tronco.
 jig projects lista los proyectos que puedes ver.
-La carpeta principal (la de jig init o jig clone, o la que adoptes con jig main <carpeta>) es de la persona: se pone al día sola cuando no hay nada a medias, no se suelta con jig release y jig nunca la borra. Los agentes no escriben en ella.
+La carpeta principal (la de jig init o jig clone, o la que adoptes con jig main <carpeta>) es de la persona: se pone al día sola cuando no hay nada a medias, no se suelta con jig release y jig nunca la borra. A los agentes, el gancho de su herramienta les impide escribir en ella (jig help kit; jig main dice si está encendido).
 Deshacer en tu carpeta: jig discard <ruta>... (o --all) devuelve archivos a tu base (como git restore / git checkout -- .) y guarda antes una foto;
 jig photos / jig undo <foto> vuelven a un estado anterior (como git reset --hard a una foto); jig cat --base <ruta> enseña cómo estaba. Además, jigd guarda solo una foto cuando tu carpeta deja de cambiar (en jig photos, «automática»; jig config auto-photos off las apaga). En un clon, tras reiniciar el equipo vuelve a guardarlas desde tu siguiente orden de jig. Lo ya
 entrado se deshace con jig revert @N --reason \"motivo\". Nunca edites fuera de tu carpeta.
@@ -535,7 +535,7 @@ Un motivo de más de 500 caracteres no se rechaza: lo que no cabe queda entero a
 Siguiente paso: jig start \"tarea\".\n", en: "The cycle: jig start \"task\" → edit in your folder → jig land \"why\" → jig release when done (jig land does not release your folder; jig land \"why\" --release lands and releases it; jig release refuses if something did not land, and --discard lets it go: the draft stays in a snapshot).
 jig status says what you carry (draft, clashes, distance to the trunk); --no-photo takes no snapshot of the folder (for programs that refresh often). jig sync brings what is new in the trunk.
 jig projects lists the projects you can see.
-The main folder (that of jig init or jig clone, or the one you adopt with jig main <folder>) is the person's: it updates itself when nothing is half done, jig release does not release it and jig never deletes it. Agents do not write in it.
+The main folder (that of jig init or jig clone, or the one you adopt with jig main <folder>) is the person's: it updates itself when nothing is half done, jig release does not release it and jig never deletes it. The hook of their tool keeps agents from writing in it (jig help kit; jig main says whether it is on).
 Undoing in your folder: jig discard <path>... (or --all) puts files back to your base (like git restore / git checkout -- .) and takes a snapshot first;
 jig photos / jig undo <snapshot> go back to an earlier state (like git reset --hard to a snapshot); jig cat --base <path> shows how it was. jigd also keeps a snapshot by itself when your folder stops changing (“automatic” in jig photos; jig config auto-photos off turns them off). In a clone, after the computer restarts it takes them again from your next jig command. What has
 already landed is undone with jig revert @N --reason \"reason\". Never edit outside your folder.
@@ -948,16 +948,20 @@ Con [memory] file_card = true (apagado de fábrica), el hook avisa antes de escr
   jig agent-kit install --cursor   además, la regla y el hook de Cursor (solos si la carpeta ya tiene .cursor/)
   jig agent-kit install --print-permissions   imprime las reglas de permiso propuestas; no escribe nada
   jig agent-kit uninstall    quita de esta carpeta lo que jig generó y nadie cambió
-  jig agent-kit install --global   lo instala en ~/.claude (lo hace la persona, no un agente)
-  jig agent-kit show         imprime el bloque de instrucciones\n", en: "jig installs the agent kit in each folder: instructions (.claude/rules/jig-agent-kit.md and AGENTS.md or AGENTS.jig.md),
+  jig agent-kit install --global   lo instala en ~/.claude (lo hace la persona, no un agente) y pone en tu configuración de usuario el gancho que frena a Cursor, Codex, Gemini CLI, GitHub Copilot CLI y OpenCode, si los encuentra
+  jig agent-kit uninstall --global   lo quita todo (solo una persona en una terminal)
+  jig agent-kit show         imprime el bloque de instrucciones
+Carpeta principal: un agente solo se frena donde su herramienta tiene el gancho de jig. Claude Code lo lleva en la carpeta; las demás lo reciben con install --global (Codex además pide aprobarlo con /hooks). Otra herramienta (Windsurf, Devin...) no se puede frenar: ahí la carpeta deja de ponerse al día sola mientras tenga algo sin entrar y no se pierde nada. No es un candado: un programa que escriba por su cuenta pasa.\n", en: "jig installs the agent kit in each folder: instructions (.claude/rules/jig-agent-kit.md and AGENTS.md or AGENTS.jig.md),
 Claude Code hooks (jig hook ...) and the jig skill. None of that goes into the trunk. It is configured in [agent_kit] of jig.toml.
 With [memory] file_card = true (off by default), the hook warns before writing if you are about to delete or redefine something another added recently, or to use something it removed.
   jig agent-kit install      reinstalls it in this folder
   jig agent-kit install --cursor   also the Cursor rule and hook (automatic if the folder already has .cursor/)
   jig agent-kit install --print-permissions   prints the proposed permission rules; writes nothing
   jig agent-kit uninstall    removes from this folder what jig generated and nobody changed
-  jig agent-kit install --global   installs it in ~/.claude (the person does it, not an agent)
-  jig agent-kit show         prints the block of instructions\n").get()
+  jig agent-kit install --global   installs it in ~/.claude (the person does it, not an agent) and puts in your user configuration the hook that stops Cursor, Codex, Gemini CLI, GitHub Copilot CLI and OpenCode, if it finds them
+  jig agent-kit uninstall --global   removes all of it (only a person at a terminal)
+  jig agent-kit show         prints the block of instructions
+Main folder: an agent is only stopped where its tool has jig's hook. Claude Code carries it in the folder; the others get it with install --global (Codex also asks you to approve it with /hooks). Any other tool (Windsurf, Devin...) cannot be stopped: there the folder stops updating itself while it has something not landed, and nothing is lost. It is not a lock: a program that writes on its own gets through.\n").get()
             .to_string(),
                 Some(other) => command(other).unwrap_or_else(|| {
             tr!(

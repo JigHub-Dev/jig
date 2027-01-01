@@ -249,7 +249,7 @@ impl Store {
             jig_fs::sync_dir(&staging.join(sub))?;
         }
         jig_fs::sync_dir(&staging)?;
-        let moved = std::fs::rename(&staging, &dest).and_then(|()| jig_fs::sync_dir(&parent));
+        let moved = jig_fs::rename(&staging, &dest).and_then(|()| jig_fs::sync_dir(&parent));
         if let Err(e) = moved {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(if dest.exists() {

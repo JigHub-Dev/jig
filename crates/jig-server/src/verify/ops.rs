@@ -431,7 +431,12 @@ impl Project {
             }
             // Asked first: the request stays queued for whoever connects later.
             if lock(&rt.running).is_none() && !self.can_verify(&cfg) {
-                return Err(if self.exec_off() == Some("server_exec_off") {
+                return Err(if self.exec_off() == Some("windows") {
+                    left_queued(
+                        tr!(es: "jig en Windows todavía no verifica y no hay runner: la verificación queda en cola", en: "jig on Windows does not verify yet and there is no runner: the verification stays queued"),
+                        "windows",
+                    )
+                } else if self.exec_off() == Some("server_exec_off") {
                     left_queued(
                         tr!(es: "este servidor no ejecuta comandos de este proyecto (server_exec; `jig project server-exec <proyecto> on`, quien administra) y no hay runner: la verificación queda en cola", en: "this server does not run commands for this project (server_exec; `jig project server-exec <project> on`, by whoever administers it) and there is no runner: the verification stays queued"),
                         "server_exec_off",

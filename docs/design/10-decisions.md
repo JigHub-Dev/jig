@@ -46,6 +46,14 @@ The large choices visible in the code. Each: context, chosen, rejected, cost.
 - **Cost:** copying the folder does not copy the project (`clone`, `copy` and `backup` do). Another program has
   to read `.jig/folder.json` to know the folder is jig's ([03-concepts.md](03-concepts.md#main-folder)).
 
+## Agents are stopped by their tool, not by the disk
+
+- **Context:** agents must not write in the person's main folder, and the person and their editor must.
+- **Chosen:** the hook each agent tool runs before writing, with one decision for all of them.
+- **Rejected:** read-only files or `chmod`, which stop the person too.
+- **Cost:** a tool without such a hook is not stopped, and a program that writes on its own gets through. In
+  both, what stays is that an unfinished folder stops following the trunk and nothing is lost.
+
 ## Verify after entering, and revert
 
 - **Context:** running the whole battery before each `land`, in each folder, does not scale with agents.

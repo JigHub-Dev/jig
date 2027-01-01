@@ -42,11 +42,48 @@ pub(crate) fn not_released() -> JigError {
         .with_details(json!({"reason": "main_folder"}))
 }
 
-/// What of `draft` is work of the person: an empty directory they have is none, and does not keep
-/// the folder from following the trunk.
-pub(crate) fn own_work(mut draft: Vec<Change>) -> Vec<Change> {
-    draft.retain(|c| !matches!(&c.op, ChangeOp::Add(new) if new.kind == EntryKind::Dir));
-    draft
+/// The scan of the main folder without the empty directories the person has and `base` does not:
+/// they are theirs and stay on disk, but are no change. `None` when there is none.
+pub(crate) fn without_own_empty_dirs(base: &Manifest, scanned: &Manifest) -> Option<Manifest> {
+    let is_dir = |m: &Manifest, p: &RelPath| m.get(p).is_some_and(|e| e.kind == EntryKind::Dir);
+    let own: Vec<RelPath> = (scanned.entries.iter())
+        .filter(|(p, e)| e.kind == EntryKind::Dir && !is_dir(base, p))
+        .map(|(p, _)| p.clone())
+        .collect();
+    if own.is_empty() {
+        return None;
+    }
+    let mut kept = scanned.clone();
+    for path in &own {
+        kept.entries.remove(path);
+    }
+    // An empty directory of the trunk that now holds only these is still there.
+    for path in &own {
+        let mut above = path.parent();
+        while let Some(dir) = above {
+            let inside = format!("{}/", dir.as_str());
+            if (kept.entries.keys()).any(|p| p.as_str().starts_with(&inside)) {
+                break;
+            }
+            if let Some(entry) = base.get(&dir).filter(|_| is_dir(base, &dir)) {
+                kept.entries.insert(dir, *entry);
+                break;
+            }
+            above = dir.parent();
+        }
+    }
+    Some(kept)
+}
+
+/// What `sync` and `status` say of the paths a directory of the person keeps out.
+pub(crate) fn blocked_notice(paths: &[&str]) -> String {
+    let shown = paths
+        .iter()
+        .take(NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    tr!(es: "falta del tronco: {shown}. En su sitio hay una carpeta con contenido (lo que jig ignora también cuenta) y jig no la toca; muévela o vacíala y jig sync lo escribe", en: "missing from the trunk: {shown}. A directory with something in it is in the way (what jig ignores counts too) and jig leaves it alone; move or empty it and jig sync writes it")
 }
 
 /// Whether `dir` carries the marker of the main folder `card`.
@@ -230,7 +267,7 @@ impl FolderCtx<'_> {
         }
         let first = self.card.next_photo;
         let photo = self.photo(FOLLOW_REASON)?;
-        if !own_work(jig_core::draft(&self.base()?, &photo.manifest)).is_empty() {
+        if !jig_core::draft(&self.base()?, &photo.manifest).is_empty() {
             return Ok(());
         }
         let done = self.sync_inner(FOLLOW_REASON).map(drop);
@@ -422,7 +459,9 @@ fn closest_base(project: &Project, tip: TxId, folder: &Manifest) -> Result<(TxId
         id => (*project.store.manifest_at(TxId(id))?).clone(),
     };
     base.entries.extend(held);
-    if missing && !own_work(jig_core::draft(&base, folder)).is_empty() {
+    // An empty directory the older base lacks is no work that could be undone.
+    let work = |c: &Change| !matches!(&c.op, ChangeOp::Add(new) if new.kind == EntryKind::Dir);
+    if missing && jig_core::draft(&base, folder).iter().any(work) {
         return Err(JigError::new(
             ErrorCode::Conflict,
             msg!(es: "esta máquina no tiene toda la historia del proyecto, y sin ella no se distingue un archivo viejo de un cambio tuyo: baja la historia y repite", en: "this machine does not have the whole history of the project, and without it an old file cannot be told from a change of yours: get the history and try again").get(),
@@ -817,7 +856,7 @@ fn main_view(project: &Project) -> Result<Value> {
             true => jig_core::diff(&base, &tip_manifest).len(),
             false => 0,
         },
-        "draft": own_work(project.card_draft(&card)?).len(),
+        "draft": project.card_draft(&card)?.len(),
         "follow": card.follow,
     }))
 }
@@ -825,7 +864,7 @@ fn main_view(project: &Project) -> Result<Value> {
 /// The answer of `main_folder` with `dir`.
 fn adopted(project: &Project, adopted: bool, filled: bool, local: &[String]) -> Result<Value> {
     let draft = match project.main_card()? {
-        Some(card) => own_work(project.card_draft(&card)?),
+        Some(card) => project.card_draft(&card)?,
         None => Vec::new(),
     };
     Ok(json!({

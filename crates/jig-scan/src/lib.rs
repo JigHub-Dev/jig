@@ -19,7 +19,7 @@ mod tests;
 
 pub use apply::{
     ApplyOptions, ApplyOutcome, apply, apply_with, check_writable, ignored_among,
-    ignored_by_rule_files,
+    ignored_by_rule_files, is_occupied_dir,
 };
 pub use cache::StatCache;
 pub use respell::{Discard, Respelling, finish_renames, respell};

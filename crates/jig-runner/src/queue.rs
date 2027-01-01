@@ -127,6 +127,8 @@ pub struct NewJob {
     pub level: String,
     /// When it was queued, milliseconds since the Unix epoch.
     pub queued_ms: u64,
+    /// Among the jobs that wait, the lowest goes first; the oldest of equal rank.
+    pub rank: usize,
 }
 
 /// A job as `verify_status` shows it.
@@ -694,12 +696,11 @@ impl Queue {
                     && !e.overdue.iter().any(|r| *r == runner_of(runner))
             })
         };
-        // Verification goes before the jobs somebody asked for; within each, the oldest.
-        let found = s
-            .order
-            .iter()
-            .filter(takes)
-            .min_by_key(|id| s.jobs.get(*id).is_some_and(|e| e.one.is_some()));
+        // Verification goes before the jobs somebody asked for; within each, by rank and then the oldest.
+        let found = s.order.iter().filter(takes).min_by_key(|id| {
+            let entry = s.jobs.get(*id);
+            entry.map(|e| (e.one.is_some(), e.job.rank))
+        });
         let Some(id) = found.cloned() else {
             return Ok(None);
         };
@@ -1102,7 +1103,29 @@ mod tests {
             runs_on: runs_on.iter().map(|s| s.to_string()).collect(),
             level: "fast".into(),
             queued_ms: 0,
+            rank: 0,
         }
+    }
+
+    #[test]
+    fn the_lowest_rank_goes_first_and_the_oldest_of_equals() {
+        let q = Queue::default();
+        let ids: Vec<String> = [2, 1, 2, 0]
+            .into_iter()
+            .map(|rank| {
+                q.submit(NewJob {
+                    rank,
+                    ..job("demo", &[])
+                })
+            })
+            .collect();
+        let claimed: Vec<String> = (0..ids.len())
+            .map(|_| {
+                let one = q.claim("mini", &[], &list(&["demo"]), 0).unwrap();
+                one.expect("a job").0.job_id
+            })
+            .collect();
+        assert_eq!(claimed, [3, 1, 0, 2].map(|i: usize| ids[i].clone()));
     }
 
     #[test]

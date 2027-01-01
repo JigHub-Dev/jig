@@ -396,7 +396,9 @@ impl Project {
         let Some(reason) = self.exec_off() else {
             return Ok(ExecPermit::grant());
         };
-        let message = if reason == "host_only" {
+        let message = if reason == "windows" {
+            msg!(es: "jig en Windows todavía no ejecuta los comandos de un proyecto (setup, pruebas, verificación, resolutor); los corre un runner u otra máquina", en: "jig on Windows does not run a project's commands yet (setup, tests, verification, resolver); a runner or another machine runs them").get().to_string()
+        } else if reason == "host_only" {
             msg!(es: "este jigd solo aloja (host_only): no ejecuta comandos de ningún proyecto; los corre un runner o tu máquina", en: "this jigd only hosts (host_only): it runs no project’s commands; a runner or your machine runs them").get().to_string()
         } else {
             tr!(es: "este jigd no ejecuta comandos del proyecto {name}: quien administra el servidor lo permite con `jig project server-exec {name} on`; mientras, los corre un runner o tu máquina", en: "this jigd does not run commands of project {name}: whoever runs the server allows it with `jig project server-exec {name} on`; meanwhile a runner or your machine runs them",
@@ -1168,13 +1170,21 @@ impl FolderCtx<'_> {
             out.manifest = Arc::new(crate::winmount::keep_base_modes(&base, disk)?);
             out.manifest_hash = None;
         }
+        let mut trimmed = false;
+        if self.card.main
+            && let Some(kept) = crate::main_folder::without_own_empty_dirs(&base, &out.manifest)
+        {
+            out.manifest = Arc::new(kept);
+            out.manifest_hash = None;
+            trimmed = true;
+        }
         // Nothing changed since a scan whose manifest is already stored: no need to store it again.
         let hash = match out.manifest_hash {
             Some(hash) => hash,
             None => {
                 let hash = self.p.store.put_manifest_valid(&out.manifest)?;
                 // The cache remembers what the disk says, not what was made of it.
-                if !bits_from_base && !versioned {
+                if !bits_from_base && !versioned && !trimmed {
                     cache.note_manifest_hash(hash);
                 }
                 hash
@@ -1208,6 +1218,11 @@ impl FolderCtx<'_> {
         let mut manifest = Arc::unwrap_or_clone(out.manifest);
         if cfg!(windows) || jig_fs::windows_mount(&folder).is_some() {
             manifest = crate::winmount::keep_base_modes(&base, manifest)?;
+        }
+        if self.card.main
+            && let Some(kept) = crate::main_folder::without_own_empty_dirs(&base, &manifest)
+        {
+            manifest = kept;
         }
         Ok(manifest)
     }
@@ -1342,6 +1357,7 @@ impl FolderCtx<'_> {
                     .map(|cfg| cfg.preserve_mtime())
                     .unwrap_or(false),
             versioned: true,
+            clear_empty_dirs: self.card.main,
         };
         let path = self.path();
         let mut from = std::borrow::Cow::Borrowed(from);
@@ -1555,12 +1571,17 @@ impl FolderCtx<'_> {
         for path in &out.skipped_ignored {
             new_base.to_mut().entries.remove(path);
         }
+        // The main folder is not up to date while a directory of the person keeps a file out.
+        let base_tx = match self.blocked_paths(&out.skipped_dirty, to).is_empty() {
+            true => pending.base_tx,
+            false => self.card.base_tx,
+        };
         match new_base {
-            std::borrow::Cow::Owned(changed) => self.set_base(&changed, TxId(pending.base_tx))?,
+            std::borrow::Cow::Owned(changed) => self.set_base(&changed, TxId(base_tx))?,
             // As the intent named it, and stored under that name already.
             std::borrow::Cow::Borrowed(_) => {
                 self.card.base = pending.base;
-                self.card.base_tx = pending.base_tx;
+                self.card.base_tx = base_tx;
             }
         }
         if let Some(mut marked) = pending.marked.clone() {
@@ -1574,6 +1595,27 @@ impl FolderCtx<'_> {
         self.card.pending = None;
         self.save()?;
         Ok(out)
+    }
+
+    /// Of `paths`, the files and links of `tree` that the main folder lacks because a directory of
+    /// the person holds something where they go. None in any other folder.
+    pub(crate) fn blocked_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a RelPath>,
+        tree: &Manifest,
+    ) -> Vec<&'a str> {
+        if !self.card.main {
+            return Vec::new();
+        }
+        let folder = self.path();
+        (paths.into_iter())
+            .filter(|p| {
+                tree.get(p)
+                    .is_some_and(|e| e.kind != jig_types::EntryKind::Dir)
+            })
+            .filter(|p| jig_scan::is_occupied_dir(&p.to_fs_path(&folder)))
+            .map(RelPath::as_str)
+            .collect()
     }
 
     /// The ignore rules the rule files of a tree declare.

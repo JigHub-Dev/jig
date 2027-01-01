@@ -45,6 +45,7 @@ fn install(home: &Path, system: System, getconf: &str, ldd: &str) -> Output {
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
         .env("HOME", home)
+        .env("LANG", "es_ES.UTF-8")
         .env("JIG_VERSION", "1")
         .env("JIG_DOWNLOAD_BASE", "http://downloads.invalid")
         .output()
@@ -175,6 +176,7 @@ fn update_with_service(launchctl: &str) -> (Output, String) {
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
         .env("HOME", &home)
+        .env("LANG", "es_ES.UTF-8")
         .env("JIG_VERSION", "2")
         .env("JIG_DOWNLOAD_BASE", "http://downloads.invalid")
         .output()
@@ -243,6 +245,7 @@ fn first_install(os: &str, shell: &str, extra: Option<&str>) -> String {
         .env("PATH", path)
         .env("HOME", &home)
         .env("SHELL", shell)
+        .env("LANG", "es_ES.UTF-8")
         .env("JIG_VERSION", "1")
         .env("JIG_DOWNLOAD_BASE", "http://downloads.invalid")
         .output()
@@ -290,6 +293,52 @@ fn the_path_line_is_the_one_of_the_persons_shell() {
 fn nothing_is_said_about_a_path_that_already_has_it() {
     let said = first_install("Linux", "/bin/bash", Some(".jig/bin"));
     assert!(!said.contains("PATH"), "{said}");
+}
+
+/// What the installer says to an unknown option with the locale `locale`, on an `os` whose
+/// `defaults` lists `system_language` first.
+fn said_in(locale: &[(&str, &str)], os: &str, system_language: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    executable(&dir.path().join("uname"), &format!("echo {os}"));
+    executable(
+        &dir.path().join("defaults"),
+        &format!("printf '(\\n    \"{system_language}\",\\n    \"en-US\"\\n)\\n'"),
+    );
+    let out = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/install.sh"))
+        .arg("--nope")
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("HOME", dir.path())
+        .envs(locale.iter().copied())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn it_speaks_spanish_only_on_a_system_in_spanish() {
+    let spanish = "opción desconocida: --nope";
+    let english = "unknown option: --nope";
+    let es = ("LANG", "es_CO.UTF-8");
+    for (locale, os, system, says) in [
+        (vec![es], "Linux", "en-US", spanish),
+        (
+            vec![("LC_MESSAGES", "en_US.UTF-8"), es],
+            "Linux",
+            "es-ES",
+            english,
+        ),
+        (vec![("LC_ALL", "C"), es], "Darwin", "es-ES", english),
+        (vec![("LANG", "fr_FR.UTF-8")], "Darwin", "es-ES", english),
+        (vec![], "Darwin", "es-CO", spanish),
+        (vec![], "Darwin", "en-GB", english),
+        (vec![], "Linux", "es-ES", english),
+    ] {
+        let said = said_in(&locale, os, system);
+        assert!(said.contains(says), "{locale:?} {os} {system}: {said}");
+    }
 }
 
 fn downloads(system: System, getconf: &str, package: &str) {

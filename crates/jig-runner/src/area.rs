@@ -35,7 +35,8 @@ impl Area {
 
     /// The `RUSTUP_HOME` of the project: settings, overrides, downloads and toolchains of its own. Each
     /// toolchain of `machine` is cloned in (copy on write where the filesystem can), never linked: what a
-    /// job writes or installs stays with its project. One the machine updated is cloned again.
+    /// job writes or installs stays with its project. One the machine updated is cloned again. Its HTML
+    /// documentation stays behind (see [`DOCS`]).
     pub(crate) fn rustup(&self, machine: &Path) -> Result<PathBuf> {
         let own = self.root.join("rustup");
         let toolchains = own.join("toolchains");
@@ -71,14 +72,7 @@ impl Area {
             // Made aside and renamed into place: the project never sees part of a toolchain.
             let aside = tempfile::tempdir_in(&staging)?;
             let part = aside.path().join(&name);
-            let made = jig_fs::clone_dir(&source, &part).map(drop).or_else(|_| {
-                // Another volume, or a filesystem that cannot clone: a full copy.
-                if part.symlink_metadata().is_ok() {
-                    std::fs::remove_dir_all(&part)?;
-                }
-                copy_tree(&source, &part)
-            });
-            if let Err(e) = made {
+            if let Err(e) = clone_leaving_empty(&source, &part, DOCS) {
                 eprintln!(
                     "{}",
                     tr!(
@@ -210,6 +204,39 @@ pub(crate) struct JobPlace {
     pub(crate) written: PathBuf,
     /// Removes a fresh place when dropped.
     _guard: Option<tempfile::TempDir>,
+}
+
+/// The HTML documentation of a toolchain: tens of thousands of files that no build reads. rustup lists
+/// it as this one directory, so leaving it empty keeps the component updatable and removable.
+const DOCS: &[&str] = &["share", "doc", "rust", "html"];
+
+/// Clones the tree `from` to `to`, which must not exist, with the directory at `empty` below it created
+/// with nothing inside.
+fn clone_leaving_empty(from: &Path, to: &Path, empty: &[&str]) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    if let Some((first, rest)) = empty.split_first() {
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            let kind = entry.file_type()?;
+            if kind.is_dir() && entry.file_name() == *first {
+                clone_leaving_empty(&source, &target, rest)?;
+            } else if kind.is_dir() {
+                if jig_fs::clone_dir(&source, &target).is_err() {
+                    // Another volume, or a filesystem that cannot clone: a full copy.
+                    if target.symlink_metadata().is_ok() {
+                        std::fs::remove_dir_all(&target)?;
+                    }
+                    copy_tree(&source, &target)?;
+                }
+            } else if kind.is_symlink() {
+                jig_fs::os::symlink(std::fs::read_link(&source)?, &target)?;
+            } else if kind.is_file() {
+                jig_fs::clone_or_copy_file(&source, &target)?;
+            }
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
 }
 
 /// Copies the tree `from` to `to`, which must not exist: modes are kept and links are recreated, never
@@ -387,6 +414,34 @@ mod tests {
             assert_eq!(std::fs::read_to_string(kept).unwrap(), "machine");
         }
         assert!(two.join("toolchains/stable").is_dir());
+    }
+
+    #[test]
+    fn a_toolchain_is_cloned_without_its_html_documentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("rustup");
+        let toolchain = machine.join("toolchains/stable");
+        for file in [
+            "bin/rustc",
+            "share/doc/rust/html/std/index.html",
+            "share/doc/rust/COPYRIGHT.html",
+            "share/doc/cargo/README.md",
+        ] {
+            let path = toolchain.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        let area = Area::of(dir.path(), "https://one.test", "a", 0);
+        let own = area.rustup(&machine).unwrap().join("toolchains/stable");
+        for file in [
+            "bin/rustc",
+            "share/doc/rust/COPYRIGHT.html",
+            "share/doc/cargo/README.md",
+        ] {
+            assert_eq!(std::fs::read_to_string(own.join(file)).unwrap(), file);
+        }
+        let html = own.join("share/doc/rust/html");
+        assert_eq!(std::fs::read_dir(html).unwrap().count(), 0);
     }
 
     #[test]

@@ -808,10 +808,16 @@ pub fn sync(r: &Value) -> String {
     let conflicts = &r["conflicts"];
     let clashing = conflicts.as_array().map(Vec::len).unwrap_or(0) as u64;
     let tip = n(r, "tip");
+    let blocked = r["blocked"].as_array().map_or(0, Vec::len);
     let mut out = if clashing > 0 {
         head(
             bad(msg!(es: "Choque", en: "Clash").get()),
             &tr!(es: "al día con @{tip} · {} por arreglar", en: "synced to @{tip} · {} to fix", files(clashing)),
+        )
+    } else if blocked > 0 {
+        head(
+            bad(msg!(es: "Incompleta", en: "Incomplete").get()),
+            &tr!(es: "{} de @{tip} sin escribir", en: "{} of @{tip} not written", files(blocked as u64)),
         )
     } else if total == 0 {
         head(
@@ -839,7 +845,12 @@ pub fn sync(r: &Value) -> String {
     if clashing > 0 {
         out.push_str(&conflict_lines(conflicts));
     }
-    let skipped = r["skipped"].as_array().map(Vec::len).unwrap_or(0);
+    // The blocked ones have their own notice.
+    let skipped = r["skipped"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
+        .saturating_sub(blocked);
     if skipped > 0 {
         out.push_str(&plain(&tr!(
             es: "sin tocar: {} (la carpeta cambió o las reglas las ignoran)",
@@ -996,6 +1007,7 @@ pub(crate) fn unchecked_line(r: &Value) -> String {
     }
     let why = match r["check_skipped"].as_str() {
         Some("host_only") => msg!(es: "este servidor no ejecuta pruebas; las corre un runner", en: "this server does not run tests; a runner runs them").get(),
+        Some("windows") => msg!(es: "jig en Windows todavía no ejecuta los comandos de un proyecto", en: "jig on Windows does not run a project's commands yet").get(),
         Some("server_exec_off") => msg!(es: "este proyecto no puede ejecutar órdenes en el servidor", en: "this project cannot run commands on the server").get(),
         _ => return String::new(),
     };

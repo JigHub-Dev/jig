@@ -85,6 +85,10 @@ fn why_not(home: &Path, pid: u32) -> Option<&'static str> {
             msg!(es: "este comando lo ejecuta él mismo", en: "this command is run by it").get(),
         );
     }
+    // Windows has no `ps` and no `jig service`: what listens on this home was started by `jig`.
+    if cfg!(windows) {
+        return None;
+    }
     let command = Command::new("ps")
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .output()

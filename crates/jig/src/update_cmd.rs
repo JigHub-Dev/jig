@@ -218,9 +218,9 @@ fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(windows)]
 fn swap(target: &Path, staged: &Path) -> std::io::Result<()> {
     let old = beside(target, ".old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(target, &old)?;
-    std::fs::rename(staged, target).inspect_err(|_| {
+    let _ = jig_fs::remove_file(&old);
+    jig_fs::rename(target, &old)?;
+    jig_fs::rename(staged, target).inspect_err(|_| {
         let _ = std::fs::rename(&old, target);
     })
 }

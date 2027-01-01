@@ -279,7 +279,8 @@ fn start(args: &[String]) -> Result<()> {
             &tr!(es: "{go}edita y: jig land \"mensaje\"", en: "{go}edit, then: jig land \"message\""),
         ),
     };
-    crate::out(&format!("{kept}{after}"));
+    let unprotected = crate::main_cmd::unprotected_line();
+    crate::out(&format!("{kept}{unprotected}{after}"));
     Ok(())
 }
 

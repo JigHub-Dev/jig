@@ -119,6 +119,9 @@ struct App {
 fn main() -> ExitCode {
     // Before any thread: the environment is only changed now.
     jig_fs::ensure_home();
+    // Before any process is started: a `jigd` must not hold the pipes of whoever called `jig`.
+    #[cfg(windows)]
+    jig_fs::keep_std_handles();
     let args: Vec<String> = std::env::args().skip(1).collect();
     language::apply(None);
     // Git runs its remote helpers by name: `git-remote-jig` is this binary under another name.
@@ -135,6 +138,9 @@ fn main() -> ExitCode {
         .get(1)
         .is_some_and(|a| matches!(a.as_str(), "allow" | "deny" | "revoke"));
     if args.first().is_some_and(|a| a == "runner") && !admits {
+        if cfg!(windows) {
+            return ExitCode::from(not_on_windows("jig runner"));
+        }
         return ExitCode::from(runner_cmd::run(&args[1..]));
     }
     if args.first().is_some_and(|a| a == "clone") {
@@ -155,6 +161,14 @@ fn main() -> ExitCode {
         return ExitCode::from(login_cmd::run(&args[1..]));
     }
     ExitCode::from(run(&args))
+}
+
+/// Says that `what` is not in jig for Windows.
+fn not_on_windows(what: &str) -> u8 {
+    err(&refusal(
+        &tr!(es: "{what} todavía no está en jig para Windows: hazlo desde macOS, Linux o WSL2", en: "{what} is not in jig for Windows yet: do it from macOS, Linux or WSL2"),
+    ));
+    EXIT_OTHER
 }
 
 /// `file` (relative to the current directory or absolute) as a path inside `root`, when it is one.
@@ -685,6 +699,23 @@ impl App {
     }
 
     fn dispatch(&self) -> u8 {
+        if cfg!(windows)
+            && matches!(
+                self.cli.command,
+                Command::GitPull { .. }
+                    | Command::GitUpload { .. }
+                    | Command::GitExport { .. }
+                    | Command::GitImport { .. }
+                    | Command::GitIndex { .. }
+                    | Command::GitMirror { .. }
+                    | Command::GitMirrorSet { .. }
+                    | Command::GitMirrorOff
+                    | Command::GitMirrorStatus
+                    | Command::GitMirrorRun
+            )
+        {
+            return not_on_windows("jig git");
+        }
         let needs_folder = matches!(
             self.cli.command,
             Command::Status
@@ -739,8 +770,12 @@ impl App {
             Command::Main {
                 dir,
                 follow,
+                guard,
                 forget,
-            } => self.main_cmd(dir.as_deref(), *follow, *forget),
+            } => match guard {
+                Some(on) => self.main_guard_cmd(*on),
+                None => self.main_cmd(dir.as_deref(), *follow, *forget),
+            },
             Command::Watch => self.with_project(|p| self.run_watch(p)),
             Command::Approval(cmd) => self.approval(cmd),
             Command::Derive(cmd) => self.derive(cmd),
@@ -820,6 +855,9 @@ impl App {
                         disco::hint(&home, mode.as_deref(), cfg!(target_os = "linux"))
                 {
                     extra.push_str(note);
+                }
+                if cfg!(windows) {
+                    extra.push_str(&style::plain(msg!(es: "en Windows jig no ejecuta los comandos del proyecto (setup, pruebas, verificación)", en: "on Windows jig does not run the project's commands (setup, tests, verification)").get()));
                 }
                 let code = self.finish(r, |v| style::before_next(render_verify::start(v), &extra));
                 if let Some(e) = unlinked {
@@ -2448,7 +2486,17 @@ impl App {
         agent: &Option<String>,
     ) -> u8 {
         if global {
-            return match crate::hook_install::install_global() {
+            let uninstall = action == "uninstall";
+            // Taking the guards away is the person's, like turning one off.
+            if uninstall && !main_cmd::at_a_terminal() {
+                err(&format!("{}\n", main_cmd::PERSON_ONLY.get()));
+                return EXIT_USAGE;
+            }
+            let done = match uninstall {
+                true => crate::hook_install::uninstall_global(),
+                false => crate::hook_install::install_global(),
+            };
+            return match done {
                 Ok(text) => {
                     out(&text);
                     0
@@ -2650,6 +2698,9 @@ impl App {
                 std::env::current_dir().unwrap_or_else(|_| folder.root.clone()),
             )
         } else if let Some(cmd) = configured {
+            if cfg!(windows) {
+                return not_on_windows(msg!(es: "jig test con los comandos de jig.toml (usa jig test -- <comando>)", en: "jig test with the commands of jig.toml (use jig test -- <command>)").get());
+            }
             let mut p = Process::new("sh");
             p.arg("-c").arg(&cmd);
             (cmd, source, p, folder.root.clone())

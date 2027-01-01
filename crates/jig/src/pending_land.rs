@@ -246,7 +246,7 @@ fn write(file: &Path, id: &str, args: &Value) -> std::io::Result<()> {
     }
     let tmp = file.with_extension("new");
     std::fs::write(&tmp, json!({"id": id, "args": args}).to_string())?;
-    std::fs::rename(&tmp, file)
+    jig_fs::rename(&tmp, file)
 }
 
 #[cfg(test)]

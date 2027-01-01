@@ -133,6 +133,10 @@ gets a folder of its own with `jig start`. `jig clone` makes a main folder too.
   you had not landed and what jig does not keep, such as `.env` files (kept out when the project's `[scan]` blocks them).
 - `jig main <folder> --project <name>` joins a folder you already had, without changing any of its files.
 - `jig main --follow off` stops the updates. `jig main --forget` separates the folder from jig.
+- Agents are stopped from writing in it by their tool's hook, not by file permissions, so you and your editor are
+  not affected. Claude Code gets the hook in the folder. For Cursor, Codex CLI, Gemini CLI, GitHub Copilot CLI and
+  OpenCode, run `jig agent-kit install --global` (`uninstall --global` removes it; Codex asks you to approve the hook
+  with `/hooks`). Other tools cannot be stopped. `jig main --guard off` turns it off for that folder.
 
 Add `--notes -` to `land` to attach a longer explanation from standard input. To have the server test each change, set
 up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists every command.
@@ -150,7 +154,7 @@ up `[verify]` in the project's `jig.toml` (`jig help pruebas`). `jig help` lists
   move or empty it.
 - **Agent kit.** `jig start` installs instructions, a skill and Claude Code hooks outside the trunk. Folders are
   copy-on-write clones with their own ports and local files. In the main folder the kit installs only hooks, which
-  send agents to `jig start`.
+  send agents to `jig start` where the tool runs them.
 - **Push to another server.** `jig push <url> <project>` takes a project to another jig server with its whole history.
   No Git involved. The first push (and any change of the publishing rules) is rehearsed with `--dry-run` and repeated with
   `--confirm <id>`; later pushes send only what is new.

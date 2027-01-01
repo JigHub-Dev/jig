@@ -290,10 +290,11 @@ pub enum Command {
     },
     /// `jig folders`.
     Folders,
-    /// `jig main [<dir>] | --follow on|off | --forget`: the main folder of a project.
+    /// `jig main [<dir>] | --follow on|off | --guard on|off | --forget`: the main folder of a project.
     Main {
         dir: Option<String>,
         follow: Option<bool>,
+        guard: Option<bool>,
         forget: bool,
     },
     /// `jig board`.
@@ -333,7 +334,7 @@ pub struct SplitGroupArg {
     pub motive: Option<String>,
 }
 
-const MAIN_USAGE: Text = msg!(es: "uso: jig main [<carpeta>] [--project P]  ·  jig main --follow on|off  ·  jig main --forget", en: "usage: jig main [<folder>] [--project P]  ·  jig main --follow on|off  ·  jig main --forget");
+const MAIN_USAGE: Text = msg!(es: "uso: jig main [<carpeta>] [--project P]  ·  jig main --follow on|off  ·  jig main --guard on|off  ·  jig main --forget", en: "usage: jig main [<folder>] [--project P]  ·  jig main --follow on|off  ·  jig main --guard on|off  ·  jig main --forget");
 
 const HOOK_USAGE: Text = msg!(es: "uso: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>", en: "usage: jig hook <pre-tool-use|post-tool-use|session-start|stop|subagent-start|subagent-stop>");
 
@@ -692,6 +693,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut trunk_flag: Option<String> = None;
     let mut link_flag: Option<String> = None;
     let (mut main_follow, mut main_forget): (Option<bool>, bool) = (None, false);
+    let mut main_guard: Option<bool> = None;
     let mut metrics_flags = crate::metrics_cmd::Flags::default();
     let mut green = false;
     let mut push_remote: Option<String> = None;
@@ -852,6 +854,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 });
             }
             "--follow" => follow_flag = true,
+            "--guard" if positional.first().is_some_and(|c| c == "main") => {
+                main_guard = Some(match value(&mut iter, "--guard")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(MAIN_USAGE.get().into()),
+                });
+            }
             "--forget" if positional.first().is_some_and(|c| c == "main") => main_forget = true,
             "--wait-ms" => {
                 wait_ms_flag = Some(
@@ -1134,14 +1143,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         Some("folders") => no_args(&rest, Command::Folders, "folders")?,
         Some("main") => match (rest.as_slice(), main_follow, main_forget) {
-            ([], follow, forget) if follow.is_none() || !forget => Command::Main {
-                dir: None,
-                follow,
-                forget,
-            },
-            ([dir], None, false) => Command::Main {
+            ([], follow, forget)
+                if u8::from(follow.is_some())
+                    + u8::from(main_guard.is_some())
+                    + u8::from(forget)
+                    <= 1 =>
+            {
+                Command::Main {
+                    dir: None,
+                    follow,
+                    guard: main_guard,
+                    forget,
+                }
+            }
+            ([dir], None, false) if main_guard.is_none() => Command::Main {
                 dir: Some(dir.clone()),
                 follow: None,
+                guard: None,
                 forget: false,
             },
             _ => return Err(MAIN_USAGE.get().into()),
@@ -1390,8 +1408,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some("agent-kit") => match rest.as_slice() {
             [a] if (a == "install" && !(global && (cursor_flag || print_permissions)))
-                || ((a == "show" || a == "uninstall")
-                    && !(global || cursor_flag || print_permissions)) =>
+                || (a == "uninstall" && !(cursor_flag || print_permissions))
+                || (a == "show" && !(global || cursor_flag || print_permissions)) =>
             {
                 Command::AgentKit {
                     action: a.clone(),
@@ -1401,7 +1419,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
             }
             _ => {
-                return Err(msg!(es: "uso: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show", en: "usage: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall | show").get().into());
+                return Err(msg!(es: "uso: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall [--global] | show", en: "usage: jig agent-kit install [--global | --cursor | --print-permissions] | uninstall [--global] | show").get().into());
             }
         },
         Some("cat") if base_flag => match rest.as_slice() {
@@ -1929,8 +1947,18 @@ mod tests {
         let is = |dir: Option<&str>, follow, forget| Command::Main {
             dir: dir.map(str::to_string),
             follow,
+            guard: None,
             forget,
         };
+        assert_eq!(
+            main(&["main", "--guard", "off"]).unwrap(),
+            Command::Main {
+                dir: None,
+                follow: None,
+                guard: Some(false),
+                forget: false,
+            }
+        );
         assert_eq!(main(&["main"]).unwrap(), is(None, None, false));
         assert_eq!(main(&["main", "d"]).unwrap(), is(Some("d"), None, false));
         assert_eq!(
@@ -1943,6 +1971,10 @@ mod tests {
             &["main", "d", "--forget"],
             &["main", "--follow", "si"],
             &["main", "--follow", "on", "--forget"],
+            &["main", "--guard", "si"],
+            &["main", "--guard", "off", "--forget"],
+            &["main", "--guard", "off", "--follow", "on"],
+            &["main", "d", "--guard", "off"],
         ] {
             assert!(main(bad).is_err(), "{bad:?}");
         }

@@ -540,7 +540,8 @@ impl App {
                 "{}\n{}{}{left_out}{}",
                 style::good(&path),
                 style::plain(&summary),
-                style::plain(msg!(es: "esta es su carpeta principal, se pone al día sola; cada agente trabaja aparte con jig start \"tarea\"", en: "this is its main folder, it updates itself; each agent works apart with jig start \"task\"").get()),
+                style::plain(msg!(es: "esta es su carpeta principal, se pone al día sola; cada agente trabaja aparte con jig start \"tarea\"", en: "this is its main folder, it updates itself; each agent works apart with jig start \"task\"").get())
+                    + &crate::main_cmd::unprotected_line(),
                 style::next(msg!(es: "edita ahí y luego jig land \"por qué\"", en: "edit there, then jig land \"why\"").get()),
             )
         })

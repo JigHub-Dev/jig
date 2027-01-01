@@ -721,7 +721,7 @@ impl BlobStore {
         let mut queue = locked(&self.pending[stripe_of(&dest)]);
         let placing = self.placing.read().unwrap_or_else(|e| e.into_inner());
         self.published.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = fs::rename(tmp, &dest) {
+        if let Err(e) = jig_fs::rename(tmp, &dest) {
             self.published.fetch_sub(1, Ordering::SeqCst);
             self.forget_usage();
             return Err(e.into());
@@ -840,7 +840,7 @@ impl BlobStore {
             // Counted in, not forgotten: forgetting makes the store be counted again.
             self.tally
                 .add(&mut self.tally.lock(), &dest, bytes.len() as u64);
-            if let Err(e) = fs::rename(&tmp, &dest) {
+            if let Err(e) = jig_fs::rename(&tmp, &dest) {
                 self.forget_usage();
                 return Err(e.into());
             }

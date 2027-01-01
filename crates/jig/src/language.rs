@@ -18,7 +18,13 @@ const AUTO_PHOTOS: &str = "auto_photos";
 pub(crate) fn apply(home_flag: Option<&str>) {
     let var = |name: &str| std::env::var(name).ok();
     let chosen = default_home(home_flag).and_then(|home| lang::saved_in(&home));
-    let locale = [var("LC_ALL"), var("LC_MESSAGES"), var("LANG")];
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut locale = [var("LC_ALL"), var("LC_MESSAGES"), var("LANG")];
+    // Windows says its language in no variable.
+    #[cfg(windows)]
+    if locale.iter().all(Option::is_none) && jig_fs::ui_is_spanish() {
+        locale[2] = Some("es".into());
+    }
     lang::set_process(lang::choose(
         var("JIG_LANG").as_deref(),
         chosen.as_deref(),

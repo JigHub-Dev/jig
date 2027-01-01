@@ -72,7 +72,7 @@ pub fn write_atomic(path: &Path, data: &[u8], opts: WriteOptions) -> io::Result<
         // Before the rename, always. With `durable` the single drive flush below covers it.
         crate::barrier_fsync(&f)?;
         step("barrier");
-        std::fs::rename(&tmp, path)?;
+        crate::rename(&tmp, path)?;
         step("rename");
         if opts.durable {
             crate::sync_dir(dir)?;

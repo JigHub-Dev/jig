@@ -54,6 +54,27 @@ It refuses if the project already has a main folder that exists, and for the hom
 inside jig's home, the work root or another jig folder. With `.git` present, jig's files are added to
 `.git/info/exclude`.
 
+**Keeping agents out.** The decision is one (`main_guard` in `crates/jig/src/hook_cmd.rs`): by path, less what
+jig ignores, and for command lines only what is known to write (`scope::main_write`). Each tool hands its call
+over and is told no in its own format (`crates/jig-agentkit/src/agents.rs`, with the page each format comes from):
+
+| Tool | Hook | Where |
+| --- | --- | --- |
+| Claude Code | `PreToolUse` | `.claude/settings.local.json` of the folder |
+| Cursor | `preToolUse` | user `hooks.json`; also the folder's if it has `.cursor/` |
+| Codex CLI | `PreToolUse` | user `hooks.json`, once approved with `/hooks` |
+| Gemini CLI | `BeforeTool` | user `settings.json` |
+| GitHub Copilot CLI | `preToolUse` | user `hooks/jig.json` |
+| OpenCode (version 2) | `execute.before` | user plugin `jig-main-folder.js` |
+
+User files are written only by `jig agent-kit install --global`, for the tools whose configuration directory
+exists. `jig main`, `init` and `clone` name the ones without the hook, and two that are never counted as
+stopped: Codex (the hook waits for the person's approval, which jig cannot see) and an OpenCode whose
+`--version` says 1 or nothing. A file write whose path jig cannot read is refused when the session is in a main
+folder. The fields a Cursor or Copilot file edit
+carries are not in their documentation: jig reads `file_path` and `path`. Other tools have no hook here and can
+write. The switch is the file `.jig/guard-off` of the folder.
+
 **Following the trunk.** After a change enters (land, revert, or a pull into a copy) and when `jigd` starts, one
 thread waits a few seconds to gather notices, then syncs each main folder that follows and is clean. It does not
 poll. If the folder is locked, it tries again on the next notice. A copy of a server learns of other people's

@@ -578,7 +578,7 @@ pub fn land(r: &Value) -> String {
     let untested = r["untested"].is_object()
         || matches!(
             r["check_skipped"].as_str(),
-            Some("host_only" | "server_exec_off")
+            Some("host_only" | "server_exec_off" | "windows")
         );
     if r["landed"] == true && !r["trunk"].is_object() && !untested && r["will_verify"] == false {
         out.push_str(&plain(msg!(es: "sin pruebas automáticas: nadie prueba este cambio", en: "no automatic tests: nobody tests this change").get()));

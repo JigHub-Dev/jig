@@ -336,3 +336,28 @@ impl ExitStatusExt for ExitStatus {
         None
     }
 }
+
+/// Whether Windows shows itself in Spanish: it sets no `LANG` to read.
+pub fn ui_is_spanish() -> bool {
+    /// `LANG_SPANISH`, the primary language of a language id.
+    const SPANISH: u16 = 0x0a;
+    // SAFETY: takes nothing.
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    id & 0x03ff == SPANISH
+}
+
+/// Keeps this process's standard handles from what it starts: Windows hands every inheritable handle
+/// to a child, so a `jigd` left running would hold open the pipe somebody reads this output from.
+/// A child given `Stdio::inherit` still gets them: `std` duplicates them for it.
+pub fn keep_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console as console;
+    for which in [
+        console::STD_INPUT_HANDLE,
+        console::STD_OUTPUT_HANDLE,
+        console::STD_ERROR_HANDLE,
+    ] {
+        // SAFETY: the handle of this process or none; the call fails harmlessly on what is not one.
+        unsafe { SetHandleInformation(console::GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
+}

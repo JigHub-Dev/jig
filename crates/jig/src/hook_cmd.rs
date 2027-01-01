@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use jig_agentkit::Lang;
+use jig_agentkit::agents::Tool;
 use jig_agentkit::hooks::{self, PreCtx};
 use jig_agentkit::scope::{self, ScopeCtx};
 use jig_agentkit::texts;
@@ -99,11 +100,24 @@ fn is_main(root: &Path) -> bool {
         .is_some_and(|v| v["main"] == true)
 }
 
+/// In `.jig/` of a main folder: the person turned the guard off there (`jig main --guard off`).
+pub(crate) const GUARD_OFF: &str = "guard-off";
+
+/// Whether agents are kept out of the main folder at `root`.
+pub(crate) fn guard_on(root: &Path) -> bool {
+    !root.join(".jig").join(GUARD_OFF).exists()
+}
+
 /// The main folder `path` is in, unless jig ignores the path there: what no agent writes. It goes by
 /// the path, not by where the session or the command is.
 fn guarded(path: &Path) -> Option<PathBuf> {
-    let folder = find_folder(path).filter(|f| !f.refused && is_main(&f.root))?;
+    let folder =
+        find_folder(path).filter(|f| !f.refused && is_main(&f.root) && guard_on(&f.root))?;
     let rel = path.strip_prefix(&folder.root).ok()?.to_str()?;
+    // Ignored by jig, but it says what the folder is.
+    if Path::new(rel).starts_with(".jig") {
+        return Some(folder.root);
+    }
     let mut asked = vec![rel.to_string()];
     // A rule such as `target/` only matches a directory: asked by something inside it.
     if !path.is_file() {
@@ -115,25 +129,32 @@ fn guarded(path: &Path) -> Option<PathBuf> {
     (!ignored).then_some(folder.root)
 }
 
-/// Denies the tool call that would write into a main folder.
-fn main_guard(input: &Value, cwd: &Path, home: Option<&Path>) -> Option<String> {
+/// Denies, the way `tool` is told no, the call that would write into a main folder.
+fn main_guard(tool: Tool, input: &Value, cwd: &Path, home: Option<&Path>) -> Option<String> {
     let ctx = ScopeCtx {
         home,
         mine: Path::new(""),
         jig_root_of: &guarded,
     };
-    let tool_input = &input["tool_input"];
-    let root = match input["tool_name"].as_str() {
-        Some("Edit" | "Write" | "NotebookEdit") => {
-            let file = tool_input["file_path"]
-                .as_str()
-                .or_else(|| tool_input["notebook_path"].as_str())?;
-            scope::edit_violation(file, cwd, &ctx)
-        }
-        Some("Bash") | None => scope::main_write(tool_input["command"].as_str()?, cwd, &ctx),
-        _ => None,
-    }?;
-    Some(hooks::deny_output(texts::main_folder(kit_info(&root).0)))
+    let call = tool.call(input);
+    let root = call
+        .files
+        .iter()
+        .find_map(|file| scope::edit_violation(file, cwd, &ctx))
+        .or_else(|| {
+            let dir = call
+                .dir
+                .as_deref()
+                .map_or_else(|| cwd.to_path_buf(), |d| hooks::resolve_dir(cwd, d, home));
+            scope::main_write(call.command.as_deref()?, &dir, &ctx)
+        })
+        // A write whose file jig cannot tell, from a session in a main folder.
+        .or_else(|| {
+            (call.writes && call.files.is_empty())
+                .then(|| guarded(cwd))
+                .flatten()
+        })?;
+    Some(tool.deny(texts::main_folder(kit_info(&root).0)))
 }
 
 /// Speaks the language of the project's kit on this thread: what an agent reads from a hook is all in
@@ -631,9 +652,12 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(tool) = Tool::of_event(event) {
+        return main_guard(tool, &input, &cwd, home.as_deref());
+    }
     match event {
         "pre-tool-use" => {
-            if let Some(denied) = main_guard(&input, &cwd, home.as_deref()) {
+            if let Some(denied) = main_guard(Tool::Claude, &input, &cwd, home.as_deref()) {
                 return Some(denied);
             }
             // In a main folder the rules of a working folder do not hold: no land is asked there.
@@ -792,7 +816,7 @@ fn handle(event: &str, deadline: Instant) -> Option<String> {
                 }
             };
             if is_main(&folder.root) {
-                return Some(said(texts::main_folder(lang)));
+                return guard_on(&folder.root).then(|| said(texts::main_folder(lang)));
             }
             if subagent_settings(&folder.root).enabled {
                 export_identity(input["session_id"].as_str());

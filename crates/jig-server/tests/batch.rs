@@ -635,13 +635,29 @@ fn a_batch_equals_landing_the_same_changes_one_at_a_time() {
     }
 }
 
+/// Waits until the `land` of `folder` is in the queue, so that the next one is behind it.
+fn wait_queued(d: &Daemon, folder: &str) {
+    assert!(
+        common::wait_until(Duration::from_secs(60), || {
+            d.ok("queue", json!({"project": "demo"}))["waiting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["folder"] == folder)
+        }),
+        "{folder} never waited in the queue"
+    );
+}
+
 /// A server that dies before the records of a batch are written, and halfway through writing them:
 /// none of them was answered, none is in the trunk, and each enters once when it is asked again.
 #[test]
 fn a_batch_cut_before_its_flush_answers_nobody_and_enters_each_change_once() {
     for (point, entered) in [("land_before_append", 0), ("group_between", 0)] {
         let mut d = Daemon::launch();
-        let p = synthetic_project(&[("jig.toml", "[batch]\nwindow_ms = 1500\n")]);
+        // The window is only waited when the batch runs something; it closes when all six are in.
+        let toml = "[commands]\ncheck = \"true\"\n[batch]\nwindow_ms = 5000\nmax_size = 6\n";
+        let p = synthetic_project(&[("jig.toml", toml)]);
         d.import("demo", p.path(), true);
         let n = 6;
         let folders: Vec<(String, PathBuf)> = (0..n)
@@ -651,9 +667,13 @@ fn a_batch_cut_before_its_flush_answers_nobody_and_enters_each_change_once() {
             write(path, &format!("own/{i}.txt"), &format!("contenido {i}"));
         }
         let args = |i: usize| json!({"folder": folders[i].0, "motive": format!("cambio {i}")});
+        let (bystander, _) = d.start("demo", "nada", "otro-agente");
         d.stop();
         d.set_env("JIG_FAULT", point);
         d.restart();
+        // Somebody else's land, one that writes no record: the first of the six waits for the rest.
+        let r = d.ok("land", json!({"folder": bystander, "motive": "nada"}));
+        assert_eq!(r["nothing_to_land"], true, "{r}");
         let asking: Vec<_> = (0..n)
             .map(|i| common::send_and_forget(&d.socket(), &format!("req-{i}"), "land", args(i)))
             .collect();
@@ -671,11 +691,20 @@ fn a_batch_cut_before_its_flush_answers_nobody_and_enters_each_change_once() {
         let first = each_adds_its_own(&d);
         assert_eq!(first.len(), entered, "{point}");
 
-        for i in 0..n {
-            let r = d.call_with_id(&format!("req-{i}"), "land", args(i));
+        // Asked again all at once, as they were: one by one, each would wait the window.
+        let replies: Vec<Value> = std::thread::scope(|s| {
+            let asked: Vec<_> = (0..n)
+                .map(|i| {
+                    let (d, args) = (&d, &args);
+                    s.spawn(move || d.call_with_id(&format!("req-{i}"), "land", args(i)))
+                })
+                .collect();
+            asked.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, r) in replies.iter().enumerate() {
             assert_eq!(r["ok"], true, "{point}: {r}");
             if let Some(at) = first.iter().position(|k| *k == i) {
-                assert_eq!(tx_of(&r), at as u64 + 2, "{point}: {r}");
+                assert_eq!(tx_of(r), at as u64 + 2, "{point}: {r}");
             }
         }
         let mut order = each_adds_its_own(&d);
@@ -812,7 +841,7 @@ fn kill_nine_rounds(rounds: usize) {
 #[test]
 fn a_clash_with_a_member_the_gate_removes_is_not_returned_to_the_author() {
     let d = Arc::new(Daemon::launch());
-    let toml = "[commands]\ncheck = \"if [ -e broken.txt ]; then echo 'broken.txt is here' >&2; exit 3; fi; sleep 0.1\"\n[batch]\nwindow_ms = 1500\n";
+    let toml = "[commands]\ncheck = \"if [ -e broken.txt ]; then echo 'broken.txt is here' >&2; exit 3; fi; sleep 0.1\"\n[batch]\nwindow_ms = 5000\nmax_size = 2\n";
     let p = synthetic_project(&[("jig.toml", toml), ("shared.txt", "uno\ndos\ntres\n")]);
     d.import("demo", p.path(), true);
     let a = d.start("demo", "rompe", "agente-a");
@@ -823,7 +852,7 @@ fn a_clash_with_a_member_the_gate_removes_is_not_returned_to_the_author() {
     warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
-    std::thread::sleep(Duration::from_millis(400));
+    wait_queued(&d, &a.0);
     let second = d.call("land", json!({"folder": b.0, "motive": "B"}));
     let first = first.join().unwrap();
     assert_eq!(first["error"]["code"], "CheckFailed", "{first}");
@@ -839,7 +868,7 @@ fn a_clash_with_a_member_the_gate_removes_is_not_returned_to_the_author() {
 #[test]
 fn a_clash_with_a_member_that_enters_is_still_a_conflict() {
     let d = Arc::new(Daemon::launch());
-    let toml = "[commands]\ncheck = \"sleep 0.1\"\n[batch]\nwindow_ms = 1500\n";
+    let toml = "[commands]\ncheck = \"sleep 0.1\"\n[batch]\nwindow_ms = 5000\nmax_size = 2\n";
     let p = synthetic_project(&[("jig.toml", toml), ("shared.txt", "uno\ndos\ntres\n")]);
     d.import("demo", p.path(), true);
     let a = d.start("demo", "primero", "agente-a");
@@ -849,7 +878,7 @@ fn a_clash_with_a_member_that_enters_is_still_a_conflict() {
     warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
-    std::thread::sleep(Duration::from_millis(400));
+    wait_queued(&d, &a.0);
     let second = d.call("land", json!({"folder": b.0, "motive": "B"}));
     assert_eq!(first.join().unwrap()["ok"], true);
     assert_eq!(second["error"]["code"], "Conflict", "{second}");
@@ -913,7 +942,7 @@ fn an_empty_land_says_nothing_to_land_and_a_batch_response_is_compact() {
 #[test]
 fn an_empty_land_beside_a_culprit_is_not_told_to_retry() {
     let d = Arc::new(Daemon::launch());
-    let toml = "[commands]\ncheck = \"if [ -e broken.txt ]; then exit 3; fi\"\n[batch]\nwindow_ms = 1500\n";
+    let toml = "[commands]\ncheck = \"if [ -e broken.txt ]; then exit 3; fi\"\n[batch]\nwindow_ms = 5000\nmax_size = 2\n";
     let p = synthetic_project(&[("jig.toml", toml)]);
     d.import("demo", p.path(), true);
     let a = d.start("demo", "rompe", "agente-a");
@@ -922,7 +951,7 @@ fn an_empty_land_beside_a_culprit_is_not_told_to_retry() {
     warm_up(&d);
     let (da, fa) = (Arc::clone(&d), a.0.clone());
     let first = std::thread::spawn(move || da.call("land", json!({"folder": fa, "motive": "A"})));
-    std::thread::sleep(Duration::from_millis(400));
+    wait_queued(&d, &a.0);
     let second = d.call("land", json!({"folder": b.0, "motive": "B"}));
     assert_eq!(first.join().unwrap()["error"]["code"], "CheckFailed");
     assert_eq!(second["ok"], true, "{second}");

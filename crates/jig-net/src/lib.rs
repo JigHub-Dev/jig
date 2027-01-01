@@ -36,6 +36,10 @@ const SYSTEM_BUNDLES: [&str; 4] = [
 /// A TLS client that trusts `ca_file` when given (a private CA) and the system's roots otherwise. There is no
 /// way to switch the check off.
 pub fn tls_connector(ca_file: Option<&Path>) -> std::result::Result<TlsConnector, String> {
+    #[cfg(windows)]
+    if ca_file.is_none() {
+        return connector(system_store()?);
+    }
     let mut roots = rustls::RootCertStore::empty();
     let path = match ca_file {
         Some(path) => path,
@@ -66,6 +70,26 @@ pub fn tls_connector(ca_file: Option<&Path>) -> std::result::Result<TlsConnector
             tr!(es: "{} no trae ningún certificado", en: "{} has no certificate", path.display()),
         );
     }
+    connector(roots)
+}
+
+/// The roots Windows keeps in its own store; one rustls does not like is left out.
+#[cfg(windows)]
+fn system_store() -> std::result::Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let found = jig_fs::system_roots().map_err(
+        |e| tr!(es: "no se pudo leer el almacén de certificados de Windows: {e}", en: "could not read the certificate store of Windows: {e}"),
+    )?;
+    roots.add_parsable_certificates(found.into_iter().map(CertificateDer::from));
+    if roots.is_empty() {
+        return Err(
+            msg!(es: "el almacén de certificados de Windows está vacío: indica un archivo de CA", en: "the certificate store of Windows is empty: give a CA file").get().into(),
+        );
+    }
+    Ok(roots)
+}
+
+fn connector(roots: rustls::RootCertStore) -> std::result::Result<TlsConnector, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

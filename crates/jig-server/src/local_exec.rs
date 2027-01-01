@@ -39,7 +39,8 @@ struct LocalExecutor;
 
 impl Executor for LocalExecutor {
     fn refusal(&self) -> Option<&'static str> {
-        None
+        // Project commands are `sh -c` lines and need the limits of a process group.
+        cfg!(windows).then_some("windows")
     }
 
     fn shell(&self, spec: &RunSpec<'_>) -> Result<CommandOutcome> {

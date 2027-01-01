@@ -105,6 +105,7 @@ fn a_checked_out_folder_is_what_an_apply_from_nothing_leaves() {
     let options = ApplyOptions {
         preserve_mtime: false,
         versioned: true,
+        clear_empty_dirs: false,
     };
     apply_with(&applied, &Manifest::new(), &tree, &s.store, options).unwrap();
     let before = now_ns();

@@ -109,6 +109,76 @@ fn it_follows_the_trunk_only_while_it_holds_nothing_of_its_own() {
 }
 
 #[test]
+fn empty_directories_of_the_person_are_no_change_of_the_main_folder() {
+    let d = demo();
+    let (folder, dir) = d.start("demo", "a directory of the trunk", "a1");
+    std::fs::create_dir(dir.join("kept")).unwrap();
+    d.ok(
+        "land",
+        json!({"folder": folder, "motive": "empty directory"}),
+    );
+    // In the folder of an agent a new empty directory is a change.
+    std::fs::create_dir(dir.join("agents")).unwrap();
+    let status = d.ok("status", json!({"folder": folder}));
+    assert_eq!(status["draft"]["total"], 1, "{status}");
+    d.ok("discard", json!({"folder": folder, "all": true}));
+    d.ok("release", json!({"folder": folder}));
+
+    let at = tempfile::tempdir().unwrap();
+    let main = at.path().join("demo");
+    adopt(&d, &main);
+    std::fs::create_dir_all(main.join("mine/deeper")).unwrap();
+    std::fs::create_dir(main.join("kept/inside")).unwrap();
+    let status = d.ok("status", json!({"folder": "demo-00"}));
+    assert_eq!(status["draft"]["total"], 0, "{status}");
+    let answer = d.ok("main_folder", json!({"project": "demo"}));
+    assert_eq!(answer["main"]["draft"], 0, "{answer}");
+
+    // One the trunk has is still a change when deleted, and the person's own do not enter with it.
+    std::fs::remove_dir_all(main.join("kept")).unwrap();
+    let status = d.ok("status", json!({"folder": "demo-00"}));
+    assert_eq!(status["draft"]["total"], 1, "{status}");
+    d.ok("land", json!({"folder": "demo-00", "motive": "delete it"}));
+    assert!(main.join("mine/deeper").is_dir());
+    let (_, other) = d.start("demo", "look at the trunk", "a2");
+    assert!(!other.join("mine").exists() && !other.join("kept").exists());
+}
+
+#[test]
+fn a_directory_of_the_person_gives_way_to_a_trunk_file_only_when_empty() {
+    let d = demo();
+    let at = tempfile::tempdir().unwrap();
+    let main = at.path().join("demo");
+    adopt(&d, &main);
+    land(&d, ".gitignore", "*.log\n");
+    assert!(wait_until(FOLLOWED, || main.join(".gitignore").is_file()
+        && read(&main, ".gitignore") == "*.log\n"));
+
+    std::fs::create_dir_all(main.join("empty/deeper")).unwrap();
+    land(&d, "empty", "a file\n");
+    assert!(wait_until(FOLLOWED, || main.join("empty").is_file()));
+
+    write(&main, "held/mine.log", "ignored\n");
+    land(&d, "held", "a file\n");
+    let synced = d.ok("sync", json!({"folder": "demo-00"}));
+    assert_eq!(synced["blocked"], json!(["held"]), "{synced}");
+    assert_eq!(read(&main, "held/mine.log"), "ignored\n");
+    let status = d.ok("status", json!({"folder": "demo-00"}));
+    assert_eq!(status["blocked"], json!(["held"]), "{status}");
+    assert_eq!(status["draft"]["total"], 0, "{status}");
+    assert!(
+        status["base_tx"].as_u64() < status["tip"].as_u64(),
+        "{status}"
+    );
+
+    std::fs::remove_file(main.join("held/mine.log")).unwrap();
+    d.ok("sync", json!({"folder": "demo-00"}));
+    assert_eq!(read(&main, "held"), "a file\n");
+    let status = d.ok("status", json!({"folder": "demo-00"}));
+    assert_eq!(status["base_tx"], status["tip"], "{status}");
+}
+
+#[test]
 fn no_operation_deletes_the_main_folder() {
     let mut d = demo();
     let person = synthetic_project(&[]);

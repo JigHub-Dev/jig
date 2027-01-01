@@ -1,11 +1,13 @@
-//! What jig installs for Cursor: a project rule with the same text as the Claude Code one and a
-//! `sessionStart` hook. Formats: project rules are `.mdc` files with frontmatter; `.cursor/hooks.json`
-//! is `{"version": 1, "hooks": {"sessionStart": [{"command": …, "timeout": <s>}]}}` and the hook answers
-//! `{"additional_context": …}`.
+//! What jig installs for Cursor: a project rule with the same text as the Claude Code one, a
+//! `sessionStart` hook and the `preToolUse` one that keeps agents out of a main folder. Formats: project
+//! rules are `.mdc` files with frontmatter; `.cursor/hooks.json` is
+//! `{"version": 1, "hooks": {"sessionStart": [{"command": …, "timeout": <s>}]}}` and that hook answers
+//! `{"additional_context": …}`. The other one is in [`crate::agents`].
 
 use jig_types::tr;
 use serde_json::{Map, Value, json};
 
+use crate::agents::{self, Tool};
 use crate::hooks::{HOOK_TIMEOUT_S, quote};
 use crate::scope::short_hash;
 use crate::settings::Lang;
@@ -101,14 +103,16 @@ pub fn merge_hooks(
     if !list.is_empty() {
         hooks.insert(EVENT.into(), Value::Array(list));
     }
-    if hooks.is_empty() && obj.keys().all(|k| k == "version") {
-        return Ok(None);
-    }
+    let empty = hooks.is_empty() && obj.keys().all(|k| k == "version");
     obj.entry("version").or_insert(json!(1));
     obj.insert("hooks".into(), Value::Object(hooks));
-    let mut text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    text.push('\n');
-    Ok(Some(text))
+    // The guard before the tools goes in and out together with the session one.
+    let session = if empty {
+        None
+    } else {
+        Some(format!("{root:#}\n"))
+    };
+    agents::merge(Tool::Cursor, session.as_deref(), jig_bin, install).map_err(|_| bad())
 }
 
 // lang:end

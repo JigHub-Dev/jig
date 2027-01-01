@@ -295,6 +295,93 @@ fn an_agent_reads_and_builds_in_the_main_folder_and_writes_in_its_own() {
     let (start, _) = env.hook("session-start", &input, false);
     assert!(start.stdout.contains("jig start") && !start.stdout.contains("jig land"));
     assert_eq!(env.hook("stop", &input, false).0.stdout, "");
+
+    // Cursor runs the hooks of Claude Code with its own names of the tools.
+    assert!(call("Shell", json!({"command": "rm a.rs"})).is_some());
+    // Every other tool is told no its own way, and only for the main folder.
+    let patch = |root: &Path| {
+        format!(
+            "*** Begin Patch\n*** Add File: {}\n",
+            root.join("n").display()
+        )
+    };
+    let events = |root: &Path| {
+        let file = root.join("a.rs");
+        [
+            (
+                "guard-cursor",
+                json!({"cwd": root, "tool_name": "Write", "tool_input": {"file_path": file}}),
+                "\"permission\":\"deny\"",
+            ),
+            (
+                "guard-codex",
+                json!({"cwd": root, "tool_name": "apply_patch", "tool_input": {"command": patch(root)}}),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "guard-gemini",
+                json!({"cwd": root, "tool_name": "run_shell_command", "tool_input": {"command": "rm a.rs"}}),
+                "\"decision\":\"deny\"",
+            ),
+            (
+                "guard-copilot",
+                json!({"cwd": root, "toolName": "create", "toolArgs": json!({"path": file}).to_string()}),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "guard-opencode",
+                json!({"cwd": root, "tool": "edit", "input": {"path": "a.rs"}}),
+                "jig start",
+            ),
+        ]
+    };
+    for (event, input, no) in events(&main) {
+        let out = env.hook(event, &input.to_string(), false).0.stdout;
+        assert!(
+            out.contains(no) && out.contains("jig start"),
+            "{event}: {out}"
+        );
+    }
+    for (event, input, _) in events(&own) {
+        assert_eq!(
+            env.hook(event, &input.to_string(), false).0.stdout,
+            "",
+            "{event}"
+        );
+    }
+
+    // A write with no file jig knows how to read is refused in the main folder only; reading never.
+    for (tool, denies) in [("Write", true), ("Read", false)] {
+        for (root, there) in [(&main, denies), (&own, false)] {
+            let input = json!({"cwd": root, "tool_name": tool, "tool_input": {"target": "a.rs"}});
+            let out = env.hook("guard-cursor", &input.to_string(), false).0.stdout;
+            assert_eq!(!out.is_empty(), there, "{tool}: {out}");
+        }
+    }
+
+    // The folder's own marker is not for an agent, ignored by jig as it is.
+    assert!(
+        call(
+            "Write",
+            json!({"file_path": main.join(".jig/agent-kit.json")})
+        )
+        .is_some()
+    );
+    write(&main, ".jig/guard-off", "");
+    assert!(call("Edit", json!({"file_path": main.join("a.rs")})).is_none());
+    for (event, input, _) in events(&main) {
+        assert_eq!(
+            env.hook(event, &input.to_string(), false).0.stdout,
+            "",
+            "{event}"
+        );
+    }
+    assert_eq!(env.hook("session-start", &input, false).0.stdout, "");
+    // No agent turns it off: this test has no terminal, as an agent has none.
+    let off = env.jig(&own, &["main", "--guard", "off", "--project", "p"]);
+    assert_eq!(off.code, 2, "{}", off.stderr);
+    let out = env.jig(&own, &["agent-kit", "uninstall", "--global"]);
+    assert_eq!(out.code, 2, "{}", out.stderr);
 }
 
 #[test]

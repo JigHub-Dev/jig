@@ -152,6 +152,32 @@ fn run_job(rig: &Rig, project: &str) -> Report {
     rig.worker.run_once(25_000).unwrap().expect("a job")
 }
 
+#[test]
+fn a_job_waiting_for_its_runner_does_not_hold_back_another_projects() {
+    let rig = rig(&["uno", "dos"]);
+    for project in ["uno", "dos"] {
+        import(&rig.server, project, "true");
+    }
+    assert!(rig.worker.run_once(0).unwrap().is_none());
+    // Nobody takes the first job until the second is queued too.
+    for project in ["uno", "dos"] {
+        call(&rig.server, "verify_now", json!({"project": project}));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = call(&rig.server, "verify_status", json!({"project": project}));
+            if status["queued"] == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{project} not queued: {status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    for _ in 0..2 {
+        let done = rig.worker.run_once(25_000).unwrap().expect("a job");
+        assert_eq!((done.exit_code, done.accepted), (0, true));
+    }
+}
+
 /// Neither the folder above the working one, nor `HOME`, nor `TMPDIR`, nor the caches below `HOME` of one
 /// project show anything to the next.
 #[test]
